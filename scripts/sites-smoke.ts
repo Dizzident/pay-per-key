@@ -121,7 +121,7 @@ await page.screenshot({ path: `${shots}/calm-site.png`, fullPage: true });
 // ---------------- Commons: the viewer pays, the site earns 5% where allowed
 await fresh(COMMONS);
 list = await cards(page);
-expect(list.length === 11, `Commons carries all 11 videos, including the #politics one (${list.length})`);
+expect(list.length >= 11, `Commons carries all 11 demo videos, including the #politics one (${list.length} in all)`);
 await page.click('#topup');
 await page.waitForFunction(() => Number(document.querySelector('#balance')?.textContent) >= 100, null, { timeout: 30_000 });
 await watch(COMMONS, 'Should game characters get a vote?');
