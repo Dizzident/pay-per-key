@@ -24,7 +24,8 @@
     "check": "npm run typecheck && npm test",
     "build:web": "tsx src/web/build.ts",
     "tube:demo": "tsx src/cli/tube-demo.ts",
-    "tube:publish": "tsx src/cli/tube-publish.ts"
+    "tube:publish": "tsx src/cli/tube-publish.ts",
+    "tube:backup": "tsx src/cli/tube-backup.ts"
   },
   "dependencies": {
     "@cashu/cashu-ts": "^4.15.0",

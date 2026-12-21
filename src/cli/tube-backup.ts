@@ -1,0 +1,129 @@
+/**
+ * Back up a published video with paid storage hosts, keep it checked and
+ * repaired, or restore it. Works against the network of `npm run tube:demo`.
+ *
+ *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" [--k 4 --n 6] [--watch]
+ *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" --status
+ *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" --restore [--to http://mirror] [--out dir]
+ */
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { createHash } from 'node:crypto';
+import { ViewerWallet } from '../lib/viewer-wallet.ts';
+import { ChannelPayer } from '../lib/channel-payer.ts';
+import type { SignedManifest } from '../lib/manifest.ts';
+import { KIND, RelayPool, parseStorageOffer, parseVideo, pubkeyOf, uploadBlob } from '../tube/nostr.ts';
+import { creatorDir, loadOrCreateCreator } from '../tube/publish.ts';
+import { BackupAgent, backupEvent, parseBackup, restore } from '../tube/backup.ts';
+
+const { values: a } = parseArgs({
+  options: {
+    root: { type: 'string', default: 'out/tube' },
+    name: { type: 'string' },
+    title: { type: 'string' },
+    k: { type: 'string', default: '4' },
+    n: { type: 'string', default: '6' },
+    watch: { type: 'boolean', default: false },
+    status: { type: 'boolean', default: false },
+    restore: { type: 'boolean', default: false },
+    to: { type: 'string' },
+    out: { type: 'string' },
+  },
+});
+if (!a.name || !a.title) {
+  console.error('usage: npm run tube:backup -- --name "Creator" --title "part of a title" [--k 4 --n 6] [--watch | --status | --restore [--to mirror-url] [--out dir]]');
+  process.exit(1);
+}
+const network = JSON.parse(await readFile(join(a.root!, 'network.json'), 'utf8')) as { mint: string; relays: { url: string }[] };
+const { creator } = await loadOrCreateCreator(a.root!, a.name);
+const pk = pubkeyOf(creator.nostrSk);
+const pool = new RelayPool(network.relays.map((r) => r.url));
+const dir = creatorDir(a.root!, creator.slug);
+const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+
+const video = (await pool.query([{ kinds: [KIND.video], authors: [pk] }])).events
+  .map((e) => parseVideo(e))
+  .find((v) => v && v.title.toLowerCase().includes(a.title!.toLowerCase()));
+if (!video) {
+  console.error(`no video by ${creator.name} matching "${a.title}" on the relays`);
+  process.exit(1);
+}
+
+if (a.restore) {
+  // Anyone could do this: it needs only the public backup record on the relays.
+  const ev = (await pool.query([{ kinds: [KIND.backup], authors: [pk], '#d': [video.manifestSha256] }])).events[0];
+  const d = ev && parseBackup(ev);
+  if (!d) {
+    console.error('no backup record for this video on the relays');
+    process.exit(1);
+  }
+  const blobs = await restore(d, console.log);
+  console.log(`restored "${d.title}": ${blobs.size} blobs, every one matching its hash`);
+  if (a.out) {
+    await mkdir(a.out, { recursive: true });
+    for (const [h, b] of blobs) await writeFile(join(a.out, h), b);
+    console.log(`written to ${a.out}`);
+  }
+  if (a.to) {
+    for (const [i, [h, b]] of [...blobs].entries()) await uploadBlob(a.to, b, i === 0 ? 'application/json' : 'video/mp2t', h, creator.nostrSk, i === 0 ? 'manifest' : 'segment');
+    console.log(`uploaded to ${a.to}: the video plays from there again`);
+  }
+  pool.close();
+  process.exit(0);
+}
+
+const fileStore = (f: string) => ({ load: () => readFile(f, 'utf8').catch(() => null), save: (d: string) => writeFile(f, d, { mode: 0o600 }) });
+await mkdir(join(dir, 'backups'), { recursive: true });
+const wallet = await ViewerWallet.open(network.mint, { store: fileStore(join(dir, 'backup-wallet.json')) });
+if (wallet.balance < 100) await wallet.topUp(200); // test mint: the invoice pays itself
+const payer = await ChannelPayer.load(wallet, fileStore(join(dir, 'backup-channels.json')));
+const store = fileStore(join(dir, 'backups', `${video.manifestSha256}.json`));
+const offers = async () => (await pool.query([{ kinds: [KIND.storageOffer] }])).events.map(parseStorageOffer).filter((x) => !!x);
+const opts = { payer, store, samples: 16, log: console.log, publish: async (d: Parameters<typeof backupEvent>[0]) => void (await pool.publish(backupEvent(d, creator.nostrSk))) };
+
+let agent = await BackupAgent.load(opts);
+if (!agent) {
+  // The encrypted blobs, fetched from the mirrors and checked: the creator needs no local copy.
+  const blobs: Uint8Array[] = [];
+  let manifest: SignedManifest | undefined;
+  let base = '';
+  for (const url of video.manifestUrls) {
+    const b = await fetch(url).then(async (r) => (r.ok ? new Uint8Array(await r.arrayBuffer()) : undefined), () => undefined);
+    if (b && sha(b) === video.manifestSha256) {
+      blobs.push(b);
+      manifest = JSON.parse(new TextDecoder().decode(b)) as SignedManifest;
+      base = new URL(url).origin;
+      break;
+    }
+  }
+  if (!manifest) throw new Error('no mirror served the manifest');
+  for (const s of manifest.manifest.segments) {
+    const b = new Uint8Array(await (await fetch(`${base}/${s.cipherSha256}`)).arrayBuffer());
+    if (sha(b) !== s.cipherSha256) throw new Error(`segment ${s.index} does not match its hash`);
+    blobs.push(b);
+  }
+  agent = await BackupAgent.create({ ...opts, blobs, manifestSha256: video.manifestSha256, title: video.title, k: Number(a.k), n: Number(a.n), offers: await offers(), mint: network.mint, unit: 'sat' });
+}
+
+const show = () => {
+  const r = agent!.report;
+  console.log(`"${agent!.descriptor.title}": ${agent!.descriptor.n} pieces (any ${agent!.descriptor.k}); ${r.checks} checks, ${r.failedChecks} failed, ${r.repairs} repairs, ${r.spent} sat paid`);
+  for (const p of r.pieces) console.log(`  piece ${p.index}: ${p.host} ${p.state}${p.why ? ` (${p.why})` : ''}, ${p.periodsPaid} periods paid`);
+};
+if (a.status) {
+  show();
+} else if (a.watch) {
+  console.log('checking each host once per period and repairing; Ctrl-C to stop');
+  for (;;) {
+    const lost = await agent.check();
+    if (lost) await agent.repair(await offers(), network.mint, 'sat');
+    await new Promise((r) => setTimeout(r, 5000));
+  }
+} else {
+  await agent.check(true);
+  await agent.repair(await offers(), network.mint, 'sat');
+  show();
+}
+pool.close();
+process.exit(0);

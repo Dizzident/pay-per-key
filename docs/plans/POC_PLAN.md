@@ -91,12 +91,22 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 - ✅ Tests: `test/seeder.test.ts`; `scripts/seed-smoke.ts` (13 browser checks); `scripts/swarm-sim.ts` (a demand wave).
 - ✅ Designed, not built: a watchtower (needs separate hot channel and cold payout keys) and key-release agents with split keys.
 
+## Phase 9: Paid backups ✅ COMPLETED (2026-12-21)
+- ✅ Erasure coding (`src/lib/erasure.ts`, systematic Reed–Solomon over GF(256)) and Merkle chunk proofs (`src/lib/merkle.ts`).
+- ✅ Storage hosts (`src/tube/storage.ts`, on the seeder): Nostr storage offers (kind 10066); store, challenge, pay per period by channel; unpaid pieces dropped; a missing file reported as 404.
+- ✅ Backup agent (`src/tube/backup.ts`): places pieces on distinct hosts, checks and pays per period, repairs onto new hosts, publishes a signed record (kind 30066); `restore` for anyone.
+- ✅ Valuation (`src/lib/backup-math.ts`): video value, a check-to-check loss model, cost, one-time price; checked against a Monte Carlo.
+- ✅ `npm run tube:backup` (backup, watch, status, restore); the demo runs 8 storage hosts; ppk·tube has a calculator on the publish page and lists storage hosts.
+- ✅ Tests: `test/erasure.test.ts`, `test/backup.test.ts`; `scripts/backup-sim.ts`; `scripts/backup-smoke.ts` (13 checks).
+**Note:** the first loss formula was optimistic by up to 1.5×; it was replaced by a model that matches the simulation.
+
 ## Later / open
 - Persist key-server state: channel states, used funding, used batch secrets.
 - Implement the channel draft exactly (blinded keys, test vectors).
 - Watchtower: close expiring channels for offline creators (separate channel and payout keys first).
 - Key-release agents holding key shares (k-of-k XOR), each paid per share.
-- Pre-paid seeding of long-tail videos by creators; proof of work on wanted notes.
+- Proof of work on wanted notes.
+- Backups: an endowment that pays hosts after the creator is gone; spreading pieces by operator, network or region.
 - Commission escrow or atomic splits, so a site need not trust the creator's key server to pay what it owes.
 - Curators (NIP-51 lists) as chosen recommendation sources; paying mirrors per byte with the same 402 flow; pay-to-comment against spam.
 - One creator key instead of separate Nostr and Ed25519 keys.

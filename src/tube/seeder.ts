@@ -7,7 +7,8 @@ import { startChannelReceiver, type ChannelStats } from '../lib/channel-receiver
 import { ChannelPayer } from '../lib/channel-payer.ts';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { verifyManifest, type SignedManifest } from '../lib/manifest.ts';
-import { KIND, now, parseSeedOffer, pubkeyOf, seedOfferEvent, tagValue, tagValues, type NostrEvent, type RelayPool } from './nostr.ts';
+import { KIND, now, parseSeedOffer, pubkeyOf, seedOfferEvent, storageOfferEvent, tagValue, tagValues, type NostrEvent, type RelayPool } from './nostr.ts';
+import { startStorage } from './storage.ts';
 
 export interface SeederOptions {
   name: string;
@@ -48,6 +49,13 @@ export interface SeederOptions {
   maxUpstreamPerVideo?: number;
   /** Give up fetching a video after this long (default 60 s). */
   fetchTimeoutSec?: number;
+  /** Copy videos that viewers flag as wanted (default true). A storage-only host sets this false. */
+  seedOnDemand?: boolean;
+  /**
+   * Also sell storage: anyone may pay to have pieces kept here (backups),
+   * checked and paid once per period. Offers are announced on the relays.
+   */
+  storage?: { pricePerGBMonth: number; periodSec: number; graceSec?: number; maxBytes?: number };
   log?: (msg: string) => void;
 }
 
@@ -296,9 +304,22 @@ export async function startSeeder(o: SeederOptions) {
       void seed(sha, [...w.sources]);
     }
   }
-  const unsubscribe = o.relays.subscribe([{ kinds: [KIND.want], since: now() - 5 }], onWant);
+  const unsubscribe = o.seedOnDemand === false ? () => undefined : o.relays.subscribe([{ kinds: [KIND.want], since: now() - 5 }], onWant);
+
+  const storage = o.storage
+    ? await startStorage({ ...o.storage, dir: join(o.dir, 'storage'), unit, mintUrl: o.mintUrl, pay: (h, p, item, price) => receiver.pay(h, p, item, price), log: (m) => log(`${o.name}: ${m}`) })
+    : undefined;
+  let lastStorageOffer = 0;
+  const announceStorage = async () => {
+    if (!o.storage || Date.now() - lastStorageOffer < 600_000) return;
+    lastStorageOffer = Date.now();
+    const maxBytes = o.storage.maxBytes ?? 512 * 1024 * 1024;
+    await o.relays.publish(storageOfferEvent({ name: o.name, url: base, pricePerGBMonth: o.storage.pricePerGBMonth, unit, mint: o.mintUrl, periodSec: o.storage.periodSec, maxBytes }, o.nostrSk)).catch(() => undefined);
+  };
 
   async function tick() {
+    await storage?.tick();
+    void announceStorage();
     for (const v of [...seeded.values()]) {
       if (Date.now() - v.lastUseful > idleMs) await drop(v, `no sales or wants for ${Math.round(idleMs / 1000)} s`);
       else if (v.offeredUntil - now() < ttl / 2) await publishOffer(v, now() + ttl).catch(() => undefined);
@@ -315,7 +336,7 @@ export async function startSeeder(o: SeederOptions) {
     const headers: Record<string, string> = {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Headers': 'X-PPK-Channel, Content-Type',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, PUT, POST, OPTIONS',
       'Access-Control-Expose-Headers': 'X-Reason, X-PPK-Channels, X-PPK-Price',
     };
     const send = (status: number, body: string | Uint8Array, h: Record<string, string> = {}) => {
@@ -326,9 +347,10 @@ export async function startSeeder(o: SeederOptions) {
       const path = new URL(req.url ?? '/', 'http://x').pathname;
       if (req.method === 'OPTIONS') return send(204, '');
       if (path.startsWith('/channel/') && (await receiver.route(req, path, send))) return;
+      if (path.startsWith('/storage/') && storage && (await storage.route(req, path, send))) return;
       if (path === '/stats') {
         const videos = [...seeded.values()].map((v) => ({ manifestSha256: v.manifestSha256, title: v.title, sales: v.sales, earned: v.earned, bytes: v.bytes }));
-        return send(200, JSON.stringify({ name: o.name, pubkey: myPubkey, price: o.price, unit, ...stats, held: vw.balance, videos }), { 'Content-Type': 'application/json' });
+        return send(200, JSON.stringify({ name: o.name, pubkey: myPubkey, price: o.price, unit, ...stats, held: vw.balance, videos, storage: storage?.stats }), { 'Content-Type': 'application/json' });
       }
       const m = /^\/([0-9a-f]{64})(\.[a-z0-9]+)?$/.exec(path);
       if (req.method === 'GET' && m) {
@@ -366,7 +388,8 @@ export async function startSeeder(o: SeederOptions) {
   });
   await new Promise<void>((r) => server.listen(o.port ?? 0, o.host ?? '127.0.0.1', r));
   base = `http://${o.host ?? '127.0.0.1'}:${(server.address() as { port: number }).port}`;
-  log(`${o.name}: paid seeder on ${base}, ${o.price} ${unit} per segment; watching relays for videos in demand`);
+  log(`${o.name}: on ${base}${o.seedOnDemand === false ? '' : `, seeding videos in demand at ${o.price} ${unit} per segment`}${o.storage ? `, storing pieces at ${o.storage.pricePerGBMonth} ${unit} per GB-month (at least 1 per ${o.storage.periodSec} s period)` : ''}`);
+  await announceStorage();
 
   return {
     url: base,
@@ -376,6 +399,7 @@ export async function startSeeder(o: SeederOptions) {
       return vw.balance;
     },
     stats,
+    storage,
     seeding: () => [...seeded.values()].map((v) => ({ manifestSha256: v.manifestSha256, title: v.title, sales: v.sales, earned: v.earned })),
     /** Seed a video now, without waiting for demand (e.g. a creator paying to pre-seed). */
     seed,

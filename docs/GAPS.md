@@ -54,7 +54,7 @@ Status as of 2026-12-21. Phase 7 fixed **P1**, along with P2 to P5, which share 
 
 | # | Gap | At a billion viewers | Status |
 |---|---|---|---|
-| D1 | **Nobody pays the mirrors.** Unpopular videos disappear once nobody hosts them for free. | **breaks:** hosting costs real money. | **Popular videos fixed by paid seeding** (Phase 8): anyone can run a seeder that copies videos in demand and sells segments per request over channels. In a simulated wave, six seeders came and went with demand and served three quarters of the bytes. Long-tail videos still rely on the creator's mirror, or a seeder paid in advance (no flow for that yet). |
+| D1 | **Nobody pays the mirrors.** Unpopular videos disappear once nobody hosts them for free. | **breaks:** hosting costs real money. | **Popular videos fixed by paid seeding** (Phase 8): anyone can run a seeder that copies videos in demand and sells segments per request over channels. In a simulated wave, six seeders came and went with demand and served three quarters of the bytes. **Long tail fixed by paid backups** (Phase 9): the creator pays hosts to keep n erasure-coded pieces (any k rebuild it), checked by random chunk proofs each period, paid only when they pass, and repaired onto new hosts when one fails. Anyone can restore it from the creator's signed record. Remaining: D10, D11. |
 | D2 | **Spam** on open relays and in comments. | **costly** | Open. Proof of work (NIP-13), paid comments, web-of-trust filtering. |
 | D3 | **Search and recommendations are weak.** There is no global index or view count; NIP-50 search is optional per relay. | **costly:** discovery is what platforms are for. | Open. Curators and sites that viewers choose (Phase 6 is a start); NIP-51 lists. |
 | D4 | **Mirrors hold encrypted blobs they can't inspect.** Their legal position is unclear. | **costly** | Open. Takedowns work per mirror (451), and the key server remains reportable. |
@@ -62,6 +62,8 @@ Status as of 2026-12-21. Phase 7 fixed **P1**, along with P2 to P5, which share 
 | D6 | **Titles, descriptions and thumbnails are public;** only the media is paid for. | **fine** | By design; free first segments would be easy. |
 | D8 | **Demand signals can be faked.** "Wanted" notes are free and anonymous. | **costly**, but only to seeders who act on fake demand. | Open. Proof of work on notes; seeders trusting their own busy and sales counts. |
 | D9 | **Seeders, like mirrors, see which addresses fetch which ciphertext,** and a seeder's channel links one viewer's purchases from it. | **inherent** to serving bytes. | Spread over seeders; Tor. |
+| D10 | **Backups need a payer online every period.** "Pay once, for good" is priced but not built: nothing yet holds an endowment and pays hosts after the creator is gone. | **costly** for creators who stop. | Open. A hired agent works today (it holds hashes, not data); an endowment held by several parties, or long-lived contracts, later. |
+| D11 | **One operator can run many storage hosts** under different keys, and lose them together. In simulation, careless placement with one operator running 30% of hosts made losses 40 to over 2,600 times likelier. | **costly** | Open. The agent spreads pieces by host key only; spreading by network, region or known operator is not built. |
 | D7 | **The demo servers are minimal,** and other Nostr video clients can't play these videos. | **fine** | Use production relays and Blossom servers; publish the manifest format. |
 
 ## Media and engineering

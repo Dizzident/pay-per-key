@@ -38,6 +38,10 @@ export const KIND = {
   seedOffer: 30065,
   /** pay-per-key (non-standard), ephemeral: "this video is in demand / its free sources are busy". Relays pass it on without storing it. */
   want: 20065,
+  /** pay-per-key (non-standard), replaceable per host: "I store pieces of files for this price, checked by chunk challenges". */
+  storageOffer: 10066,
+  /** pay-per-key (non-standard), addressable per manifest: where a video's backup pieces are, so anyone can restore it. */
+  backup: 30066,
 } as const;
 
 export const now = () => Math.floor(Date.now() / 1000);
@@ -529,4 +533,55 @@ export function parseSeedOffer(ev: NostrEvent, at = now()): SeedOffer | undefine
  */
 export function wantEvent(manifestSha256: string, sources: string[], sk: string): NostrEvent {
   return sign({ kind: KIND.want, content: '', tags: [['x', manifestSha256], ...sources.map((u) => ['r', u]), ['expiration', String(now() + 120)]] }, sk);
+}
+
+// ------------------------------------------------------------------ paid storage (backups)
+
+export interface StorageOffer {
+  host: string;
+  name?: string;
+  /** Base URL: /storage/info, /storage/<sha256>… */
+  url: string;
+  /** Price per GB per month, in `unit` (a host may charge a minimum per period). */
+  pricePerGBMonth: number;
+  unit: string;
+  mint: string;
+  /** Length of one paid period: the creator checks, then pays, once per period. */
+  periodSec: number;
+  maxBytes: number;
+}
+
+export function storageOfferEvent(o: Omit<StorageOffer, 'host'>, sk: string): NostrEvent {
+  return sign(
+    {
+      kind: KIND.storageOffer,
+      content: '',
+      tags: [
+        ['url', o.url],
+        ['price', String(o.pricePerGBMonth), o.unit, 'GB-month'],
+        ['mint', o.mint],
+        ['period', String(o.periodSec)],
+        ['max', String(o.maxBytes)],
+        ...(o.name ? [['name', o.name]] : []),
+      ],
+    },
+    sk,
+  );
+}
+
+export function parseStorageOffer(ev: NostrEvent): StorageOffer | undefined {
+  if (ev.kind !== KIND.storageOffer) return undefined;
+  const price = ev.tags.find((t) => t[0] === 'price');
+  const o: StorageOffer = {
+    host: ev.pubkey,
+    name: tagValue(ev, 'name')?.slice(0, 40),
+    url: tagValue(ev, 'url') ?? '',
+    pricePerGBMonth: Number(price?.[1]),
+    unit: price?.[2] ?? '',
+    mint: tagValue(ev, 'mint') ?? '',
+    periodSec: Number(tagValue(ev, 'period')),
+    maxBytes: Number(tagValue(ev, 'max')),
+  };
+  if (!/^https?:\/\//.test(o.url) || !(o.pricePerGBMonth >= 0) || !(o.periodSec > 0) || !(o.maxBytes > 0)) return undefined;
+  return o;
 }

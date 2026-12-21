@@ -27,7 +27,13 @@ Read [docs/CONCEPT.md](docs/CONCEPT.md) for the idea, [docs/FINDINGS.md](docs/FI
   - in a simulated wave of 76 viewers, six seeders came and went, served three quarters of the bytes, and five of them made money;
   - every viewer finished, and the creator still sold every key.
 
-  See [docs/SEEDING.md](docs/SEEDING.md), which also maps the other roles that can be paid. Every known gap is listed in [docs/GAPS.md](docs/GAPS.md).
+  See [docs/SEEDING.md](docs/SEEDING.md), which also maps the other roles that can be paid.
+- **Creators can pay to keep videos nobody is watching:**
+  - the video is stored as erasure-coded pieces with different hosts, each paid per period only after proving by random chunk checks that it still holds its piece;
+  - failed pieces are rebuilt onto new hosts, and anyone can restore the video from the creator's signed record;
+  - a calculator prices it against what the video is worth: about 30¢ a year for an hour of video at 1-in-1,000 risk.
+
+  See [docs/BACKUPS.md](docs/BACKUPS.md). Every known gap is listed in [docs/GAPS.md](docs/GAPS.md).
 
 Details and numbers are in [docs/FINDINGS.md](docs/FINDINGS.md).
 
@@ -85,6 +91,13 @@ npx tsx scripts/swarm-sim.ts       # a wave of demand: seeders join, earn and le
 npm run tube:demo -- --mirror-capacity 2   # the demo with busy mirrors, so its two seedboxes come into play
 ```
 
+Paid backups (docs/BACKUPS.md), with the demo running:
+
+```bash
+npm run tube:backup -- --name "Ada Lattice" --title "Conway" [--watch | --status | --restore --out dir]
+npx tsx scripts/backup-sim.ts      # durability: Monte Carlo against the model, correlated failure, a live run
+```
+
 ## The video site (ppk·tube)
 
 ```bash
@@ -125,13 +138,16 @@ How publishing and discovery work, and the limitations, are in [docs/TUBE.md](do
 | `src/tube/relay.ts`, `blossom.ts` | Minimal Nostr relay and Blossom server for the demo (can block an author / take content down) |
 | `src/tube/site.ts`, `site-server.ts` | Site policy (topics, creators, per-video decisions, sponsorship, commission) and the site server (curated relay, sponsor API, commission collection) |
 | `src/tube/seeder.ts` | Paid seeder: copies videos in demand, sells segments per request over channels, buys from other seeders, drops idle videos |
+| `src/tube/storage.ts`, `backup.ts` | Paid storage on a host (pieces, chunk challenges, pay per period); the creator's backup agent (place, check, pay, repair, publish, restore) |
+| `src/lib/erasure.ts`, `merkle.ts`, `backup-math.ts` | Reed–Solomon pieces; Merkle chunk proofs; what a backup is worth and costs |
 | `src/tube/publish.ts` | Creator identities; encrypt → upload to mirrors → announce on relays |
 | `src/web/tube/`, `tube/` | The ppk·tube site (static, no backend) |
-| `src/cli/tube-demo.ts`, `tube-publish.ts` | Run the demo network; publish a video to it |
+| `src/cli/tube-demo.ts`, `tube-publish.ts`, `tube-backup.ts` | Run the demo network; publish a video to it; back it up, watch it, restore it |
 | `scripts/channel-smoke.ts` | Browser walk-through of channel payments: a viewer, and prepaying and leaving early, a site sponsoring through its channel (15 checks) |
 | `scripts/measure-channels.ts` | An hour of channel payments on the sat and msat mints, per-payment CPU, state size, projection to a billion viewers |
 | `scripts/seed-smoke.ts` | Browser walk-through of paid seeding: busy mirrors, a wanted note, seeders coming in, paid playback (13 checks) |
 | `scripts/swarm-sim.ts` | A wave of demand against a small free mirror and six seeders |
+| `scripts/backup-sim.ts`, `backup-smoke.ts` | Backup durability (Monte Carlo, correlated failure, live run); backups against the demo plus the calculator in a browser (13 checks) |
 | `scripts/sites-smoke.ts` | Browser walk-through of the three sites (24 checks) |
 | `scripts/tube-smoke.ts` | Browser walk-through: discovery, search, paid playback past a censoring mirror, comments, subscriptions |
 | `src/experiments/htlc-fair-exchange.ts` | Atomic key-for-payment swap enforced by the mint (NUT-14 hash-locks) |

@@ -164,7 +164,10 @@ Publish your own video: npm run tube:publish -- --name "Your Name" --input video
 // Two independent paid seeders. Nobody configures them per video: they watch
 // the relays for "wanted" notes and copy whatever is in demand.
 const seeders: Awaited<ReturnType<typeof startSeeder>>[] = [];
-for (const [i, name] of ['Sam’s seedbox', 'Kim’s seedbox'].entries()) {
+// The two seedboxes also sell storage, and six more hosts sell only storage
+// (backups: npm run tube:backup). Periods are 30 s here so payments show up.
+const hostNames = ['Sam’s seedbox', 'Kim’s seedbox', 'Attic NAS', 'Library server', 'Co-op rack', 'Dorm closet', 'Farm shed', 'Night owl VPS'];
+for (const [i, name] of hostNames.entries()) {
   const dir = join(root, 'seeders', `seeder-${i + 1}`);
   await mkdir(dir, { recursive: true });
   const idFile = join(dir, 'identity.json');
@@ -172,17 +175,18 @@ for (const [i, name] of ['Sam’s seedbox', 'Kim’s seedbox'].entries()) {
   await writeFile(idFile, JSON.stringify(id), { mode: 0o600 });
   const walletFile = join(dir, 'wallet.json');
   const wallet = await ViewerWallet.open(mint, { store: { load: () => readFile(walletFile, 'utf8').catch(() => null), save: (d) => writeFile(walletFile, d, { mode: 0o600 }) } });
-  if (wallet.balance < 20) await wallet.topUp(50); // working capital, to buy copies from other seeders
+  if (i < 2 && wallet.balance < 20) await wallet.topUp(50); // working capital, to buy copies from other seeders
   seeders.push(
     await startSeeder({
       name, dir: join(dir, 'blobs'), port: 7301 + i, nostrSk: id.nostrSk, channelSk: id.channelSk, mintUrl: mint, price: 1, wallet,
       relays: new RelayPool([relayA.url, relayB.url]), wantThreshold: 2, idleSec: 600, earningsFile: join(dir, 'earnings.jsonl'),
+      seedOnDemand: i < 2, storage: { pricePerGBMonth: [12, 15, 8, 10, 9, 11, 7, 14][i]!, periodSec: 30, graceSec: 120 },
       log: (m) => console.log(`[seeder] ${m}`),
     }),
   );
 }
 
-console.log(`Paid seeders (watching the relays for videos in demand): ${seeders.map((x) => x.url).join(', ')}${a['mirror-capacity'] ? `\nMirrors serve at most ${a['mirror-capacity']} segments a second, then say "busy"` : ''}`);
+console.log(`Paid seeders (watching the relays for videos in demand): ${seeders.slice(0, 2).map((x) => x.url).join(', ')}\nStorage hosts (backups, npm run tube:backup): ${seeders.map((x) => x.url).join(', ')}${a['mirror-capacity'] ? `\nMirrors serve at most ${a['mirror-capacity']} segments a second, then say "busy"` : ''}`);
 const shutdown = async () => {
   for (const x of seeders) await x.close();
   for (const ks of running.values()) await ks.close();

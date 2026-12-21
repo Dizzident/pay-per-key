@@ -145,8 +145,9 @@ async function watch(page: Page, title: string) {
   const after = await stats();
   const spent = after.sponsoredSpent - before.sponsoredSpent;
   expect(status.startsWith('Finished') && /0 sat paid by you/.test(status), `free for the viewer: ${status}`);
-  // Same channel as before, or a new 200-sat one (if Pete had closed the old one to collect his earnings).
-  const viaChannel = after.inChannels === before.inChannels - spent || after.inChannels === 200 - spent;
+  // Same channel as before; or a new 200-sat one to Pete, on its own (if he had closed the old one to collect
+  // his earnings) or next to GameHub's channels to other creators (opened by earlier runs and smokes).
+  const viaChannel = [before.inChannels - spent, 200 - spent, before.inChannels + 200 - spent].includes(after.inChannels);
   expect(spent > 0 && viaChannel, `GameHub paid ${spent} sat out of its channel to Pete (${after.inChannels} sat left in it)`);
   await page.goto(`${GAMEHUB}#/site`);
   await page.waitForSelector('dl.ledger.wide');

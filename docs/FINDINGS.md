@@ -181,3 +181,15 @@ See [SEEDING.md](SEEDING.md).
 - **Other paid roles** are mapped in SEEDING.md:
   - a watchtower that closes channels for an offline creator can be run by strangers, once channels separate the signing key from the payout key;
   - key-release agents can sell keys for an offline creator, with each key split across several agents so no single one can leak it.
+
+## 12. Paid backups: keeping videos nobody is watching (Phase 9)
+
+See [BACKUPS.md](BACKUPS.md).
+
+- **A creator can pay strangers to keep a video, and pay only for proof.** It is stored as n erasure-coded pieces with n hosts. Each period every host answers a random chunk challenge against a Merkle root, and is paid by channel signature only if every chunk checks out. Lost or damaged pieces are rebuilt from k others onto new hosts.
+- **Anyone can restore it** from the creator's signed record on the relays; every blob is checked against the creator's signed hashes.
+- **Worth = what it will still earn, discounted.** Weighed against the chance of loss, three copies or 6-of-4 pieces usually pay for themselves. For an hour of video at today's storage prices, a 1-in-1,000-a-year backup costs about 300 sat (30¢) a year, or about 2,100 sat once if storage keeps getting 10% cheaper a year.
+- **The first loss formula was optimistic by up to 1.5×, a Markov model by up to 2.3×.** Pieces lost between checks are noticed and repaired together, so their downtimes overlap. A model that steps from check to check matches a Monte Carlo of the agent within sampling error, and the calculator uses it.
+- **Spreading pieces across operators matters more than the layout.** With one operator running 30% of hosts, careless placement made losses 40 to over 2,600 times likelier. The agent cannot detect one operator behind many keys.
+- **A backup needs a market, not just a payer.** In a live run where hosts left and others joined, 8 of 12 vanished, 7 repairs kept the video, and the restore was byte-identical. When nobody joined, the video was lost once 10 of 12 had gone.
+- **A host whose piece silently disappeared returned 500, not 404,** and so looked unreachable rather than lost. Honest hosts now report a missing file. The agent treats repeated unreachability as loss either way.

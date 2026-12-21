@@ -121,3 +121,8 @@ label.budget input { width: 90px; }
   .layout { grid-template-columns: 1fr; }
   nav.side { display: none; }
 }
+
+section.calc { margin-top: 32px; border-top: 1px solid var(--line); padding-top: 8px; }
+label.calc { display: block; margin: 6px 0; }
+table.calc-table th { text-align: left; font-weight: 600; font-size: 13px; padding: 6px 10px; }
+table.calc-table tr.pick td { background: var(--panel); }

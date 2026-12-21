@@ -24,16 +24,19 @@ import {
   parseProfile,
   parseVideo,
   parseSeedOffer,
+  parseStorageOffer,
   pubkeyOf,
   sign,
   tagValues,
   wantEvent,
   type NostrEvent,
   type SeedOffer,
+  type StorageOffer,
   type Profile,
   type VideoInfo,
 } from '../../tube/nostr.ts';
 import { commissionTerms, describePolicy, judgeVideo, sponsors, type SitePolicy } from '../../tube/site.ts';
+import { cheapestFor, plan, videoValue } from '../../lib/backup-math.ts';
 
 // ------------------------------------------------------------------ helpers
 
@@ -754,7 +757,39 @@ async function loadComments(v: VideoInfo, box: HTMLElement) {
 
 // ------------------------------------------------------------------ network & settings
 
+/** Storage offers on the relays (one replaceable note per host). */
+async function storageOffers(): Promise<StorageOffer[]> {
+  const res = await pool.query([{ kinds: [KIND.storageOffer], limit: 200 }]);
+  return res.events.map(parseStorageOffer).filter((o): o is StorageOffer => !!o && o.mint === config.mint);
+}
+
 function network() {
+  const storageList = h('p', { class: 'muted small' }, 'Looking for storage offers…');
+  void storageOffers().then((offers) =>
+    storageList.replaceWith(
+      offers.length
+        ? h(
+            'table',
+            { class: 'net' },
+            h(
+              'tbody',
+              {},
+              offers
+                .sort((a, b) => a.pricePerGBMonth - b.pricePerGBMonth)
+                .map((o) =>
+                  h(
+                    'tr',
+                    {},
+                    h('td', {}, h('strong', {}, o.name ?? short(npubEncode(o.host), 14)), h('div', { class: 'muted small mono' }, o.url)),
+                    h('td', { class: 'small' }, `${o.pricePerGBMonth} ${o.unit} per GB-month, paid every ${fmtPeriod(o.periodSec)}`),
+                    h('td', { class: 'small' }, `up to ${(o.maxBytes / 1e9).toFixed(o.maxBytes < 1e10 ? 1 : 0)} GB a piece`),
+                  ),
+                ),
+            ),
+          )
+        : h('p', { class: 'muted small' }, 'No storage hosts on these relays.'),
+    ),
+  );
   const relayRows = config.relays.map((r) =>
     h(
       'tr',
@@ -813,6 +848,9 @@ function network() {
           ),
         )
       : h('p', { class: 'muted small' }, 'None seen yet: seeders offer videos that are in demand.'),
+    h('h2', {}, 'Storage hosts (paid backups)'),
+    h('p', { class: 'muted small' }, 'Hosts that keep pieces of a video for its creator, paid per period only after proving they still hold them. Creators back up with npm run tube:backup; see Publish for what it is worth.'),
+    storageList,
     h('h2', {}, 'Wallet'),
     h('p', {}, `Mint: ${config.mint} (test mint; its Lightning invoices settle themselves). Balance: ${wallet?.balance ?? '–'} sat. `, h('button', { class: 'secondary', onclick: async () => (await wallet?.clear(), refreshBalance(), network()) }, 'Empty wallet')),
     h('h2', {}, 'Paying'),
@@ -883,6 +921,122 @@ function publishPage() {
       h('li', {}, 'Your key server sells each segment key for ecash. The money goes straight to you; nobody takes a cut except the small mint fee.'),
     ]),
     h('p', { class: 'muted' }, 'This is a command rather than a web form because the encrypting is done with ffmpeg, and because the key server is yours to run: it has to stay online for people to watch.'),
+    backupCalculator(),
+  );
+}
+
+const fmtPeriod = (sec: number) => (sec % 86_400 === 0 ? `${sec / 86_400} d` : sec % 3600 === 0 ? `${sec / 3600} h` : sec % 60 === 0 ? `${sec / 60} min` : `${sec} s`);
+
+/**
+ * What a backup is worth, and which layout to buy. Everything is computed
+ * here from the formulas in lib/backup-math.ts (the loss model matches a
+ * simulation of the backup agent: scripts/backup-sim.ts).
+ */
+function backupCalculator() {
+  const f = {
+    sizeMB: 375, earnings: 20_000, decay: 50, extra: 0, discount: 5, price: 10, churn: 5, check: 7, repair: 1, perHost: 50, decline: 10, btcUsd: 100_000, target: 0.001,
+  };
+  const out = h('div', {});
+  const offersNote = h('span', { class: 'muted small' }, '');
+  const field = (key: keyof typeof f, label: string, unit: string, note = '', step = 'any') =>
+    h(
+      'label',
+      { class: 'budget calc' },
+      `${label} `,
+      h('input', { type: 'number', step, min: '0', value: String(f[key]), oninput: (e: Event) => ((f[key] = Number((e.target as HTMLInputElement).value) || 0), recalc()) }),
+      ` ${unit}`,
+      note ? h('span', { class: 'muted small' }, ` ${note}`) : null,
+    );
+  const sat = (x: number) => (x < 10 ? x.toFixed(2) : x < 1000 ? x.toFixed(1) : Math.round(x).toLocaleString());
+  const usd = (x: number) => {
+    const d = (x * f.btcUsd) / 1e8;
+    return d < 0.01 ? `${(d * 100).toFixed(d < 0.001 ? 3 : 2)}¢` : `$${d.toFixed(2)}`;
+  };
+  const pct = (p: number) => (p >= 0.01 ? `${(p * 100).toFixed(1)}%` : p >= 1e-6 ? `1 in ${Math.round(1 / p).toLocaleString()}` : `< 1 in a million`);
+  const recalc = () => {
+    const value = videoValue({ nextYearEarnings: f.earnings, yearlyDecay: f.decay / 100, discountRate: f.discount / 100, extra: f.extra });
+    const rows = plan({
+      sizeBytes: f.sizeMB * 1e6, pricePerGBMonth: f.price, monthlyChurn: f.churn / 100, checkDays: Math.max(f.check, 0.01), repairDays: f.repair,
+      value, perHostYear: f.perHost, priceDecline: f.decline / 100, discountRate: Math.max(f.discount / 100, 0.001),
+    });
+    const best = cheapestFor(rows, f.target);
+    const worth = rows.filter((r) => r.worth).sort((a, b) => b.avoided - b.cost - (a.avoided - a.cost))[0];
+    out.replaceChildren(
+      h(
+        'p',
+        {},
+        `Worth of the video to you: `,
+        h('strong', {}, `${sat(value)} sat (${usd(value)})`),
+        ` — what it should still earn, discounted (${f.decay}% less each year, money ${f.discount}% a year), plus what you would pay just to never lose it.`,
+      ),
+      h(
+        'table',
+        { class: 'net calc-table' },
+        h(
+          'thead',
+          {},
+          h('tr', {}, ...['Layout', 'Stored', 'Lost in a year', 'Cost a year', 'Loss avoided a year', 'Pay once, for good'].map((t) => h('th', {}, t))),
+        ),
+        h(
+          'tbody',
+          {},
+          rows.map((r) =>
+            h(
+              'tr',
+              { class: r === best ? 'pick' : '' },
+              h('td', {}, h('strong', {}, r.label), r === best ? h('div', { class: 'small ok' }, 'cheapest that meets your target') : null, r === worth && r !== best ? h('div', { class: 'small ok' }, 'best value for money') : null),
+              h('td', { class: 'small' }, `${r.storage.toFixed(2)}×`),
+              h('td', { class: 'small' }, pct(r.loss)),
+              h('td', { class: 'small' }, r.n === 1 ? '–' : `${sat(r.cost)} sat (${usd(r.cost)})`),
+              h('td', { class: 'small' }, r.n === 1 ? '–' : h('span', { class: r.worth ? 'ok' : 'warn' }, `${sat(r.avoided)} sat`)),
+              h('td', { class: 'small' }, r.n === 1 ? '–' : `${sat(r.oneTime)} sat (${usd(r.oneTime)})`),
+            ),
+          ),
+        ),
+      ),
+      h(
+        'p',
+        { class: 'muted small' },
+        best
+          ? `To lose it with a chance of at most ${pct(f.target)} a year, buy ${best.label}: ${sat(best.cost)} sat a year, or ${sat(best.oneTime)} sat once if storage keeps getting ${f.decline}% cheaper a year. `
+          : 'No layout here meets your target: check more often or pick hosts that last longer. ',
+        worth ? `Paying for a backup is worth it while the loss it avoids (green) is more than it costs.` : 'At this value, no backup pays for itself: the loss avoided is less than the cost. Back it up only if keeping it matters for its own sake (raise "worth to you anyway").',
+      ),
+    );
+  };
+  void storageOffers().then((o) => {
+    if (!o.length) return;
+    const prices = o.map((x) => x.pricePerGBMonth).sort((a, b) => a - b);
+    f.price = prices[Math.floor(prices.length / 2)]!;
+    (priceInput.querySelector('input') as HTMLInputElement).value = String(f.price);
+    offersNote.textContent = ` (median of ${o.length} hosts on the relays now: ${prices[0]}–${prices[prices.length - 1]})`;
+    recalc();
+  });
+  const priceInput = field('price', 'Storage price', 'sat per GB-month');
+  priceInput.append(offersNote);
+  recalc();
+  return h(
+    'section',
+    { class: 'calc' },
+    h('h2', {}, 'Back it up: what is it worth?'),
+    h('p', {}, 'When nobody is watching, nobody seeds. To keep a video alive anyway, pay hosts to store it: ', h('code', {}, 'npm run tube:backup -- --name "Your Name" --title "My first video"'), ' cuts the encrypted video into n pieces, any k of which rebuild it, and gives each piece to a different host. Each period every host must prove it still holds its piece (random 4 KiB chunks against a hash it cannot fake) before it is paid; a host that fails is replaced by rebuilding its piece from k others. Anyone can restore the video from your signed record on the relays.'),
+    h('h3', {}, 'The video'),
+    field('sizeMB', 'Size', 'MB', '(about 375 MB for an hour at 0.8 Mbit/s)'),
+    field('earnings', 'Earnings over the next year', 'sat'),
+    field('decay', 'Fewer views each year by', '%'),
+    field('extra', 'Worth to you anyway', 'sat', '(what you would pay just to never lose it)'),
+    h('h3', {}, 'The hosts'),
+    priceInput,
+    field('churn', 'Hosts that vanish each month', '%'),
+    field('check', 'Check every', 'days'),
+    field('repair', 'A repair takes', 'days'),
+    field('perHost', 'Fixed cost per host', 'sat a year', '(checks, channel fees, minimum charge per period)'),
+    h('h3', {}, 'Money'),
+    field('discount', 'Money now is worth more by', '% a year'),
+    field('decline', 'Storage gets cheaper by', '% a year'),
+    field('target', 'Acceptable chance of losing it', 'a year', '(0.001 = 1 in 1,000)'),
+    field('btcUsd', 'Bitcoin price', 'USD', '(for the dollar figures only)'),
+    out,
   );
 }
 

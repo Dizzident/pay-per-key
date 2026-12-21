@@ -6,7 +6,11 @@ import { verifyCloseRequest } from './channel-payer.ts';
 /** How long an exact retry of a channel payment is served the same item free. */
 const RETRY_MS = 120_000;
 
-export function readBody(req: IncomingMessage, limit = 1 << 20): Promise<string> {
+export async function readBody(req: IncomingMessage, limit = 1 << 20): Promise<string> {
+  return (await readBytes(req, limit)).toString('utf8');
+}
+
+export function readBytes(req: IncomingMessage, limit = 1 << 20): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks: Buffer[] = [];
@@ -15,7 +19,7 @@ export function readBody(req: IncomingMessage, limit = 1 << 20): Promise<string>
       if (size > limit) reject(new Error('body too large'));
       else chunks.push(c);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
 }
@@ -50,7 +54,7 @@ export interface ChannelReceiverOptions {
   log: (msg: string) => void;
 }
 
-export type Send = (status: number, body: string, headers?: Record<string, string>) => void;
+export type Send = (status: number, body: string | Uint8Array, headers?: Record<string, string>) => void;
 
 /**
  * The receiving side of payment channels (docs/CHANNELS.md), for any service
