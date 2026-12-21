@@ -44,12 +44,36 @@ Why:
 
 The rounding unit is also too coarse. A 1-sat minimum per swap is far above "microcents" at any plausible bitcoin price. A millisat or other sub-sat unit needs mint support.
 
+### Fix: prepaid locked proofs (Phase 2), measured
+
+The viewer locks the whole clip's payment to the creator's key in **one** swap. It hands over one proof per segment with no mint call. The key server accepts each proof offline and redeems them all in **one** batch.
+
+| 15 segments, 1 sat each | Mode | Viewer cost / key | Mint fees | Mint swaps (viewer + creator) | p50 latency / segment |
+|---|---|---|---|---|---|
+| Default fees (100 ppk) | online (baseline) | 2.67 sat | 25 sat | 15 + 15 | 62 ms |
+| Default fees (100 ppk) | **locked batch** | **1.07 sat** | **3 sat** | **1 + 1** | **8 ms** |
+| No fees | online (baseline) | 1.00 sat | 0 | 15 + 15 | 49 ms |
+| No fees | **locked batch** | **1.00 sat** | 0 | **1 + 1** | **8 ms** |
+
+Batching cuts fees by 88%, the number of mint operations by 93%, and segment latency by 85% (nothing waits on the mint).
+
+The key server accepts a locked proof offline only if all of the following hold. Each rule has a test in `test/locked.test.ts`:
+- the mint's signature checks out (a NUT-12 DLEQ proof is required, so forged or unproven proofs are rejected);
+- the proof is P2PK-locked to the creator **alone**, so a lock that another key could also spend is rejected;
+- the viewer's refund locktime is at least 10 minutes away, so the viewer can't claw the payment back before the batch is redeemed;
+- the proof hasn't been presented before. Replays are caught by a local list of used secrets.
+
+Caveats:
+- That list of used secrets lives in memory. A key-server restart before a flush would let one proof buy two keys. Production needs it on disk.
+- The batch must be redeemed before the refund locktime. If the mint is unreachable for that whole window, the viewer could reclaim the proofs.
+- Prepaying ties up the viewer's funds until the refund locktime passes for any proofs left unused.
+
 ## 3. Redeeming every payment at the mint doesn't scale
 
 Nutshell's default rate limit is **20 transactions per minute per IP**. With 4 s segments, one viewer causes 15 redemptions a minute at the creator's key server. With default settings, a creator could therefore serve **about one concurrent viewer** before hitting HTTP 429. We had to switch the limit off (`MINT_RATE_LIMIT=FALSE`) to take the measurements.
 
-Two ways around it, the first of which is planned as Phase 2:
-- Accept tokens **P2PK-locked to the creator**. Only the creator can spend them, so the creator can verify them offline (DLEQ proof + lock + a local list of spent secrets) and redeem them in batches.
+Two ways around it:
+- Accept tokens **P2PK-locked to the creator**. Only the creator can spend them, so the creator can verify them offline (DLEQ proof + lock + a local list of spent secrets) and redeem them in batches. **Implemented in Phase 2:** mint operations fell from 2 per segment to 2 per batch.
 - Run the key server next to a cooperating mint.
 
 ## 4. Latency is not a problem
@@ -67,3 +91,21 @@ These times include fetching the segment, the 402 challenge, a mint swap for the
 - **Mirror:** sees who downloads the encrypted blobs, but can't read them.
 - **Mint:** sees swaps but can't link them to the viewer. It does custody the funds.
 - **Linkability:** all segments of one viewing are linked to each other, by timing and by key-server session. That is inherent to streaming.
+
+## 6. An atomic key-for-payment exchange works on Cashu today (Phase 3)
+
+`src/experiments/htlc-fair-exchange.ts` (tested in `test/htlc.test.ts`) swaps a key for a payment using Cashu NUT-14 hash-locks:
+
+1. The seller picks a secret *r* and publishes `h = sha256(r)`. It sends the buyer, privately, the segment key wrapped with a value derived from *r*.
+2. The buyer locks the payment to **`h` AND the seller's public key**, refundable to the buyer after a locktime.
+3. The seller can only redeem by revealing *r* to the mint.
+4. **The buyer reads *r* back from the mint's proof state** (the NUT-07 witness) and unwraps the key. This works even if the seller goes silent after being paid.
+
+Verified behaviour:
+- A thief who learns *r* can't redeem without the seller's signature (mint error: "no signatures in proof").
+- A wrong secret is rejected ("HTLC preimage does not match").
+- If the seller never redeems, the buyer can't reclaim before the locktime, but can after.
+
+This is the closest working version of "the key is locked; whoever pays and has the right data unlocks it, with no trusted server". The mint enforces the exchange and learns *r*, but it never sees the wrapped key, so it can't decrypt anything.
+
+What's missing for full fair exchange: proof, **before paying**, that the wrapped key is correct. That is a zero-knowledge contingent payment. It needs a SNARK showing that `sha256(r) = h` and that the unwrapped key decrypts the segment to the hash in the signed manifest. Until then, the plaintext hash in the manifest still limits the buyer's loss to one segment.

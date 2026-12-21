@@ -5,6 +5,7 @@ import {
   deserializeProofs,
   getEncodedToken,
   serializeProofs,
+  type P2PKOptions,
   type Proof,
 } from '@cashu/cashu-ts';
 
@@ -65,6 +66,19 @@ export class ViewerWallet {
     this.proofs.push(...minted);
     await this.save();
     return this.balance;
+  }
+
+  /**
+   * Lock `amount` (split into `denoms`) to someone else's key in a single mint
+   * swap. The returned proofs are no longer spendable by this wallet except via
+   * the lock's refund path.
+   */
+  async lockOut(amount: number, lock: P2PKOptions, denoms?: number[]): Promise<Proof[]> {
+    if (amount > this.balance) throw new Error(`insufficient balance: have ${this.balance}, need ${amount}`);
+    const { keep, send } = await this.wallet.ops.send(amount, this.proofs).asP2PK(lock, denoms).run();
+    this.proofs = keep;
+    await this.save();
+    return send;
   }
 
   /**

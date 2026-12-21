@@ -16,15 +16,19 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 
 **Finding:** mint fees dominate micropayments. See `docs/FINDINGS.md`.
 
-## Phase 2: Fee-amortised payments ⏳
-- Prepay a batch of 1-sat proofs P2PK-locked to the creator, with the viewer able to reclaim them after a locktime.
-- Hand over one locked proof per segment without a mint round trip. The key server verifies it offline (DLEQ + lock), tracks spent secrets locally, and redeems in batches.
-- Measure the cost per key against Phase 1.
+## Phase 2: Fee-amortised payments ✅ COMPLETED (2026-12-21)
+- ✅ `src/lib/locked.ts`: the viewer prepays a batch of proofs P2PK-locked to the creator in one swap, refundable to a fresh key after a locktime.
+- ✅ The key server advertises its lock in the 402 (NUT-18 `nut10`). It accepts locked proofs offline (DLEQ, sole-spender lock, locktime margin, list of used secrets) and redeems them in batches.
+- ✅ The player spends prepaid proofs when the lock matches, and falls back to online payment otherwise.
+- ✅ Measured: 2.67 → 1.07 sat per 1-sat key on a default-fee mint; 2 mint swaps per clip instead of 2 per segment.
 
-## Phase 3: Atomic key-for-payment exchange (NUT-14 HTLC) ⏳
-- The viewer hash-locks a token to the seller's hash; the seller can only redeem by revealing the preimage to the mint.
-- The viewer recovers the preimage from the mint's proof state (NUT-07 witness), even if the seller goes silent after being paid.
-- If the seller never redeems, the viewer reclaims the token after the locktime.
+**Note:** the list of used secrets is in memory; it needs to be persisted before any real use.
+
+## Phase 3: Atomic key-for-payment exchange (NUT-14 HTLC) ✅ COMPLETED as an experiment (2026-12-21)
+- ✅ The viewer hash-locks a token to the seller's hash and public key; the seller can only redeem by revealing the preimage to the mint.
+- ✅ The viewer recovers the preimage from the mint's proof state (NUT-07 witness), even if the seller goes silent after being paid.
+- ✅ If the seller never redeems, the viewer reclaims the token after the locktime.
+- ⏳ Not yet part of the player or key server. It needs a per-sale offer step (hash + wrapped key) before the 402.
 
 ## Phase 4: Browser player ⏳
 - hls.js with a key loader that answers 402s by paying from an in-browser Cashu wallet.

@@ -8,6 +8,15 @@ Read [docs/CONCEPT.md](docs/CONCEPT.md) for the idea, [docs/FINDINGS.md](docs/FI
 
 > **Research prototype.** Only test mints with a fake Lightning backend are used. Do not use it with real money.
 
+## Results so far
+
+- The full flow works with standard parts: HLS AES-128, Cashu NUT-24/18/11/12/14, ffmpeg.
+- **Mint fees and rate limits are the real obstacles to micropayments, not cryptography.** Paying online for each segment cost 2.67 sat per 1-sat key, and a creator on default mint settings could serve about one viewer.
+- **Prepaid locked proofs fix both:** 1.07 sat per key, 2 mint operations per clip instead of 30, and about 8 ms per segment.
+- **The key can be released atomically by the payment itself** (hash-locks): the viewer gets the key from the mint even if the creator goes silent.
+
+Details and numbers are in [docs/FINDINGS.md](docs/FINDINGS.md).
+
 ## How it works
 
 1. **Package** (creator): ffmpeg splits the video into HLS segments. Each segment gets its own random AES-128 key. The encrypted segments, a standard `index.m3u8` and an Ed25519-signed manifest go to `out/public/<id>` (shareable); the keys go to `out/private/<id>` (secret).
@@ -48,7 +57,9 @@ npx tsx scripts/measure.ts http://127.0.0.1:3338   # cost and latency measuremen
 | `src/lib/seeder.ts` | Untrusted static mirror |
 | `src/lib/viewer-wallet.ts` | Minimal Cashu wallet (top up, pay, reclaim) |
 | `src/lib/player.ts` | Viewer: verify, pay, decrypt, check, with a budget |
-| `src/experiments/` | Explorations beyond the baseline |
+| `src/lib/locked.ts` | Fee-amortised mode: prepaid proofs locked to the creator, accepted offline, redeemed in batches |
+| `src/experiments/htlc-fair-exchange.ts` | Atomic key-for-payment swap enforced by the mint (NUT-14 hash-locks) |
+| `scripts/measure.ts` | Cost / mint-load / latency measurements, online vs locked |
 | `test/` | Offline unit tests + end-to-end tests against a local mint |
 
 ## License

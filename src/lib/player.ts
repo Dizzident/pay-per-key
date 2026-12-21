@@ -3,6 +3,7 @@ import { decodePaymentRequest } from '@cashu/cashu-ts';
 import { decryptSegment, sha256Hex } from './crypto.ts';
 import { verifyManifest, type SignedManifest } from './manifest.ts';
 import type { ViewerWallet } from './viewer-wallet.ts';
+import { spendFromPurse, type PrepaidPurse } from './locked.ts';
 
 export interface PlayOptions {
   manifestUrl: string;
@@ -15,6 +16,8 @@ export interface PlayOptions {
   expectedCreator?: string;
   /** Write the decrypted MPEG-TS stream here. */
   outFile?: string;
+  /** Proofs prepaid (locked) to this creator; used when the key server advertises the lock. */
+  prepaid?: PrepaidPurse;
   log?: (msg: string) => void;
 }
 
@@ -90,8 +93,15 @@ export async function play(opts: PlayOptions): Promise<PlayReport> {
       break;
     }
 
-    // 3. Pay with a fresh, unlinkable bearer token and retry.
-    const { token, refund } = await opts.wallet.pay(price);
+    // 3. Pay and retry. If the key server accepts proofs locked to the creator
+    //    and we prepaid some, hand one over (no mint call); otherwise split a
+    //    fresh, unlinkable bearer token from the wallet.
+    const purse = opts.prepaid;
+    const lockedToken =
+      purse && pr.nut10?.kind === 'P2PK' && pr.nut10.data === purse.creatorPubkey ? spendFromPurse(purse, price) : undefined;
+    const { token, refund } = lockedToken
+      ? { token: lockedToken, refund: async () => false }
+      : await opts.wallet.pay(price);
     const t2 = performance.now();
     const res = await fetch(keyUrl, { headers: { 'X-Cashu': token } });
     if (res.status !== 200) {
