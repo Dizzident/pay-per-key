@@ -161,3 +161,23 @@ See [CHANNELS.md](CHANNELS.md) for the design and [GAPS.md](GAPS.md) for the oth
   - the creator must close before expiry;
   - its income is only cash after a close, which delays commission payouts;
   - channel state must be persisted (not yet done).
+
+## 11. Paid seeding: supply that follows demand (Phase 8)
+
+See [SEEDING.md](SEEDING.md).
+
+- **Anyone can be paid to serve video, safely.** A seeder holds only ciphertext checked against the creator's signed hashes, and is paid per segment through the same payment channels as keys. A cheating seeder loses the price of one segment; it can never leak the video.
+- **Demand brings seeders in and their absence sends them away.** A viewer whose free mirrors are busy posts an anonymous "wanted" note. Seeders copy a video once enough notes arrive, offer it on the relays, and drop it when nobody buys or asks.
+- **A demand wave (76 viewers, peaking at 3 a second, one small free mirror):**
+  - every viewer finished, with about one short wait each;
+  - six seeders joined one by one between 9 and 18 seconds, served three quarters of the bytes, and had all dropped the video by 48 seconds;
+  - five of the six made 47–102 sat net; the one charging double sold almost nothing;
+  - the creator sold every key.
+- **Seeders fund each other.** Later seeders bought their copies from earlier ones, paid per segment from their own earnings, so the first seeder of a video earns from the next.
+- **The first runs failed instructively:**
+  - viewers hammering a busy mirror starved the seeders of their first copy (bootstrap), fixed by a replication lane, seeder-to-seeder buying and backoff;
+  - one seeder took 98% of sales, fixed by capacity limits and spreading viewers;
+  - a wallet race inflated balances with spent proofs, fixed by serialising wallet and channel changes; this was a bug from before seeding.
+- **Other paid roles** are mapped in SEEDING.md:
+  - a watchtower that closes channels for an offline creator can be run by strangers, once channels separate the signing key from the payout key;
+  - key-release agents can sell keys for an offline creator, with each key split across several agents so no single one can leak it.

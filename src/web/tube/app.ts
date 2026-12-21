@@ -23,10 +23,13 @@ import {
   commentEvent,
   parseProfile,
   parseVideo,
+  parseSeedOffer,
   pubkeyOf,
   sign,
   tagValues,
+  wantEvent,
   type NostrEvent,
+  type SeedOffer,
   type Profile,
   type VideoInfo,
 } from '../../tube/nostr.ts';
@@ -112,6 +115,8 @@ const settings = {
   budget: store.get<number>('budget', 40),
   /** Channel mode: keys prepaid per signature (1, 8, or 0 for the whole video). */
   ahead: store.get<number>('ahead', 1),
+  /** Buy encrypted bytes from paid seeders when no free mirror can serve them. */
+  seeders: store.get<boolean>('seeders', true),
 };
 function saveSettings() {
   store.set('disabledRelays', [...settings.disabledRelays]);
@@ -120,10 +125,14 @@ function saveSettings() {
   store.set('mode', settings.mode);
   store.set('budget', settings.budget);
   store.set('ahead', settings.ahead);
+  store.set('seeders', settings.seeders);
 }
 
+/** Paid seeders seen this session (for the network page), by base URL. */
+const seenSeeders = new Map<string, SeedOffer>();
+
 const relayName = (url: string) => config.relays.find((r) => r.url === url)?.name ?? url;
-const mirrorName = (url: string) => config.mirrors.find((m) => origin(m.url) === origin(url))?.name ?? origin(url);
+const mirrorName = (url: string) => config.mirrors.find((m) => origin(m.url) === origin(url))?.name ?? (seenSeeders.has(origin(url)) ? `seeder ${seenSeeders.get(origin(url))!.name ?? short(npubEncode(seenSeeders.get(origin(url))!.seller), 14)}` : origin(url));
 const enabledRelays = () => config.relays.map((r) => r.url).filter((u) => !settings.disabledRelays.has(u));
 let pool = new RelayPool(enabledRelays());
 function resetPool() {
@@ -476,7 +485,8 @@ async function watch(pk: string, d: string) {
         [
           ['Keys bought', String(session?.keys.size ?? 0)],
           ...(sponsored ? [[`Paid by ${site.name}`, `${session?.sponsored ?? 0} sat`] as const] : []),
-          ['Paid by you to the creator', `${session?.spent ?? 0} sat`],
+          ['Paid by you to the creator', `${(session?.spent ?? 0) - (session?.bandwidth ?? 0)} sat`],
+          ...(session?.bandwidth ? [['Paid to seeders for bandwidth', `${session.bandwidth} sat`] as const] : []),
           ['Your total incl. mint fees', `${session?.cost ?? 0} sat`],
           ...(session?.inChannels ? [['Waiting in a channel (comes back)', `${session.inChannels} sat`] as const] : []),
           [`Commission to ${site.name}`, terms.percent > 0 ? `${fmtMsat(session?.commissionMsat ?? 0)} (${terms.percent}%)` : 'none'],
@@ -540,6 +550,9 @@ async function watch(pk: string, d: string) {
       }
       if (e.state === 'verified') addLog(`segment ${e.index}: ${e.detail?.startsWith('paid by') ? e.detail : `you paid ${e.detail}`}, key verified (${e.ms?.toFixed(0)} ms)`, 'ok');
       if (e.state === 'failed') addLog(`segment ${e.index}: ${e.detail}`, 'bad');
+      if (e.state === 'fetching' && e.detail) status.textContent = `Buffering segment ${e.index}: ${e.detail}. Waiting for a seeder…`;
+    } else if (e.type === 'busy') {
+      announceDemand();
     } else if (e.type === 'mirror') {
       const b = origin(e.url);
       const s = mirrorStats.get(b) ?? { served: 0, refused: 0 };
@@ -548,10 +561,10 @@ async function watch(pk: string, d: string) {
         s.refused++;
         s.last = e.detail;
         penalty.set(b, (penalty.get(b) ?? 0) + 1);
-        addLog(`segment ${e.index}: ${mirrorName(e.url)} refused (${e.detail}); trying the next mirror`, 'bad');
+        if (!(e.busy && s.refused > 1)) addLog(`segment ${e.index}: ${mirrorName(e.url)} refused (${e.detail}); trying the next source`, 'bad'); // busy: said once
       }
       mirrorStats.set(b, s);
-      if (e.ok) addLog(`segment ${e.index}: encrypted bytes from ${mirrorName(e.url)}, hash ok`);
+      if (e.ok) addLog(`segment ${e.index}: encrypted bytes from ${mirrorName(e.url)}${e.paid ? `, bought for ${e.paid} sat by channel signature` : ''}, hash ok`, e.paid ? 'ok' : '');
     } else if (e.type === 'sponsor-declined') {
       addLog(`${site.name} stopped paying (${e.reason}); you pay from here`, 'bad');
       status.textContent = `${site.name} stopped paying: ${e.reason}. Your wallet pays from here.`;
@@ -566,6 +579,35 @@ async function watch(pk: string, d: string) {
     }
     refreshLedger();
   };
+  // Paid seeders: anyone may offer this video's encrypted segments for a
+  // price. Used only when no free mirror can serve a segment; their bytes are
+  // checked against the manifest like any mirror's.
+  const offers = new Map<string, SeedOffer>();
+  const noteOffer = (ev: NostrEvent) => {
+    const o = parseSeedOffer(ev);
+    if (!o || o.unit !== m.unit || o.mint !== wallet!.mintUrl || !safeUrl(o.url)) return void offers.delete(ev.pubkey);
+    if (!offers.has(o.seller)) addLog(`${mirrorName(o.url) === origin(o.url) ? `seeder ${o.name ?? short(npubEncode(o.seller), 14)}` : mirrorName(o.url)} offers this video at ${o.price} ${o.unit} per segment`);
+    offers.set(o.seller, o);
+    seenSeeders.set(origin(o.url), o);
+  };
+  const stopOffers = pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [v.manifestSha256] }], noteOffer);
+  const seederList = () =>
+    settings.seeders
+      ? [...offers.values()]
+          .filter((o) => o.expires > Date.now() / 1000 && o.price <= maxPrice)
+          .map((o) => ({ o, r: Math.random() }))
+          .sort((a, b) => a.o.price - b.o.price || a.r - b.r) // cheapest; ties spread at random
+          .map(({ o }) => ({ url: o.url, price: o.price }))
+      : [];
+  let lastWant = 0;
+  const announceDemand = () => {
+    if (Date.now() - lastWant < 10_000) return;
+    lastWant = Date.now();
+    // Signed by a throwaway key: says "this video is wanted", not who wants it.
+    void pool.publish(wantEvent(v.manifestSha256, mirrorBases, bytesToHex(generateSecretKey())));
+    addLog('free mirrors are busy: told seeders this video is in demand (anonymous note)', 'bad');
+  };
+
   session = new KeySession(m, manifestUrl, wallet, {
     budget: settings.budget,
     mode: settings.mode,
@@ -573,6 +615,8 @@ async function watch(pk: string, d: string) {
     aheadSegments: settings.ahead,
     onEvent,
     sources,
+    seeders: seederList,
+    seedPayer: channels,
     referral: terms.percent > 0 ? { pubkey: site.pubkey, percent: terms.percent } : undefined,
     sponsor: sponsored
       ? async (index) => {
@@ -631,13 +675,18 @@ async function watch(pk: string, d: string) {
   video.onended = () => {
     const parts = [`${s.keys.size} keys`];
     if (s.sponsored) parts.push(`${s.sponsored} sat paid by ${site.name}`);
-    parts.push(`${s.spent} sat paid by you to ${nameOf(pk)}`, `${s.cost} sat from your wallet in total`);
+    parts.push(`${s.spent - s.bandwidth} sat paid by you to ${nameOf(pk)}`);
+    if (s.bandwidth) parts.push(`${s.bandwidth} sat to seeders for bandwidth`);
+    parts.push(`${s.cost} sat from your wallet in total`);
     if (s.commissionMsat) parts.push(`${fmtMsat(s.commissionMsat)} commission credited to ${site.name}`);
     status.textContent = `Finished: ${parts.join(', ')}.`;
     if (settings.mode === 'channel') void settleChannel(m.keyServer, (msg) => addLog(msg, 'ok')).then(refreshLedger);
+    for (const o of offers.values()) void settleChannel(o.url, (msg) => addLog(msg.replace('the payment channel', `the channel to ${mirrorName(o.url)}`), 'ok')).then(refreshLedger);
   };
   cleanup = () => {
+    stopOffers();
     if (settings.mode === 'channel' && !video.ended) void settleChannel(m.keyServer);
+    if (!video.ended) for (const o of offers.values()) void settleChannel(o.url);
     clearInterval(adTimer);
     hls.destroy();
     URL.revokeObjectURL(playlist);
@@ -742,6 +791,28 @@ function network() {
     h('table', { class: 'net' }, h('tbody', {}, relayRows)),
     h('h2', {}, 'Mirrors (where encrypted video is stored)'),
     h('table', { class: 'net' }, h('tbody', {}, mirrorRows)),
+    h('h2', {}, 'Paid seeders (anyone can run one)'),
+    h(
+      'label',
+      { class: 'radio' },
+      h('input', { type: 'checkbox', checked: settings.seeders, onchange: (e: Event) => ((settings.seeders = (e.target as HTMLInputElement).checked), saveSettings()) }),
+      ' Buy from paid seeders when no free mirror can serve a segment ',
+      h('span', { class: 'muted small' }, '(per segment, by channel signature; their bytes are checked like any mirror’s. When free mirrors are busy you post an anonymous “wanted” note, and seeders come in for videos in demand)'),
+    ),
+    seenSeeders.size
+      ? h(
+          'table',
+          { class: 'net' },
+          h(
+            'tbody',
+            {},
+            [...seenSeeders.values()].map((o) => {
+              const st = mirrorStats.get(origin(o.url));
+              return h('tr', {}, h('td', {}, h('strong', {}, o.name ?? short(npubEncode(o.seller), 14)), h('div', { class: 'muted small mono' }, o.url)), h('td', { class: 'small' }, `${o.price} ${o.unit} per segment`), h('td', { class: 'small' }, st ? `served ${st.served}, refused ${st.refused}` : 'not used yet'));
+            }),
+          ),
+        )
+      : h('p', { class: 'muted small' }, 'None seen yet: seeders offer videos that are in demand.'),
     h('h2', {}, 'Wallet'),
     h('p', {}, `Mint: ${config.mint} (test mint; its Lightning invoices settle themselves). Balance: ${wallet?.balance ?? '–'} sat. `, h('button', { class: 'secondary', onclick: async () => (await wallet?.clear(), refreshBalance(), network()) }, 'Empty wallet')),
     h('h2', {}, 'Paying'),

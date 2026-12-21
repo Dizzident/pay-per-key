@@ -21,7 +21,13 @@ Read [docs/CONCEPT.md](docs/CONCEPT.md) for the idea, [docs/FINDINGS.md](docs/FI
   - 10 msat (about $0.00001) per segment on a millisat mint, with 3 msat in fees for the hour;
   - about 1 million mint operations per second at a billion viewers instead of 62 million.
 
-  See [docs/CHANNELS.md](docs/CHANNELS.md). Every known gap is listed in [docs/GAPS.md](docs/GAPS.md).
+  See [docs/CHANNELS.md](docs/CHANNELS.md).
+- **Anyone can be paid to serve video, and supply follows demand:**
+  - seeders copy videos that viewers flag as wanted, sell encrypted segments per request over the same channels, and drop them when demand ends;
+  - in a simulated wave of 76 viewers, six seeders came and went, served three quarters of the bytes, and five of them made money;
+  - every viewer finished, and the creator still sold every key.
+
+  See [docs/SEEDING.md](docs/SEEDING.md), which also maps the other roles that can be paid. Every known gap is listed in [docs/GAPS.md](docs/GAPS.md).
 
 Details and numbers are in [docs/FINDINGS.md](docs/FINDINGS.md).
 
@@ -72,6 +78,13 @@ npx tsx scripts/measure-channels.ts               # an hour of viewing, and the 
 
 The channel tests run against the msat mint too, and skip it if it isn't running. In ppk·tube, choose **Network & wallet → Payment channel**.
 
+Paid seeding (docs/SEEDING.md):
+
+```bash
+npx tsx scripts/swarm-sim.ts       # a wave of demand: seeders join, earn and leave
+npm run tube:demo -- --mirror-capacity 2   # the demo with busy mirrors, so its two seedboxes come into play
+```
+
 ## The video site (ppk·tube)
 
 ```bash
@@ -103,7 +116,7 @@ How publishing and discovery work, and the limitations, are in [docs/TUBE.md](do
 | `src/lib/seeder.ts` | Untrusted static mirror |
 | `src/lib/viewer-wallet.ts` | Minimal Cashu wallet (top up, pay, reclaim) |
 | `src/lib/player.ts` | Viewer: verify, pay, decrypt, check, with a budget |
-| `src/lib/channel.ts`, `channel-payer.ts` | Payment channels: 2-of-2 funding, signed commitments checked offline, close/recover/refund; the viewer's channel manager |
+| `src/lib/channel.ts`, `channel-payer.ts`, `channel-receiver.ts` | Payment channels: 2-of-2 funding, signed commitments checked offline, close/recover/refund; the payer's channel manager; the receiving side any service can use |
 | `src/lib/locked.ts` | Fee-amortised mode: prepaid proofs locked to the creator, accepted offline, redeemed in batches |
 | `src/web/` | Browser player: `session.ts` (buy, check and cache keys), `paying-loader.ts` (hls.js loader that pays on 402), `main.ts` (UI) |
 | `player/` | Player page and styles (`app.js` is built by `npm run build:web` / the seeder) |
@@ -111,11 +124,14 @@ How publishing and discovery work, and the limitations, are in [docs/TUBE.md](do
 | `src/tube/nostr.ts` | Discovery layer: relay client, NIP-71 video events, NIP-22 comments, Blossom upload auth |
 | `src/tube/relay.ts`, `blossom.ts` | Minimal Nostr relay and Blossom server for the demo (can block an author / take content down) |
 | `src/tube/site.ts`, `site-server.ts` | Site policy (topics, creators, per-video decisions, sponsorship, commission) and the site server (curated relay, sponsor API, commission collection) |
+| `src/tube/seeder.ts` | Paid seeder: copies videos in demand, sells segments per request over channels, buys from other seeders, drops idle videos |
 | `src/tube/publish.ts` | Creator identities; encrypt → upload to mirrors → announce on relays |
 | `src/web/tube/`, `tube/` | The ppk·tube site (static, no backend) |
 | `src/cli/tube-demo.ts`, `tube-publish.ts` | Run the demo network; publish a video to it |
 | `scripts/channel-smoke.ts` | Browser walk-through of channel payments: a viewer, and prepaying and leaving early, a site sponsoring through its channel (15 checks) |
 | `scripts/measure-channels.ts` | An hour of channel payments on the sat and msat mints, per-payment CPU, state size, projection to a billion viewers |
+| `scripts/seed-smoke.ts` | Browser walk-through of paid seeding: busy mirrors, a wanted note, seeders coming in, paid playback (13 checks) |
+| `scripts/swarm-sim.ts` | A wave of demand against a small free mirror and six seeders |
 | `scripts/sites-smoke.ts` | Browser walk-through of the three sites (24 checks) |
 | `scripts/tube-smoke.ts` | Browser walk-through: discovery, search, paid playback past a censoring mirror, comments, subscriptions |
 | `src/experiments/htlc-fair-exchange.ts` | Atomic key-for-payment swap enforced by the mint (NUT-14 hash-locks) |

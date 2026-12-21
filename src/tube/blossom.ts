@@ -17,6 +17,15 @@ export interface BlossomOptions {
    * a stand-in for a host that takes a creator's content down.
    */
   takenDown?: string[];
+  /** Serve at most this many blob GETs per second; beyond it answer 503 busy (a host with limited capacity). */
+  perSecond?: number;
+  /**
+   * Extra capacity reserved for replication: GETs carrying `X-PPK-Replicate`
+   * (seeders copying a video) are counted here instead, so the first copies
+   * get out even while viewers keep the main capacity busy. Anyone can send
+   * the header; abusing it only competes with seeders, inside this quota.
+   */
+  replicationPerSecond?: number;
   log?: (msg: string) => void;
 }
 
@@ -35,8 +44,24 @@ const EXT: Record<string, string> = { 'image/jpeg': '.jpg', 'application/json': 
  * can mirror any other and clients can verify what they receive. The demo
  * could use any Blossom implementation instead.
  */
-export async function startBlossom(opts: BlossomOptions): Promise<{ server: Server; url: string; close: () => Promise<void> }> {
+export async function startBlossom(opts: BlossomOptions): Promise<{ server: Server; url: string; stats: { served: number; busy: number; replicated: number }; close: () => Promise<void> }> {
   const log = opts.log ?? (() => {});
+  const stats = { served: 0, busy: 0, replicated: 0 };
+  const lane = (limit?: number) => {
+    let windowStart = 0;
+    let inWindow = 0;
+    return () => {
+      if (limit === undefined) return false;
+      const t = Math.floor(Date.now() / 1000);
+      if (t !== windowStart) {
+        windowStart = t;
+        inWindow = 0;
+      }
+      return ++inWindow > limit;
+    };
+  };
+  const overCapacity = lane(opts.perSecond);
+  const overReplication = lane(opts.replicationPerSecond ?? opts.perSecond);
   const takenDown = new Set(opts.takenDown ?? []);
   await mkdir(opts.dir, { recursive: true });
   let base = '';
@@ -115,8 +140,15 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
           log(`${opts.name}: refused ${sha.slice(0, 8)} (uploader taken down)`);
           return fail(451, 'removed by this host');
         }
+        const replicating = req.headers['x-ppk-replicate'] !== undefined;
+        if (req.method === 'GET' && (replicating ? overReplication() : overCapacity())) {
+          stats.busy++;
+          return fail(503, 'busy: over capacity');
+        }
+        if (req.method === 'GET' && replicating) stats.replicated++;
         res.writeHead(200, { ...headers, 'Content-Type': meta.type, 'Content-Length': String(meta.size), 'Cache-Control': 'public, max-age=31536000, immutable' });
         if (req.method === 'HEAD') return res.end();
+        stats.served++;
         return res.end(await readFile(join(opts.dir, sha)));
       }
       if (path === '/') {
@@ -131,5 +163,5 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
 
   await new Promise<void>((r) => server.listen(opts.port ?? 0, opts.host ?? '127.0.0.1', r));
   base = `http://${opts.host ?? '127.0.0.1'}:${(server.address() as { port: number }).port}`;
-  return { server, url: base, close: () => new Promise<void>((r) => server.close(() => r())) };
+  return { server, url: base, stats, close: () => new Promise<void>((r) => server.close(() => r())) };
 }

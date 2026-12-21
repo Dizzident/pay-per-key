@@ -43,14 +43,28 @@ export class ViewerWallet {
     return total(this.proofs);
   }
 
+  private queue: Promise<unknown> = Promise.resolve();
+  /**
+   * Run wallet changes one at a time. Each change reads the proof list, waits
+   * for the mint, then writes it back: two at once could restore proofs the
+   * other just spent (counting money that is gone) or drop ones it just added.
+   */
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const p = this.queue.then(fn);
+    this.queue = p.catch(() => undefined);
+    return p;
+  }
+
   private async save() {
     await this.store?.save(JSON.stringify(serializeProofs(this.proofs)));
   }
 
   /** Drop all proofs (e.g. after switching to a fresh test mint). */
-  async clear() {
-    this.proofs = [];
-    await this.save();
+  clear() {
+    return this.serial(async () => {
+      this.proofs = [];
+      await this.save();
+    });
   }
 
   /**
@@ -67,10 +81,12 @@ export class ViewerWallet {
       if (Date.now() > deadline) throw new Error('invoice not paid in time');
       await new Promise((r) => setTimeout(r, 500));
     }
-    const minted = await this.wallet.mintProofsBolt11(amount, quote.quote);
-    this.proofs.push(...minted);
-    await this.save();
-    return this.balance;
+    return this.serial(async () => {
+      const minted = await this.wallet.mintProofsBolt11(amount, quote.quote);
+      this.proofs.push(...minted);
+      await this.save();
+      return this.balance;
+    });
   }
 
   /**
@@ -78,26 +94,33 @@ export class ViewerWallet {
    * swap. The returned proofs are no longer spendable by this wallet except via
    * the lock's refund path.
    */
-  async lockOut(amount: number, lock: P2PKOptions, denoms?: number[]): Promise<Proof[]> {
-    if (amount > this.balance) throw new Error(`insufficient balance: have ${this.balance}, need ${amount}`);
-    const { keep, send } = await this.wallet.ops.send(amount, this.proofs).asP2PK(lock, denoms).run();
-    this.proofs = keep;
-    await this.save();
-    return send;
+  lockOut(amount: number, lock: P2PKOptions, denoms?: number[]): Promise<Proof[]> {
+    return this.serial(async () => {
+      if (amount > this.balance) throw new Error(`insufficient balance: have ${this.balance}, need ${amount}`);
+      const { keep, send } = await this.wallet.ops.send(amount, this.proofs).asP2PK(lock, denoms).run();
+      this.proofs = keep;
+      await this.save();
+      return send;
+    });
   }
 
   /** Add proofs this wallet already owns outright (e.g. a channel refund). */
-  async add(proofs: Proof[]) {
-    this.proofs.push(...proofs);
-    await this.save();
+  add(proofs: Proof[]) {
+    return this.serial(async () => {
+      const have = new Set(this.proofs.map((p) => p.secret));
+      this.proofs.push(...proofs.filter((p) => !have.has(p.secret)));
+      await this.save();
+    });
   }
 
   /** Take in a token (e.g. a commission payout), unlocking it with `privkey` if it is P2PK-locked to us. */
-  async receive(token: string, privkey?: string): Promise<number> {
-    const got = await this.wallet.receive(token, privkey ? { privkey } : undefined);
-    this.proofs.push(...got);
-    await this.save();
-    return total(got);
+  receive(token: string, privkey?: string): Promise<number> {
+    return this.serial(async () => {
+      const got = await this.wallet.receive(token, privkey ? { privkey } : undefined);
+      this.proofs.push(...got);
+      await this.save();
+      return total(got);
+    });
   }
 
   /**
@@ -105,18 +128,19 @@ export class ViewerWallet {
    * `refund` function that reclaims it if the payee rejected it unspent.
    */
   async pay(amount: number): Promise<{ token: string; refund: () => Promise<boolean> }> {
-    if (amount > this.balance) throw new Error(`insufficient balance: have ${this.balance}, need ${amount}`);
-    const { keep, send } = await this.wallet.send(amount, this.proofs, { includeFees: true });
-    this.proofs = keep;
-    await this.save();
+    const send = await this.serial(async () => {
+      if (amount > this.balance) throw new Error(`insufficient balance: have ${this.balance}, need ${amount}`);
+      const r = await this.wallet.send(amount, this.proofs, { includeFees: true });
+      this.proofs = r.keep;
+      await this.save();
+      return r.send;
+    });
     const token = getEncodedToken({ mint: this.mintUrl, unit: this.unit, proofs: send });
     return {
       token,
       refund: async () => {
         try {
-          const back = await this.wallet.receive(token);
-          this.proofs.push(...back);
-          await this.save();
+          await this.receive(token);
           return true;
         } catch {
           return false; // already spent by the payee

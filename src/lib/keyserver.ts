@@ -2,11 +2,10 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { appendFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { P2PKBuilder, PaymentRequest, Wallet, deserializeProofs, getEncodedToken, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
+import { P2PKBuilder, PaymentRequest, Wallet, getEncodedToken, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { verifyEvent, type Event as NostrEvent } from 'nostr-tools/pure';
 import { acceptLockedProofs, secpPublicKey } from './locked.ts';
-import { checkFunding, parsePayHeader, type ChannelOffer, type ChannelParams, type Commitments } from './channel.ts';
-import { verifyCloseRequest } from './channel-payer.ts';
+import { startChannelReceiver } from './channel-receiver.ts';
 import type { SignedManifest } from './manifest.ts';
 
 export interface KeyServerOptions {
@@ -82,23 +81,6 @@ const CORS = {
   'Access-Control-Expose-Headers': 'X-Cashu, X-PPK-Channels, X-PPK-Commission-Credited',
 };
 
-/** How long an exact retry of a channel payment is served the same key free. */
-const RETRY_MS = 120_000;
-
-function readBody(req: IncomingMessage, limit = 1 << 20): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks: Buffer[] = [];
-    req.on('data', (c: Buffer) => {
-      size += c.length;
-      if (size > limit) reject(new Error('body too large'));
-      else chunks.push(c);
-    });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
-  });
-}
-
 /** NIP-98-style HTTP auth: a fresh signed event naming the URL path and method. */
 function httpAuth(header: string | undefined, method: string, path: string): NostrEvent | string {
   if (!header?.startsWith('Nostr ')) return 'missing Nostr authorization';
@@ -167,163 +149,12 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
   const flushTimer = opts.locked ? setInterval(() => void flush(), opts.locked.flushMs ?? 30_000) : undefined;
   flushTimer?.unref();
 
-  // ---- payment channels
+  // ---- payment channels (shared with any service that sells per request)
   const channelSk = opts.channels ? (opts.channels.privkey ?? opts.locked?.privkey) : undefined;
   if (opts.channels && !channelSk) throw new Error('channels need a receiver key (channels.privkey or locked.privkey)');
-  interface OpenChannel {
-    params: ChannelParams;
-    cm: Commitments;
-    /** Latest balance the sender signed, and its signature. */
-    balance: number;
-    sig?: string;
-    /** Value of the keys already released against it. */
-    consumed: number;
-    /** Keys sold on this channel, and when (an exact retry within RETRY_MS is served free). */
-    bought: Map<string, number>;
-    sales: number;
-    lastPaid: number;
-    closed?: { balance: number; sender: { amount: number; sig: unknown }[] };
-  }
-  const channels = new Map<string, OpenChannel>();
-  /** Funding proofs already used by a channel (until it expires), so one funding cannot back two channels. */
-  const fundingSeen = new Set<string>();
-  const offer = (): ChannelOffer => {
-    const ks = wallet.getKeyset();
-    return {
-      receiver: secpPublicKey(channelSk!),
-      mint: opts.mintUrl,
-      unit,
-      keysetId: ks.id,
-      feePpk: ks.fee,
-      minLifetime: opts.channels?.minLifetime ?? 600,
-      maxLifetime: opts.channels?.maxLifetime ?? 7 * 86400,
-      maxCapacity: opts.channels?.maxCapacity ?? 1_000_000,
-    };
-  };
-
-  /** Execute the latest commitment at the mint (one swap) and sweep our outputs (one more). */
-  async function closeChannel(id: string, why: string, final?: { balance: number; sig: string }) {
-    const ch = channels.get(id);
-    if (!ch || ch.closed) return ch?.closed;
-    // The viewer may settle for less than it signed (credit it prepaid but did
-    // not use), never for less than the keys it actually bought.
-    if (final && final.balance >= ch.consumed && final.balance < ch.balance && ch.cm.verify(final.balance, final.sig)) {
-      log(`channel ${id.slice(0, 8)}: closing at ${final.balance} ${unit} used instead of ${ch.balance} signed (unused credit back to the viewer)`);
-      ch.balance = final.balance;
-      ch.sig = final.sig;
-    }
-    if (ch.balance === 0 || !ch.sig) {
-      ch.closed = { balance: 0, sender: [] }; // nothing to claim: the sender refunds after expiry
-      return ch.closed;
-    }
-    stats.mintRedemptions++;
-    const out = await ch.cm.close(wallet, ch.balance, ch.sig, channelSk!);
-    ch.closed = { balance: ch.balance, sender: out.sender };
-    stats.channelsClosed++;
-    const net = await redeem(out.receiver, channelSk!);
-    log(`closed channel ${id.slice(0, 8)} (${why}): ${ch.balance} ${unit} over ${ch.sales} keys, +${net} ${unit} after fees, two mint swaps in all`);
-    return ch.closed;
-  }
-  async function closeExpiring() {
-    const now = Math.floor(Date.now() / 1000);
-    const margin = opts.channels?.closeMarginSec ?? 300;
-    for (const [id, ch] of channels) {
-      if (!ch.closed && ch.params.expiry - now <= margin) await closeChannel(id, 'expiring').catch((e) => log(`error: closing ${id.slice(0, 8)}: ${(e as Error).message}`));
-    }
-  }
-  const channelTimer = opts.channels ? setInterval(() => void closeExpiring(), opts.channels.checkMs ?? 30_000) : undefined;
-  channelTimer?.unref();
-
-  async function channelRoute(req: IncomingMessage, path: string, send: (s: number, b: string, h?: Record<string, string>) => void): Promise<boolean> {
-    const json = { 'Content-Type': 'application/json' };
-    if (path === '/channel/info' && req.method === 'GET') {
-      if (!channelSk) return send(404, 'no channels here'), true;
-      return send(200, JSON.stringify(offer()), json), true;
-    }
-    if (!channelSk) return false;
-    if (path === '/channel/open' && req.method === 'POST') {
-      let body: { params: ChannelParams; funding: string[] };
-      try {
-        body = JSON.parse(await readBody(req)) as typeof body;
-      } catch {
-        return send(400, JSON.stringify({ error: 'malformed request' }), json), true;
-      }
-      const funding = deserializeProofs(body.funding ?? []);
-      if (funding.some((p) => fundingSeen.has(p.secret))) return send(409, JSON.stringify({ error: 'funding already used by another channel' }), json), true;
-      const check = await checkFunding(wallet, body.params, funding, { receiverSk: channelSk, offer: offer() });
-      if (!check.ok) {
-        stats.rejected++;
-        return send(400, JSON.stringify({ error: check.reason }), json), true;
-      }
-      const id = check.commitments.id;
-      if (channels.has(id)) return send(409, JSON.stringify({ error: 'channel already open' }), json), true;
-      for (const p of funding) fundingSeen.add(p.secret);
-      channels.set(id, { params: body.params, cm: check.commitments, balance: 0, consumed: 0, bought: new Map(), sales: 0, lastPaid: Date.now() });
-      stats.channelsOpened++;
-      log(`opened channel ${id.slice(0, 8)}: up to ${body.params.capacity} ${unit} until ${new Date(body.params.expiry * 1000).toISOString().slice(11, 19)}, checked offline`);
-      return send(200, JSON.stringify({ id }), json), true;
-    }
-    const m = /^\/channel\/([0-9a-f]{64})(\/close)?$/.exec(path);
-    if (!m) return false;
-    const ch = channels.get(m[1]!);
-    if (!ch) return send(404, JSON.stringify({ error: 'unknown channel' }), json), true;
-    if (!m[2] && req.method === 'GET') {
-      return send(200, JSON.stringify({ balance: ch.balance, consumed: ch.consumed, capacity: ch.params.capacity, expiry: ch.params.expiry, closed: ch.closed ?? null }), json), true;
-    }
-    if (m[2] && req.method === 'POST') {
-      // Only the sender may ask for an early close (it gets its change back now).
-      let sig = '';
-      let final: { balance: number; sig: string } | undefined;
-      try {
-        ({ sig, final } = JSON.parse(await readBody(req)) as { sig: string; final?: { balance: number; sig: string } });
-      } catch {
-        /* fall through */
-      }
-      if (!verifyCloseRequest(m[1]!, sig, ch.params.sender)) return send(401, JSON.stringify({ error: 'close must be signed by the sender' }), json), true;
-      try {
-        const closed = await closeChannel(m[1]!, 'asked by the viewer', final);
-        return send(200, JSON.stringify(closed), json), true;
-      } catch (e) {
-        return send(503, JSON.stringify({ error: `cannot close yet: ${(e as Error).message}` }), json), true;
-      }
-    }
-    return false;
-  }
-
-  /** Pay for one key from a channel. Returns an error message, or undefined if paid. */
-  async function channelPay(header: string, path: string, contentId: string, index: number, price: number): Promise<string | undefined> {
-    const p = parsePayHeader(header);
-    if (!p) return 'malformed X-PPK-Channel header';
-    const ch = channels.get(p.id);
-    if (!ch) return 'unknown channel (open it first)';
-    if (ch.closed) return 'channel closed';
-    const item = `${contentId}/${index}`;
-    // A lost response retried with the same balance gets the key again. Any
-    // payment that covers a new purchase is charged, even for a key sold
-    // before, so a site cannot pay once for many viewers this way.
-    const sold = ch.bought.get(item);
-    if (sold && Date.now() - sold < RETRY_MS && p.balance < ch.consumed + price) return undefined;
-    if (p.balance > ch.params.capacity) return 'balance above capacity';
-    if (p.balance < ch.consumed + price) return `balance must cover ${ch.consumed + price} ${unit}`;
-    if (p.balance > ch.balance) {
-      // A new, higher balance: one Schnorr check.
-      if (!ch.cm.verify(p.balance, p.sig)) return 'bad channel signature';
-      stats.channelSignatures++;
-      ch.balance = p.balance;
-      ch.sig = p.sig;
-    } else {
-      // Paid from credit the viewer signed earlier ("signing ahead"): the
-      // request must carry the code only the viewer and we can compute.
-      if (p.balance !== ch.balance || p.sig !== ch.sig) return 'stale balance';
-      if (!p.code || p.code !== ch.cm.requestCode(path, p.balance)) return 'missing or wrong request code';
-    }
-    ch.consumed += price;
-    ch.bought.set(item, Date.now());
-    ch.sales++;
-    ch.lastPaid = Date.now();
-    stats.channelPayments++;
-    return undefined;
-  }
+  const receiver = opts.channels && channelSk
+    ? startChannelReceiver({ ...opts.channels, wallet, mintUrl: opts.mintUrl, unit, privkey: channelSk, stats, items: 'keys', log, collect: (proofs, sk) => redeem(proofs, sk) })
+    : undefined;
 
   const cache = new Map<string, { manifest: SignedManifest['manifest']; keys: string[]; terms: ContentTerms }>();
   async function load(contentId: string) {
@@ -348,7 +179,8 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     };
     if (req.method === 'OPTIONS') return send(204, '');
     const path = new URL(req.url ?? '/', 'http://x').pathname;
-    if (path.startsWith('/channel/') && (await channelRoute(req, path, send))) return;
+    if (path.startsWith('/channel/') && receiver && (await receiver.route(req, path, send))) return;
+    if (path === '/channel/info') return send(404, 'no channels here');
     if (path === '/referrals/claim' && req.method === 'POST') return claim(req, send);
     const owed = /^\/referrals\/([0-9a-f]{64})$/.exec(path);
     if (owed && req.method === 'GET') {
@@ -377,9 +209,9 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     const unlockedRequest = new PaymentRequest(undefined, request.id, seg.price, unit, [opts.mintUrl], undefined, true);
 
     const channelHeader = req.headers['x-ppk-channel'];
-    if (typeof channelHeader === 'string' && channelSk) {
+    if (typeof channelHeader === 'string' && receiver) {
       // Channel payment: one signature, checked offline; no mint call.
-      const err = await channelPay(channelHeader, path, m[1]!, index, seg.price);
+      const err = receiver.pay(channelHeader, path, `${m[1]}/${index}`, seg.price);
       if (err) {
         stats.rejected++;
         return send(400, err);
@@ -389,7 +221,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     } else {
       const tokenHeader = req.headers['x-cashu'];
       const token = Array.isArray(tokenHeader) ? tokenHeader[0] : tokenHeader;
-      if (!token) return send(402, 'payment required', { 'X-Cashu': request.toEncodedCreqA(), ...(channelSk ? { 'X-PPK-Channels': '/channel/info' } : {}) });
+      if (!token) return send(402, 'payment required', { 'X-Cashu': request.toEncodedCreqA(), ...(receiver ? { 'X-PPK-Channels': '/channel/info' } : {}) });
 
       // NUT-24: wrong mint, wrong unit or insufficient amount => 400.
       let meta;
@@ -480,12 +312,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     // close idle channels (largest first) to raise it; otherwise the
     // commission stays owed until the next close.
     const have = () => purse.reduce((t, p) => t + p.amount.toNumber(), 0);
-    const idleMs = (opts.channels?.idleSec ?? 20) * 1000;
-    const idle = [...channels].filter(([, c]) => !c.closed && c.balance > 0 && Date.now() - c.lastPaid >= idleMs).sort(([, a], [, b]) => b.balance - a.balance);
-    for (const [id] of idle) {
-      if (have() > sats) break;
-      await closeChannel(id, 'idle, to pay a commission').catch((e) => log(`error: closing ${id.slice(0, 8)}: ${(e as Error).message}`));
-    }
+    await receiver?.closeIdle(() => have() > sats, (opts.channels?.idleSec ?? 20) * 1000);
     try {
       const lock = new P2PKBuilder().addLockPubkey(payout).toOptions();
       const { keep, send: out } = await wallet.ops.send(sats, purse).asP2PK(lock).includeFees(true).run();
@@ -517,10 +344,10 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     url,
     stats,
     flush,
-    closeExpiringChannels: closeExpiring,
+    closeExpiringChannels: async () => receiver?.closeExpiring(),
     close: async () => {
       if (flushTimer) clearInterval(flushTimer);
-      if (channelTimer) clearInterval(channelTimer);
+      receiver?.stop();
       await flush();
       await new Promise<void>((r) => server.close(() => r()));
     },

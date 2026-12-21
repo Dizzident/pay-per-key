@@ -8,7 +8,7 @@ The "At a billion viewers" column uses four verdicts:
 - **inherent:** no protocol change fixes it; it is a property of the model.
 - **fine:** scale doesn't make it worse.
 
-Status as of 2026-12-21. The gap chosen for a fix in this round is **P1**, along with P2 to P5, which share a cause. See [CHANNELS.md](CHANNELS.md).
+Status as of 2026-12-21. Phase 7 fixed **P1**, along with P2 to P5, which share a cause (see [CHANNELS.md](CHANNELS.md)). Phase 8 addressed **D1** with paid seeding (see [SEEDING.md](SEEDING.md)).
 
 ## Payments
 
@@ -54,12 +54,14 @@ Status as of 2026-12-21. The gap chosen for a fix in this round is **P1**, along
 
 | # | Gap | At a billion viewers | Status |
 |---|---|---|---|
-| D1 | **Nobody pays the mirrors.** Unpopular videos disappear once nobody hosts them for free. | **breaks:** hosting costs real money. | Open. The same 402 mechanism, and the same channels, could pay mirrors per byte (Blossom BUD-07). |
+| D1 | **Nobody pays the mirrors.** Unpopular videos disappear once nobody hosts them for free. | **breaks:** hosting costs real money. | **Popular videos fixed by paid seeding** (Phase 8): anyone can run a seeder that copies videos in demand and sells segments per request over channels. In a simulated wave, six seeders came and went with demand and served three quarters of the bytes. Long-tail videos still rely on the creator's mirror, or a seeder paid in advance (no flow for that yet). |
 | D2 | **Spam** on open relays and in comments. | **costly** | Open. Proof of work (NIP-13), paid comments, web-of-trust filtering. |
 | D3 | **Search and recommendations are weak.** There is no global index or view count; NIP-50 search is optional per relay. | **costly:** discovery is what platforms are for. | Open. Curators and sites that viewers choose (Phase 6 is a start); NIP-51 lists. |
 | D4 | **Mirrors hold encrypted blobs they can't inspect.** Their legal position is unclear. | **costly** | Open. Takedowns work per mirror (451), and the key server remains reportable. |
 | D5 | **Identity is a key with no recovery.** The demo also uses two keys per creator. | **costly** | Open. NIP-05 names, key rotation, a single key per creator. |
 | D6 | **Titles, descriptions and thumbnails are public;** only the media is paid for. | **fine** | By design; free first segments would be easy. |
+| D8 | **Demand signals can be faked.** "Wanted" notes are free and anonymous. | **costly**, but only to seeders who act on fake demand. | Open. Proof of work on notes; seeders trusting their own busy and sales counts. |
+| D9 | **Seeders, like mirrors, see which addresses fetch which ciphertext,** and a seeder's channel links one viewer's purchases from it. | **inherent** to serving bytes. | Spread over seeders; Tor. |
 | D7 | **The demo servers are minimal,** and other Nostr video clients can't play these videos. | **fine** | Use production relays and Blossom servers; publish the manifest format. |
 
 ## Media and engineering
@@ -71,4 +73,5 @@ Status as of 2026-12-21. The gap chosen for a fix in this round is **P1**, along
 | E2 | **Signature checks cost about 0.8 ms in JavaScript.** | **costly:** about 25,000 cores at the projected peak. | A native secp256k1 library measured 29 µs, about 900 cores worldwide. Viewers signing ahead (30 s per signature) bring it to about 220; the other keys cost a 4 µs HMAC. |
 | E3 | **Sponsorship abuse limits are per IP address,** which is easy to evade. | **costly** for ad-funded sites. | Open. |
 | E4 | **Site policy is a JSON file;** there is no admin interface. | **fine** | Open. |
+| E6 | **Wallet race (fixed in Phase 8).** Two overlapping wallet operations could put spent proofs back, inflating the balance with money that can't be spent. Found by the seeding simulation. | **breaks** | Fixed: wallet and channel changes now run one at a time. |
 | E5 | **Channels follow a draft standard loosely.** The design matches cashubtc/nuts PR #296 in structure, but leaves out its blinded keys, deterministic amount table and cooperative MuSig2 close. | **fine** for a proof of concept. | Implement the draft exactly once it settles, so wallets and key servers interoperate. |

@@ -73,11 +73,30 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 - ✅ Signing ahead: one signature prepays several keys; later requests carry an HMAC request code. A cooperative close settles for what was used, refunding unused credit, also after a closed tab. There is a test showing a served viewer can't back out.
 - **Deviation:** plain keys instead of the draft's blinded keys, binary amount splits, and no MuSig2 cooperative close. Interoperability needs the exact draft.
 
+## Phase 8: Paid seeding, and a map of paid roles ✅ COMPLETED (2026-12-21)
+- ✅ The channel receiver is shared (`src/lib/channel-receiver.ts`), so any service can sell per request.
+- ✅ Nostr: "wanted" notes (ephemeral kind 20065, throwaway key) and seeding offers (addressable kind 30065, with an expiry); `RelayPool.subscribe`.
+- ✅ Seeder (`src/tube/seeder.ts`):
+  - counts wants and copies a video past a threshold, checking every byte;
+  - buys from other seeders when the free mirrors are busy, with its earnings as working capital;
+  - sells pieces as they arrive, has an upload capacity (503 before payment), and drops idle videos.
+- ✅ Mirrors: optional capacity, plus a replication lane for seeders.
+- ✅ Viewer (`KeySession`):
+  - free sources first, then paid seeders (cheapest, with ties spread at random, staying with one that works);
+  - at most two seeder channels, a free check before opening one, and payments taken back on refusal;
+  - buffering instead of failing while everything is busy.
+- ✅ Channels: an unused channel closes cooperatively at zero; when short of cash, the payer closes its other channels.
+- ✅ Wallet: operations serialised (a race could inflate the balance with spent proofs).
+- ✅ ppk·tube: discovers offers, posts wanted notes, shows bandwidth in the ledger and seeders on the network page. The demo runs two seedboxes; `--mirror-capacity` makes its mirrors busy past a rate.
+- ✅ Tests: `test/seeder.test.ts`; `scripts/seed-smoke.ts` (13 browser checks); `scripts/swarm-sim.ts` (a demand wave).
+- ✅ Designed, not built: a watchtower (needs separate hot channel and cold payout keys) and key-release agents with split keys.
+
 ## Later / open
 - Persist key-server state: channel states, used funding, used batch secrets.
 - Implement the channel draft exactly (blinded keys, test vectors).
-- Pay mirrors per byte through channels.
-- Watchtower: close expiring channels for offline creators.
+- Watchtower: close expiring channels for offline creators (separate channel and payout keys first).
+- Key-release agents holding key shares (k-of-k XOR), each paid per share.
+- Pre-paid seeding of long-tail videos by creators; proof of work on wanted notes.
 - Commission escrow or atomic splits, so a site need not trust the creator's key server to pay what it owes.
 - Curators (NIP-51 lists) as chosen recommendation sources; paying mirrors per byte with the same 402 flow; pay-to-comment against spam.
 - One creator key instead of separate Nostr and Ed25519 keys.

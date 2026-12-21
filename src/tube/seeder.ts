@@ -1,0 +1,397 @@
+import { createServer, type Server } from 'node:http';
+import { mkdir, readFile, rm, writeFile, appendFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { serializeProofs } from '@cashu/cashu-ts';
+import { startChannelReceiver, type ChannelStats } from '../lib/channel-receiver.ts';
+import { ChannelPayer } from '../lib/channel-payer.ts';
+import { ViewerWallet } from '../lib/viewer-wallet.ts';
+import { verifyManifest, type SignedManifest } from '../lib/manifest.ts';
+import { KIND, now, parseSeedOffer, pubkeyOf, seedOfferEvent, tagValue, tagValues, type NostrEvent, type RelayPool } from './nostr.ts';
+
+export interface SeederOptions {
+  name: string;
+  /** Where fetched blobs are kept while seeding. */
+  dir: string;
+  port?: number;
+  host?: string;
+  /** Nostr key that signs this seeder's offers. */
+  nostrSk: string;
+  /** secp256k1 key channels to this seeder are locked to. */
+  channelSk: string;
+  mintUrl: string;
+  unit?: string;
+  /** Price per encrypted segment served. */
+  price: number;
+  relays: RelayPool;
+  /** Start seeding a video after this many distinct "wanted" notes within `wantWindowSec`. */
+  wantThreshold?: number;
+  wantWindowSec?: number;
+  /** Drop a video after this long with neither sales nor wants. */
+  idleSec?: number;
+  /** Offers lapse after this long unless refreshed (refreshed while the video is wanted or selling). */
+  offerTtlSec?: number;
+  /** Upload capacity: segments served per second, past which it answers 503 busy (before any payment). */
+  perSecond?: number;
+  /** Most videos held at once (the least recently useful one is dropped). */
+  maxVideos?: number;
+  checkMs?: number;
+  /** Where earnings (ecash proofs) are appended. */
+  earningsFile?: string;
+  /**
+   * Working capital: the seeder may buy a video's segments from other seeders
+   * (paying them per segment, like a viewer) when the free sources are busy.
+   * Its own earnings are added to this wallet, so selling funds buying.
+   */
+  wallet?: ViewerWallet;
+  /** Most it will spend copying one video from other seeders (default: what selling it once to 2 viewers brings in). */
+  maxUpstreamPerVideo?: number;
+  /** Give up fetching a video after this long (default 60 s). */
+  fetchTimeoutSec?: number;
+  log?: (msg: string) => void;
+}
+
+interface Seeded {
+  manifestSha256: string;
+  title: string;
+  /** cipherSha256 / manifest sha -> on-disk file. */
+  blobs: Set<string>;
+  bytes: number;
+  since: number;
+  lastUseful: number;
+  sales: number;
+  earned: number;
+  offeredUntil: number;
+}
+
+export interface SeederStats extends ChannelStats {
+  wantsSeen: number;
+  fetched: number;
+  segmentsSold: number;
+  bytesServed: number;
+  /** Paid to other seeders for copies. */
+  spentUpstream: number;
+  segmentsBought: number;
+  /** Requests refused for want of payment. */
+  unpaid: number;
+  busy: number;
+  earned: number;
+  dropped: number;
+}
+
+/**
+ * A paid seeder: anyone can run one. It watches relays for "wanted" notes
+ * (viewers whose free mirrors are busy), fetches the video's encrypted
+ * segments when demand passes a threshold, checks every byte against the
+ * creator's signed manifest, announces an offer, and sells the segments per
+ * request over payment channels. When a video stops selling and nobody wants
+ * it, the seeder drops it and its offer lapses: supply follows demand.
+ *
+ * It never holds a decryption key: it sells ciphertext, which is worthless
+ * without the creator's key server, so seeding cannot leak or pirate a video.
+ */
+export async function startSeeder(o: SeederOptions) {
+  const log = o.log ?? (() => {});
+  const unit = o.unit ?? 'sat';
+  const threshold = o.wantThreshold ?? 2;
+  const windowMs = (o.wantWindowSec ?? 60) * 1000;
+  const idleMs = (o.idleSec ?? 120) * 1000;
+  const ttl = o.offerTtlSec ?? 300;
+  await mkdir(o.dir, { recursive: true });
+
+  const vw = o.wallet ?? (await ViewerWallet.open(o.mintUrl, { unit }));
+  const wallet = vw.wallet;
+  const payer = await ChannelPayer.load(vw);
+  const myPubkey = pubkeyOf(o.nostrSk);
+  const stats: SeederStats = {
+    channelsOpened: 0,
+    channelPayments: 0,
+    channelSignatures: 0,
+    channelsClosed: 0,
+    mintRedemptions: 0,
+    rejected: 0,
+    wantsSeen: 0,
+    fetched: 0,
+    segmentsSold: 0,
+    bytesServed: 0,
+    spentUpstream: 0,
+    segmentsBought: 0,
+    unpaid: 0,
+    busy: 0,
+    earned: 0,
+    dropped: 0,
+  };
+
+  const receiver = startChannelReceiver({
+    wallet,
+    mintUrl: o.mintUrl,
+    unit,
+    privkey: o.channelSk,
+    stats,
+    items: 'segments',
+    log: (m) => log(`${o.name}: ${m}`),
+    maxLifetime: 86_400,
+    collect: async (proofs, privkey) => {
+      stats.mintRedemptions++;
+      const got = await wallet.receive(proofs as never, { privkey });
+      await vw.add(got); // earnings become working capital
+      const n = got.reduce((t, p) => t + p.amount.toNumber(), 0);
+      stats.earned += n;
+      if (o.earningsFile) await appendFile(o.earningsFile, JSON.stringify(serializeProofs(got)) + '\n', { mode: 0o600 });
+      return n;
+    },
+  });
+
+  const seeded = new Map<string, Seeded>(); // manifest sha -> video
+  const blobOwner = new Map<string, string>(); // blob sha -> manifest sha
+  const wants = new Map<string, { at: Map<string, number>; sources: Set<string> }>(); // manifest sha -> wanter pubkey -> time
+  const fetching = new Set<string>();
+  let base = '';
+  let windowStart = 0;
+  let inWindow = 0;
+  const overCapacity = () => {
+    if (!o.perSecond) return false;
+    const t = Math.floor(Date.now() / 1000);
+    if (t !== windowStart) [windowStart, inWindow] = [t, 0];
+    return ++inWindow > o.perSecond;
+  };
+
+  const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+
+  /** Other seeders' live offers for a video, cheapest first. */
+  async function upstreamOffers(manifestSha: string) {
+    const res = await o.relays.query([{ kinds: [KIND.seedOffer], '#d': [manifestSha] }], 2000);
+    return res.events
+      .map((e) => parseSeedOffer(e))
+      .filter((x): x is NonNullable<typeof x> => !!x && x.seller !== myPubkey && x.unit === unit && x.mint === o.mintUrl)
+      .sort((a, b) => a.price - b.price);
+  }
+
+  /**
+   * Get a blob by hash: from the free sources (through their replication
+   * lane), else bought from another seeder. Retries with backoff until the
+   * deadline; checks the bytes either way.
+   */
+  async function fetchBlob(sha: string, free: string[], ctx: { deadline: number; budget: { left: number }; manifestSha: string; segments: number }, ext = ''): Promise<Uint8Array> {
+    for (let round = 0; Date.now() < ctx.deadline; round++) {
+      for (const s of free) {
+        try {
+          const res = await fetch(`${s.replace(/\/$/, '')}/${sha}${ext}`, { headers: { 'X-PPK-Replicate': '1' } });
+          if (!res.ok) continue;
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          if (sha256(bytes) === sha) return bytes;
+          log(`${o.name}: ${s} served wrong bytes for ${sha.slice(0, 8)}; ignored`);
+        } catch {
+          /* try the next source */
+        }
+      }
+      // The free sources are busy: buy it from a seeder that already has it.
+      for (const up of ext ? [] : await upstreamOffers(ctx.manifestSha)) {
+        if (up.price > ctx.budget.left || up.price > vw.balance + payer.lockedRemaining) continue;
+        try {
+          const { res } = await payer.buy(up.url, `${up.url}/${sha}`, up.price, { capacity: up.price * ctx.segments, lifetime: 3600 });
+          if (!res.ok) continue;
+          ctx.budget.left -= up.price;
+          stats.spentUpstream += up.price;
+          stats.segmentsBought++;
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          if (sha256(bytes) === sha) return bytes;
+          log(`${o.name}: seeder ${up.url} sold wrong bytes for ${sha.slice(0, 8)} (lost ${up.price} ${unit})`);
+        } catch (e) {
+          log(`${o.name}: could not buy from ${up.url}: ${(e as Error).message}`);
+        }
+      }
+      await new Promise((r) => setTimeout(r, Math.min(4000, 300 * 2 ** Math.min(round, 4)) * (0.5 + Math.random()))); // back off, with jitter
+    }
+    throw new Error(`no source served ${sha.slice(0, 8)} in time`);
+  }
+
+  async function publishOffer(v: Seeded, until: number) {
+    v.offeredUntil = until;
+    await o.relays.publish(seedOfferEvent({ name: o.name, manifestSha256: v.manifestSha256, url: base, price: o.price, unit, mint: o.mintUrl, expires: until }, o.nostrSk));
+  }
+
+  async function seed(manifestSha: string, sources: string[]) {
+    if (seeded.has(manifestSha) || fetching.has(manifestSha)) return;
+    fetching.add(manifestSha);
+    try {
+      const deadline = Date.now() + (o.fetchTimeoutSec ?? 60) * 1000;
+      const manifestCtx = { deadline, budget: { left: 0 }, manifestSha, segments: 0 };
+      let raw: Uint8Array;
+      try {
+        raw = await fetchBlob(manifestSha, sources, manifestCtx, '.json');
+      } catch {
+        // Seeders serve the manifest free: ask them too.
+        raw = await fetchBlob(manifestSha, (await upstreamOffers(manifestSha)).map((u) => u.url), manifestCtx, '.json');
+      }
+      const signed = JSON.parse(new TextDecoder().decode(raw)) as SignedManifest;
+      const check = verifyManifest(signed);
+      if (!check.ok) throw new Error(`manifest rejected: ${check.reason}`);
+      const m = check.manifest;
+      if (m.unit !== unit) throw new Error(`video priced in ${m.unit}, this seeder sells in ${unit}`);
+      // Make room.
+      while (seeded.size >= (o.maxVideos ?? 20)) {
+        const oldest = [...seeded.values()].sort((a, b) => a.lastUseful - b.lastUseful)[0]!;
+        await drop(oldest, 'making room');
+      }
+      const v: Seeded = { manifestSha256: manifestSha, title: m.title, blobs: new Set([manifestSha]), bytes: raw.length, since: Date.now(), lastUseful: Date.now(), sales: 0, earned: 0, offeredUntil: 0 };
+      await writeFile(join(o.dir, manifestSha), raw);
+      // Like torrent pieces: sell each segment as soon as we have it (viewers
+      // ask for a segment we lack get a 404 and try the next source).
+      seeded.set(manifestSha, v);
+      blobOwner.set(manifestSha, manifestSha);
+      const price = m.segments.reduce((t) => t + o.price, 0);
+      const ctx = { deadline, budget: { left: o.maxUpstreamPerVideo ?? 2 * price }, manifestSha, segments: m.segments.length };
+      for (const s of m.segments) {
+        const bytes = await fetchBlob(s.cipherSha256, sources, ctx);
+        if (!seeded.has(manifestSha)) return; // dropped meanwhile
+        await writeFile(join(o.dir, s.cipherSha256), bytes);
+        v.blobs.add(s.cipherSha256);
+        blobOwner.set(s.cipherSha256, manifestSha);
+        v.bytes += bytes.length;
+        if (v.blobs.size === 2) await publishOffer(v, now() + ttl); // first segment in: start selling
+      }
+      stats.fetched++;
+      const bought = (o.maxUpstreamPerVideo ?? 2 * price) - ctx.budget.left;
+      log(`${o.name}: now seeding "${m.title}" (${m.segments.length} segments, ${(v.bytes / 1024).toFixed(0)} KiB, checked against the signed manifest${bought ? `; paid ${bought} ${unit} to other seeders for the copy` : ''}) at ${o.price} ${unit} per segment`);
+      void payer.settle().catch(() => undefined); // close our channels upstream: pays those seeders, returns our change
+    } catch (e) {
+      const v = seeded.get(manifestSha);
+      if (v) await drop(v, 'incomplete copy');
+      log(`${o.name}: could not seed ${manifestSha.slice(0, 8)}: ${(e as Error).message}`);
+    } finally {
+      fetching.delete(manifestSha);
+    }
+  }
+
+  async function drop(v: Seeded, why: string) {
+    seeded.delete(v.manifestSha256);
+    for (const b of v.blobs) {
+      blobOwner.delete(b);
+      await rm(join(o.dir, b), { force: true });
+    }
+    stats.dropped++;
+    // Replace the offer with one that has already lapsed.
+    await publishOffer(v, now() - 1).catch(() => undefined);
+    log(`${o.name}: dropped "${v.title}" (${why}); earned ${v.earned} ${unit} from ${v.sales} segments`);
+  }
+
+  function onWant(ev: NostrEvent) {
+    const sha = tagValue(ev, 'x');
+    if (!sha || !/^[0-9a-f]{64}$/.test(sha)) return;
+    if (Number(tagValue(ev, 'expiration') ?? Infinity) < now()) return;
+    stats.wantsSeen++;
+    const w = wants.get(sha) ?? { at: new Map(), sources: new Set() };
+    w.at.set(ev.pubkey, Date.now());
+    for (const r of tagValues(ev, 'r')) if (/^https?:\/\//.test(r)) w.sources.add(r);
+    wants.set(sha, w);
+    const v = seeded.get(sha);
+    if (v) {
+      v.lastUseful = Date.now();
+      return;
+    }
+    const recent = [...w.at.values()].filter((t) => Date.now() - t < windowMs).length;
+    if (recent >= threshold) {
+      log(`${o.name}: ${recent} viewers want ${sha.slice(0, 8)} and its free mirrors are busy: fetching it`);
+      void seed(sha, [...w.sources]);
+    }
+  }
+  const unsubscribe = o.relays.subscribe([{ kinds: [KIND.want], since: now() - 5 }], onWant);
+
+  async function tick() {
+    for (const v of [...seeded.values()]) {
+      if (Date.now() - v.lastUseful > idleMs) await drop(v, `no sales or wants for ${Math.round(idleMs / 1000)} s`);
+      else if (v.offeredUntil - now() < ttl / 2) await publishOffer(v, now() + ttl).catch(() => undefined);
+    }
+    for (const [sha, w] of wants) {
+      for (const [k, t] of w.at) if (Date.now() - t > windowMs) w.at.delete(k);
+      if (w.at.size === 0) wants.delete(sha);
+    }
+  }
+  const timer = setInterval(() => void tick(), o.checkMs ?? 5_000);
+  timer.unref();
+
+  const server: Server = createServer(async (req, res) => {
+    const headers: Record<string, string> = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': 'X-PPK-Channel, Content-Type',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Expose-Headers': 'X-Reason, X-PPK-Channels, X-PPK-Price',
+    };
+    const send = (status: number, body: string | Uint8Array, h: Record<string, string> = {}) => {
+      res.writeHead(status, { ...headers, ...(status >= 400 && typeof body === 'string' ? { 'X-Reason': body.slice(0, 200) } : {}), ...h });
+      res.end(body);
+    };
+    try {
+      const path = new URL(req.url ?? '/', 'http://x').pathname;
+      if (req.method === 'OPTIONS') return send(204, '');
+      if (path.startsWith('/channel/') && (await receiver.route(req, path, send))) return;
+      if (path === '/stats') {
+        const videos = [...seeded.values()].map((v) => ({ manifestSha256: v.manifestSha256, title: v.title, sales: v.sales, earned: v.earned, bytes: v.bytes }));
+        return send(200, JSON.stringify({ name: o.name, pubkey: myPubkey, price: o.price, unit, ...stats, held: vw.balance, videos }), { 'Content-Type': 'application/json' });
+      }
+      const m = /^\/([0-9a-f]{64})(\.[a-z0-9]+)?$/.exec(path);
+      if (req.method === 'GET' && m) {
+        const sha = m[1]!;
+        const owner = blobOwner.get(sha);
+        const v = owner ? seeded.get(owner) : undefined;
+        if (!v || !v.blobs.has(sha)) return send(404, 'not seeding this (yet)');
+        const bytes = await readFile(join(o.dir, sha));
+        // The manifest is free (it is small and lets the viewer check everything else).
+        if (sha === v.manifestSha256) return send(200, bytes, { 'Content-Type': 'application/json' });
+        const header = req.headers['x-ppk-channel'];
+        if (typeof header === 'string' && overCapacity()) {
+          // Refused before the payment is looked at: the payer takes it back.
+          stats.busy++;
+          return send(503, 'busy: over upload capacity');
+        }
+        if (typeof header !== 'string') {
+          stats.unpaid++;
+          return send(402, `payment required: ${o.price} ${unit} per segment, by payment channel`, { 'X-PPK-Channels': '/channel/info', 'X-PPK-Price': `${o.price} ${unit}` });
+        }
+        const err = receiver.pay(header, path, sha, o.price);
+        if (err) return send(400, err);
+        stats.segmentsSold++;
+        stats.bytesServed += bytes.length;
+        v.sales++;
+        v.earned += o.price;
+        v.lastUseful = Date.now();
+        return send(200, bytes, { 'Content-Type': 'video/mp2t', 'Content-Length': String(bytes.length) });
+      }
+      if (path === '/') return send(200, `${o.name}: paid seeder (${o.price} ${unit} per segment)\n`, { 'Content-Type': 'text/plain' });
+      return send(404, 'not found');
+    } catch (e) {
+      return send(500, (e as Error).message);
+    }
+  });
+  await new Promise<void>((r) => server.listen(o.port ?? 0, o.host ?? '127.0.0.1', r));
+  base = `http://${o.host ?? '127.0.0.1'}:${(server.address() as { port: number }).port}`;
+  log(`${o.name}: paid seeder on ${base}, ${o.price} ${unit} per segment; watching relays for videos in demand`);
+
+  return {
+    url: base,
+    pubkey: myPubkey,
+    /** Spendable balance (earnings plus working capital). */
+    get balance() {
+      return vw.balance;
+    },
+    stats,
+    seeding: () => [...seeded.values()].map((v) => ({ manifestSha256: v.manifestSha256, title: v.title, sales: v.sales, earned: v.earned })),
+    /** Seed a video now, without waiting for demand (e.g. a creator paying to pre-seed). */
+    seed,
+    /** Run the housekeeping pass now (drop idle videos, refresh offers). */
+    tick,
+    /** Close every channel (to us and from us) and return the spendable balance. */
+    cashOut: async () => {
+      await receiver.closeAll();
+      await payer.settle().catch(() => undefined);
+      return vw.balance;
+    },
+    close: async () => {
+      unsubscribe();
+      clearInterval(timer);
+      receiver.stop();
+      await new Promise<void>((r) => server.close(() => r()));
+    },
+  };
+}

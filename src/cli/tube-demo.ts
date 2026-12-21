@@ -14,6 +14,11 @@ import { parseArgs } from 'node:util';
 import { startKeyServer } from '../lib/keyserver.ts';
 import { buildWeb } from '../web/build.ts';
 import { startBlossom } from '../tube/blossom.ts';
+import { startSeeder } from '../tube/seeder.ts';
+import { ViewerWallet } from '../lib/viewer-wallet.ts';
+import { newSecpKey } from '../lib/locked.ts';
+import { generateSecretKey } from 'nostr-tools/pure';
+import { bytesToHex } from '../lib/iso.ts';
 import { DEMO, SITES, type SiteId } from '../tube/demo-content.ts';
 import { RelayPool, pubkeyOf } from '../tube/nostr.ts';
 import { creatorDir, listCreators, loadOrCreateCreator, publishProfile, publishVideo } from '../tube/publish.ts';
@@ -26,8 +31,11 @@ const { values: a } = parseArgs({
     root: { type: 'string', default: 'out/tube' },
     mint: { type: 'string', default: 'http://127.0.0.1:3338' },
     fresh: { type: 'boolean', default: false },
+    /** Segments per second each mirror serves before answering "busy" (default: unlimited). */
+    'mirror-capacity': { type: 'string' },
   },
 });
+const capacity = a['mirror-capacity'] ? { perSecond: Number(a['mirror-capacity']), replicationPerSecond: Math.max(1, Math.ceil(Number(a['mirror-capacity']) / 2)) } : {};
 const root = a.root!;
 const mint = a.mint!.replace(/\/$/, '');
 
@@ -49,8 +57,8 @@ const censored = creators.filter((c) => c.demo.censored).map((c) => pubkeyOf(c.c
 const say = (m: string) => console.log(m);
 const relayA = await startRelay({ name: 'Relay A', port: 7001, dataFile: join(root, 'relay-a.jsonl'), log: say });
 const relayB = await startRelay({ name: 'Relay B', port: 7002, dataFile: join(root, 'relay-b.jsonl'), blockedAuthors: censored, log: say });
-const mirrorA = await startBlossom({ name: 'Mirror A', port: 7101, dir: join(root, 'mirror-a'), takenDown: censored, log: say });
-const mirrorB = await startBlossom({ name: 'Mirror B', port: 7102, dir: join(root, 'mirror-b'), log: say });
+const mirrorA = await startBlossom({ name: 'Mirror A', port: 7101, dir: join(root, 'mirror-a'), takenDown: censored, log: say, ...capacity });
+const mirrorB = await startBlossom({ name: 'Mirror B', port: 7102, dir: join(root, 'mirror-b'), log: say, ...capacity });
 const generalRelays = [
   { url: relayA.url, name: 'Relay A', note: 'carries everyone' },
   { url: relayB.url, name: 'Relay B', note: 'refuses to carry Rosa Quill' },
@@ -153,7 +161,30 @@ ${sites.map((s) => `  ${s.url}/  ${s.spec.policy(creatorPk).name}${s.relayUrl ? 
 
 Publish your own video: npm run tube:publish -- --name "Your Name" --input video.mp4 --title "…" --tags gaming --commission 10
 `);
+// Two independent paid seeders. Nobody configures them per video: they watch
+// the relays for "wanted" notes and copy whatever is in demand.
+const seeders: Awaited<ReturnType<typeof startSeeder>>[] = [];
+for (const [i, name] of ['Sam’s seedbox', 'Kim’s seedbox'].entries()) {
+  const dir = join(root, 'seeders', `seeder-${i + 1}`);
+  await mkdir(dir, { recursive: true });
+  const idFile = join(dir, 'identity.json');
+  const id = (await readFile(idFile, 'utf8').then((t) => JSON.parse(t) as { nostrSk: string; channelSk: string }, () => undefined)) ?? { nostrSk: bytesToHex(generateSecretKey()), channelSk: newSecpKey().sk };
+  await writeFile(idFile, JSON.stringify(id), { mode: 0o600 });
+  const walletFile = join(dir, 'wallet.json');
+  const wallet = await ViewerWallet.open(mint, { store: { load: () => readFile(walletFile, 'utf8').catch(() => null), save: (d) => writeFile(walletFile, d, { mode: 0o600 }) } });
+  if (wallet.balance < 20) await wallet.topUp(50); // working capital, to buy copies from other seeders
+  seeders.push(
+    await startSeeder({
+      name, dir: join(dir, 'blobs'), port: 7301 + i, nostrSk: id.nostrSk, channelSk: id.channelSk, mintUrl: mint, price: 1, wallet,
+      relays: new RelayPool([relayA.url, relayB.url]), wantThreshold: 2, idleSec: 600, earningsFile: join(dir, 'earnings.jsonl'),
+      log: (m) => console.log(`[seeder] ${m}`),
+    }),
+  );
+}
+
+console.log(`Paid seeders (watching the relays for videos in demand): ${seeders.map((x) => x.url).join(', ')}${a['mirror-capacity'] ? `\nMirrors serve at most ${a['mirror-capacity']} segments a second, then say "busy"` : ''}`);
 const shutdown = async () => {
+  for (const x of seeders) await x.close();
   for (const ks of running.values()) await ks.close();
   await Promise.all([relayA.close(), relayB.close(), mirrorA.close(), mirrorB.close(), ...sites.map((s) => s.close())]);
   process.exit(0);

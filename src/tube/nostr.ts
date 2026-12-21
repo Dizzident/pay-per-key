@@ -34,6 +34,10 @@ export const KIND = {
   blossomServers: 10063, // BUD-03
   blossomAuth: 24242, // BUD-02
   video: 34235, // NIP-71, addressable (editable) normal video
+  /** pay-per-key (non-standard): "I sell the encrypted segments of this manifest", addressable per manifest, expires (NIP-40). */
+  seedOffer: 30065,
+  /** pay-per-key (non-standard), ephemeral: "this video is in demand / its free sources are busy". Relays pass it on without storing it. */
+  want: 20065,
 } as const;
 
 export const now = () => Math.floor(Date.now() / 1000);
@@ -227,6 +231,40 @@ export class RelayPool {
       }),
     );
     return out;
+  }
+
+  /**
+   * Live subscription: `onEvent` gets every stored and new matching event
+   * (signature-checked) until the returned function is called.
+   */
+  subscribe(filters: Filter[], onEvent: (ev: NostrEvent, relay: string) => void): () => void {
+    const offs: (() => void)[] = [];
+    let closed = false;
+    for (const url of this.urls) {
+      void this.connect(url).then(
+        (ws) => {
+          if (closed) return;
+          const sub = `s${++this.counter}`;
+          const off = this.listen(url, sub, (msg) => {
+            if (msg[0] !== 'EVENT') return;
+            const ev = msg[2] as NostrEvent;
+            if (filters.some((f) => matchFilter(f, ev)) && verifyEvent(ev)) onEvent(ev, url);
+          });
+          ws.send(JSON.stringify(['REQ', sub, ...filters]));
+          offs.push(() => {
+            off();
+            try {
+              ws.send(JSON.stringify(['CLOSE', sub]));
+            } catch {}
+          });
+        },
+        () => undefined,
+      );
+    }
+    return () => {
+      closed = true;
+      offs.forEach((f) => f());
+    };
   }
 
   close() {
@@ -430,4 +468,65 @@ export async function uploadBlob(server: string, bytes: Uint8Array, type: string
   });
   if (!res.ok) throw new Error(`${server}: ${res.status} ${res.headers.get('X-Reason') ?? (await res.text())}`);
   return (await res.json()) as BlobDescriptor;
+}
+
+// ------------------------------------------------------------------ paid seeding
+
+/** A seeder's offer: the encrypted segments of one manifest, for a price per segment. */
+export interface SeedOffer {
+  seller: string;
+  /** The seeder's chosen display name (unverified). */
+  name?: string;
+  manifestSha256: string;
+  /** Base URL: segments are GET <url>/<sha256> (Blossom-style), paid by channel. */
+  url: string;
+  price: number;
+  unit: string;
+  mint: string;
+  expires: number;
+}
+
+export function seedOfferEvent(o: Omit<SeedOffer, 'seller'>, sk: string): NostrEvent {
+  return sign(
+    {
+      kind: KIND.seedOffer,
+      content: '',
+      tags: [
+        ['d', o.manifestSha256],
+        ['x', o.manifestSha256],
+        ['url', o.url],
+        ['price', String(o.price), o.unit],
+        ['mint', o.mint],
+        ...(o.name ? [['name', o.name]] : []),
+        ['expiration', String(o.expires)], // NIP-40: the offer lapses unless refreshed
+      ],
+    },
+    sk,
+  );
+}
+
+export function parseSeedOffer(ev: NostrEvent, at = now()): SeedOffer | undefined {
+  if (ev.kind !== KIND.seedOffer) return undefined;
+  const price = ev.tags.find((t) => t[0] === 'price');
+  const o = {
+    seller: ev.pubkey,
+    name: tagValue(ev, 'name')?.slice(0, 40),
+    manifestSha256: tagValue(ev, 'd') ?? '',
+    url: tagValue(ev, 'url') ?? '',
+    price: Number(price?.[1]),
+    unit: price?.[2] ?? '',
+    mint: tagValue(ev, 'mint') ?? '',
+    expires: Number(tagValue(ev, 'expiration') ?? 0),
+  };
+  if (!/^[0-9a-f]{64}$/.test(o.manifestSha256) || !/^https?:\/\//.test(o.url) || !(o.price >= 0) || o.expires <= at) return undefined;
+  return o;
+}
+
+/**
+ * A "wanted" note, signed by a throwaway key: the video with this manifest is
+ * being watched and its free sources are busy. Seeders count them to decide
+ * what to fetch and sell. `sources` tells them where to get it.
+ */
+export function wantEvent(manifestSha256: string, sources: string[], sk: string): NostrEvent {
+  return sign({ kind: KIND.want, content: '', tags: [['x', manifestSha256], ...sources.map((u) => ['r', u]), ['expiration', String(now() + 120)]] }, sk);
 }

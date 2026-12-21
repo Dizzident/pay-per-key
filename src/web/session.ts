@@ -5,6 +5,9 @@ import type { Manifest } from '../lib/manifest.ts';
 import type { ViewerWallet } from '../lib/viewer-wallet.ts';
 import type { ChannelPayer } from '../lib/channel-payer.ts';
 
+/** Every source was busy (none refused or tampered): worth waiting and trying again. */
+class BusyError extends Error {}
+
 export type SegmentState = 'pending' | 'fetching' | 'paying' | 'verified' | 'failed';
 
 export type SessionEvent =
@@ -13,7 +16,9 @@ export type SessionEvent =
   /** A payment channel to the creator was opened (one mint swap); keys are now paid by signature. */
   | { type: 'channel'; capacity: number }
   /** One attempt to fetch an encrypted segment from a mirror (ok: it matched the manifest hash). */
-  | { type: 'mirror'; index: number; url: string; ok: boolean; detail?: string }
+  | { type: 'mirror'; index: number; url: string; ok: boolean; detail?: string; paid?: number; busy?: boolean }
+  /** The free mirrors were busy: the app may tell seeders there is demand. */
+  | { type: 'busy'; index: number }
   | { type: 'ledger' }
   /** The sponsoring site declined (budget, policy); the viewer pays from here on. */
   | { type: 'sponsor-declined'; reason: string }
@@ -34,6 +39,16 @@ export interface SessionOptions {
    * relative to the manifest URL.
    */
   sources?: (index: number) => string[];
+  /**
+   * Paid seeders holding this video (cheapest first): tried when no free
+   * source could serve a segment. Their bytes are checked like any mirror's;
+   * a seeder is paid through a payment channel, per segment.
+   */
+  seeders?: () => { url: string; price: number }[];
+  /** Pays seeders. */
+  seedPayer?: ChannelPayer;
+  /** How long to keep retrying a segment whose sources are all busy (buffering) before giving up. Default 45 s. */
+  patienceMs?: number;
   /**
    * A site that pays for this viewing (e.g. ad-supported): asked first for each
    * key. Returns the key it bought, or undefined to let the viewer pay.
@@ -56,6 +71,11 @@ export class KeySession {
   /** Verified encrypted segments, by index. */
   readonly ciphers = new Map<number, ArrayBuffer>();
   spent = 0;
+  /** Paid to seeders for encrypted bytes (included in `spent`). */
+  bandwidth = 0;
+  private lastSeeder?: string;
+  /** Seeders we opened channels to for this video: at most 2, so money is not scattered over many channels. */
+  private seederChannels = new Set<string>();
   /** Paid by the sponsoring site rather than the viewer. */
   sponsored = 0;
   /** Commission credited to the referring site, in millisats. */
@@ -110,11 +130,25 @@ export class KeySession {
     if (done) return Promise.resolve(done);
     let p = this.cipherInflight.get(index);
     if (!p) {
-      p = this.fetchFromMirrors(index);
+      p = this.fetchPatiently(index);
       this.cipherInflight.set(index, p);
       p.finally(() => this.cipherInflight.delete(index)).catch(() => {});
     }
     return p;
+  }
+
+  /** Busy everywhere is not a failure: buffer, retry with backoff (seeders may be on their way). */
+  private async fetchPatiently(index: number): Promise<ArrayBuffer> {
+    const until = Date.now() + (this.opts.patienceMs ?? 45_000);
+    for (let tries = 0; ; tries++) {
+      try {
+        return await this.fetchFromMirrors(index);
+      } catch (e) {
+        if (!(e instanceof BusyError) || this.stopped || Date.now() > until) throw e;
+        this.opts.onEvent({ type: 'segment', index, state: 'fetching', detail: 'every source is busy: buffering' });
+        await new Promise((r) => setTimeout(r, Math.min(4000, 300 * 2 ** Math.min(tries, 4)) * (0.5 + Math.random())));
+      }
+    }
   }
 
   private async fetchFromMirrors(index: number): Promise<ArrayBuffer> {
@@ -122,12 +156,14 @@ export class KeySession {
     if (!seg) throw new Error(`no segment ${index}`);
     const sources = this.opts.sources?.(index) ?? [this.segmentUrl(index)];
     let tampered = false;
+    let busy = false;
     for (const url of sources) {
       const attempt = (ok: boolean, detail?: string) => this.opts.onEvent({ type: 'mirror', index, url, ok, detail });
       try {
         const res = await fetch(url);
         if (!res.ok) {
-          attempt(false, `${res.status} ${res.headers.get('X-Reason') ?? res.statusText}`.trim());
+          if (res.status === 503) busy = true;
+          this.opts.onEvent({ type: 'mirror', index, url, ok: false, detail: `${res.status} ${res.headers.get('X-Reason') ?? res.statusText}`.trim(), busy: res.status === 503 });
           continue;
         }
         const bytes = await res.arrayBuffer();
@@ -143,6 +179,59 @@ export class KeySession {
         attempt(false, `unreachable (${(e as Error).message})`);
       }
     }
+    if (busy) this.opts.onEvent({ type: 'busy', index });
+    const freeBusy = busy;
+    busy = false;
+    // No free source: buy the bytes from a seeder.
+    const payer = this.opts.seedPayer;
+    // Stay with a seeder that served us (its channel is already open), else the given order.
+    const offered = payer && !this.stopped ? (this.opts.seeders?.() ?? []) : [];
+    const ordered = [...offered.filter((x) => x.url === this.lastSeeder), ...offered.filter((x) => x.url !== this.lastSeeder)];
+    for (const sd of ordered) {
+      if (this.spent + sd.price > this.opts.budget) break;
+      const url = `${sd.url}/${seg.cipherSha256}`;
+      try {
+        if (!payer!.hasRoom(sd.url, sd.price) && this.seederChannels.size >= 2 && !this.seederChannels.has(sd.url)) continue; // wait for ours instead
+        if (!payer!.hasRoom(sd.url, sd.price)) {
+          // Ask before opening a channel (a mint swap, money locked until it closes): free, and a busy seeder says so.
+          const probe = await fetch(url);
+          void probe.body?.cancel();
+          if (probe.status !== 402) {
+            if (probe.status === 503 || probe.status === 404) busy = true; // 404: it advertised the video and is still copying it
+            this.opts.onEvent({ type: 'mirror', index, url, ok: false, detail: `${probe.status} ${probe.headers.get('X-Reason') ?? ''}`.trim(), busy: probe.status === 503 });
+            continue;
+          }
+        }
+        // Lock only what the rest of the video needs: a viewer may move between
+        // seeders, and each channel's unused money is tied up until it closes.
+        const remaining = this.manifest.segments.length - index;
+        const capacity = Math.max(sd.price, Math.min(remaining * sd.price, this.opts.budget - this.spent));
+        const { res, opened } = await payer!.buy(sd.url, url, sd.price, { capacity, lifetime: 3600 });
+        if (opened) this.seederChannels.add(sd.url);
+        if (!res.ok) {
+          if (res.status === 503 || res.status === 404) busy = true;
+          this.opts.onEvent({ type: 'mirror', index, url, ok: false, detail: `${res.status} ${await res.text()}`, busy: res.status === 503 });
+          if (this.lastSeeder === sd.url) this.lastSeeder = undefined;
+          continue;
+        }
+        this.spent += sd.price;
+        this.bandwidth += sd.price;
+        const bytes = await res.arrayBuffer();
+        if (sha256Hex(new Uint8Array(bytes)) !== seg.cipherSha256) {
+          tampered = true;
+          this.opts.onEvent({ type: 'mirror', index, url, ok: false, detail: `bytes do not match the manifest hash (lost ${sd.price} ${this.manifest.unit})`, paid: sd.price });
+          continue;
+        }
+        this.lastSeeder = sd.url;
+        this.opts.onEvent({ type: 'mirror', index, url, ok: true, paid: sd.price });
+        this.ciphers.set(index, bytes);
+        return bytes;
+      } catch (e) {
+        this.opts.onEvent({ type: 'mirror', index, url, ok: false, detail: `could not pay: ${(e as Error).message}` });
+      }
+    }
+    if (busy) this.opts.onEvent({ type: 'busy', index });
+    if ((busy || freeBusy) && !tampered) throw new BusyError(`every source for segment ${index} is busy`);
     throw new Error(tampered ? 'mirror served tampered data (nothing paid)' : `no mirror could serve segment ${index} (nothing paid)`);
   }
 
