@@ -127,15 +127,22 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
   - sites return their change.
 
   Tests: `test/vault.test.ts`, `scripts/vault-smoke.ts`.
+- ✅ **Spam and fake demand (D2, D8)** (2026-12-21; TUBE.md "Spam and fake demand", SEEDING.md "Fake demand"):
+  - NIP-13 proof of work on comments (20 bits) and wanted notes (18), chosen from measurements in Node and Brave (`scripts/pow-bench.ts`);
+  - relays enforce a minimum per kind, with the committed target, and advertise it in NIP-11; sites set it in their policy and exempt their follows and creators on their own videos;
+  - the app mines in Web Workers (main-thread slices as a fallback) with progress, and hides comments without work unless it trusts the author;
+  - seeders weigh notes by work and keep copies only on sales; unsold copies raise a video's threshold.
+
+  Tests: `test/antispam.test.ts`, `test/fake-demand.test.ts` (failed first against the old seeder); `scripts/swarm-sim.ts --fake`.
+  **Note:** the miner is nostr-tools' loop with a precomputed SHA-256 prefix, 3.5× faster than `minePow`; its output is checked with nostr-tools. Found while simulating: probation must start when a copy completes, or slow copies count as unsold. Not built: paid comments (NIP-61 nutzaps), follows of follows, relay rate limits.
 
 ## Later / open
 - The channel draft's rerandomized mode and its V3 extension (MuSig2 cooperative close).
 - Watchtower: close expiring channels for offline creators (separate channel and payout keys first).
 - Key-release agents holding key shares (k-of-k XOR), each paid per share.
-- Proof of work on wanted notes.
 - Backups: an endowment that pays hosts after the creator is gone; spreading pieces by operator, network or region.
 - Commission escrow or atomic splits, so a site need not trust the creator's key server to pay what it owes.
-- Curators (NIP-51 lists) as chosen recommendation sources; paying mirrors per byte with the same 402 flow; pay-to-comment against spam.
+- Curators (NIP-51 lists) as chosen recommendation sources; paying mirrors per byte with the same 402 flow; pay-to-comment against spam (NIP-61 nutzaps).
 - One creator key instead of separate Nostr and Ed25519 keys.
 - ⏳ A threshold key-release committee, so the creator doesn't need to stay online.
 - ⏳ A ZK eligibility proof (age) via Longfellow ZK or Self.

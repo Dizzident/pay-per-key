@@ -28,9 +28,8 @@ import {
   parseSeedOffer,
   parseStorageOffer,
   pubkeyOf,
-  sign,
   tagValues,
-  wantEvent,
+  wantTemplate,
   type NostrEvent,
   type SeedOffer,
   type StorageOffer,
@@ -38,6 +37,7 @@ import {
   type VideoInfo,
 } from '../../tube/nostr.ts';
 import { commissionTerms, describePolicy, judgeVideo, sponsors, type SitePolicy } from '../../tube/site.ts';
+import { POW_COMMENT_HINT, commentPow, powFor, progressText, signWithWork, splitComments } from './pow-client.ts';
 import { cheapestFor, plan, videoValue } from '../../lib/backup-math.ts';
 
 // ------------------------------------------------------------------ helpers
@@ -644,7 +644,11 @@ async function watch(pk: string, d: string) {
     if (Date.now() - lastWant < 10_000) return;
     lastWant = Date.now();
     // Signed by a throwaway key: says "this video is wanted", not who wants it.
-    void pool.publish(wantEvent(v.manifestSha256, mirrorBases, bytesToHex(generateSecretKey())));
+    // Mined in a worker first: seeders count it only with proof of work (GAPS D8).
+    void powFor(KIND.want, enabledRelays())
+      .then((bits) => signWithWork(wantTemplate(v.manifestSha256, mirrorBases), bytesToHex(generateSecretKey()), bits))
+      .then((ev) => pool.publish(ev))
+      .catch(() => undefined);
     addLog('free mirrors are busy: told seeders this video is in demand (anonymous note)', 'bad');
   };
 
@@ -785,9 +789,17 @@ async function loadComments(v: VideoInfo, box: HTMLElement) {
   const text = h('textarea', { rows: '2', placeholder: 'Add a comment…', maxlength: '2000' });
   const result = h('div', { class: 'muted small post-result' });
   const post = h('button', {}, 'Comment');
-  const render = (events: NostrEvent[]) => {
+  let showHidden = false;
+  const render = (all: NostrEvent[]) => {
     const me = localStorage.getItem('tube:viewer-sk');
+    // Shown: comments with proof of work, or from people you or the site trust (GAPS D2).
+    const trusted = new Set([...settings.subs, ...(site.spam?.trusted ?? []), v.pubkey, ...(me ? [pubkeyOf(me)] : [])]);
+    const { shown, hidden } = splitComments(all, { minPow: commentPow(site), trusted });
+    const events = showHidden ? all : shown;
+    const more = h('button', { class: 'secondary small' }, showHidden ? 'Hide them' : 'Show them');
+    more.onclick = () => ((showHidden = !showHidden), render(all));
     list.replaceChildren(
+      ...(hidden.length ? [h('li', { class: 'muted small' }, `${hidden.length} comment${hidden.length === 1 ? '' : 's'} without proof of work, from people you don’t follow, hidden. `, more)] : []),
       ...events
         .sort((a, b) => a.created_at - b.created_at)
         .map((ev) =>
@@ -799,14 +811,14 @@ async function loadComments(v: VideoInfo, box: HTMLElement) {
           ),
         ),
     );
-    heading.textContent = `${events.length} comment${events.length === 1 ? '' : 's'}`;
+    heading.textContent = `${shown.length} comment${shown.length === 1 ? '' : 's'}`;
   };
   const heading = h('h3', {}, 'Comments');
   post.onclick = async () => {
     const body = text.value.trim();
     if (!body) return;
     post.disabled = true;
-    const ev = sign(commentEvent(v, body), viewerKey());
+    const ev = await signWithWork(commentEvent(v, body), viewerKey(), await powFor(KIND.comment, enabledRelays()), (p) => (result.textContent = progressText(p)));
     const res = await pool.publish(ev);
     result.textContent = [...res].map(([u, r]) => `${relayName(u)}: ${r.ok ? 'saved' : `refused (${r.message})`}`).join(' · ');
     text.value = '';
@@ -821,7 +833,7 @@ async function loadComments(v: VideoInfo, box: HTMLElement) {
   box.replaceChildren(
     heading,
     h('div', { class: 'comment-form' }, text, post),
-    h('p', { class: 'muted small' }, 'Comments are signed with a pseudonymous key kept in this browser. It is not linked to your wallet or to anything you paid for.'),
+    h('p', { class: 'muted small' }, `Comments are signed with a pseudonymous key kept in this browser. It is not linked to your wallet or to anything you paid for. ${POW_COMMENT_HINT}`),
     result,
     list,
   );

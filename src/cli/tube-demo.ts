@@ -22,7 +22,7 @@ import { newSecpKey } from '../lib/locked.ts';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex } from '../lib/iso.ts';
 import { DEMO, SITES, type SiteId } from '../tube/demo-content.ts';
-import { RelayPool, pubkeyOf } from '../tube/nostr.ts';
+import { POW, RelayPool, pubkeyOf } from '../tube/nostr.ts';
 import { creatorDir, entrustKeys, listCreators, loadOrCreateCreator, publishProfile, publishVideo } from '../tube/publish.ts';
 import { startReleaseAgent } from '../tube/release-agent.ts';
 import { startWatchtower } from '../tube/watchtower.ts';
@@ -60,8 +60,9 @@ for (const s of SITES) sitePk.set(s.id, (await loadSiteIdentity(join(root, 'site
 const censored = creators.filter((c) => c.demo.censored).map((c) => pubkeyOf(c.creator.nostrSk));
 
 const say = (m: string) => console.log(m);
-const relayA = await startRelay({ name: 'Relay A', port: 7001, dataFile: join(root, 'relay-a.jsonl'), log: say });
-const relayB = await startRelay({ name: 'Relay B', port: 7002, dataFile: join(root, 'relay-b.jsonl'), blockedAuthors: censored, log: say });
+// Open relays ask NIP-13 proof of work for what anyone can post free: comments and wanted notes (GAPS D2, D8).
+const relayA = await startRelay({ name: 'Relay A', port: 7001, dataFile: join(root, 'relay-a.jsonl'), minPow: POW, log: say });
+const relayB = await startRelay({ name: 'Relay B', port: 7002, dataFile: join(root, 'relay-b.jsonl'), blockedAuthors: censored, minPow: POW, log: say });
 const mirrorA = await startBlossom({ name: 'Mirror A', port: 7101, dir: join(root, 'mirror-a'), takenDown: censored, log: say, ...capacity });
 const mirrorB = await startBlossom({ name: 'Mirror B', port: 7102, dir: join(root, 'mirror-b'), log: say, ...capacity });
 const generalRelays = [

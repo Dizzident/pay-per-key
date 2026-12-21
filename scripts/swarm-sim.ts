@@ -2,6 +2,7 @@
  * A wave of demand for one video, to watch paid seeding grow and shrink.
  *
  *   npx tsx scripts/swarm-sim.ts [--mint http://127.0.0.1:3338] [--peak 3] [--seconds 40]
+ *                                [--want-pow 10] [--fake 0] [--fake-bits 0]
  *
  * One creator with a single free mirror that serves at most 4 segments a
  * second. Viewers arrive at a rate that rises to a peak and falls back to
@@ -10,6 +11,14 @@
  * "wanted" note; four independent seeders with different thresholds and
  * prices fetch the video once demand crosses their threshold, sell segments
  * per request over payment channels, and drop it when demand is gone.
+ *
+ * Wanted notes carry NIP-13 proof of work and seeders count only notes with
+ * at least --want-pow bits (the app and the demo use 18; the simulation uses
+ * 10 so one process can mine every viewer's notes in real time). --fake N
+ * adds an attacker posting N notes a second, each from a fresh key with
+ * --fake-bits of work, for a second video nobody watches, during the first
+ * 20 seconds (GAPS D8). --want-pow 0 makes seeders count notes without
+ * work, as they did before.
  */
 import { parseArgs } from 'node:util';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -29,7 +38,10 @@ import { creatorDir, loadOrCreateCreator, publishProfile, publishVideo } from '.
 import { startRelay } from '../src/tube/relay.ts';
 import { startSeeder } from '../src/tube/seeder.ts';
 
-const { values: a } = parseArgs({ options: { mint: { type: 'string', default: 'http://127.0.0.1:3338' }, peak: { type: 'string', default: '3' }, seconds: { type: 'string', default: '40' }, 'price-ceiling': { type: 'string', default: '0' } } });
+const { values: a } = parseArgs({ options: { mint: { type: 'string', default: 'http://127.0.0.1:3338' }, peak: { type: 'string', default: '3' }, seconds: { type: 'string', default: '40' }, 'price-ceiling': { type: 'string', default: '0' }, 'want-pow': { type: 'string', default: '10' }, fake: { type: 'string', default: '0' }, 'fake-bits': { type: 'string', default: '0' } } });
+const WANT_POW = Number(a['want-pow']);
+const FAKE = Number(a.fake);
+const FAKE_BITS = Number(a['fake-bits']);
 /** Seeders' price follows demand up to this many times their floor (0: fixed prices). */
 const CEILING = Number(a['price-ceiling']);
 const MINT = a.mint!;
@@ -54,6 +66,13 @@ const pub = await publishVideo(creator, {
 const check = verifyManifest((await (await fetch(`${mirror.url}/${pub.manifestSha256}.json`)).json()) as SignedManifest);
 if (!check.ok) throw new Error(check.reason);
 const m = check.manifest;
+// A video nobody watches, for the fake-demand attacker.
+const decoy = FAKE
+  ? await publishVideo(creator, {
+      generate: { source: 'testsrc2=size=160x90:rate=10', seconds: 8 }, segmentSeconds: 2, title: 'Decoy nobody watches', summary: '', hashtags: ['test'],
+      pricePerSegment: 1, mint: MINT, blossoms: [mirror.url], relays: pool, root,
+    })
+  : undefined;
 
 let t0 = Date.now();
 // Each seeder uploads at most 6 segments a second; they join at different levels of demand.
@@ -70,7 +89,7 @@ const seeders = await Promise.all(
     startSeeder({
       wallet: await ViewerWallet.open(MINT).then(async (w) => (await w.topUp(20), w)), // working capital
       name: s.name, dir: join(root, s.name), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, price: s.price,
-      relays: new RelayPool([relay.url]), perSecond: 6, wantThreshold: s.threshold, wantWindowSec: 10, idleSec: 6, checkMs: 1000,
+      relays: new RelayPool([relay.url]), perSecond: 6, wantThreshold: s.threshold, wantWindowSec: 10, idleSec: 6, checkMs: 1000, wantPow: WANT_POW,
       ...(CEILING ? { priceCeiling: s.price * CEILING } : {}),
       log: (msg) => console.log(`  [${((Date.now() - t0) / 1000).toFixed(0).padStart(3)} s] ${msg}`),
     }),
@@ -130,7 +149,7 @@ async function watch(id: number): Promise<void> {
     onEvent: (e) => {
       if (e.type === 'busy' && Date.now() - wanted > 10_000) {
         wanted = Date.now(); // at most one note per viewer per 10 s, from a throwaway key
-        void pool.publish(wantEvent(pub.manifestSha256, [mirror.url], newSk()));
+        void pool.publish(wantEvent(pub.manifestSha256, [mirror.url], newSk(), WANT_POW));
       }
       if (e.type === 'mirror' && e.ok && e.paid) fromSeeders++;
       if (e.type === 'segment' && e.state === 'fetching' && e.detail) stalls++; // buffering: every source busy
@@ -170,13 +189,29 @@ const viewers: Promise<void>[] = [];
 const rows: string[] = [];
 let carry = 0;
 const mirrorBase = { ...mirror.stats };
+/** Seeders that held the decoy at some point, and most at once. */
+const decoyHolders = new Set<number>();
+let decoyMost = 0;
+let fakeSent = 0;
+let fakeMs = 0;
 for (let sec = 0; sec < WAVE + 30; sec++) {
+  if (decoy && sec < 20) {
+    const t = performance.now();
+    for (let i = 0; i < FAKE; i++) void pool.publish(wantEvent(decoy.manifestSha256, [mirror.url], newSk(), FAKE_BITS));
+    fakeMs += performance.now() - t;
+    fakeSent += FAKE;
+  }
   carry += rate(sec);
   while (carry >= 1) {
     carry -= 1;
     viewers.push(viewer());
   }
   await sleep(1000);
+  if (decoy) {
+    const now = seeders.map((x, i) => [i, x.seeding().some((v) => v.manifestSha256 === decoy.manifestSha256)] as const).filter(([, h]) => h);
+    for (const [i] of now) decoyHolders.add(i);
+    decoyMost = Math.max(decoyMost, now.length);
+  }
   if (sec % 3 === 2) {
     const seeding = seeders.filter((x) => x.seeding().length > 0).map((x) => x.stats);
     rows.push(
@@ -184,7 +219,7 @@ for (let sec = 0; sec < WAVE + 30; sec++) {
     );
     console.log(rows.at(-1));
   }
-  if (sec > WAVE && active === 0 && seeders.every((x) => x.seeding().length === 0)) break;
+  if (sec > WAVE && sec >= 20 && active === 0 && seeders.every((x) => x.seeding().length === 0)) break;
 }
 if (stage.size) console.log('still running:\n ', [...stage.values()].join('\n  '));
 await Promise.race([Promise.all(viewers), sleep(20_000)]);
@@ -201,6 +236,11 @@ for (const [i, x] of seeders.entries()) {
   console.log(`${seederSpecs[i]!.name} (joins at ${seederSpecs[i]!.threshold} wants, ${seederSpecs[i]!.price} sat/segment): earned ${x.stats.earned}, fetched ${x.stats.fetched}×, bought ${x.stats.segmentsBought} segments from other seeders (${x.stats.spentUpstream} sat), sold ${x.stats.segmentsSold} over ${x.stats.channelsOpened} channels, ${balance - 20 >= 0 ? '+' : ''}${balance - 20} sat net after fees, dropped ${x.stats.dropped}×`);
 }
 console.log(`creator: ${ks.stats.channelPayments} keys sold`);
+console.log(`wanted notes: seeders count those with at least ${WANT_POW} bits of proof of work; ${seeders.reduce((t, x) => t + x.stats.wantsIgnored, 0)} of ${seeders.reduce((t, x) => t + x.stats.wantsSeen, 0)} seen (all seeders together) were ignored for too little work`);
+if (decoy)
+  console.log(
+    `fake demand: ${fakeSent} notes with ${FAKE_BITS} bits of work for a video nobody watches (${(fakeMs / Math.max(1, fakeSent)).toFixed(2)} ms each to make): ${decoyHolders.size} of ${seeders.length} seeders copied it (at most ${decoyMost} at once); copies dropped unsold: ${seeders.reduce((t, x) => t + x.stats.unsoldCopies, 0)}`,
+  );
 
 for (const x of seeders) await x.close();
 await ks.close();

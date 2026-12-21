@@ -3,6 +3,7 @@ import { appendFile, readFile } from 'node:fs/promises';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { verifyEvent } from 'nostr-tools/pure';
 import { isEphemeral, matchFilter, replaceKey, type Filter, type NostrEvent } from './nostr.ts';
+import { checkPow } from '../lib/pow.ts';
 
 export interface RelayOptions {
   name: string;
@@ -18,6 +19,17 @@ export interface RelayOptions {
    * site's policy changes take effect for what it already stores.
    */
   accept?: (ev: NostrEvent, ctx: { hasAddress: (address: string) => boolean }) => string | undefined;
+  /**
+   * NIP-13: least proof of work, in bits, per event kind (kinds not listed
+   * need none), or a function returning the table now (a site's policy, which
+   * can change). The event must commit to at least this target in its nonce
+   * tag and meet it. Checked when an event is published; advertised in the
+   * NIP-11 document as `limitation.min_pow_by_kind` (NIP-11's own
+   * `min_pow_difficulty` is one number for every kind).
+   */
+  minPow?: Record<number, number> | (() => Record<number, number>);
+  /** Events that need no proof of work (e.g. comments by authors the site follows). */
+  powExempt?: (ev: NostrEvent) => boolean;
   /** Called for every published event with the relay's decision (a site's submissions log). */
   onSubmission?: (ev: NostrEvent, accepted: boolean, reason: string) => void;
   log?: (msg: string) => void;
@@ -36,6 +48,12 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
   const subs = new Map<WebSocket, Map<string, Filter[]>>();
   const ctx = { hasAddress: (a: string) => latest.has(a) && store.has(latest.get(a)!) };
   const refused = (ev: NostrEvent) => (blocked.has(ev.pubkey) ? 'blocked: this relay does not carry this author' : opts.accept?.(ev, ctx));
+  const powTable = () => (typeof opts.minPow === 'function' ? opts.minPow() : opts.minPow) ?? {};
+  /** Only on publish: raising a minimum does not hide what was posted under the old one. */
+  const tooCheap = (ev: NostrEvent) => {
+    const min = powTable()[ev.kind] ?? 0;
+    return min > 0 && !opts.powExempt?.(ev) ? checkPow(ev, min) : undefined;
+  };
 
   function insert(ev: NostrEvent): string | undefined {
     if (store.has(ev.id)) return 'duplicate: already have this event';
@@ -57,7 +75,9 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
   const server = createServer((req, res) => {
     // NIP-11 relay information document.
     res.writeHead(200, { 'Content-Type': 'application/nostr+json', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*' });
-    res.end(JSON.stringify({ name: opts.name, description: 'pay-per-key demo relay', supported_nips: [1, 11, 50], software: 'pay-per-key/tube' }));
+    const pow = Object.fromEntries(Object.entries(powTable()).filter(([, d]) => d > 0));
+    const limitation = Object.keys(pow).length ? { min_pow_by_kind: pow } : {};
+    res.end(JSON.stringify({ name: opts.name, description: 'pay-per-key demo relay', supported_nips: [1, 11, 13, 50], software: 'pay-per-key/tube', limitation }));
   });
   const wss = new WebSocketServer({ server, maxPayload: 256 * 1024 });
 
@@ -76,7 +96,7 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
       if (msg[0] === 'EVENT') {
         const ev = msg[1] as NostrEvent;
         if (!ev || typeof ev.id !== 'string' || !verifyEvent(ev)) return send(['OK', ev?.id ?? '', false, 'invalid: bad signature or id']);
-        const reason = refused(ev);
+        const reason = refused(ev) ?? tooCheap(ev);
         opts.onSubmission?.(ev, !reason, reason ?? '');
         if (reason) {
           log(`${opts.name}: refused kind ${ev.kind} from ${ev.pubkey.slice(0, 8)}: ${reason}`);

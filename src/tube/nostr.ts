@@ -13,6 +13,7 @@
 import { finalizeEvent, getPublicKey, verifyEvent, type Event as NostrEvent, type EventTemplate } from 'nostr-tools/pure';
 import { hexToBytes } from '../lib/iso.ts';
 import { checkTerms, type ReleaseTerms } from '../lib/release.ts';
+import { mineSync } from '../lib/pow.ts';
 
 export type { NostrEvent };
 
@@ -53,6 +54,15 @@ export const KIND = {
   keyRelease: 30068,
 } as const;
 
+/**
+ * NIP-13 proof of work (bits) the app puts on what anyone can post for free,
+ * and the minimums the demo's open relays and seeders ask (GAPS D2, D8):
+ * about a second of one browser thread for a comment, a quarter of that for
+ * a wanted note (posted in the background while watching). Measured in
+ * docs/TUBE.md, "Spam and fake demand".
+ */
+export const POW: Record<number, number> = { [KIND.comment]: 20, [KIND.want]: 18 };
+
 export const now = () => Math.floor(Date.now() / 1000);
 
 export function sign(template: Omit<EventTemplate, 'created_at'> & { created_at?: number }, skHex: string): NostrEvent {
@@ -60,6 +70,13 @@ export function sign(template: Omit<EventTemplate, 'created_at'> & { created_at?
 }
 
 export const pubkeyOf = (skHex: string) => getPublicKey(hexToBytes(skHex));
+
+/** Sign with `difficulty` bits of NIP-13 proof of work, mined here (blocks: Node and tests; the browser mines in workers, src/web/tube/pow-client.ts). */
+export function signWithPow(template: Omit<EventTemplate, 'created_at'> & { created_at?: number }, skHex: string, difficulty: number): NostrEvent {
+  if (!(difficulty > 0)) return sign(template, skHex);
+  const m = mineSync({ pubkey: pubkeyOf(skHex), created_at: template.created_at ?? now(), kind: template.kind, tags: template.tags, content: template.content }, difficulty);
+  return sign({ kind: m.kind, created_at: m.created_at, tags: m.tags, content: m.content }, skHex);
+}
 export const tagValue = (ev: NostrEvent, name: string) => ev.tags.find((t) => t[0] === name)?.[1];
 export const tagValues = (ev: NostrEvent, name: string) => ev.tags.filter((t) => t[0] === name).map((t) => t[1]!);
 
@@ -540,8 +557,13 @@ export function parseSeedOffer(ev: NostrEvent, at = now()): SeedOffer | undefine
  * being watched and its free sources are busy. Seeders count them to decide
  * what to fetch and sell. `sources` tells them where to get it.
  */
-export function wantEvent(manifestSha256: string, sources: string[], sk: string): NostrEvent {
-  return sign({ kind: KIND.want, content: '', tags: [['x', manifestSha256], ...sources.map((u) => ['r', u]), ['expiration', String(now() + 120)]] }, sk);
+export function wantEvent(manifestSha256: string, sources: string[], sk: string, difficulty = 0): NostrEvent {
+  return signWithPow(wantTemplate(manifestSha256, sources), sk, difficulty);
+}
+
+/** The unsigned note, for mining elsewhere. Seeders count it only with proof of work (src/tube/demand.ts). */
+export function wantTemplate(manifestSha256: string, sources: string[]): Omit<EventTemplate, 'created_at'> {
+  return { kind: KIND.want, content: '', tags: [['x', manifestSha256], ...sources.map((u) => ['r', u]), ['expiration', String(now() + 120)]] };
 }
 
 // ------------------------------------------------------------------ paid storage (backups)

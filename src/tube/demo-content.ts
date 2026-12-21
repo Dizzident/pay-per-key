@@ -105,6 +105,7 @@ export const SITES: DemoSite[] = [
       creators: { mode: 'open' },
       sponsor: { enabled: true, maxPerView: 40, dailyBudget: 2000, ad: { text: 'GameHub Pro: the same creators, no ads. (This is the ad.)', seconds: 3 } },
       commission: { percent: 10 },
+      spam: { pow: { comment: 20 } },
     }),
     // GameHub chooses not to take its commission on one video.
     afterPublish: (p, address) => ({ ...p, commission: { percent: 10, waive: [address('A tour of retro colour palettes')] } }),
@@ -119,6 +120,8 @@ export const SITES: DemoSite[] = [
       accent: '#36d399',
       topics: {},
       creators: { mode: 'invite-only', allow: [creatorPk('Kit Fox')] },
+      // A small site: comments cost a little more work (creators comment free on their own videos).
+      spam: { pow: { comment: 21 } },
     }),
     // Calm Corner declines one of its invited creator's videos.
     afterPublish: (p, address) => ({ ...p, videos: { reject: [address('Classic test card')] } }),

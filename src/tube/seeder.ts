@@ -12,6 +12,7 @@ import { loadPrice } from '../lib/market.ts';
 import { startStorage } from './storage.ts';
 import { StateDb, deterministicWallet } from '../lib/state-db.ts';
 import { Wallet } from '@cashu/cashu-ts';
+import { DemandBook } from './demand.ts';
 
 export interface SeederOptions {
   name: string;
@@ -28,10 +29,26 @@ export interface SeederOptions {
   /** Price per encrypted segment served. */
   price: number;
   relays: RelayPool;
-  /** Start seeding a video after this many distinct "wanted" notes within `wantWindowSec`. */
+  /**
+   * Start seeding a video once "wanted" notes within `wantWindowSec` weigh
+   * this much. A note counts only with `wantPow` bits of NIP-13 work, and
+   * weighs 1 at that level (more for more work, up to 4); see demand.ts.
+   */
   wantThreshold?: number;
   wantWindowSec?: number;
-  /** Drop a video after this long with neither sales nor wants. */
+  /** Least proof of work (bits) for a wanted note to count (default 18; 0 counts notes without work, as before D8). */
+  wantPow?: number;
+  /**
+   * Most copies made on notes alone, not yet proven by a sale, held at once
+   * (default 2). Further notes wait until one sells or is dropped, so faked
+   * demand for many videos cannot fill the seeder.
+   */
+  maxUnproven?: number;
+  /**
+   * Drop a video after this long without a sale. Notes keep a video only
+   * while it is selling; one copied on notes that sells nothing in this long
+   * is dropped, and its threshold is raised (demand.ts).
+   */
   idleSec?: number;
   /** Offers lapse after this long unless refreshed (refreshed while the video is wanted or selling). */
   offerTtlSec?: number;
@@ -81,10 +98,17 @@ interface Seeded {
   sales: number;
   earned: number;
   offeredUntil: number;
+  /** Copied because of notes (not seeded on request): on probation until it sells. */
+  onDemand: boolean;
+  lastSale: number;
 }
 
 export interface SeederStats extends ChannelStats {
   wantsSeen: number;
+  /** Notes ignored for too little proof of work. */
+  wantsIgnored: number;
+  /** Copies made on notes that sold nothing (each raises that video's threshold). */
+  unsoldCopies: number;
   fetched: number;
   segmentsSold: number;
   bytesServed: number;
@@ -103,8 +127,9 @@ export interface SeederStats extends ChannelStats {
  * (viewers whose free mirrors are busy), fetches the video's encrypted
  * segments when demand passes a threshold, checks every byte against the
  * creator's signed manifest, announces an offer, and sells the segments per
- * request over payment channels. When a video stops selling and nobody wants
- * it, the seeder drops it and its offer lapses: supply follows demand.
+ * request over payment channels. When a video stops selling, the seeder drops
+ * it and its offer lapses: supply follows demand. Notes count only with
+ * proof of work, and only sales keep a video (demand.ts, GAPS D8).
  *
  * It never holds a decryption key: it sells ciphertext, which is worthless
  * without the creator's key server, so seeding cannot leak or pirate a video.
@@ -130,6 +155,8 @@ export async function startSeeder(o: SeederOptions) {
     mintRedemptions: 0,
     rejected: 0,
     wantsSeen: 0,
+    wantsIgnored: 0,
+    unsoldCopies: 0,
     fetched: 0,
     segmentsSold: 0,
     bytesServed: 0,
@@ -183,7 +210,8 @@ export async function startSeeder(o: SeederOptions) {
 
   const seeded = new Map<string, Seeded>(); // manifest sha -> video
   const blobOwner = new Map<string, string>(); // blob sha -> manifest sha
-  const wants = new Map<string, { at: Map<string, number>; sources: Set<string> }>(); // manifest sha -> wanter pubkey -> time
+  const demandBook = new DemandBook({ threshold, windowMs, minPow: o.wantPow ?? 18 });
+  const wantSources = new Map<string, { sources: Set<string>; at: number }>(); // manifest sha -> where notes said to fetch it
   const fetching = new Set<string>();
   let base = '';
   let windowStart = 0;
@@ -272,7 +300,7 @@ export async function startSeeder(o: SeederOptions) {
     await o.relays.publish(seedOfferEvent({ name: o.name, manifestSha256: v.manifestSha256, url: base, price, unit, mint: o.mintUrl, expires: until }, o.nostrSk));
   }
 
-  async function seed(manifestSha: string, sources: string[]) {
+  async function seed(manifestSha: string, sources: string[], onDemand = false) {
     if (seeded.has(manifestSha) || fetching.has(manifestSha)) return;
     fetching.add(manifestSha);
     try {
@@ -295,7 +323,7 @@ export async function startSeeder(o: SeederOptions) {
         const oldest = [...seeded.values()].sort((a, b) => a.lastUseful - b.lastUseful)[0]!;
         await drop(oldest, 'making room');
       }
-      const v: Seeded = { manifestSha256: manifestSha, title: m.title, blobs: new Set([manifestSha]), bytes: raw.length, since: Date.now(), lastUseful: Date.now(), sales: 0, earned: 0, offeredUntil: 0 };
+      const v: Seeded = { manifestSha256: manifestSha, title: m.title, blobs: new Set([manifestSha]), bytes: raw.length, since: Date.now(), lastUseful: Date.now(), sales: 0, earned: 0, offeredUntil: 0, onDemand, lastSale: 0 };
       await writeFile(join(o.dir, manifestSha), raw);
       // Like torrent pieces: sell each segment as soon as we have it (viewers
       // ask for a segment we lack get a 404 and try the next source).
@@ -315,25 +343,31 @@ export async function startSeeder(o: SeederOptions) {
         if (v.blobs.size === 2) await publishOffer(v, now() + ttl); // first segment in: start selling
       }
       stats.fetched++;
+      v.lastUseful = Math.max(v.lastUseful, Date.now()); // probation (idleSec to make a sale) starts with the whole copy
       const bought = (o.maxUpstreamPerVideo ?? 2 * price) - ctx.budget.left;
       log(`${o.name}: now seeding "${m.title}" (${m.segments.length} segments, ${(v.bytes / 1024).toFixed(0)} KiB, checked against the signed manifest${bought ? `; paid ${bought} ${unit} to other seeders for the copy` : ''}) at ${o.price} ${unit} per segment`);
       void payer.settle().catch(() => undefined); // close our channels upstream: pays those seeders, returns our change
     } catch (e) {
       const v = seeded.get(manifestSha);
-      if (v) await drop(v, 'incomplete copy');
+      if (v) await drop(v, 'incomplete copy', true);
       log(`${o.name}: could not seed ${manifestSha.slice(0, 8)}: ${(e as Error).message}`);
     } finally {
       fetching.delete(manifestSha);
     }
   }
 
-  async function drop(v: Seeded, why: string) {
+  async function drop(v: Seeded, why: string, failed = false) {
     seeded.delete(v.manifestSha256);
     for (const b of v.blobs) {
       blobOwner.delete(b);
       await rm(join(o.dir, b), { force: true });
     }
     stats.dropped++;
+    if (v.onDemand && v.sales === 0 && !failed) {
+      // Our own evidence says the notes were wrong: raise the bar for this video.
+      stats.unsoldCopies++;
+      demandBook.unsold(v.manifestSha256);
+    }
     // Replace the offer with one that has already lapsed.
     await publishOffer(v, now() - 1).catch(() => undefined);
     log(`${o.name}: dropped "${v.title}" (${why}); earned ${v.earned} ${unit} from ${v.sales} segments`);
@@ -344,20 +378,28 @@ export async function startSeeder(o: SeederOptions) {
     if (!sha || !/^[0-9a-f]{64}$/.test(sha)) return;
     if (Number(tagValue(ev, 'expiration') ?? Infinity) < now()) return;
     stats.wantsSeen++;
-    const w = wants.get(sha) ?? { at: new Map(), sources: new Set() };
-    w.at.set(ev.pubkey, Date.now());
-    for (const r of tagValues(ev, 'r')) if (/^https?:\/\//.test(r)) w.sources.add(r);
-    wants.set(sha, w);
-    const v = seeded.get(sha);
-    if (v) {
-      v.lastUseful = Date.now();
+    const weight = demandBook.weigh(ev);
+    if (weight === 0) {
+      stats.wantsIgnored++; // no or too little proof of work: free to make, so it says nothing
       return;
     }
-    const recent = [...w.at.values()].filter((t) => Date.now() - t < windowMs).length;
-    if (recent >= threshold) {
-      log(`${o.name}: ${recent} viewers want ${sha.slice(0, 8)} and its free mirrors are busy: fetching it`);
-      void seed(sha, [...w.sources]);
+    const v = seeded.get(sha);
+    if (v) {
+      // Notes keep a video only while it sells: our own sales are the evidence.
+      if (Date.now() - v.lastSale < idleMs) v.lastUseful = Date.now();
+      return;
     }
+    const src = wantSources.get(sha) ?? { sources: new Set<string>(), at: 0 };
+    src.at = Date.now();
+    for (const r of tagValues(ev, 'r')) if (/^https?:\/\//.test(r) && src.sources.size < 8) src.sources.add(r);
+    wantSources.set(sha, src);
+    const { total, needed } = demandBook.add(sha, ev, weight);
+    if (total < needed || fetching.has(sha)) return;
+    const unproven = new Set([...[...seeded.values()].filter((x) => x.onDemand && x.sales === 0).map((x) => x.manifestSha256), ...fetching]).size;
+    if (unproven >= (o.maxUnproven ?? 2)) return void log(`${o.name}: ${sha.slice(0, 8)} is wanted, but ${unproven} copies made on notes have not sold yet: waiting`);
+    const strikes = demandBook.strikesOf(sha);
+    log(`${o.name}: notes with proof of work wanting ${sha.slice(0, 8)} weigh ${total} (needs ${needed}${strikes ? `, raised after ${strikes} unsold cop${strikes === 1 ? 'y' : 'ies'}` : ''}) and its free mirrors are busy: fetching it`);
+    void seed(sha, [...src.sources], true);
   }
   const unsubscribe = o.seedOnDemand === false ? () => undefined : o.relays.subscribe([{ kinds: [KIND.want], since: now() - 5 }], onWant);
 
@@ -395,13 +437,12 @@ export async function startSeeder(o: SeederOptions) {
     void announceStorage();
     if (repriceForDemand()) for (const v of seeded.values()) await publishOffer(v, now() + ttl).catch(() => undefined);
     for (const v of [...seeded.values()]) {
-      if (Date.now() - v.lastUseful > idleMs) await drop(v, `no sales or wants for ${Math.round(idleMs / 1000)} s`);
+      if (fetching.has(v.manifestSha256)) continue; // still copying (it has its own deadline)
+      if (Date.now() - v.lastUseful > idleMs) await drop(v, v.sales ? `no sales for ${Math.round(idleMs / 1000)} s` : `wanted, but nobody bought a segment in ${Math.round(idleMs / 1000)} s`);
       else if (v.offeredUntil - now() < ttl / 2) await publishOffer(v, now() + ttl).catch(() => undefined);
     }
-    for (const [sha, w] of wants) {
-      for (const [k, t] of w.at) if (Date.now() - t > windowMs) w.at.delete(k);
-      if (w.at.size === 0) wants.delete(sha);
-    }
+    demandBook.prune();
+    for (const [sha, w] of wantSources) if (Date.now() - w.at > windowMs) wantSources.delete(sha);
   }
   const timer = setInterval(() => void tick(), o.checkMs ?? 5_000);
   timer.unref();
@@ -458,7 +499,7 @@ export async function startSeeder(o: SeederOptions) {
         stats.bytesServed += bytes.length;
         v.sales++;
         v.earned += charge;
-        v.lastUseful = Date.now();
+        v.lastUseful = v.lastSale = Date.now();
         return send(200, bytes, { 'Content-Type': 'video/mp2t', 'Content-Length': String(bytes.length) });
       }
       if (path === '/') return send(200, `${o.name}: paid seeder (${price} ${unit} per segment)\n`, { 'Content-Type': 'text/plain' });
