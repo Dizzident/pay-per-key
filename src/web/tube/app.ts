@@ -457,9 +457,14 @@ async function watch(pk: string, d: string) {
   await loadProfiles([pk]);
   const moved = identities.note(pk);
 
-  const video = h('video', { controls: '', playsinline: '' });
+  // No controls until the player is ready (manifest, wallet, mint and stream attached): a play
+  // pressed earlier can be lost outright, because attaching the stream resets the element and
+  // drops its queued play event. Controls appear with data-ready once playing will work.
+  const video = h('video', { playsinline: '' }) as HTMLVideoElement;
+  let wantPlay = false; // a play that got through anyway (a script calling play() early)
+  video.addEventListener('play', () => (wantPlay = true), { once: true });
   const strip = h('div', { class: 'strip' });
-  const status = h('div', { class: 'status' }, 'Press play: keys are bought a few seconds ahead of what you watch.');
+  const status = h('div', { class: 'status' }, 'Loading the player…');
   /** Quality: automatic (hls.js picks by measured bandwidth) or fixed. Filled in once the manifest is known. */
   const quality = h('select', { class: 'quality', title: 'Quality. Every quality uses the same keys: switching never buys a key twice.', hidden: true }) as HTMLSelectElement;
   const log = h('ol', { class: 'log' });
@@ -754,8 +759,16 @@ async function watch(pk: string, d: string) {
   };
   // Play pressed while the player was still loading (slow network): that play event came before
   // this handler existed, so start now rather than leave the video waiting forever.
-  if (!video.paused) video.onplay(new Event('play'));
+  if (wantPlay || !video.paused) {
+    video.onplay(new Event('play'));
+    // Attaching the stream (asynchronous) resets the element and aborts that early play: play again once attached.
+    hls.once(Hls.Events.MEDIA_ATTACHED, () => {
+      if (video.paused) void video.play().catch(() => undefined);
+    });
+  }
+  video.controls = true;
   video.dataset.ready = '1';
+  if (status.textContent === 'Loading the player…') status.textContent = 'Press play: keys are bought a few seconds ahead of what you watch.';
   video.onplaying = () => {
     status.textContent = sponsored && !s.stopped && s.spent === 0 ? `Playing free: ${site.name} pays ${nameOf(pk)} for this video.` : `Playing. Budget ${settings.budget} sat for this video; ${settings.mode === 'locked' ? 'prepaying a locked batch' : settings.mode === 'channel' ? 'paying through a channel' : 'paying per segment'}.`;
     status.classList.remove('bad');

@@ -39,6 +39,7 @@ await page.waitForSelector('.grid .card');
 await page.locator('.grid .card', { hasText: 'Why I publish without a platform' }).click();
 await page.waitForSelector('.panel ol.log li:has-text("release agents")', { timeout: 15_000 });
 expect(true, 'the watch page finds the creator’s signed release terms (3 agents, any 2)');
+await page.waitForSelector('video[data-ready]', { timeout: 60_000 }); // the player is ready: play now works
 await page.evaluate(() => {
   const v = document.querySelector('video')!;
   v.muted = true;

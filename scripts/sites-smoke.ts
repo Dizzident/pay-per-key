@@ -37,6 +37,7 @@ async function watch(base: string, title: string) {
   await page.waitForSelector('.checks li:has-text("Commission")', { timeout: 15_000 });
 }
 async function playToEnd(rate = headed ? 2 : 4) {
+  await page.waitForSelector('video[data-ready]', { timeout: 60_000 }); // the player is ready: play now works
   await page.evaluate((r) => {
     const v = document.querySelector('video')!;
     v.muted = true;
@@ -70,6 +71,7 @@ let checks = await checksText();
 expect(checks.includes('GameHub pays for this video'), 'watch page: GameHub pays');
 expect(checks.includes('10% of each payment goes to GameHub'), 'watch page: 10% commission (site asks 10%, creator allows 10%)');
 expect((await page.locator('#balance').innerText()) === '0', 'the viewer’s wallet is empty');
+await page.waitForSelector('video[data-ready]', { timeout: 60_000 }); // the player is ready: play now works
 await page.evaluate((r) => {
   const v = document.querySelector('video')!;
   v.muted = true;

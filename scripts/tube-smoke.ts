@@ -59,6 +59,7 @@ await page.locator('.grid .card', { hasText: 'Why I publish without a platform' 
 await page.waitForSelector('.checks li:has-text("signature is valid")', { timeout: 15_000 });
 const checks = await page.locator('.checks').innerText();
 expect(checks.includes('not returned by Relay B'), 'watch page shows that Relay B withheld the announcement');
+await page.waitForSelector('video[data-ready]', { timeout: 60_000 }); // the player is ready: play now works
 await page.evaluate((rate) => {
   const v = document.querySelector('video')!;
   v.muted = true;

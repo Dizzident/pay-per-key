@@ -74,7 +74,7 @@ expect((await siteBalance(site)) > first, `within the allowance, granted without
 
 // Spend some of it on a video.
 await site.locator('.grid .card', { hasText: 'Why I publish without a platform' }).click();
-await site.waitForSelector('video');
+await site.waitForSelector('video[data-ready]', { timeout: 60_000 });
 await site.evaluate(() => {
   const v = document.querySelector('video')!;
   v.muted = true;

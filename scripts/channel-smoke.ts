@@ -39,6 +39,7 @@ const allClosed = (page: Page) =>
 async function watch(page: Page, title: string) {
   await page.locator('.grid .card', { hasText: title }).click();
   await page.waitForSelector('.checks li:has-text("signature is valid")', { timeout: 15_000 });
+  await page.waitForSelector('video[data-ready]', { timeout: 60_000 }); // the player is ready: play now works
   await page.evaluate((rate) => {
     const v = document.querySelector('video')!;
     v.muted = true;
@@ -97,6 +98,7 @@ async function watch(page: Page, title: string) {
   await page.waitForSelector('.grid .card');
   await page.locator('.grid .card', { hasText: 'Zone plate' }).click();
   await page.waitForSelector('.checks li:has-text("signature is valid")', { timeout: 15_000 });
+  await page.waitForSelector('video[data-ready]', { timeout: 60_000 }); // the player is ready: play now works
   await page.evaluate(() => {
     const v = document.querySelector('video')!;
     v.muted = true;
@@ -115,6 +117,7 @@ async function watch(page: Page, title: string) {
   // Closing the tab instead: the next visit settles what was left open.
   await page.locator('.grid .card', { hasText: 'Zone plate' }).click();
   await page.waitForSelector('.checks li:has-text("signature is valid")', { timeout: 15_000 });
+  await page.waitForSelector('video[data-ready]', { timeout: 60_000 }); // the player is ready: play now works
   await page.evaluate(() => void document.querySelector('video')!.play().catch(() => {}));
   await page.waitForFunction(() => document.querySelectorAll('.strip .cell.verified').length >= 1, null, { timeout: 30_000 });
   const beforeClose = parseInt(await page.locator('#balance').innerText());

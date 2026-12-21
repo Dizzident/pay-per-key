@@ -56,7 +56,7 @@ async function once(mode: 'online' | 'locked' | 'channel'): Promise<Result> {
   await card.click();
   // The viewer presses play as soon as the player is there (the app doesn't autoplay).
   // An impatient viewer: press play as soon as the video element is there, even if the player is still loading.
-  await page.waitForSelector('video');
+  await page.waitForSelector('video[data-ready]', { timeout: 60_000 });
   await page.evaluate(() => {
     const v = document.querySelector('video')!;
     v.muted = true;

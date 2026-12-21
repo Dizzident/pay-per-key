@@ -44,6 +44,7 @@ async function viewer(busyMirrors: boolean) {
   await page.waitForSelector('.grid .card');
   await page.locator('.grid .card', { hasText: TITLE }).click();
   await page.waitForSelector('.checks li:has-text("signature is valid")', { timeout: 15_000 });
+  await page.waitForSelector('video[data-ready]', { timeout: 60_000 }); // the player is ready: play now works
   await page.evaluate((rate) => {
     const v = document.querySelector('video')!;
     v.muted = true;

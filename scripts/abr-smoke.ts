@@ -50,6 +50,7 @@ for (const dir of await readdir('out/tube/creators/ada-lattice/public').catch(()
 
 // Start at the best quality, then drop to 144p after two keys.
 await page.selectOption('select.quality', '0');
+await page.waitForSelector('video[data-ready]', { timeout: 60_000 }); // the player is ready: play now works
 await page.evaluate(() => {
   const v = document.querySelector('video')!;
   v.muted = true;
