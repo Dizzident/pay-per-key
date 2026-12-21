@@ -48,7 +48,7 @@ Status as of 2026-12-21. Phase 7 fixed **P1**, along with P2 to P5, which share 
 | V2 | **A channel links purchases.** Every key bought on one channel is visibly the same (pseudonymous) payer. Per-segment tokens linked only one viewing, by timing. | **fine,** but a trade-off. | New with channels. Keep channels short (one per video, as in the demo) for privacy, or long (one per creator per day) for fewer mint operations. |
 | V3 | **The mint can link a channel's close to its open.** Channel locks use plain public keys, so the mint sees the same keys at both ends. | **fine** | The draft standard's blinded keys (NUT-28) fix this; not built yet. |
 | V4 | **Comments from one browser are linkable** to each other (one pseudonymous key). | **fine** | Use a key per comment or per thread. |
-| V5 | **The browser wallet is in localStorage,** and channel keys are money too. Clearing site data loses them; a cross-site-scripting bug could steal them. | **costly:** at scale many people lose money. | Open. Use a separate wallet app or extension (NIP-60/61-style), with backup. |
+| V5 | **The browser wallet is in localStorage,** and channel keys are money too. Clearing site data loses them; a cross-site-scripting bug could steal them. | **costly:** at scale many people lose money. | **Mostly fixed (WALLET.md):** the money lives in a wallet on its own origin, with a 12-word backup (NUT-13/09, checked restoring in a fresh browser). Sites ask it for allowances by popup, so a site holds only what it was given. Still open: the pocket and channel keys stay in the site's storage; an extension or native wallet would remove the popups. |
 
 ## Discovery and hosting
 

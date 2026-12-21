@@ -31,6 +31,7 @@
     "@cashu/cashu-ts": "^4.15.0",
     "@noble/curves": "^2.5.1",
     "@noble/hashes": "^2.5.1",
+    "@scure/bip39": "^2.0.1",
     "hls.js": "^1.7.5",
     "nostr-tools": "^2.26.1",
     "shamir-secret-sharing": "^0.0.4",

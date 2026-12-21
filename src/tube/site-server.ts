@@ -30,6 +30,8 @@ export interface ServerInfo {
 
 export interface SiteOptions {
   dir: string;
+  /** URL of the viewer wallet on its own origin (V5), offered to the app. */
+  vault?: string;
   /** Policy to start from if <dir>/policy.json does not exist yet (pubkey is filled in). */
   initialPolicy: Omit<SitePolicy, 'pubkey'>;
   appDir: string;
@@ -262,7 +264,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     try {
       const path = decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname);
       if (path === '/config.json') {
-        return json(200, { mint: o.mint, relays, mirrors: o.mirrors, site: await policyNow() });
+        return json(200, { mint: o.mint, relays, mirrors: o.mirrors, site: await policyNow(), ...(o.vault ? { vault: o.vault } : {}) });
       }
       if (path === '/api/sponsor' && req.method === 'POST') {
         const body = (await readJson(req)) as { address?: string; index?: number };

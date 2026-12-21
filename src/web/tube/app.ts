@@ -16,6 +16,7 @@ import { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import { ChannelPayer } from '../../lib/channel-payer.ts';
 import { KeySession, type SessionEvent } from '../session.ts';
 import { payingLoader } from '../paying-loader.ts';
+import { vaultRequest } from '../vault-client.ts';
 import {
   KIND,
   PPK_TAG,
@@ -87,6 +88,8 @@ interface Config {
   mirrors: ServerInfo[];
   /** This site's curation, sponsorship and commission policy. */
   site: SitePolicy;
+  /** The viewer's wallet on its own origin (V5): this page then holds only what the viewer gives it. */
+  vault?: string;
 }
 const config = (await (await fetch('config.json')).json()) as Config;
 const site = config.site;
@@ -242,22 +245,47 @@ async function settleChannel(keyServer: string, say?: (msg: string) => void) {
   if (r.closed) say?.(`closed the payment channel: ${r.returned} sat change back in your wallet (one mint swap)`);
   refreshBalance();
 }
+// With an external wallet (config.vault), this page is a pocket: it holds only
+// what the viewer hands it, and can give the rest back.
+const vault = localStorage.getItem('ppkUseVault') === '1' ? safeUrl(config.vault) : undefined;
+const topupLabel = vault ? 'Add 50 from your wallet' : 'Top up 100';
+$('topup').textContent = topupLabel;
 $('topup').addEventListener('click', async (e) => {
   const btn = e.currentTarget as HTMLButtonElement;
   if (!wallet) await openWallet();
   if (!wallet) return;
   btn.disabled = true;
-  btn.textContent = 'Paying invoice…';
+  btn.textContent = vault ? 'Asking your wallet…' : 'Paying invoice…';
   try {
-    await wallet.topUp(100);
+    if (vault) {
+      const r = await vaultRequest(vault, { type: 'allowance', amount: 50, purpose: `${site.name}: money to watch videos with (it can spend only this)` });
+      if (!r.ok || !r.token) throw new Error(r.ok ? 'no token' : r.error);
+      await wallet.receive(r.token);
+    } else await wallet.topUp(100);
   } catch (err) {
-    alertBar(`Top-up failed: ${(err as Error).message}`);
+    alertBar(`${vault ? 'Your wallet gave nothing' : 'Top-up failed'}: ${(err as Error).message}`);
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Top up 100';
+    btn.textContent = topupLabel;
     refreshBalance();
   }
 });
+if (vault) {
+  const back = h('button', { class: 'secondary', id: 'return', title: 'Hand everything this site holds back to your wallet' }, 'Return');
+  $('topup').after(back);
+  back.addEventListener('click', async () => {
+    if (!wallet || !wallet.balance) return;
+    back.disabled = true;
+    const token = await wallet.withdraw();
+    const r = await vaultRequest(vault, { type: 'deposit', token });
+    if (!r.ok) {
+      await wallet.receive(token).catch(() => undefined); // still ours: take it back
+      alertBar(`Could not return the money: ${r.error}`);
+    }
+    back.disabled = false;
+    refreshBalance();
+  });
+}
 
 function alertBar(text: string) {
   const bar = $('alert');
@@ -903,6 +931,15 @@ function network() {
     h('p', { class: 'muted small' }, 'Hosts that keep pieces of a video for its creator, paid per period only after proving they still hold them. Creators back up with npm run tube:backup; see Publish for what it is worth.'),
     storageList,
     h('h2', {}, 'Wallet'),
+    config.vault
+      ? h(
+          'p',
+          { class: 'small' },
+          vault
+            ? [`Money comes from your wallet at ${config.vault}, on its own origin: this site holds only what you hand it. `, h('button', { class: 'secondary', id: 'use-vault', onclick: () => (localStorage.removeItem('ppkUseVault'), location.reload()) }, 'Keep money in this page instead')]
+            : [`Keeping money in this page's storage: lost if you clear site data, and readable by this site's scripts. `, h('button', { id: 'use-vault', onclick: () => (localStorage.setItem('ppkUseVault', '1'), location.reload()) }, 'Use my wallet instead'), ' ', h('a', { href: config.vault, target: '_blank' }, 'open it')],
+        )
+      : null,
     h('p', {}, `Mint: ${config.mint} (test mint; its Lightning invoices settle themselves). Balance: ${wallet?.balance ?? '–'} sat. `, h('button', { class: 'secondary', onclick: async () => (await wallet?.clear(), refreshBalance(), network()) }, 'Empty wallet')),
     h('h2', {}, 'Paying'),
     mode('online', 'Per segment', '(a fresh ecash token for each key)'),

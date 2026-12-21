@@ -1,0 +1,192 @@
+/**
+ * The viewer's wallet, outside any video site (V5): its own origin, so a
+ * site's scripts (or a bug in them) cannot read it, and clearing a site's data
+ * cannot lose it. Secrets come from 12 words (NUT-13), so it can be rebuilt on
+ * another device.
+ *
+ * Sites get money only by asking (postMessage from a page that opened this one
+ * as a popup): the viewer approves each request, or lets a site take up to a
+ * daily amount without asking. A site holds only what it was given. Sites can
+ * also hand money back (deposit), which needs no approval.
+ *
+ * Protocol (both directions use postMessage with an exact target origin):
+ *   vault → opener  { type: 'ppk-vault-ready' }
+ *   opener → vault  { type: 'allowance', id, amount, purpose } | { type: 'deposit', id, token }
+ *   vault → opener  { type: 'ppk-vault-reply', id, ok, token?, amount?, error? }
+ */
+import { ViewerWallet } from '../../lib/viewer-wallet.ts';
+import { isMnemonic, kvCounters, newMnemonic, restoreFromSeed, seedOptions } from '../../lib/seed-wallet.ts';
+
+type Child = Node | string | number | null | undefined | false;
+function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<string, unknown> = {}, ...children: (Child | Child[])[]): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v as EventListener);
+    else if (k === 'class') el.className = String(v);
+    else if (k === 'value' || k === 'disabled') (el as unknown as Record<string, unknown>)[k] = v;
+    else el.setAttribute(k, String(v));
+  }
+  for (const c of children.flat()) if (c !== null && c !== undefined && c !== false) el.append(c instanceof Node ? c : String(c));
+  return el;
+}
+
+const config = (await (await fetch('config.json')).json()) as { mint: string; unit?: string };
+const unit = config.unit ?? 'sat';
+const kv = { get: (k: string) => localStorage.getItem(k), set: (k: string, v: string) => localStorage.setItem(k, v) };
+const P = `vault:${config.mint}:`;
+let words = localStorage.getItem(`${P}words`);
+if (!words) localStorage.setItem(`${P}words`, (words = newMnemonic()));
+const counters = kvCounters(kv, `${P}counter:`);
+const open = (w: string) =>
+  ViewerWallet.open(config.mint, {
+    unit,
+    walletOptions: seedOptions(w, counters),
+    store: { load: async () => localStorage.getItem(`${P}proofs`), save: async (d) => localStorage.setItem(`${P}proofs`, d) },
+  });
+let wallet = await open(words);
+
+/** What each site may take without asking: per day. */
+interface Allowance {
+  perDay: number;
+  day: string;
+  usedToday: number;
+  total: number;
+}
+const allowances = (): Record<string, Allowance> => JSON.parse(localStorage.getItem(`${P}allowances`) ?? '{}');
+const saveAllowances = (a: Record<string, Allowance>) => localStorage.setItem(`${P}allowances`, JSON.stringify(a));
+const today = () => new Date().toISOString().slice(0, 10);
+function record(origin: string, amount: number, perDay?: number) {
+  const all = allowances();
+  const a = all[origin] ?? { perDay: 0, day: today(), usedToday: 0, total: 0 };
+  if (a.day !== today()) Object.assign(a, { day: today(), usedToday: 0 });
+  if (perDay !== undefined) a.perDay = perDay;
+  a.usedToday += amount;
+  a.total += amount;
+  all[origin] = a;
+  saveAllowances(all);
+}
+const withinAllowance = (origin: string, amount: number) => {
+  const a = allowances()[origin];
+  return !!a && a.perDay > 0 && (a.day === today() ? a.usedToday : 0) + amount <= a.perDay;
+};
+
+const app = document.getElementById('app')!;
+const popup = !!window.opener && location.hash === '#popup';
+const pending: { origin: string; id: string; amount: number; purpose: string }[] = [];
+let note = '';
+
+function render() {
+  const rows = Object.entries(allowances());
+  app.replaceChildren(
+    h('h1', {}, 'Your wallet'),
+    h('div', { class: 'muted small' }, `Ecash from ${config.mint}. Kept here, on its own origin: video sites see only what you give them.`),
+    h('div', { class: 'balance', id: 'vault-balance' }, `${wallet.balance} ${unit}`),
+    ...(note ? [h('p', { class: 'ok', id: 'vault-note' }, note)] : []),
+    ...pending.map((r) =>
+      h(
+        'div',
+        { class: 'panel request' },
+        h('strong', {}, r.origin),
+        ` asks for ${r.amount} ${unit}`,
+        h('div', { class: 'muted small' }, r.purpose),
+        h('p', {}, h('button', { id: 'allow-once', onclick: () => void decide(r, 'once') }, 'Allow once'), h('button', { id: 'allow-daily', onclick: () => void decide(r, 'daily') }, `Allow, and up to ${Math.max(100, r.amount * 4)} ${unit} a day without asking`), h('button', { class: 'secondary', id: 'deny', onclick: () => void decide(r, 'deny') }, 'Deny')),
+      ),
+    ),
+    h('p', {}, h('button', { id: 'vault-topup', onclick: topUp }, `Top up 100 (test mint)`)),
+    h('h2', {}, 'Sites'),
+    rows.length
+      ? h('table', {}, rows.map(([o, a]) => h('tr', {}, h('td', {}, o), h('td', { class: 'small' }, `${a.total} ${unit} given${a.perDay ? `; up to ${a.perDay} a day without asking` : '; asks every time'}`), h('td', {}, a.perDay ? h('button', { class: 'secondary', onclick: () => revoke(o) }, 'Always ask') : null))))
+      : h('p', { class: 'muted small' }, 'No site has asked for money yet.'),
+    h('h2', {}, 'Backup'),
+    h('p', { class: 'small muted' }, 'These 12 words rebuild this wallet anywhere: the mint re-signs everything that was yours (NUT-09/13). Anyone who has them can spend it.'),
+    h('details', {}, h('summary', {}, 'Show the words'), h('p', { class: 'words', id: 'words' }, words)),
+    h('details', {}, h('summary', {}, 'Restore from words'), h('textarea', { id: 'restore-words', rows: 3, placeholder: '12 words' }), h('p', {}, h('button', { class: 'danger', id: 'restore', onclick: restore }, 'Restore'))),
+  );
+}
+
+async function topUp() {
+  await wallet.topUp(100);
+  note = 'Topped up 100.';
+  render();
+}
+
+function revoke(origin: string) {
+  const all = allowances();
+  if (all[origin]) all[origin]!.perDay = 0;
+  saveAllowances(all);
+  render();
+}
+
+async function restore() {
+  const w = (document.getElementById('restore-words') as HTMLTextAreaElement).value;
+  if (!isMnemonic(w)) {
+    note = '';
+    app.prepend(h('p', { class: 'bad' }, 'Those are not 12 valid words (the last word is a checksum).'));
+    return;
+  }
+  words = w.trim().toLowerCase().split(/\s+/).join(' ');
+  localStorage.setItem(`${P}words`, words);
+  localStorage.removeItem(`${P}proofs`);
+  wallet = await open(words);
+  const found = await restoreFromSeed(wallet.wallet, counters, unit);
+  await wallet.add(found);
+  note = `Restored ${found.reduce((t, p) => t + p.amount.toNumber(), 0)} ${unit} from the words.`;
+  render();
+}
+
+function reply(origin: string, msg: Record<string, unknown>) {
+  (window.opener as Window | null)?.postMessage({ type: 'ppk-vault-reply', ...msg }, origin);
+}
+const closeSoon = () => popup && !pending.length && setTimeout(() => window.close(), 400);
+
+async function grant(origin: string, id: string, amount: number, perDay?: number) {
+  try {
+    const token = await wallet.withdraw(amount);
+    record(origin, amount, perDay);
+    reply(origin, { id, ok: true, token, amount });
+    note = `Gave ${amount} ${unit} to ${origin}.`;
+  } catch (e) {
+    reply(origin, { id, ok: false, error: (e as Error).message });
+  }
+  render();
+  closeSoon();
+}
+
+async function decide(r: (typeof pending)[number], how: 'once' | 'daily' | 'deny') {
+  pending.splice(pending.indexOf(r), 1);
+  if (how === 'deny') {
+    reply(r.origin, { id: r.id, ok: false, error: 'the viewer said no' });
+    render();
+    return closeSoon();
+  }
+  await grant(r.origin, r.id, r.amount, how === 'daily' ? Math.max(100, r.amount * 4) : undefined);
+}
+
+window.addEventListener('message', (e: MessageEvent) => {
+  // Only the page that opened us, at the origin the browser vouches for.
+  if (!popup || e.source !== window.opener || typeof e.data !== 'object' || !e.data) return;
+  const m = e.data as { type?: string; id?: string; amount?: number; purpose?: string; token?: string };
+  const id = String(m.id ?? '');
+  if (m.type === 'allowance') {
+    const amount = Number(m.amount);
+    if (!Number.isInteger(amount) || amount <= 0 || amount > 10_000) return reply(e.origin, { id, ok: false, error: 'bad amount' });
+    if (withinAllowance(e.origin, amount)) return void grant(e.origin, id, amount);
+    pending.push({ origin: e.origin, id, amount, purpose: String(m.purpose ?? '').slice(0, 200) });
+    window.focus();
+    render();
+  } else if (m.type === 'deposit' && typeof m.token === 'string') {
+    void wallet.receive(m.token).then(
+      (amount) => {
+        reply(e.origin, { id, ok: true, amount });
+        note = `${e.origin} returned ${amount} ${unit}.`;
+        render();
+        closeSoon();
+      },
+      (err: Error) => reply(e.origin, { id, ok: false, error: err.message }),
+    );
+  }
+});
+
+render();
+if (popup) (window.opener as Window).postMessage({ type: 'ppk-vault-ready' }, '*'); // carries nothing: the opener then sends its request to our exact origin

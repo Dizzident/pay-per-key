@@ -9,6 +9,8 @@
  * Publishes the demo videos the first time. Needs the test mint running.
  */
 import { rm, mkdir, writeFile, readFile, readdir } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { extname } from 'node:path';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { startKeyServer } from '../lib/keyserver.ts';
@@ -110,7 +112,19 @@ await startKeyServers();
 setInterval(() => void startKeyServers(), 5000).unref();
 
 // The sites. The app is the same static files for each, branded by its policy.
-const { tube } = await buildWeb();
+const { tube, vault } = await buildWeb();
+// The viewer's wallet on its own origin (V5): sites ask it for money; it never runs their code.
+await writeFile(join(vault, 'config.json'), JSON.stringify({ mint }));
+const vaultServer = createServer(async (req, res) => {
+  const path = new URL(req.url ?? '/', 'http://x').pathname.replace(/^\/$/, '/index.html');
+  const types: Record<string, string> = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.map': 'application/json' };
+  const file = /^\/[a-z.-]+$/.test(path) ? join(vault, path.slice(1)) : '';
+  const body = file ? await readFile(file).catch(() => undefined) : undefined;
+  res.writeHead(body ? 200 : 404, { 'Content-Type': types[extname(path)] ?? 'text/plain', 'Cache-Control': 'no-store' });
+  res.end(body ?? 'not found');
+});
+await new Promise<void>((r) => vaultServer.listen(8099, '127.0.0.1', r));
+const vaultUrl = 'http://127.0.0.1:8099';
 const sites: ({ spec: (typeof SITES)[number] } & Awaited<ReturnType<typeof startSite>>)[] = [];
 for (const s of SITES) {
   const site = await startSite({
@@ -122,6 +136,7 @@ for (const s of SITES) {
     readRelays: s.readsGeneralRelays ? generalRelays : [],
     mirrors,
     mint,
+    vault: vaultUrl,
     claimEveryMs: 15_000,
     log: say,
   });
@@ -197,6 +212,8 @@ Network up:
 Sites (same open network, different rules):
 ${sites.map((s) => `  ${s.url}/  ${s.spec.policy(creatorPk).name}${s.relayUrl ? ` (relay ${s.relayUrl})` : ''}  policy: ${s.policyFile}`).join('\n')}
 
+Your wallet (on its own origin; sites ask it for money): ${vaultUrl}/
+
 Publish your own video: npm run tube:publish -- --name "Your Name" --input video.mp4 --title "…" --tags gaming --commission 10
 `);
 // Two independent paid seeders. Nobody configures them per video: they watch
@@ -232,6 +249,7 @@ const shutdown = async () => {
   for (const x of seeders) await x.close();
   for (const x of releaseAgents) await x.close();
   for (const ks of running.values()) await ks.close();
+  vaultServer.close();
   await Promise.all([relayA.close(), relayB.close(), mirrorA.close(), mirrorB.close(), ...sites.map((s) => s.close())]);
   process.exit(0);
 };

@@ -11,11 +11,12 @@ export async function buildWeb() {
   await Promise.all([
     build({ ...common, entryPoints: [`${root}src/web/main.ts`], outfile: `${root}player/app.js` }),
     build({ ...common, entryPoints: [`${root}src/web/tube/app.ts`], outfile: `${root}tube/app.js` }),
+    build({ ...common, entryPoints: [`${root}src/web/vault/vault.ts`], outfile: `${root}vault/app.js` }),
   ]);
-  return { player: `${root}player`, tube: `${root}tube` };
+  return { player: `${root}player`, tube: `${root}tube`, vault: `${root}vault` };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const out = await buildWeb();
-  console.log(`built ${out.player}/app.js and ${out.tube}/app.js`);
+  console.log(`built ${out.player}/app.js, ${out.tube}/app.js and ${out.vault}/app.js`);
 }

@@ -6,3 +6,5 @@ earnings*.json
 player/app.js*
 tube/app.js*
 tube/config.json
+vault/app.js*
+vault/config.json

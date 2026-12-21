@@ -30,9 +30,12 @@ export class ViewerWallet {
     private readonly store?: ProofStore,
   ) {}
 
-  static async open(mintUrl: string, opts: { store?: ProofStore; unit?: string } = {}): Promise<ViewerWallet> {
+  static async open(
+    mintUrl: string,
+    opts: { store?: ProofStore; unit?: string; /** e.g. deterministic secrets from a seed (NUT-13), so the wallet can be restored from words. */ walletOptions?: Partial<ConstructorParameters<typeof Wallet>[1]> } = {},
+  ): Promise<ViewerWallet> {
     const unit = opts.unit ?? 'sat';
-    const wallet = new Wallet(mintUrl, { unit });
+    const wallet = new Wallet(mintUrl, { ...opts.walletOptions, unit });
     await wallet.loadMint();
     const saved = await opts.store?.load();
     const proofs = saved ? deserializeProofs(JSON.parse(saved) as string[]) : [];
@@ -101,6 +104,25 @@ export class ViewerWallet {
       this.proofs = keep;
       await this.save();
       return send;
+    });
+  }
+
+  /** Hand over `amount` (or everything, if omitted) as a cashuB token: the wallet no longer holds it. */
+  async withdraw(amount?: number): Promise<string> {
+    return this.serial(async () => {
+      const want = amount ?? this.balance;
+      if (want > this.balance) throw new Error(`insufficient balance: have ${this.balance}, need ${want}`);
+      let send: Proof[];
+      if (amount === undefined) {
+        send = this.proofs;
+        this.proofs = [];
+      } else {
+        const r = await this.wallet.ops.send(want, this.proofs).run();
+        send = r.send;
+        this.proofs = r.keep;
+      }
+      await this.save();
+      return getEncodedToken({ mint: this.mintUrl, unit: this.unit, proofs: send });
     });
   }
 

@@ -34,6 +34,7 @@ Read [docs/CONCEPT.md](docs/CONCEPT.md) for the idea, [docs/FINDINGS.md](docs/FI
   - a calculator prices it against what the video is worth: about 30¢ a year for an hour of video at 1-in-1,000 risk.
 
   See [docs/BACKUPS.md](docs/BACKUPS.md).
+- **Your money stays in your wallet:** a separate-origin wallet with a 12-word backup gives sites only the allowances you approve. See [docs/WALLET.md](docs/WALLET.md).
 - **No single key server:** a creator can split its keys among release agents, any two of three releasing a key; the creator still gets paid. See [docs/KEY_RELEASE.md](docs/KEY_RELEASE.md).
 - **Prices set themselves:** hosts price by how full they are, seeders by demand, buyers ask for binding quotes and weigh price against shared records of hosts' checks. See [docs/MARKET.md](docs/MARKET.md). Every known gap is listed in [docs/GAPS.md](docs/GAPS.md).
 

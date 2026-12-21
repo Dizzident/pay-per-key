@@ -120,7 +120,12 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 - ✅ **Adaptive bitrate (M1):**
   - renditions with shared keys, a master playlist, quality selection, and seeders that copy every level;
   - `test/renditions.test.ts`, `scripts/abr-smoke.ts`.
-- ⏳ A wallet outside the page (V5).
+- ✅ **A wallet outside the page (V5)** (docs/WALLET.md):
+  - its own origin, with a 12-word backup;
+  - allowances by popup, with a daily limit per site;
+  - sites return their change.
+
+  Tests: `test/vault.test.ts`, `scripts/vault-smoke.ts`.
 
 ## Later / open
 - Implement the channel draft exactly (blinded keys, test vectors).
