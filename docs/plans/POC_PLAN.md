@@ -100,8 +100,14 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 - ✅ Tests: `test/erasure.test.ts`, `test/backup.test.ts`; `scripts/backup-sim.ts`; `scripts/backup-smoke.ts` (13 checks).
 **Note:** the first loss formula was optimistic by up to 1.5×; it was replaced by a model that matches the simulation.
 
+## Phase 10: Hardening, and the roles that keep creators online ⏳ IN PROGRESS (2026-12-21)
+- ✅ **Persistence (E1):** `src/lib/state-db.ts` (Node's built-in SQLite, WAL, synchronous=FULL). The receiver stores each channel before accepting a payment; the key server stores unredeemed locked proofs, used secrets, its purse and commission owed. Unrecorded closes are recovered from the mint (NUT-09); service wallets use deterministic secrets (NUT-13) with a persistent counter, so unsaved swap results are restored at start-up. Wallet operations are serialised. Seeders get the same. `test/persistence.test.ts` crashes a key server three times, at the worst moments.
+- ⏳ Channels follow the Cashu draft exactly (E5).
+- ⏳ Watchtower and key-release agents (T1, T2).
+- ⏳ A working market: self-adjusting prices, requests for bids, reputation from proofs.
+- ⏳ Adaptive bitrate (M1) and a wallet outside the page (V5).
+
 ## Later / open
-- Persist key-server state: channel states, used funding, used batch secrets.
 - Implement the channel draft exactly (blinded keys, test vectors).
 - Watchtower: close expiring channels for offline creators (separate channel and payout keys first).
 - Key-release agents holding key shares (k-of-k XOR), each paid per share.

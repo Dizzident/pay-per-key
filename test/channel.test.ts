@@ -65,7 +65,7 @@ for (const [MINT, unit, price] of [
     const buy = (i: number, header: string, server = ks.url) => fetch(keyUrl(i, server), { headers: { 'X-PPK-Channel': header } });
     const hex = async (r: Response) => Buffer.from(await r.arrayBuffer()).toString('hex');
     const startKs = (channels: Parameters<typeof startKeyServer>[0]['channels'] = {}) =>
-      startKeyServer({ outDir: out, mintUrl: MINT, unit, channels: { privkey: creator.sk, minLifetime: 1, checkMs: 3_600_000, ...channels } });
+      startKeyServer({ outDir: out, mintUrl: MINT, unit, stateFile: ':memory:', channels: { privkey: creator.sk, minLifetime: 1, checkMs: 3_600_000, ...channels } });
 
     before(async () => {
       out = await mkdtemp(join(tmpdir(), 'ppk-channel-'));

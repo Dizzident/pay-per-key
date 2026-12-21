@@ -46,7 +46,7 @@ Details and numbers are in [docs/FINDINGS.md](docs/FINDINGS.md).
 
 ## Quick start
 
-Requires Node 22+, ffmpeg and Docker.
+Requires Node 24+ (for its built-in SQLite), ffmpeg and Docker.
 
 ```bash
 npm install

@@ -260,6 +260,24 @@ export class Commitments {
     return { receiver, sender };
   }
 
+  /** Every output the receiver could own after a close (for NUT-09 recovery). */
+  allReceiverOutputs(): OutputData[] {
+    const max = allocation(this.params, this.params.capacity).receiver;
+    return splitAmount(2 ** Math.floor(Math.log2(Math.max(max, 1))) * 2 - 1).filter((a) => a <= max).map((a) => this.output('receiver', a));
+  }
+
+  /**
+   * Receiver, after a close whose result it did not keep (a crash between the
+   * mint's answer and saving it): ask the mint which of our possible outputs
+   * it signed, and unblind them (still locked to the receiver key).
+   */
+  async recoverReceiver(wallet: Wallet): Promise<Proof[]> {
+    const candidates = this.allReceiverOutputs();
+    const res = await wallet.mint.restore({ outputs: candidates.map((o) => o.blindedMessage) });
+    const keyset = wallet.getKeyset(this.params.keysetId);
+    return res.outputs.map((out, i) => candidates.find((c) => c.blindedMessage.B_ === out.B_)!.toProof(res.signatures[i]!, keyset));
+  }
+
   /** Sender: turn the mint's signatures on our outputs into proofs (locked to `sender`). */
   unblindSender(wallet: Wallet, sigs: { amount: number; sig: SerializedBlindedSignature }[]): Proof[] {
     const keyset = wallet.getKeyset(this.params.keysetId);

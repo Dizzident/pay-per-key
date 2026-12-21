@@ -1,7 +1,8 @@
 import type { IncomingMessage } from 'node:http';
 import { deserializeProofs, type Proof, type Wallet } from '@cashu/cashu-ts';
-import { checkFunding, parsePayHeader, secpPub, type ChannelOffer, type ChannelParams, type Commitments } from './channel.ts';
+import { Commitments, checkFunding, parsePayHeader, secpPub, sharedSecret, type ChannelOffer, type ChannelParams } from './channel.ts';
 import { verifyCloseRequest } from './channel-payer.ts';
+import type { StateDb } from './state-db.ts';
 
 /** How long an exact retry of a channel payment is served the same item free. */
 const RETRY_MS = 120_000;
@@ -51,6 +52,13 @@ export interface ChannelReceiverOptions {
   collect: (proofs: Proof[], privkey: string) => Promise<number>;
   /** What is sold, for log lines ("keys", "segments"). */
   items?: string;
+  /**
+   * Where channels are kept. Every payment is written here before it is
+   * accepted, so a restart loses neither money (the latest signed balance)
+   * nor track of what was already sold against it. Without it, channels
+   * live in memory only.
+   */
+  db?: StateDb;
   log: (msg: string) => void;
 }
 
@@ -81,6 +89,44 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
   const channels = new Map<string, OpenChannel>();
   /** Funding proofs already used by a channel (until it expires), so one funding cannot back two channels. */
   const fundingSeen = new Set<string>();
+
+  // ---- durable state: one row per channel, overwritten on every change
+  interface Row {
+    params: ChannelParams;
+    funding: string[];
+    balance: number;
+    sig?: string;
+    consumed: number;
+    sales: number;
+    lastPaid: number;
+    bought: [string, number][];
+    closed?: OpenChannel['closed'];
+  }
+  const table = o.db?.table<Row>('channels');
+  const fundingOf = new Map<string, string[]>();
+  function persist(id: string) {
+    const ch = channels.get(id);
+    if (!table || !ch) return;
+    const now = Date.now();
+    for (const [item, at] of ch.bought) if (now - at >= RETRY_MS) ch.bought.delete(item);
+    const row: Row = { params: ch.params, funding: fundingOf.get(id)!, balance: ch.balance, sig: ch.sig, consumed: ch.consumed, sales: ch.sales, lastPaid: ch.lastPaid, bought: [...ch.bought], closed: ch.closed };
+    // Kept a day past expiry: until then the same funding must not open a second channel.
+    table.put(id, row, ch.params.expiry + 86_400);
+  }
+  if (table) {
+    o.db!.prune();
+    for (const [id, r] of table.all()) {
+      const funding = deserializeProofs(r.funding);
+      channels.set(id, {
+        params: r.params, cm: new Commitments(r.params, funding, sharedSecret(r.params, o.privkey)), balance: r.balance, sig: r.sig,
+        consumed: r.consumed, bought: new Map(r.bought), sales: r.sales, lastPaid: r.lastPaid, closed: r.closed ?? undefined,
+      });
+      fundingOf.set(id, r.funding);
+      for (const p of funding) fundingSeen.add(p.secret);
+    }
+    const open = [...channels.values()].filter((c) => !c.closed);
+    if (channels.size) o.log(`restored ${channels.size} channels from ${o.db!.path} (${open.length} open, ${open.reduce((t, c) => t + c.balance, 0)} ${o.unit} signed in them)`);
+  }
   const offer = (): ChannelOffer => {
     const ks = o.wallet.getKeyset();
     return {
@@ -95,8 +141,39 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     };
   };
 
+  /**
+   * Execute a commitment at the mint. If the funding is already spent (we
+   * closed it and crashed before saving, or the payer refunded it after
+   * expiry), ask the mint which of our outputs it signed (NUT-09) instead.
+   */
+  async function execute(ch: OpenChannel, balance: number, sig: string) {
+    try {
+      return await ch.cm.close(o.wallet, balance, sig, o.privkey);
+    } catch (e) {
+      const states = await o.wallet.checkProofsStates(ch.cm.inputs).catch(() => []);
+      if (!states.length || !states.every((st) => st.state === 'SPENT')) throw e;
+      // Our outputs, unless we already swept them into our wallet before the
+      // crash (then the money is there, restored by the wallet itself).
+      const all = await ch.cm.recoverReceiver(o.wallet);
+      const st = all.length ? await o.wallet.checkProofsStates(all) : [];
+      const receiver = all.filter((_, i) => st[i]?.state === 'UNSPENT');
+      o.log(`channel ${ch.cm.id.slice(0, 8)}: funding already spent; recovered ${receiver.reduce((t, p) => t + p.amount.toNumber(), 0)} ${o.unit} of our outputs from the mint${all.length > receiver.length ? ' (the rest already swept into our wallet)' : ''}`);
+      return { receiver, sender: [] };
+    }
+  }
+
+  /** One close at a time per channel (the expiry timer and a payer's request can coincide). */
+  const closing = new Map<string, Promise<OpenChannel['closed']>>();
+  function closeChannel(id: string, why: string, final?: { balance: number; sig: string }) {
+    const running = closing.get(id);
+    if (running) return running;
+    const p = doClose(id, why, final).finally(() => closing.delete(id));
+    closing.set(id, p);
+    return p;
+  }
+
   /** Execute the latest commitment at the mint (one swap) and sweep our outputs (one more). */
-  async function closeChannel(id: string, why: string, final?: { balance: number; sig: string }) {
+  async function doClose(id: string, why: string, final?: { balance: number; sig: string }) {
     const ch = channels.get(id);
     if (!ch || ch.closed) return ch?.closed;
     // The viewer may settle for less than it signed (credit it prepaid but did
@@ -111,20 +188,25 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
         // Never used: co-sign the all-to-the-sender commitment, so its money is
         // not stuck until expiry. Costs us one mint call and nothing else.
         o.stats.mintRedemptions++;
-        const out = await ch.cm.close(o.wallet, 0, final.sig, o.privkey);
+        const out = await execute(ch, 0, final.sig);
         ch.closed = { balance: 0, sender: out.sender };
+        persist(id);
         o.stats.channelsClosed++;
         o.log(`closed unused channel ${id.slice(0, 8)} (${why}): everything back to the payer`);
         return ch.closed;
       }
       ch.closed = { balance: 0, sender: [] }; // nothing to claim: the sender refunds after expiry
+      persist(id);
       return ch.closed;
     }
     o.stats.mintRedemptions++;
-    const out = await ch.cm.close(o.wallet, ch.balance, ch.sig, o.privkey);
+    const out = await execute(ch, ch.balance, ch.sig);
+    // Our outputs are still locked to our key: collecting them is a second
+    // swap. If we crash in between, restarting recovers them (execute above).
+    const net = out.receiver.length ? await o.collect(out.receiver, o.privkey) : 0;
     ch.closed = { balance: ch.balance, sender: out.sender };
+    persist(id);
     o.stats.channelsClosed++;
-    const net = await o.collect(out.receiver, o.privkey);
     o.log(`closed channel ${id.slice(0, 8)} (${why}): ${ch.balance} ${o.unit} over ${ch.sales} ${o.items ?? 'sales'}, +${net} ${o.unit} after fees, two mint swaps in all`);
     return ch.closed;
   }
@@ -161,6 +243,8 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       if (channels.has(id)) return send(409, JSON.stringify({ error: 'channel already open' }), json), true;
       for (const p of funding) fundingSeen.add(p.secret);
       channels.set(id, { params: body.params, cm: check.commitments, balance: 0, consumed: 0, bought: new Map(), sales: 0, lastPaid: Date.now() });
+      fundingOf.set(id, body.funding);
+      persist(id);
       o.stats.channelsOpened++;
       o.log(`opened channel ${id.slice(0, 8)}: up to ${body.params.capacity} ${o.unit} until ${new Date(body.params.expiry * 1000).toISOString().slice(11, 19)}, checked offline`);
       return send(200, JSON.stringify({ id }), json), true;
@@ -218,10 +302,21 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       if (p.balance !== ch.balance || p.sig !== ch.sig) return 'stale balance';
       if (!p.code || p.code !== ch.cm.requestCode(path, p.balance)) return 'missing or wrong request code';
     }
+    const consumedBefore = ch.consumed;
     ch.consumed += price;
     ch.bought.set(item, Date.now());
     ch.sales++;
     ch.lastPaid = Date.now();
+    try {
+      // On disk before the item goes out.
+      persist(p.id);
+    } catch (e) {
+      ch.consumed = consumedBefore;
+      ch.sales--;
+      ch.bought.delete(item);
+      o.log(`error: could not store a payment, refusing it: ${(e as Error).message}`);
+      return 'cannot record payments right now';
+    }
     o.stats.channelPayments++;
     return undefined;
   }

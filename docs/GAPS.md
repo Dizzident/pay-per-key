@@ -8,7 +8,7 @@ The "At a billion viewers" column uses four verdicts:
 - **inherent:** no protocol change fixes it; it is a property of the model.
 - **fine:** scale doesn't make it worse.
 
-Status as of 2026-12-21. Phase 7 fixed **P1**, along with P2 to P5, which share a cause (see [CHANNELS.md](CHANNELS.md)). Phase 8 addressed **D1** with paid seeding (see [SEEDING.md](SEEDING.md)).
+Status as of 2026-12-21. Phase 7 fixed **P1**, along with P2 to P5, which share a cause (see [CHANNELS.md](CHANNELS.md)). Phase 8 addressed **D1** with paid seeding (see [SEEDING.md](SEEDING.md)), Phase 9 its long tail with paid backups ([BACKUPS.md](BACKUPS.md)), and Phase 10 fixed **E1** and took on E5, T1, T2, M1 and V5.
 
 ## Payments
 
@@ -71,7 +71,7 @@ Status as of 2026-12-21. Phase 7 fixed **P1**, along with P2 to P5, which share 
 | # | Gap | At a billion viewers | Status |
 |---|---|---|---|
 | M1 | **One quality level,** no adaptive bitrate, no live streaming, 4-second price steps. | **breaks** on real networks. | Open. Per-rendition keys priced the same; live streams with keys published as they are made. |
-| E1 | **Key-server state lives in memory:** the used-secrets list for batches and the channel states. A restart before a flush or close loses money or allows replays. | **breaks** | Open. Persist one row per channel, overwritten in place (about 6 KB each, measured). |
+| E1 | **Key-server state lived in memory:** the used-secrets list for batches and the channel states. A restart before a flush or close lost money or allowed replays. | **breaks** | **Fixed** (Phase 10): channels, credit used, unredeemed locked proofs, used secrets, the purse and commission owed are in SQLite, written before each key goes out (~28 µs). Closes the mint did but the server never recorded, and swaps it never saved, are recovered from the mint (NUT-09/13). A crash test covers each case. Remaining: a commission payout lost in a crash is paid again (the creator loses that amount once). |
 | E2 | **Signature checks cost about 0.8 ms in JavaScript.** | **costly:** about 25,000 cores at the projected peak. | A native secp256k1 library measured 29 µs, about 900 cores worldwide. Viewers signing ahead (30 s per signature) bring it to about 220; the other keys cost a 4 µs HMAC. |
 | E3 | **Sponsorship abuse limits are per IP address,** which is easy to evade. | **costly** for ad-funded sites. | Open. |
 | E4 | **Site policy is a JSON file;** there is no admin interface. | **fine** | Open. |

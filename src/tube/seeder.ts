@@ -9,6 +9,8 @@ import { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { verifyManifest, type SignedManifest } from '../lib/manifest.ts';
 import { KIND, now, parseSeedOffer, pubkeyOf, seedOfferEvent, storageOfferEvent, tagValue, tagValues, type NostrEvent, type RelayPool } from './nostr.ts';
 import { startStorage } from './storage.ts';
+import { StateDb, deterministicWallet } from '../lib/state-db.ts';
+import { Wallet } from '@cashu/cashu-ts';
 
 export interface SeederOptions {
   name: string;
@@ -108,7 +110,6 @@ export async function startSeeder(o: SeederOptions) {
   await mkdir(o.dir, { recursive: true });
 
   const vw = o.wallet ?? (await ViewerWallet.open(o.mintUrl, { unit }));
-  const wallet = vw.wallet;
   const payer = await ChannelPayer.load(vw);
   const myPubkey = pubkeyOf(o.nostrSk);
   const stats: SeederStats = {
@@ -130,8 +131,22 @@ export async function startSeeder(o: SeederOptions) {
     dropped: 0,
   };
 
+  const db = new StateDb(join(o.dir, 'state.db'));
+  // Channel earnings come in through a wallet with deterministic secrets, so
+  // a crash between the mint's answer and saving them loses nothing.
+  const dw = deterministicWallet(db);
+  const collector = new Wallet(o.mintUrl, { unit, ...dw.options });
+  await collector.loadMint();
+  const recovered = await dw.recover(collector, new Set()).catch(() => []); // vw.add skips proofs it already holds
+  if (recovered.length) {
+    await vw.add(recovered);
+    dw.markSaved();
+    log(`${o.name}: recovered ${recovered.reduce((t, p) => t + p.amount.toNumber(), 0)} ${unit} of earnings the mint had paid but we had not saved`);
+  }
+  let collecting: Promise<unknown> = Promise.resolve();
   const receiver = startChannelReceiver({
-    wallet,
+    db,
+    wallet: collector,
     mintUrl: o.mintUrl,
     unit,
     privkey: o.channelSk,
@@ -140,9 +155,15 @@ export async function startSeeder(o: SeederOptions) {
     log: (m) => log(`${o.name}: ${m}`),
     maxLifetime: 86_400,
     collect: async (proofs, privkey) => {
-      stats.mintRedemptions++;
-      const got = await wallet.receive(proofs as never, { privkey });
-      await vw.add(got); // earnings become working capital
+      const run = collecting.then(async () => {
+        stats.mintRedemptions++;
+        const got = await collector.receive(proofs as never, { privkey });
+        await vw.add(got); // earnings become working capital
+        dw.markSaved();
+        return got;
+      });
+      collecting = run.catch(() => undefined);
+      const got = await run;
       const n = got.reduce((t, p) => t + p.amount.toNumber(), 0);
       stats.earned += n;
       if (o.earningsFile) await appendFile(o.earningsFile, JSON.stringify(serializeProofs(got)) + '\n', { mode: 0o600 });
@@ -416,6 +437,7 @@ export async function startSeeder(o: SeederOptions) {
       clearInterval(timer);
       receiver.stop();
       await new Promise<void>((r) => server.close(() => r()));
+      db.close();
     },
   };
 }

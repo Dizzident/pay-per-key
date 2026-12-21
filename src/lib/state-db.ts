@@ -1,0 +1,170 @@
+/**
+ * Durable state for services that hold money: a key server's channels, its
+ * accepted-but-unredeemed proofs, its purse and what it owes sites; a
+ * seeder's channels. Node's built-in SQLite (no dependency), in WAL mode with
+ * synchronous=FULL, so a write has reached the disk when the call returns:
+ * a key or segment is only served after the payment for it is stored.
+ *
+ * Writes are synchronous on purpose. A payment check can then stay a plain
+ * function call, with no window where the item has gone out but the payment
+ * has not been recorded. Measured: about 5 µs per 3 KB write in memory-backed
+ * storage, 28 µs on an NVMe disk with a full flush.
+ */
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { randomBytes } from 'node:crypto';
+import type { CounterRange, CounterSource, Proof, Wallet } from '@cashu/cashu-ts';
+
+export interface Table<T> {
+  get(key: string): T | undefined;
+  has(key: string): boolean;
+  /** Insert or overwrite; `expires` (unix seconds) lets prune() remove it later. */
+  put(key: string, value: T, expires?: number): void;
+  delete(key: string): void;
+  all(): [string, T][];
+  size(): number;
+}
+
+export class StateDb {
+  private readonly db: DatabaseSync;
+  private readonly st: Record<'get' | 'put' | 'del' | 'all' | 'count' | 'prune', StatementSync>;
+
+  /** `path` ':memory:' keeps nothing across restarts (tests, throwaway services). */
+  constructor(readonly path: string) {
+    this.db = new DatabaseSync(path);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = FULL;
+      CREATE TABLE IF NOT EXISTS state (
+        ns TEXT NOT NULL, k TEXT NOT NULL, v TEXT NOT NULL, expires INTEGER,
+        PRIMARY KEY (ns, k)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS state_expires ON state (expires) WHERE expires IS NOT NULL;
+    `);
+    this.st = {
+      get: this.db.prepare('SELECT v FROM state WHERE ns = ? AND k = ?'),
+      put: this.db.prepare('INSERT INTO state (ns, k, v, expires) VALUES (?, ?, ?, ?) ON CONFLICT (ns, k) DO UPDATE SET v = excluded.v, expires = excluded.expires'),
+      del: this.db.prepare('DELETE FROM state WHERE ns = ? AND k = ?'),
+      all: this.db.prepare('SELECT k, v FROM state WHERE ns = ? ORDER BY k'),
+      count: this.db.prepare('SELECT count(*) AS n FROM state WHERE ns = ?'),
+      prune: this.db.prepare('DELETE FROM state WHERE expires IS NOT NULL AND expires < ?'),
+    };
+  }
+
+  table<T>(ns: string): Table<T> {
+    const { st } = this;
+    return {
+      get: (k) => {
+        const row = st.get.get(ns, k) as { v: string } | undefined;
+        return row ? (JSON.parse(row.v) as T) : undefined;
+      },
+      has: (k) => st.get.get(ns, k) !== undefined,
+      put: (k, v, expires) => void st.put.run(ns, k, JSON.stringify(v), expires ?? null),
+      delete: (k) => void st.del.run(ns, k),
+      all: () => (st.all.all(ns) as { k: string; v: string }[]).map((r) => [r.k, JSON.parse(r.v) as T]),
+      size: () => (st.count.get(ns) as { n: number }).n,
+    };
+  }
+
+  private depth = 0;
+  /** Run several writes as one: all of them reach the disk, or none. Nests (inner calls join the outer one). */
+  atomic<R>(fn: () => R): R {
+    if (this.depth > 0) {
+      this.depth++;
+      try {
+        return fn();
+      } finally {
+        this.depth--;
+      }
+    }
+    this.depth = 1;
+    try {
+      return this.run(fn);
+    } finally {
+      this.depth = 0;
+    }
+  }
+
+  private run<R>(fn: () => R): R {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const r = fn();
+      this.db.exec('COMMIT');
+      return r;
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  /** Remove rows whose `expires` has passed. */
+  prune(now = Math.floor(Date.now() / 1000)): number {
+    return Number(this.st.prune.run(now).changes);
+  }
+
+  close() {
+    if (this.db.isOpen) this.db.close();
+  }
+}
+
+/**
+ * Deterministic ecash secrets (NUT-13) for a service's own wallet, so a crash
+ * between the mint answering a swap and the new proofs being saved loses
+ * nothing: the outputs can be derived again and their signatures fetched
+ * from the mint (NUT-09). The seed and the counters live in `db`.
+ *
+ * `saved` marks, per keyset, the counter below which every output's proofs
+ * are known to be stored. Call markSaved() after storing proofs, and
+ * recover() at start-up. Wallet operations must run one at a time, or a
+ * later save could mark an earlier, unsaved operation's outputs as saved.
+ */
+export function deterministicWallet(db: StateDb) {
+  const meta = db.table<string>('wallet-seed');
+  let seedHex = meta.get('seed');
+  if (!seedHex) meta.put('seed', (seedHex = randomBytes(64).toString('hex')));
+  const next = db.table<number>('counter-next');
+  const saved = db.table<number>('counter-saved');
+  const counterSource: CounterSource = {
+    reserve: async (keysetId: string, n: number): Promise<CounterRange> =>
+      db.atomic(() => {
+        const start = next.get(keysetId) ?? 0;
+        if (n > 0) next.put(keysetId, start + n);
+        return { start, count: n };
+      }),
+    reserveAt: async (keysetId: string, start: number, count: number): Promise<CounterRange> =>
+      db.atomic(() => {
+        const cur = next.get(keysetId) ?? 0;
+        if (start < cur) throw new Error(`counter ${start} already issued for keyset ${keysetId}`);
+        next.put(keysetId, start + count);
+        return { start, count };
+      }),
+    advanceToAtLeast: async (keysetId: string, minNext: number) =>
+      db.atomic(() => {
+        if ((next.get(keysetId) ?? 0) < minNext) next.put(keysetId, minNext);
+      }),
+    snapshot: async () => Object.fromEntries(next.all()),
+    setNext: async (keysetId: string, n: number) => next.put(keysetId, n),
+  };
+  return {
+    options: { bip39seed: Uint8Array.from(Buffer.from(seedHex, 'hex')), counterSource, secretsPolicy: 'deterministic' as const },
+    /** Everything reserved so far has been stored. */
+    markSaved: () => db.atomic(() => next.all().forEach(([k, v]) => saved.put(k, v))),
+    /**
+     * Outputs reserved but never marked saved: ask the mint for their
+     * signatures, keep those still unspent and not already in `have`.
+     */
+    async recover(wallet: Wallet, have: Set<string>): Promise<Proof[]> {
+      const found: Proof[] = [];
+      for (const [keysetId, n] of next.all()) {
+        const from = saved.get(keysetId) ?? 0;
+        if (n <= from) continue;
+        const { proofs } = await wallet.restore(from, n - from, { keysetId });
+        const fresh = proofs.filter((p) => !have.has(p.secret));
+        if (fresh.length) {
+          const states = await wallet.checkProofsStates(fresh);
+          found.push(...fresh.filter((_, i) => states[i]?.state === 'UNSPENT'));
+        }
+      }
+      return found;
+    },
+  };
+}

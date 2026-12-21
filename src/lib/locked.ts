@@ -74,7 +74,7 @@ export type LockedCheck = { ok: true; amount: number } | { ok: false; reason: st
 export async function acceptLockedProofs(
   wallet: Wallet,
   proofs: Proof[],
-  opts: { creatorPubkey: string; minLockSeconds: number; seen: Set<string> },
+  opts: { creatorPubkey: string; minLockSeconds: number; seen: { has(secret: string): boolean; add(secret: string): unknown } },
 ): Promise<LockedCheck> {
   const now = Math.floor(Date.now() / 1000);
   for (const p of proofs) {
