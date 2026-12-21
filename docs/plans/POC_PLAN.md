@@ -122,6 +122,15 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 - ✅ **Adaptive bitrate (M1):**
   - renditions with shared keys, a master playlist, quality selection, and seeders that copy every level;
   - `test/renditions.test.ts`, `scripts/abr-smoke.ts`.
+- ✅ **Backup endowments (D10)** (2026-12-21, docs/BACKUPS.md "Endowments"):
+  - each host's pay for N periods locked up front: NUT-11 P2PK, main path any k of n auditors, locktime at the period's end plus grace, refund to the host, `SIG_ALL` (`src/lib/endowment.ts`);
+  - hosts take the payments (`POST /storage/<sha>/endow`), keep the piece while paid, and claim each period after its locktime (`src/tube/storage.ts`);
+  - auditors (`src/tube/endowment.ts`, `npm run tube:auditor`) check every host with the backup agent's chunk check, co-sign a move only after their own checks, and the lead repairs onto a new host and moves the failed host's remaining pay; `npm run tube:backup -- --endow N --auditors …`;
+  - NUT-11 checked on Nutshell 0.22.1: the main path stays open after the locktime; `n_sigs` binds only the main path (`n_sigs_refund` the refund path); SIG_INPUTS signatures work with any outputs, hence SIG_ALL;
+  - cost against the calculator (`endowmentCost`): no interest, fixed amounts, a fee per claim; 10 years monthly locks about 2.2× the one-time price.
+
+  Tests: `test/endowment.test.ts` (live mint: paid with every auditor gone, no early claim, a 2-of-3 move, one auditor can't, signatures bind outputs, forged outputs refused, the locktime race), `test/endowment-backup.test.ts` (a cheat caught and replaced with one auditor gone).
+  **Not built:** separate auditor sets per piece, replacing an auditor, several mints, moving healthy hosts to cheaper ones, auditors publishing new piece locations, P2BK blinded keys.
 - ✅ **A wallet outside the page (V5)** (docs/WALLET.md):
   - its own origin, with a 12-word backup;
   - allowances by popup, with a daily limit per site;
@@ -153,7 +162,7 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 - Watchtower: close expiring channels for offline creators (separate channel and payout keys first).
 - Key-release agents holding key shares (k-of-k XOR), each paid per share.
 - Proof of work on wanted notes.
-- Backups: an endowment that pays hosts after the creator is gone; spreading pieces by operator, network or region.
+- Backups: spreading pieces by operator, network or region; endowments over several mints with separate auditor sets per piece.
 - Commission escrow or atomic splits, so a site need not trust the creator's key server to pay what it owes.
 - Curators (NIP-51 lists) as chosen recommendation sources; paying mirrors per byte with the same 402 flow; pay-to-comment against spam.
 - OpenTimestamps (NIP-03) on key-rotation events, so conflicting commitments can be ordered.

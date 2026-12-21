@@ -362,7 +362,11 @@ export async function startSeeder(o: SeederOptions) {
   const unsubscribe = o.seedOnDemand === false ? () => undefined : o.relays.subscribe([{ kinds: [KIND.want], since: now() - 5 }], onWant);
 
   const storage = o.storage
-    ? await startStorage({ ...o.storage, dir: join(o.dir, 'storage'), unit, mintUrl: o.mintUrl, pay: (h, p, item, price) => receiver.pay(h, p, item, price), log: (m) => log(`${o.name}: ${m}`) })
+    ? await startStorage({
+        ...o.storage, dir: join(o.dir, 'storage'), unit, mintUrl: o.mintUrl, pay: (h, p, item, price) => receiver.pay(h, p, item, price), log: (m) => log(`${o.name}: ${m}`),
+        // Endowment periods are claimed into the seeder's wallet, like channel earnings.
+        endowment: { wallet: collector, deposit: (proofs) => vw.add(proofs) },
+      })
     : undefined;
   let lastStorageOffer = 0;
   let announcedPrice = 0;

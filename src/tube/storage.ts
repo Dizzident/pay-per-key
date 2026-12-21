@@ -6,6 +6,9 @@ import { readBody, readBytes, type Send } from '../lib/channel-receiver.ts';
 import { CHUNK, merkleRoot, prove, type ChunkProof } from '../lib/merkle.ts';
 import { periodPrice } from '../lib/backup-math.ts';
 import { curvePrice, type SupplyCurve } from '../lib/market.ts';
+import { deserializeProofs, OutputData, serializeProofs, type Proof, type SerializedOutputData, type Wallet } from '@cashu/cashu-ts';
+import { acceptSlots, claimOutputs, claimSlot, restoreClaim, slotLocktime, slotState, type EndowmentTerms } from '../lib/endowment.ts';
+import { newSecpKey, secpPublicKey } from '../lib/locked.ts';
 
 export interface StorageOptions {
   dir: string;
@@ -28,7 +31,23 @@ export interface StorageOptions {
   maxBytes?: number;
   /** Take a channel payment (the host's channel receiver). Returns an error, or undefined if paid. */
   pay: (header: string, path: string, item: string, price: number) => Promise<string | undefined>;
+  /**
+   * Accept endowments (lib/endowment.ts): a piece's future periods paid up
+   * front as ecash locked to auditors, refundable to this host's key after
+   * each period. The host claims each period when its locktime passes, with
+   * `wallet` (loaded, on this mint), and hands the proofs to `deposit`.
+   */
+  endowment?: { wallet: Wallet; deposit: (proofs: Proof[]) => Promise<unknown> };
   log: (msg: string) => void;
+}
+
+/** A period's payment this host holds, until it can claim it. */
+interface HeldSlot {
+  period: number;
+  locktime: number;
+  proofs: string[];
+  /** Claim outputs, saved before the claim swap so a lost answer can be restored. */
+  outputs?: SerializedOutputData[];
 }
 
 interface Contract {
@@ -46,6 +65,8 @@ interface Contract {
   earned: number;
   challenges: number;
   lastHeader?: string;
+  /** Endowments paying for this piece, by endowment id. */
+  endowments?: Record<string, { terms: EndowmentTerms; slots: HeldSlot[] }>;
 }
 
 export interface StorageStats {
@@ -55,6 +76,9 @@ export interface StorageStats {
   earned: number;
   challengesAnswered: number;
   droppedUnpaid: number;
+  /** Endowment periods claimed, and periods auditors moved to another host before we could claim them. */
+  endowClaimed: number;
+  endowRedirected: number;
 }
 
 /**
@@ -71,7 +95,19 @@ export async function startStorage(o: StorageOptions) {
   const contracts = new Map<string, Contract>(
     (await readFile(stateFile, 'utf8').then((t) => JSON.parse(t) as Contract[], () => [])).map((c) => [c.sha256, c]),
   );
-  const stats: StorageStats = { pieces: contracts.size, bytes: 0, periodsPaid: 0, earned: 0, challengesAnswered: 0, droppedUnpaid: 0 };
+  const stats: StorageStats = { pieces: contracts.size, bytes: 0, periodsPaid: 0, earned: 0, challengesAnswered: 0, droppedUnpaid: 0, endowClaimed: 0, endowRedirected: 0 };
+  // The key endowment payments refund to: ours alone, kept with the pieces.
+  const keyFile = join(o.dir, 'endowment-key.json');
+  const endowSk = o.endowment
+    ? await readFile(keyFile, 'utf8').then((t) => (JSON.parse(t) as { sk: string }).sk, async () => {
+        const k = newSecpKey().sk;
+        await writeFile(keyFile, JSON.stringify({ sk: k }), { mode: 0o600 });
+        return k;
+      })
+    : undefined;
+  const endowKey = endowSk && secpPublicKey(endowSk);
+  /** Paid up to (unix seconds): the last locktime of the endowment slots still held. */
+  const paidUntil = (c: Contract) => Math.max(0, ...Object.values(c.endowments ?? {}).flatMap((e) => e.slots.map((x) => x.locktime)));
   const grace = (o.graceSec ?? o.periodSec) * 1000;
   const maxBytes = o.maxBytes ?? 512 * 1024 * 1024;
   const save = () => writeFile(stateFile, JSON.stringify([...contracts.values()]));
@@ -99,10 +135,10 @@ export async function startStorage(o: StorageOptions) {
 
   async function route(req: IncomingMessage, path: string, send: Send): Promise<boolean> {
     if (path === '/storage/info' && req.method === 'GET') {
-      send(200, JSON.stringify({ pricePerGBMonth: listPrice(), floor: curve.floor, ceiling: curve.ceiling, utilisation: stats.bytes / capacity, capacityBytes: capacity, unit: o.unit, mint: o.mintUrl, periodSec: o.periodSec, graceSec: grace / 1000, maxBytes, chunkSize: CHUNK, minimumPerPeriod: 1, channels: '/channel/info' }), json);
+      send(200, JSON.stringify({ pricePerGBMonth: listPrice(), floor: curve.floor, ceiling: curve.ceiling, utilisation: stats.bytes / capacity, capacityBytes: capacity, unit: o.unit, mint: o.mintUrl, periodSec: o.periodSec, graceSec: grace / 1000, maxBytes, chunkSize: CHUNK, minimumPerPeriod: 1, channels: '/channel/info', ...(endowKey && { endowKey }) }), json);
       return true;
     }
-    const m = /^\/storage\/([0-9a-f]{64})(\/challenge|\/pay|\/status)?$/.exec(path);
+    const m = /^\/storage\/([0-9a-f]{64})(\/challenge|\/pay|\/status|\/endow)?$/.exec(path);
     if (!m) return false;
     const sha = m[1]!;
     const c = contracts.get(sha);
@@ -153,6 +189,10 @@ export async function startStorage(o: StorageOptions) {
       send(404, 'not storing this piece');
       return true;
     }
+    if (m[2] === '/endow' && req.method === 'POST') {
+      send(...(await endow(c, await readBody(req, 8 << 20))));
+      return true;
+    }
     const bytes = m[2] === '/status' || m[2] === '/pay' ? undefined : await load(sha);
     if ((!m[2] || m[2] === '/challenge') && !bytes) {
       // The file is gone (disk failure, someone deleted it): say so honestly,
@@ -169,7 +209,7 @@ export async function startStorage(o: StorageOptions) {
       return true;
     }
     if (m[2] === '/status' && req.method === 'GET') {
-      send(200, JSON.stringify({ size: c.size, root: c.root, price: c.price, periodsPaid: c.periodsPaid, lastPaid: c.lastPaid, challenges: c.challenges }), json);
+      send(200, JSON.stringify({ size: c.size, root: c.root, price: c.price, periodsPaid: c.periodsPaid, lastPaid: c.lastPaid, challenges: c.challenges, paidUntil: paidUntil(c) || undefined }), json);
       return true;
     }
     if (m[2] === '/challenge' && req.method === 'POST') {
@@ -229,10 +269,101 @@ export async function startStorage(o: StorageOptions) {
     bids.set(id, { price, maxBytes: pieceBytes, validUntil });
   }
 
-  /** Delete pieces nobody paid for within a period plus the grace time. */
+  /**
+   * Take an endowment's slots for a piece we store: { terms, slots: [{ period,
+   * proofs (serialized) }] }. Each must be its period's lock refunding to our
+   * key, signed by the mint, unspent, and worth our contract price for the
+   * endowment's period once claimed.
+   */
+  async function endow(c: Contract, raw: string): Promise<[number, string, Record<string, string>?]> {
+    if (!o.endowment || !endowKey) return [404, 'this host does not take endowments'];
+    let body: { terms: EndowmentTerms; slots: { period: number; proofs: string[] }[] };
+    let slots: { period: number; proofs: Proof[] }[];
+    try {
+      body = JSON.parse(raw) as typeof body;
+      slots = body.slots.map((x) => ({ period: x.period, proofs: deserializeProofs(x.proofs) }));
+    } catch {
+      return [400, 'expected {"terms": …, "slots": [{"period", "proofs"}]}'];
+    }
+    const t = body.terms;
+    if (t.mint !== o.mintUrl || t.unit !== o.unit) return [400, 'another mint or unit'];
+    const minNet = Math.ceil((c.price * t.periodSec) / o.periodSec);
+    const why = await acceptSlots(o.endowment.wallet, t, endowKey, slots, minNet).catch((e: Error) => e.message);
+    if (why) return [400, why];
+    const held = (c.endowments ??= {});
+    const e = (held[t.id] ??= { terms: t, slots: [] });
+    if (JSON.stringify(e.terms) !== JSON.stringify(t)) return [409, 'different terms for the same endowment'];
+    const have = new Set(e.slots.flatMap((x) => deserializeProofs(x.proofs).map((p) => p.secret)));
+    const fresh = slots.filter((x) => x.proofs.every((p) => !have.has(p.secret)));
+    // Worthless if already spent (e.g. moved away before it reached us).
+    for (const x of fresh) if ((await slotState(o.endowment.wallet, x.proofs)) !== 'unspent') return [400, `period ${x.period} is already spent`];
+    for (const x of fresh) e.slots.push({ period: x.period, locktime: slotLocktime(t, x.period), proofs: serializeProofs(x.proofs) });
+    await save();
+    o.log(`endowment ${t.id.slice(0, 8)} for piece ${c.sha256.slice(0, 8)}: holding ${e.slots.length} periods, paid until ${new Date(paidUntil(c) * 1000).toISOString()}`);
+    return [200, JSON.stringify({ accepted: fresh.length, held: e.slots.length, paidUntil: paidUntil(c) }), json];
+  }
+
+  /**
+   * Claim every held slot whose locktime has passed, with our key alone. A
+   * slot the mint says is spent, and that we did not claim, was moved by the
+   * auditors (we failed a check): it is dropped, and so is the piece once
+   * nothing else pays for it.
+   */
+  let claiming = false;
+  async function claimDue() {
+    if (!o.endowment || !endowSk || claiming) return;
+    claiming = true;
+    const { wallet, deposit } = o.endowment;
+    try {
+      for (const c of [...contracts.values()]) {
+        for (const e of Object.values(c.endowments ?? {})) {
+          for (const x of e.slots.filter((y) => y.locktime < Date.now() / 1000 - 1)) {
+            const proofs = deserializeProofs(x.proofs);
+            if (!x.outputs) {
+              x.outputs = claimOutputs(wallet, proofs).map((d) => OutputData.serialize(d));
+              await save();
+            }
+            let got: Proof[] | undefined;
+            try {
+              got = await claimSlot(wallet, proofs, endowSk, x.outputs.map((d) => OutputData.deserialize(d)));
+            } catch (err) {
+              got = await restoreClaim(wallet, x.outputs).catch(() => undefined); // our earlier claim went through?
+              if (!got) {
+                if ((await slotState(wallet, proofs).catch(() => 'unknown')) !== 'spent') {
+                  o.log(`could not claim period ${x.period} of piece ${c.sha256.slice(0, 8)} yet: ${(err as Error).message}`);
+                  continue;
+                }
+                e.slots = e.slots.filter((y) => y !== x);
+                stats.endowRedirected++;
+                await save();
+                o.log(`period ${x.period} of piece ${c.sha256.slice(0, 8)} was moved to another host by the auditors`);
+                continue;
+              }
+            }
+            await deposit(got);
+            const net = got.reduce((t, p) => t + p.amount.toNumber(), 0);
+            e.slots = e.slots.filter((y) => y !== x);
+            c.periodsPaid++;
+            c.earned += net;
+            c.lastPaid = Date.now(); // after the last period, a grace period for someone to renew
+            stats.periodsPaid++;
+            stats.earned += net;
+            stats.endowClaimed++;
+            await save();
+            o.log(`claimed period ${x.period} of piece ${c.sha256.slice(0, 8)} from its endowment: ${net} ${o.unit}`);
+          }
+        }
+      }
+    } finally {
+      claiming = false;
+    }
+  }
+
+  /** Claim endowment payments that are due; delete pieces nobody paid for within a period plus the grace time. */
   async function tick() {
+    await claimDue();
     for (const c of [...contracts.values()]) {
-      if (Date.now() - c.lastPaid > o.periodSec * 1000 + grace) {
+      if (Date.now() - Math.max(c.lastPaid, paidUntil(c) * 1000) > o.periodSec * 1000 + grace) {
         stats.droppedUnpaid++;
         await drop(c, 'unpaid');
       }
@@ -247,6 +378,8 @@ export async function startStorage(o: StorageOptions) {
     capacity,
     quote,
     registerBid,
+    /** The key endowment payments refund to (undefined without `endowment`). */
+    endowKey,
     pieces: () => [...contracts.values()].map((c) => ({ sha256: c.sha256, size: c.size, periodsPaid: c.periodsPaid, earned: c.earned })),
     /** Test and simulation hook: silently zero a fraction of a piece's bytes, as a cheating or failing host would. */
     corrupt: async (sha: string, fraction: number) => {

@@ -5,6 +5,8 @@
  *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" [--k 4 --n 6] [--watch] [--trust <pubkey>,…]
  *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" --status
  *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" --restore [--to http://mirror] [--out dir]
+ *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" --endow 12 --auditors http://127.0.0.1:7401,http://127.0.0.1:7402,http://127.0.0.1:7403 [--threshold 2] [--endow-period 30] [--grace 15] [--auditor-fee 1]
+ *     pay for 12 future periods now (locked ecash the hosts claim each period; auditors check and can move a failed host's pay); see docs/BACKUPS.md
  */
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -17,6 +19,8 @@ import { KIND, RelayPool, hostAttestationEvent, parseHostAttestation, parseStora
 import { creatorDir, loadOrCreateCreator } from '../tube/publish.ts';
 import { BackupAgent, backupEvent, parseBackup, requestBids, restore, type Candidate } from '../tube/backup.ts';
 import { HostLedger, type HostRecord } from '../lib/market.ts';
+import { Wallet } from '@cashu/cashu-ts';
+import { endowBackup, planEndowment } from '../tube/endowment.ts';
 
 const { values: a } = parseArgs({
   options: {
@@ -32,6 +36,13 @@ const { values: a } = parseArgs({
     out: { type: 'string' },
     /** Attesters (pubkeys, comma-separated) whose records of hosts count alongside ours. Strangers' never do. */
     trust: { type: 'string', default: '' },
+    /** Endowment: pay for this many future periods now, with these auditors. */
+    endow: { type: 'string' },
+    auditors: { type: 'string', default: '' },
+    threshold: { type: 'string' },
+    'endow-period': { type: 'string' },
+    grace: { type: 'string' },
+    'auditor-fee': { type: 'string', default: '1' },
   },
 });
 if (!a.name || !a.title) {
@@ -136,6 +147,34 @@ if (!agent) {
   agent = await BackupAgent.create({ ...opts, blobs, manifestSha256: video.manifestSha256, title: video.title, k: Number(a.k), n: Number(a.n), offers, mint: network.mint, unit: 'sat' });
 }
 
+const endowFile = join(dir, 'backups', `${video.manifestSha256}.endowment.json`);
+const endowed = await readFile(endowFile, 'utf8').then((t) => JSON.parse(t) as { terms: { periods: number; periodSec: number; start: number; graceSec: number } }, () => undefined);
+if (a.endow) {
+  if (endowed) throw new Error(`already endowed (${endowFile})`);
+  // Pay for N periods now. The hosts claim each one as it ends; the auditors check them and, any
+  // `threshold` together, can move a failed host's remaining pay to the host that replaces it.
+  const urls = a.auditors!.split(',').map((x) => x.trim()).filter(Boolean);
+  if (!urls.length) throw new Error('--endow needs --auditors url,url,… (run them with npm run tube:auditor)');
+  const auditors = await Promise.all(urls.map(async (url) => ({ url, pubkey: ((await (await fetch(`${url}/auditor/info`)).json()) as { pubkey: string }).pubkey })));
+  const mintWallet = new Wallet(network.mint, { unit: 'sat' });
+  await mintWallet.loadMint();
+  const pieces = agent.report.pieces.filter((p) => p.state === 'ok');
+  if (pieces.length !== agent.descriptor.n) throw new Error('repair the backup before endowing it (some pieces are lost)');
+  const periodSec = Number(a['endow-period'] ?? Math.max(...pieces.map((p) => p.periodSec)));
+  const o = {
+    funder: wallet, wallet: mintWallet, descriptor: agent.descriptor, pieces, auditors, threshold: Number(a.threshold ?? Math.floor(auditors.length / 2) + 1),
+    periods: Number(a.endow), periodSec, graceSec: Number(a.grace ?? Math.ceil(periodSec / 2)), auditorFee: Number(a['auditor-fee']),
+  };
+  const plan = await planEndowment(o);
+  if (wallet.balance < plan.budget.locked + 10) await wallet.topUp(plan.budget.locked + 10 - wallet.balance); // test mint: the invoice pays itself
+  const e = await endowBackup(o, plan);
+  await writeFile(endowFile, JSON.stringify({ terms: e.terms, record: e.record, budget: e.budget }, null, 2));
+  console.log(`endowed for ${e.terms.periods} periods of ${e.terms.periodSec} s: ${e.budget.locked} sat locked in ${e.budget.slots} payments (${e.budget.net} to payees, ${e.budget.claimFees} in claim fees); any ${e.terms.threshold} of ${auditors.length} auditors can move a failed host's pay`);
+  for (const r of e.refused) console.log(`  refused: ${r}`);
+  pool.close();
+  process.exit(e.refused.length ? 1 : 0);
+}
+
 const show = () => {
   const r = agent!.report;
   console.log(`"${agent!.descriptor.title}": ${agent!.descriptor.n} pieces (any ${agent!.descriptor.k}); ${r.checks} checks, ${r.failedChecks} failed, ${r.repairs} repairs, ${r.moves} moves, ${r.spent} sat paid`);
@@ -143,6 +182,16 @@ const show = () => {
 };
 if (a.status) {
   show();
+  if (endowed) {
+    const t = endowed.terms;
+    console.log(`endowed: ${t.periods} periods of ${t.periodSec} s from ${new Date(t.start * 1000).toISOString()}; the hosts claim each period themselves`);
+    for (const p of agent.report.pieces) {
+      const st = (await fetch(`${p.host}/storage/${agent.descriptor.pieces[p.index]!.sha256}/status`).then((r) => (r.ok ? r.json() : undefined), () => undefined)) as { periodsPaid?: number; paidUntil?: number } | undefined;
+      console.log(`  piece ${p.index} at ${p.host}: ${st ? `${st.periodsPaid} periods paid, paid until ${st.paidUntil ? new Date(st.paidUntil * 1000).toISOString() : '-'}` : 'not there (the auditors may have moved it)'}`);
+    }
+  }
+} else if (endowed) {
+  console.log('this backup is endowed: the hosts are paid from it and the auditors check them, so this agent no longer pays or repairs (--status to look)');
 } else if (a.watch) {
   console.log('checking each host once per period, repairing, and looking for cheaper hosts every few minutes; Ctrl-C to stop');
   const pieceBytes = agent.descriptor.shardSize;
