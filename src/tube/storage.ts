@@ -345,6 +345,7 @@ export async function startStorage(o: StorageOptions) {
             e.slots = e.slots.filter((y) => y !== x);
             c.periodsPaid++;
             c.earned += net;
+            c.lastPaid = Date.now(); // after the last period, a grace period for someone to renew
             stats.periodsPaid++;
             stats.earned += net;
             stats.endowClaimed++;
