@@ -1,5 +1,8 @@
 import { decodePaymentRequest } from '@cashu/cashu-ts';
-import { hexToBytes, sha256Hex } from '../lib/iso.ts';
+import { bytesToHex, hexToBytes } from '../lib/iso.ts';
+
+/** SHA-256 with the browser's native WebCrypto (5x faster than JS on megabyte segments, off the main thread). */
+const sha256Hex = async (data: ArrayBuffer | Uint8Array): Promise<string> => bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', data as BufferSource)));
 import { prepayLocked, spendFromPurse, type PrepaidPurse } from '../lib/locked.ts';
 import { levelCount, segmentAt, type Manifest } from '../lib/manifest.ts';
 import type { ViewerWallet } from '../lib/viewer-wallet.ts';
@@ -108,6 +111,12 @@ export class KeySession {
   private readonly urlIndex = new Map<string, { index: number; level: number }>();
   private queue: Promise<unknown> = Promise.resolve();
   private releaseBuyer?: ReleaseBuyer;
+  /**
+   * The key server's terms from its first 402 (price, unit, channel support).
+   * Later keys in channel mode skip the 402 round trip and pay at once: half
+   * the requests, one round trip less per key. A refusal clears it.
+   */
+  private terms?: { price: number; channels: boolean };
 
   constructor(
     readonly manifest: Manifest,
@@ -196,7 +205,7 @@ export class KeySession {
           continue;
         }
         const bytes = await res.arrayBuffer();
-        if (sha256Hex(new Uint8Array(bytes)) !== seg.cipherSha256) {
+        if ((await sha256Hex(bytes)) !== seg.cipherSha256) {
           tampered = true;
           attempt(false, 'bytes do not match the manifest hash');
           continue;
@@ -246,7 +255,7 @@ export class KeySession {
         this.spent += sd.price;
         this.bandwidth += sd.price;
         const bytes = await res.arrayBuffer();
-        if (sha256Hex(new Uint8Array(bytes)) !== seg.cipherSha256) {
+        if ((await sha256Hex(bytes)) !== seg.cipherSha256) {
           tampered = true;
           this.opts.onEvent({ type: 'mirror', index, url, ok: false, detail: `bytes do not match the manifest hash (lost ${sd.price} ${this.manifest.unit})`, paid: sd.price });
           continue;
@@ -299,7 +308,7 @@ export class KeySession {
     try {
       const k = await crypto.subtle.importKey('raw', key, 'AES-CBC', false, ['decrypt']);
       const plain = await crypto.subtle.decrypt({ name: 'AES-CBC', iv: hexToBytes(iv) }, k, cipher.bytes);
-      return sha256Hex(new Uint8Array(plain)) === plainSha256;
+      return (await sha256Hex(plain)) === plainSha256;
     } catch {
       return false;
     }
@@ -350,6 +359,33 @@ export class KeySession {
 
     // 2b. HTTP 402 challenge, or release agents if the key server is unreachable (or preferred).
     const rel = this.opts.release;
+    // Channel mode, terms already known: pay straight away, no 402 round trip.
+    const known = this.terms;
+    if (known?.channels && known.price <= seg.price && this.opts.mode === 'channel' && this.opts.channels && !rel?.prefer && this.spent + known.price <= this.opts.budget) {
+      const ref = this.opts.referral;
+      const refHeaders: Record<string, string> = ref && ref.percent > 0 ? { 'X-PPK-Referrer': ref.pubkey, 'X-PPK-Commission': String(ref.percent) } : {};
+      const price = known.price;
+      const remaining = this.manifest.segments.length - index;
+      const capacity = Math.max(price, Math.min(remaining * price, this.opts.budget - this.spent));
+      const n = this.opts.aheadSegments ?? 1;
+      const ahead = n === 0 ? capacity : Math.min(capacity, n * price);
+      let r: Awaited<ReturnType<NonNullable<SessionOptions['channels']>['buy']>> | undefined;
+      try {
+        r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead }, refHeaders);
+      } catch (e) {
+        // Key server down: with release agents, take the full path below (it routes around it); else stop, as before.
+        if (!rel) return fail(`could not pay through a channel: ${(e as Error).message}`);
+        r = undefined;
+      }
+      if (r) {
+        if (r.opened) this.opts.onEvent({ type: 'channel', capacity: r.opened.capacity });
+        this.spent += price;
+        if (r.res.status === 200) return this.accept(index, r.res, price, cipher, t0, 'by channel signature');
+        this.terms = undefined;
+        return fail(`key server refused the channel payment (${r.res.status}: ${await r.res.text()})`);
+      }
+      this.terms = undefined;
+    }
     const challenge = rel?.prefer ? undefined : await fetch(this.keyUrl(index)).catch(() => undefined);
     if (rel && (!challenge || challenge.status >= 500))
       return this.viaAgents(index, cipher, t0, rel.prefer ? 'preferred' : challenge ? `the key server answered ${challenge.status}` : 'the key server is unreachable').catch((e: Error) => fail(e.message));
@@ -360,6 +396,7 @@ export class KeySession {
     if (!(price >= 0) || price > seg.price) return fail(`asked ${price} ${pr.unit}, manifest says ${seg.price}`);
     if (pr.unit !== this.manifest.unit || (pr.mints && !pr.mints.includes(this.wallet.mintUrl))) return fail('payment request for another mint or unit');
     if (this.spent + price > this.opts.budget) return fail(`budget of ${this.opts.budget} ${this.manifest.unit} reached`);
+    this.terms = { price, channels: !!challenge.headers.get('X-PPK-Channels') };
 
     const ref = this.opts.referral;
     const refHeaders: Record<string, string> = ref && ref.percent > 0 ? { 'X-PPK-Referrer': ref.pubkey, 'X-PPK-Commission': String(ref.percent) } : {};

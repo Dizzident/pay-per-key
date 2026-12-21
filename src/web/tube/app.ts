@@ -737,6 +737,10 @@ async function watch(pk: string, d: string) {
       void video.play();
     }, 1000);
   };
+  // Play pressed while the player was still loading (slow network): that play event came before
+  // this handler existed, so start now rather than leave the video waiting forever.
+  if (!video.paused) video.onplay(new Event('play'));
+  video.dataset.ready = '1';
   video.onplaying = () => {
     status.textContent = sponsored && !s.stopped && s.spent === 0 ? `Playing free: ${site.name} pays ${nameOf(pk)} for this video.` : `Playing. Budget ${settings.budget} sat for this video; ${settings.mode === 'locked' ? 'prepaying a locked batch' : settings.mode === 'channel' ? 'paying through a channel' : 'paying per segment'}.`;
     status.classList.remove('bad');
