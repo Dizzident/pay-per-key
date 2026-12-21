@@ -20,6 +20,7 @@ import {
   type CloseRequest,
 } from './channel-wire.ts';
 import type { StateDb } from './state-db.ts';
+import { signTowerUpload, towerAccount } from '../tube/watchtower.ts';
 
 /** How long an exact retry of a channel payment is served the same item free. */
 const RETRY_MS = 120_000;
@@ -47,6 +48,8 @@ export interface ChannelStats {
   channelPayments: number;
   channelSignatures: number;
   channelsClosed: number;
+  /** Channels found blocked: the mint had already signed an output of their close (see docs/CHANNELS.md). */
+  channelsBlocked: number;
   mintRedemptions: number;
   rejected: number;
 }
@@ -77,6 +80,29 @@ export interface ChannelReceiverOptions {
    */
   db?: StateDb;
   log: (msg: string) => void;
+  /**
+   * Detecting a payer who blocks the close (docs/CHANNELS.md, "A payer can
+   * block the close"): the commitment is checked at the mint (one read-only
+   * NUT-09 call) before a channel's first payment, before each close, every
+   * `checkOutputsMs` (default 60 s) for channels paid since their last
+   * check, and before accepting a payment that takes the balance more than
+   * `maxUnverifiedIncrease` beyond the last check (default: unlimited).
+   */
+  maxUnverifiedIncrease?: number;
+  checkOutputsMs?: number;
+  /** Close a channel once its balance reaches this (the payer goes on in a new one): caps what a blocked close can cost. */
+  closeAbove?: number;
+  /** Most proofs in any swap of a channel (default: the mint's max_array_length, at most 1000, less 10). */
+  maxProofs?: number;
+  /**
+   * A watchtower (src/tube/watchtower.ts) that closes our channels if we
+   * cannot: it is sent the close at the latest balance (a complete swap
+   * request, both signatures) whenever the balance went up, to submit at
+   * expiry − `leadSec` (default 120 s, after our own close at
+   * `closeMarginSec`). `payFee` pays the tower's fee for a new channel
+   * (an encoded token), or returns undefined to skip that channel.
+   */
+  watchtower?: { url: string; accountSk: string; everyMs?: number; leadSec?: number; payFee?: (amount: number) => Promise<string | undefined> };
 }
 
 export type Send = (status: number, body: string | Uint8Array, headers?: Record<string, string>) => void;
@@ -91,6 +117,8 @@ interface Usage {
   lastPaid: number;
   /** The close, once done (or given up): what the payer is told. */
   closed?: CloseReply;
+  /** Balance of the close last handed to the watchtower. */
+  towerBalance?: number;
 }
 
 /** One row per channel in the StateDb: the NUT-XX record and our usage of it, written together. */
@@ -101,6 +129,7 @@ interface Row {
   lastPaid: number;
   bought: [string, number][];
   closed?: CloseReply;
+  towerBalance?: number;
 }
 
 /**
@@ -127,16 +156,18 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     if (!table) return;
     const now = Date.now();
     for (const [item, at] of u.bought) if (now - at >= RETRY_MS) u.bought.delete(item);
-    const row: Row = { record: rec, consumed: u.consumed, sales: u.sales, lastPaid: u.lastPaid, bought: [...u.bought], closed: u.closed };
-    // Kept a day past expiry: until then the channel must not be reopened.
-    table.put(rec.channel_id, row, rec.params.expiry_timestamp + 86_400);
+    const row: Row = { record: rec, consumed: u.consumed, sales: u.sales, lastPaid: u.lastPaid, bought: [...u.bought], closed: u.closed, towerBalance: u.towerBalance };
+    // Kept a day past expiry (until then the channel must not be reopened),
+    // and for as long as a close's proofs are not in our wallet yet.
+    const unswept = (rec.status === 'closed' || rec.status === 'closing') && !rec.swept;
+    table.put(rec.channel_id, row, unswept ? undefined : rec.params.expiry_timestamp + 86_400);
   }
   const restored: Record<string, ReceiverChannelRecord> = {};
   if (table) {
     o.db!.prune();
     for (const [id, r] of table.all()) {
       restored[id] = r.record;
-      usage.set(id, { consumed: r.consumed, bought: new Map(r.bought), sales: r.sales, lastPaid: r.lastPaid, closed: r.closed ?? undefined });
+      usage.set(id, { consumed: r.consumed, bought: new Map(r.bought), sales: r.sales, lastPaid: r.lastPaid, closed: r.closed ?? undefined, towerBalance: r.towerBalance });
       if (!keysets.some((k) => k.id === r.record.params.keyset_id)) {
         try {
           keysets.push(keysetInfoFromWallet(o.wallet, r.record.params.keyset_id));
@@ -158,6 +189,8 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       // No payment is taken this close to expiry (or within the close margin, if shorter).
       closeMarginSec: Math.min(closeMargin, 30),
       maxCapacity: o.maxCapacity ?? 1_000_000,
+      maxProofs: o.maxProofs ?? Math.min(o.wallet.getMintInfo().maxArrayLength, 1000) - 10,
+      outputCheck: { maxUnverifiedIncrease: o.maxUnverifiedIncrease },
     },
     { channels: restored },
     { persist: writeRow },
@@ -191,25 +224,27 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
   };
 
   /**
-   * Execute the close at the mint. If that fails because the funding is
-   * already spent (we closed and crashed before saving, or the payer refunded
-   * after expiry), ask the mint which of our outputs it signed (NUT-09) instead.
+   * Execute the close at the mint. If the funding is already spent (we closed
+   * and crashed before saving, a watchtower closed it for us, or the payer
+   * refunded after expiry), ask the mint which of our outputs it signed
+   * (NUT-09) instead.
    */
   async function execute(id: string, cooperative?: PaymentUpdate): Promise<{ proofs: Proof[]; reply: CloseReply }> {
     try {
       const { proofs, notice } = await rcv.close(id, o.wallet, { cooperative });
       return { proofs, reply: { ...notice, executed: true } };
     } catch (e) {
-      if (e instanceof SpilmanError && e.code !== 'channel_closed') throw e;
+      if (e instanceof SpilmanError && !['channel_closed', 'funding_spent'].includes(e.code)) throw e;
       const rec = record(id)!;
       const states = await o.wallet.checkProofsStates(rec.funding).catch(() => []);
       if (!states.length || !states.every((st) => st.state === 'SPENT')) throw e;
-      const { proofs: all, balance } = await rcv.recoverClose(id, o.wallet);
+      const tower = usage.get(id)?.towerBalance;
+      const { proofs: all, balance } = await rcv.recoverClose(id, o.wallet, tower === undefined ? [] : [tower]);
       // Our outputs, unless we already swept them into our wallet before the
       // crash (then the money is there, restored by the wallet itself).
       const st = all.length ? await o.wallet.checkProofsStates(all) : [];
       const proofs = all.filter((_, i) => st[i]?.state === 'UNSPENT');
-      o.log(`channel ${id.slice(0, 8)}: funding already spent; recovered ${proofs.reduce((t, p) => t + p.amount.toNumber(), 0)} ${o.unit} of our outputs from the mint${all.length > proofs.length ? ' (the rest already swept into our wallet)' : ''}`);
+      o.log(`channel ${id.slice(0, 8)}: funding already spent; recovered ${proofs.reduce((t, p) => t + p.amount.toNumber(), 0)} ${o.unit} of our outputs from the mint (closed at ${balance})${all.length > proofs.length ? ' (the rest already swept into our wallet)' : ''}`);
       // The payer restores its own outputs from the mint (NUT-09).
       return { proofs, reply: { channel_id: id, balance, sender_signatures: [], executed: true } };
     }
@@ -225,11 +260,20 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     return p;
   }
 
+  function noteBlocked(id: string) {
+    const rec = record(id)!;
+    o.stats.channelsBlocked++;
+    o.log(
+      `ALERT: channel ${id.slice(0, 8)} is BLOCKED: the mint already signed ${rec.blocked?.signed ?? '?'} output(s) of its close at balance ${rec.blocked?.balance ?? rec.balance}, so it cannot be closed; the payer can take back the ${rec.balance} ${o.unit} it signed after expiry. No more payments are taken on it.`,
+    );
+  }
+
   /** Execute the latest commitment at the mint (one swap) and sweep our outputs (one more). */
   async function doClose(id: string, why: string, final?: PaymentUpdate): Promise<CloseReply | undefined> {
     const rec = record(id);
     const u = usage.get(id);
     if (!rec || !u || u.closed) return u?.closed;
+    if (rec.status === 'blocked') throw new Error('channel blocked: it cannot be closed');
     // The payer may settle for less than it signed (credit it prepaid but did
     // not use), never for less than the items it actually bought.
     let cooperative: PaymentUpdate | undefined;
@@ -244,7 +288,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
         o.stats.mintRedemptions++;
         const out = await execute(id, final);
         u.closed = out.reply;
-        persist(id);
+        rcv.markSwept(id); // nothing of ours in it; persists the row, with u.closed
         o.stats.channelsClosed++;
         o.log(`closed unused channel ${id.slice(0, 8)} (${why}): everything back to the payer`);
         return u.closed;
@@ -255,18 +299,26 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       return u.closed;
     }
     o.stats.mintRedemptions++;
-    const out = await execute(id, cooperative);
+    let out;
+    try {
+      out = await execute(id, cooperative);
+    } catch (e) {
+      if (e instanceof SpilmanError && e.code === 'channel_blocked') noteBlocked(id);
+      throw e;
+    }
     // Our outputs are still locked to our (blinded) keys: collecting them is a
-    // second swap. If we crash in between, closing again recovers them (execute above).
+    // second swap. If we crash in between, closing again recovers them (execute
+    // above), and the record is kept until then.
     const net = out.proofs.length ? await o.collect(out.proofs, o.privkey) : 0;
     u.closed = out.reply;
+    rcv.markSwept(id); // persists the row, with u.closed
     persist(id);
     o.stats.channelsClosed++;
     o.log(`closed channel ${id.slice(0, 8)} (${why}): ${out.reply.balance} ${o.unit} over ${u.sales} ${o.items ?? 'sales'}, +${net} ${o.unit} after fees, two mint swaps in all`);
     return u.closed;
   }
 
-  const unclosed = () => Object.values(rcv.state.channels).filter((r) => !usage.get(r.channel_id)?.closed);
+  const unclosed = () => Object.values(rcv.state.channels).filter((r) => r.status !== 'blocked' && !usage.get(r.channel_id)?.closed);
 
   async function closeExpiring() {
     const now = Math.floor(Date.now() / 1000);
@@ -281,6 +333,75 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
   }
   const timer = setInterval(() => void closeExpiring(), o.checkMs ?? 30_000);
   timer.unref();
+
+  /**
+   * Check, at the mint, the commitment of every open channel paid since its
+   * last check: a payer may have blocked its close since (see
+   * docs/CHANNELS.md). A channel the mint has closed already (a watchtower)
+   * is recovered.
+   */
+  async function checkOutputs() {
+    for (const rec of Object.values(rcv.state.channels)) {
+      if (rec.status !== 'open' || !rec.signature || (rec.checked ?? -1) >= rec.balance) continue;
+      const id = rec.channel_id;
+      try {
+        const r = await rcv.checkCommitment(id, o.wallet);
+        if (r === 'blocked') noteBlocked(id);
+        if (r === 'spent') await closeChannel(id, 'closed at the mint already');
+      } catch (e) {
+        o.log(`error: checking channel ${id.slice(0, 8)} at the mint: ${(e as Error).message}`);
+      }
+    }
+  }
+  const checkTimer = setInterval(() => void checkOutputs(), o.checkOutputsMs ?? 60_000);
+  checkTimer.unref();
+
+  // ---- watchtower: hand it the latest close of each channel whose balance went up
+  const tower = o.watchtower;
+  const towerAcct = tower && towerAccount(tower.accountSk);
+  const towerSkipped = new Set<string>();
+  async function uploadToTower() {
+    if (!tower) return;
+    const now = Math.floor(Date.now() / 1000);
+    const leadSec = tower.leadSec ?? 120;
+    for (const rec of Object.values(rcv.state.channels)) {
+      const id = rec.channel_id;
+      const u = usage.get(id);
+      if (rec.status !== 'open' || !rec.signature || !u || u.closed || towerSkipped.has(id)) continue;
+      if ((u.towerBalance ?? 0) >= rec.balance) continue;
+      const closeBy = rec.params.expiry_timestamp - leadSec;
+      if (closeBy <= now) continue;
+      try {
+        const { balance, swap } = rcv.closeSwapRequest(id);
+        const body = JSON.stringify(signTowerUpload(tower.accountSk, id, { balance, closeBy, swap }));
+        const post = (headers: Record<string, string> = {}) =>
+          fetch(`${tower.url.replace(/\/$/, '')}/tower/${towerAcct}/${id}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body, signal: AbortSignal.timeout(10_000) });
+        let res = await post();
+        if (res.status === 402) {
+          const { fee } = (await res.json()) as { fee: number };
+          const token = await tower.payFee?.(fee).catch(() => undefined);
+          if (!token) {
+            towerSkipped.add(id);
+            o.log(`watchtower: no float to pay its ${fee} ${o.unit} fee; channel ${id.slice(0, 8)} is not watched`);
+            continue;
+          }
+          res = await post({ 'X-Cashu': token });
+        }
+        if (!res.ok) {
+          o.log(`error: watchtower refused channel ${id.slice(0, 8)}: ${res.status} ${(await res.text()).slice(0, 200)}`);
+          if (res.status === 409) towerSkipped.add(id);
+          continue;
+        }
+        u.towerBalance = balance;
+        persist(id);
+      } catch (e) {
+        o.log(`error: watchtower unreachable: ${(e as Error).message}`);
+        return;
+      }
+    }
+  }
+  const towerTimer = tower ? setInterval(() => void uploadToTower(), tower.everyMs ?? 30_000) : undefined;
+  towerTimer?.unref();
 
   const errorText = (e: unknown) => (e instanceof SpilmanError ? `${e.message} (${e.code})` : (e as Error).message);
 
@@ -340,13 +461,55 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     return false;
   }
 
-  /** Pay for one item (a key, a segment) from a channel. Returns an error message, or undefined if paid. */
-  function pay(header: string, path: string, item: string, price: number): string | undefined {
+  const BLOCKED = 'channel blocked: the mint already signed an output of its close';
+
+  /**
+   * Pay for one item (a key, a segment) from a channel. Resolves to an error
+   * message, or undefined if paid (and recorded). Offline, except when the
+   * channel's commitment must be checked at the mint first (its first
+   * payment, or past `maxUnverifiedIncrease`): one read-only restore call.
+   */
+  async function pay(header: string, path: string, item: string, price: number): Promise<string | undefined> {
+    const p = parsePaymentHeader(header);
+    const rec = p && record(p.channel_id);
+    if (p && rec?.status === 'open' && p.balance > rec.balance && rcv.needsCheck(p.channel_id, p.balance)) {
+      let signed = false;
+      try {
+        rcv.checkPayment(p); // only a payment the payer signed may cost us a mint call
+        signed = true;
+      } catch {
+        /* payNow says why */
+      }
+      if (signed) {
+        const r = await rcv.checkCommitment(p.channel_id, o.wallet, p.balance).catch((e: Error) => e);
+        if (r instanceof Error) {
+          o.log(`error: cannot check channel ${p.channel_id.slice(0, 8)} at the mint: ${r.message}`);
+          return 'cannot check this channel at the mint right now';
+        }
+        if (r === 'blocked') {
+          noteBlocked(p.channel_id);
+          o.stats.rejected++;
+          return BLOCKED;
+        }
+        if (r === 'spent') {
+          void closeChannel(p.channel_id, 'closed at the mint already').catch(() => undefined);
+          return 'channel closed';
+        }
+      }
+    }
+    const err = payNow(header, path, item, price);
+    if (!err && p && o.closeAbove !== undefined && (record(p.channel_id)?.balance ?? 0) >= o.closeAbove)
+      void closeChannel(p.channel_id, `balance reached ${o.closeAbove} ${o.unit}`).catch((e) => o.log(`error: closing ${p.channel_id.slice(0, 8)}: ${(e as Error).message}`));
+    return err;
+  }
+
+  function payNow(header: string, path: string, item: string, price: number): string | undefined {
     const p = parsePaymentHeader(header);
     if (!p) return 'malformed X-PPK-Channel header';
     const rec = record(p.channel_id);
     const u = usage.get(p.channel_id);
     if (!rec || !u) return 'unknown channel (open it first)';
+    if (rec.status === 'blocked') return BLOCKED;
     if (rec.status !== 'open' || u.closed) return 'channel closed';
     // A lost response retried with the same balance gets the item again. Any
     // payment that covers a new purchase is charged, even for an item sold
@@ -408,6 +571,14 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     closeAll: async () => {
       for (const r of unclosed()) await closeChannel(r.channel_id, 'closing everything').catch(() => undefined);
     },
-    stop: () => clearInterval(timer),
+    /** Check every open channel paid since its last check at the mint now (also run every `checkOutputsMs`). */
+    checkOutputs,
+    /** Hand the watchtower the latest closes now (also run every `watchtower.everyMs`). */
+    uploadToTower,
+    stop: () => {
+      clearInterval(timer);
+      clearInterval(checkTimer);
+      if (towerTimer) clearInterval(towerTimer);
+    },
   };
 }

@@ -95,7 +95,30 @@ The close only turns the signatures the creator holds into spendable ecash, like
 
 The creator then closes whenever it likes and is paid.
 
-The real risk is on the creator's side: **it must close before expiry**, or the viewer can take everything back (T2 in GAPS.md). That is a liveness requirement, not a hole in the payment.
+The real risk is on the creator's side: **it must close before expiry**, or the viewer can take everything back (T2 in GAPS.md). That is a liveness requirement, not a hole in the payment. A watchtower now covers it (below).
+
+There is one hole, though, in the draft's ordinary mode: **a viewer can block the close**. See the next section.
+
+### A payer can block the close (a protocol issue, pending the rerandomized mode)
+
+Every output of every commitment is deterministic, and the viewer knows them all: it signs them. A mint signs any blinded message only once ("outputs already signed"). So a viewer can take a few sats of its own ecash and have the mint sign **one** output of the commitment the creator will close with, for example one of its own change outputs, which it can then sweep back. When the creator closes, the mint refuses the whole swap. Nobody can close at that balance, and after expiry the viewer takes back the entire funding with its refund key. The cost to the viewer is one or two swap fees. The independent review reproduced this against Nutshell 0.22.1 (`test/spilman-review.test.ts`, "the attack").
+
+Ordinary mode has no fix: the outputs must be fixed in advance so the creator can verify payments offline, and anything fixed in advance can be signed in advance. The draft's **rerandomized mode** (the mint re-randomises each commitment output, NUT-03 PR #463) should remove it, because the point the mint finally signs is no longer one the viewer could have had signed before. That mode is not built, and needs a mint that supports it.
+
+What the receiver does now (`SpilmanReceiver` with `policy.outputCheck`, on by default in `channel-receiver.ts`) is **detect** it. It asks the mint, read-only (one NUT-09 restore call), whether any output of a commitment is already signed:
+- before a channel's first payment is accepted;
+- before every close, so no doomed swap is sent;
+- every `checkOutputsMs` (default 60 s), for open channels paid since their last check;
+- before accepting a payment that would take the balance more than `maxUnverifiedIncrease` beyond the last clean check (default: unlimited; 0 checks every new balance, at one mint call per signature).
+
+A channel found blocked is marked `blocked`, refuses further payments ("channel blocked"), is logged as an ALERT and counted in `stats.channelsBlocked`. A commitment whose outputs are signed while the funding is already spent is not a block: someone closed it (a watchtower, or our own close whose answer was lost), and it is recovered instead.
+
+What this bounds, honestly:
+- It stops a viewer who blocks and then keeps buying: nothing more is sold on a blocked channel, after at most `maxUnverifiedIncrease` (or one check interval) of further sales.
+- It does **not** stop a viewer who buys everything it wants and blocks the close afterwards. The block comes after the last payment, so no check before a payment can see it; the check before the close only saves a wasted swap. Such a viewer steals the whole channel balance for a swap fee or two. Outputs are shared between balances, so falling back to an earlier balance does not help either: the viewer can block those commitments too.
+- So the loss per attacking channel is bounded only by what one channel may hold. `closeAbove` (a receiver option) closes a channel as soon as its balance reaches a limit, and the payer carries on in a new channel (tested). Short, small channels, as in the demo (one per video), keep the exposure to one video's worth.
+
+Until the rerandomized mode is available, treat a channel's balance as at risk until its close has gone through.
 
 ### Buying more of the video per signature ("signing ahead")
 
@@ -119,7 +142,7 @@ Prepaying never protects the creator more: one key per signature already pays be
 
 | | Can | Cannot |
 |---|---|---|
-| **Viewer** | Stop paying at any time; close early and get the change at once, including credit it signed ahead but didn't use; recover the change from the mint if the creator vanishes; reclaim everything after expiry if the creator never closed | Spend the funding alone before expiry; take back a balance it has signed; settle for less than the keys it bought; fund two channels with the same proofs |
+| **Viewer** | Block the creator's close at that balance for a swap fee (see above: detected, not prevented); stop paying at any time; close early and get the change at once, including credit it signed ahead but didn't use; recover the change from the mint if the creator vanishes; reclaim everything after expiry if the creator never closed | Spend the funding alone before expiry; take back a balance it has signed; settle for less than the keys it bought; fund two channels with the same proofs |
 | **Creator** | Close at any time at the highest balance it holds | Take more than the viewer signed; spend the viewer's change (locked to the viewer); learn who the viewer is (it sees one pseudonymous key per channel) |
 | **Mint** | See one swap at open and one at close; see that it is a two-party lock | See individual payments, or link the funding to the viewer's top-up (blind signatures) |
 | **Someone who copies a payment header** | Nothing | Replay it (balances only go up) or spend it (it needs the creator's signature too) |
@@ -186,7 +209,9 @@ Key servers scale out too:
 - **Purchases on one channel are linkable (V2).** The creator sees one pseudonym buy a series of keys. With a token per key, only a single viewing was linkable, by timing.
 
   The demo opens a channel per video watched and closes it at the end. That links nothing beyond what streaming already reveals, and costs about 3 swaps per video. Longer channels save mint load and link more.
-- **The creator must close in time (T2).** After expiry the viewer can take back everything, including what it paid. The key server closes channels 5 minutes before expiry, and the test "takes everything back after expiry" shows what happens if it doesn't. A watchtower could do this for creators.
+- **The creator must close in time (T2).** After expiry the viewer can take back everything, including what it paid. The key server closes channels 5 minutes before expiry, and the test "takes everything back after expiry" shows what happens if it doesn't.
+
+  A **watchtower** (`src/tube/watchtower.ts`) now covers a key server that is down. With the `channels.watchtower` option, the key server hands the tower, for each channel whose balance went up, the close itself: a complete `/v1/swap` request at the latest balance with both signatures (`SpilmanReceiver.closeSwapRequest`), signed with the creator's tower-account key, to submit at expiry − `leadSec` (default 120 s, after the key server's own close). The tower's fee for a new channel is paid from the key server's purse; with no float, the channel is not watched. The tower can only make the mint pay both parties their deterministic outputs, each locked to its owner. When the key server comes back, it finds the funding spent and recovers its outputs from the mint (NUT-09), and the viewer does the same (test `a watchtower closes the channels of a key server that died`). A blocked channel cannot be closed by the tower either.
 - **Earnings arrive at close.** Money in open channels isn't spendable yet, so commission payouts to sites (Phase 6) wait for a close. The key server closes idle channels when a site claims. If a viewer's or site's channel is closed under them, their next purchase opens a new one and the old change is collected (tested).
 - **State must survive restarts (E1, fixed in Phase 10).** Losing the latest signature loses the creator's money; losing the record of used funding lets one funding back two channels; losing how much prepaid credit was used lets it be spent twice. Each channel is now one row in SQLite (`src/lib/state-db.ts`), written durably before the key goes out (about 28 µs on an NVMe disk). A close the mint executed but the server never recorded is recovered from the mint (NUT-09), and the server's own wallet uses deterministic secrets (NUT-13), so a crash between the mint's answer and saving the proofs loses nothing (`test/persistence.test.ts`).
 - **Money waits in channels.** A viewer's capacity is locked until close: at the end of the video in the demo, or at expiry at the latest. A site keeps 200 sat per creator it sponsors.
@@ -214,6 +239,17 @@ Not specified by the draft, and ours (`src/lib/channel-wire.ts`):
 
 Our choices where the draft is ambiguous are listed in the commit that added `src/lib/spilman/` and in its comments. Among them: funding inputs are spent in funding order, the mint URL is normalised only by dropping a trailing `/`, the receiver also checks that `input_fee_ppk` is the keyset's fee and that the funding covers the capacity, and a balance must be 1 to `capacity`.
 
+Hardening beyond the draft (after an independent review; regression tests in `test/spilman-review.test.ts` and `test/channel-guard.test.ts`):
+- the blocked-close detection above;
+- **proof counts**: a channel is refused if its funding, or a commitment at any balance (a cheap upper bound), would need more proofs than the mint accepts in one request (`maxProofs`, default the mint's `max_array_length`, at most 1000, less 10). The sender refuses to create such a channel too. Otherwise the creator could accept payments on a channel the mint will never let it close;
+- **cheap rejection of hostile opens**: `POST /channel/open` needs no authentication, so everything that costs nothing comes first, before any curve operation or any work sized by the sender's numbers: parameters, a lower bound on `maximum_amount_for_one_output` (the funding must fit in `maxProofs` outputs of that size), proof counts by arithmetic, `funding_token_amount` at most `maxFundingFactor` (2) times the minimum for the capacity, and the number of funding proofs;
+- **canonical points**: a funding proof's `C` must be lowercase compressed SEC1 (`C === pointFromHex(C).toHex(true)`);
+- **keyset lifetime**: a keyset whose `final_expiry` is not after the channel's expiry is refused by both sides;
+- **the inverse scan**: `inverse_deterministic_value` scans until no larger amount can be the first answer (bounded by the fee growth), instead of a fixed `3y + 64` that was wrong for steep fees; if each output costs its own value in fees, it fails at once;
+- **the mint's answers**: every swap answer must have one signature per output, and every signature a valid DLEQ proof, on channel and on wallet outputs alike;
+- **refund timing**: the refund path is used only once `now > expiry_timestamp`;
+- **crash windows**: sweep outputs (both parties) and refund outputs are persisted before their swap and kept afterwards, so their proofs can be fetched again from the mint until the caller has stored them (`sweep()` and `refundProofs()` are idempotent); a funding swap whose answer is lost is restored from the mint (`restoreFunding`), by the payer too; and a receiver keeps a closed channel's record (and its database row) until its proofs are swept.
+
 Not built:
 - the **rerandomized** commitment mode (mint-derived points, `rerandomize: true` swaps). A channel that asks for it is refused with `unsupported_mode`;
 - the planned **V3** extension: V3 keysets (no DLEQ, a transcript that commits to the output keysets, `active_until`), a taproot-style funding tree, and the MuSig2 cooperative close straight into fresh outputs;
@@ -224,5 +260,5 @@ Not built:
 1. The draft's rerandomized mode, then its V3 cooperative close, as they settle.
 2. Interoperate with another NUT-XX implementation (the reference one in the draft's PR, or cdk-spilman) over a shared transport.
 3. Pay mirrors per byte through the same channels (gap D1). Hosting then becomes a business, with the same mint load.
-4. A watchtower service that closes expiring channels for creators who are offline.
+4. The rerandomized mode, above all, to remove the blocked close. Meanwhile, a default `closeAbove` sized to what a creator is willing to lose per channel.
 5. Make channel length a viewer setting: per video for privacy, per creator and day for fewer mint operations.

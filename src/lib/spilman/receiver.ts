@@ -6,13 +6,27 @@
  * Checking a channel or a payment is synchronous, and so is the `persist`
  * hook: a service can write the changed record to durable storage before it
  * hands out what was paid for, with no await in between.
+ *
+ * The draft's ordinary mode has one weakness this module can only detect,
+ * not prevent: every commitment output is deterministic, and a mint signs a
+ * blinded message only once, so Alice can have the mint sign one of the
+ * outputs of a commitment (one of her own, with her own money, and sweep it
+ * back) before Charlie closes. The mint then refuses Charlie's close
+ * ("outputs already signed") and Alice takes the whole funding back after
+ * expiry. With `policy.outputCheck`, Charlie asks the mint (NUT-09 restore,
+ * read-only) whether any output of a commitment is already signed: before
+ * the first payment, whenever the balance accepted since the last check
+ * would pass `maxUnverifiedIncrease`, on demand (checkCommitment), and
+ * before closing. A channel found blocked is marked `blocked` and takes no
+ * more payments. See docs/CHANNELS.md for what this does and does not bound.
  */
-import { Keyset, type OutputData, type Proof, type Wallet } from '@cashu/cashu-ts';
-import { SpilmanChannel, blindSigToJSON, proofFromJSON, proofToJSON, type ProofJSON } from './channel.ts';
+import { Keyset, OutputData, type Proof, type Wallet } from '@cashu/cashu-ts';
+import { AmountRules, DEFAULT_MAX_PROOFS, keysetAmounts } from './amounts.ts';
+import { SpilmanChannel, blindSigToJSON, checkFundingState, expectSignatures, proofFromJSON, proofToJSON, type ProofJSON } from './channel.ts';
 import { pubkeyOf } from './derive.ts';
 import { SpilmanError, deriveChannelSecret, normalizeMint, parseChannelParams, type ChannelParams } from './params.ts';
 import type { ChannelOpen, CloseNotice, PaymentUpdate } from './sender.ts';
-import { restoreOutputs, sweepCommitmentProofs, type TrustedKeyset } from './settle.ts';
+import { countSignedOutputs, discoverOutputs, restoreOwnOutputs, sweepCommitmentProofs, sweepOutputsFor, type TrustedKeyset } from './settle.ts';
 
 export interface ReceiverPolicy {
   /** Mint keysets Charlie trusts (public keys included): the only ones a channel may be funded from. */
@@ -24,6 +38,22 @@ export interface ReceiverPolicy {
   /** Payments are refused within this many seconds of expiry: Charlie must close before Alice can refund. */
   closeMarginSec: number;
   maxCapacity?: number;
+  /**
+   * Most proofs any swap of the channel may need: its funding inputs, the
+   * commitment outputs at any balance, a sweep's inputs. Default
+   * DEFAULT_MAX_PROOFS; set it below the mint's `max_array_length`.
+   */
+  maxProofs?: number;
+  /** `funding_token_amount` may be at most this many times the minimum for the capacity (default 2). */
+  maxFundingFactor?: number;
+  /**
+   * Detect a sender blocking the close (see the module comment). Without it,
+   * everything is checked offline, as in the draft.
+   */
+  outputCheck?: {
+    /** Balance that may be accepted beyond the last clean check before a payment needs a new one (default: unlimited). */
+    maxUnverifiedIncrease?: number;
+  };
 }
 
 /**
@@ -41,11 +71,19 @@ export interface ReceiverChannelRecord {
   signature: string | null;
   /**
    * `closing`: the close swap was (or may have been) sent to the mint.
-   * `closed`: settled, or given up without a mint call (see abandon()).
+   * `closed`: settled (by us, a watchtower, or recovered), or given up without a mint call (see abandon()).
+   * `blocked`: some output of the commitment was already signed: the mint would refuse the close.
    */
-  status: 'open' | 'closing' | 'closed';
+  status: 'open' | 'closing' | 'closed' | 'blocked';
   /** The close swap, recorded before it is sent: its balance, Alice's signature for it, and the output keyset. */
-  close?: { balance: number; signature: string; keyset_id: string };
+  close?: { balance: number; signature?: string; keyset_id: string };
+  /** Highest balance whose commitment outputs the mint had not signed when last checked. */
+  checked?: number;
+  blocked?: { at: number; balance: number; signed: number };
+  /** Sweep outputs (serialized OutputData, as JSON), persisted before the sweep swap. */
+  sweep_outputs?: string[];
+  /** Our commitment proofs are in our wallet (or there were none): the record may go once expired. */
+  swept?: boolean;
 }
 
 /** Everything Charlie must persist (plain JSON). */
@@ -68,6 +106,15 @@ export interface PaymentAccepted {
   /** How much this update added (0 for a re-sent update). */
   increase: number;
 }
+
+/** A complete /v1/swap request (JSON). */
+export interface SwapRequestJSON {
+  inputs: (ProofJSON & { witness?: string })[];
+  outputs: { amount: number; id: string; B_: string }[];
+}
+
+/** What a check of a commitment's outputs found. */
+export type CommitmentCheck = 'clean' | 'blocked' | 'spent';
 
 export class SpilmanReceiver {
   readonly pubkey: string;
@@ -106,8 +153,8 @@ export class SpilmanReceiver {
     try {
       this.opts.persist?.(rec);
     } catch (e) {
+      for (const k of Object.keys(rec)) if (!(k in before)) delete (rec as unknown as Record<string, unknown>)[k];
       Object.assign(rec, before);
-      if (!('close' in before)) delete rec.close;
       throw e;
     }
   }
@@ -146,16 +193,21 @@ export class SpilmanReceiver {
   }
 
   /**
-   * Verify a new channel offline and start tracking it (balance 0). Checks,
-   * in the draft's order: acceptable parameters (expiry, trusted mint and
-   * active keyset for the unit, our key, capacity covered by the funding),
-   * the channel_id, then the funding token: exactly the deterministic
-   * outputs (amounts, secrets with the right blinded keys, locktime and
-   * refund) in the channel keyset, each with a valid DLEQ. A channel_id
-   * already closed is refused (replay); one already open is returned as is
-   * if the funding is the same.
+   * Verify a new channel offline and start tracking it (balance 0). The
+   * cheap checks come first, before any elliptic-curve work or anything sized
+   * by the sender's numbers: acceptable parameters (our key, a trusted and
+   * active keyset for the unit that outlives the channel, expiry, capacity),
+   * proof counts every swap of the channel can fit in a mint request, a
+   * funding amount within `maxFundingFactor` of the minimum that covers the
+   * capacity, and the number of funding proofs. Then, in the draft's order,
+   * the channel_id and the funding token: exactly the deterministic outputs
+   * (amounts, secrets with the right blinded keys, locktime and refund) in
+   * the channel keyset, each with a canonical C and a valid DLEQ. A
+   * channel_id already closed is refused (replay); one already open is
+   * returned as is if the funding is the same.
    */
   openChannel(open: ChannelOpen, now = Math.floor(Date.now() / 1000)): ReceiverChannelRecord {
+    if (typeof open !== 'object' || open === null) throw new SpilmanError('bad_params', 'malformed channel open');
     const p = parseChannelParams(open.params);
     if (p.receiver_pubkey !== this.pubkey) throw new SpilmanError('not_for_us', 'channel is for another receiver');
     const keyset = this.trustedKeyset(p);
@@ -163,16 +215,31 @@ export class SpilmanReceiver {
     if (p.expiry_timestamp < now + pol.minLifetimeSec) throw new SpilmanError('bad_expiry', 'expiry too soon');
     if (pol.maxLifetimeSec !== undefined && p.expiry_timestamp > now + pol.maxLifetimeSec) throw new SpilmanError('bad_expiry', 'expiry too far away');
     if (p.setup_timestamp >= p.expiry_timestamp) throw new SpilmanError('bad_expiry', 'setup_timestamp is not before expiry_timestamp');
+    if (keyset.final_expiry !== undefined && keyset.final_expiry <= p.expiry_timestamp) throw new SpilmanError('bad_expiry', 'the keyset expires before the channel');
     if (p.capacity < 1 || (pol.maxCapacity !== undefined && p.capacity > pol.maxCapacity)) throw new SpilmanError('bad_capacity', 'capacity out of range');
-    const ch = new SpilmanChannel(p, deriveChannelSecret(this.secretKey, p.sender_pubkey), keyset);
-    if (!ch.rules.fundingCovers(p.funding_token_amount, p.capacity))
-      throw new SpilmanError('bad_params', 'funding_token_amount does not cover the capacity after both swaps');
+    if (!Array.isArray(open.funding)) throw new SpilmanError('bad_funding', 'funding must be a list of proofs');
 
+    // ---- sizes, by arithmetic only
+    const most = pol.maxProofs ?? DEFAULT_MAX_PROOFS;
+    const F = p.funding_token_amount;
+    if (p.maximum_amount_for_one_output !== 0 && F / p.maximum_amount_for_one_output > most)
+      throw new SpilmanError('too_many_proofs', `maximum_amount_for_one_output ${p.maximum_amount_for_one_output} is too small: the funding alone would take more than ${most} proofs`);
+    const rules = new AmountRules(keysetAmounts(keyset.keys), p.maximum_amount_for_one_output, p.input_fee_ppk);
+    const nFunding = rules.countFor(F);
+    if (nFunding === undefined) throw new SpilmanError('bad_params', 'funding_token_amount cannot be made from the keyset');
+    if (nFunding > most) throw new SpilmanError('too_many_proofs', `the funding would take ${nFunding} proofs (at most ${most})`);
+    const worst = rules.countBound(F - rules.feeForInputs(nFunding)) + rules.countBound(0);
+    if (worst > most) throw new SpilmanError('too_many_proofs', `a commitment could take up to ${worst} outputs (at most ${most})`);
+    if (!rules.fundingCovers(F, p.capacity)) throw new SpilmanError('bad_params', 'funding_token_amount does not cover the capacity after both swaps');
+    const minimum = rules.minimumFundingAmount(p.capacity);
+    if (F > minimum * (pol.maxFundingFactor ?? 2)) throw new SpilmanError('bad_params', `funding_token_amount ${F} is far above the ${minimum} the capacity needs`);
+    if (open.funding.length !== nFunding) throw new SpilmanError('bad_funding', `expected ${nFunding} funding proofs, got ${open.funding.length}`);
+
+    // ---- the channel itself
+    const ch = new SpilmanChannel(p, deriveChannelSecret(this.secretKey, p.sender_pubkey), keyset);
     const existing = this.s.channels[ch.channelId];
     if (existing && existing.status !== 'open') throw new SpilmanError('replay', 'channel already closed');
-
     if (ch.stage1.refund === ch.stage1.sender) throw new SpilmanError('bad_funding', 'refund key equals data key');
-    if (!Array.isArray(open.funding)) throw new SpilmanError('bad_funding', 'funding must be a list of proofs');
     const funding = ch.verifyFunding(open.funding, keyset).map(proofToJSON);
 
     if (existing) {
@@ -194,6 +261,7 @@ export class SpilmanReceiver {
    */
   checkPayment(u: PaymentUpdate, now = Math.floor(Date.now() / 1000)): ReceiverChannelRecord {
     const rec = this.record(u.channel_id);
+    if (rec.status === 'blocked') throw new SpilmanError('channel_blocked', 'channel blocked: the mint already signed an output of its close, so it cannot be closed');
     if (rec.status !== 'open') throw new SpilmanError('channel_closed', 'channel closed');
     if (now >= rec.params.expiry_timestamp - this.policy.closeMarginSec) throw new SpilmanError('channel_expiring', 'channel too close to expiry');
     if (!Number.isSafeInteger(u.balance) || u.balance < 1 || u.balance > rec.params.capacity)
@@ -204,9 +272,54 @@ export class SpilmanReceiver {
     return rec;
   }
 
-  /** Check a payment (see checkPayment) and record it. */
+  /**
+   * Must the commitment at `balance` be checked at the mint (checkCommitment)
+   * before a payment to it is accepted? Only with `policy.outputCheck`: for
+   * the first payment, and when the increase since the last clean check
+   * would pass `maxUnverifiedIncrease`.
+   */
+  needsCheck(channelId: string, balance: number): boolean {
+    const oc = this.policy.outputCheck;
+    if (!oc) return false;
+    const rec = this.record(channelId);
+    if (rec.checked === undefined) return true;
+    if (rec.checked >= balance) return false;
+    return balance - rec.checked > (oc.maxUnverifiedIncrease ?? Infinity);
+  }
+
+  /**
+   * Ask the mint (NUT-09 restore: read-only) whether it has signed any
+   * output of the commitment at `balance` (default: the latest). `clean`:
+   * none, recorded as checked. `spent`: some are, and the funding is spent:
+   * someone closed the channel (we did and lost the answer, or a watchtower
+   * did); recover with recoverClose(). `blocked`: some are and the funding is
+   * not spent: nobody can close at this balance. An open channel is then
+   * marked blocked and takes no more payments.
+   */
+  async checkCommitment(channelId: string, wallet: Wallet, balance?: number): Promise<CommitmentCheck> {
+    const rec = this.record(channelId);
+    const b = balance ?? rec.balance;
+    const ch = this.channelFor(channelId);
+    const outs = ch.commitmentOutputs(b).map((o) => ch.blindedMessage(o));
+    const signed = await countSignedOutputs(wallet, outs);
+    if (signed === 0) {
+      if (rec.status === 'open' && (rec.checked === undefined || b > rec.checked)) this.update(rec, () => (rec.checked = b));
+      return 'clean';
+    }
+    if ((await checkFundingState(wallet.mint, rec.funding)) === 'spent') return 'spent';
+    if (rec.status === 'open')
+      this.update(rec, () => {
+        rec.status = 'blocked';
+        rec.blocked = { at: Math.floor(Date.now() / 1000), balance: b, signed };
+      });
+    return 'blocked';
+  }
+
+  /** Check a payment (see checkPayment) and record it. With `policy.outputCheck`, throws `check_required` when needsCheck(). */
   receivePayment(u: PaymentUpdate, now = Math.floor(Date.now() / 1000)): PaymentAccepted {
     const rec = this.checkPayment(u, now);
+    if (u.balance > rec.balance && this.needsCheck(rec.channel_id, u.balance))
+      throw new SpilmanError('check_required', `check the commitment at ${u.balance} at the mint first (checkCommitment)`);
     const increase = u.balance - rec.balance;
     if (increase > 0 || !rec.signature)
       this.update(rec, () => {
@@ -214,6 +327,21 @@ export class SpilmanReceiver {
         rec.signature = u.signature;
       });
     return { channel_id: rec.channel_id, balance: rec.balance, increase };
+  }
+
+  /**
+   * receivePayment, running the mint check first when the policy requires it
+   * (one NUT-09 restore call). Throws `channel_blocked` if the check finds the
+   * close blocked.
+   */
+  async receivePaymentChecked(u: PaymentUpdate, wallet: Wallet, now = Math.floor(Date.now() / 1000)): Promise<PaymentAccepted> {
+    const rec = this.checkPayment(u, now);
+    if (u.balance > rec.balance && this.needsCheck(rec.channel_id, u.balance)) {
+      const r = await this.checkCommitment(rec.channel_id, wallet, u.balance);
+      if (r === 'blocked') throw new SpilmanError('channel_blocked', 'channel blocked: the mint already signed an output of its close');
+      if (r === 'spent') throw new SpilmanError('channel_closed', 'channel already closed at the mint');
+    }
+    return this.receivePayment(u, now);
   }
 
   /** A payment that may open a channel: verify the channel first if it is new. */
@@ -229,7 +357,7 @@ export class SpilmanReceiver {
   /** Open channels with payments that are within `marginSec` (default: the policy's close margin) of expiry. */
   dueForClose(now = Math.floor(Date.now() / 1000), marginSec = this.policy.closeMarginSec): string[] {
     return Object.values(this.s.channels)
-      .filter((r) => r.status !== 'closed' && r.signature && now >= r.params.expiry_timestamp - marginSec)
+      .filter((r) => (r.status === 'open' || r.status === 'closing') && r.signature && now >= r.params.expiry_timestamp - marginSec)
       .map((r) => r.channel_id);
   }
 
@@ -245,6 +373,29 @@ export class SpilmanReceiver {
     return typeof u.signature === 'string' && this.channelFor(rec.channel_id).verifySenderSignature(rec.funding, u.balance, u.signature);
   }
 
+  /** The commitment swap at `balance` with both signatures (Alice's given), as the mint takes it. */
+  private swapRequest(rec: ReceiverChannelRecord, balance: number, aliceSig: string, keysetId = rec.params.keyset_id): SwapRequestJSON {
+    const ch = this.channelFor(rec.channel_id);
+    const funding = rec.funding.map(proofFromJSON);
+    const mine = ch.signDigest(ch.commitmentDigest(funding, balance), ch.stage1SecretKey('receiver', this.secretKey));
+    return {
+      inputs: rec.funding.map((f, i) => ({ ...f, ...(i === 0 && { witness: JSON.stringify({ signatures: [aliceSig, mine] }) }) })),
+      outputs: ch.commitmentOutputs(balance).map((o) => ({ amount: o.amount, id: keysetId, B_: o.B_ })),
+    };
+  }
+
+  /**
+   * The close at the latest balance as a complete /v1/swap request, both
+   * signatures included, without sending it: for a watchtower to submit if
+   * we cannot. Anyone holding it can only make the mint pay both parties
+   * their deterministic outputs (each locked to its owner).
+   */
+  closeSwapRequest(channelId: string): { balance: number; swap: SwapRequestJSON } {
+    const rec = this.record(channelId);
+    if (!rec.signature) throw new SpilmanError('nothing_to_close', 'no payment received on this channel');
+    return { balance: rec.balance, swap: this.swapRequest(rec, rec.balance, rec.signature) };
+  }
+
   /**
    * Close: add our stage-1 signature to Alice's and swap the funding token
    * into the commitment outputs. By default at the latest balance; with
@@ -252,8 +403,11 @@ export class SpilmanReceiver {
    * commitment proofs (locked to our per-proof keys; sweep them) and the
    * notice to send Alice. Our outputs use the channel keyset unless
    * `keysetId` names another (V1/V2 allow it; fees in stage 2 may then
-   * differ from the plan). A close left in `closing` (mint call failed or
-   * lost) can be retried with the same balance, or recovered (recoverClose).
+   * differ from the plan). With `policy.outputCheck`, the commitment is
+   * checked at the mint first: `channel_blocked` if Alice blocked it,
+   * `funding_spent` if someone else already closed it (use recoverClose). A
+   * close left in `closing` (mint call failed or lost) can be retried with
+   * the same balance, or recovered (recoverClose).
    */
   async close(
     channelId: string,
@@ -262,9 +416,10 @@ export class SpilmanReceiver {
   ): Promise<{ proofs: Proof[]; notice: CloseNotice }> {
     const rec = this.record(channelId);
     if (rec.status === 'closed') throw new SpilmanError('channel_closed', 'channel already closed');
+    if (rec.status === 'blocked') throw new SpilmanError('channel_blocked', 'channel blocked: the mint already signed an output of its close');
     if (normalizeMint(wallet.mint.mintUrl) !== normalizeMint(rec.params.mint)) throw new SpilmanError('wrong_mint', 'wallet is for another mint');
     let plan = rec.close;
-    if (!plan) {
+    if (!plan?.signature) {
       const coop = opts.cooperative;
       if (coop && (coop.channel_id !== channelId || !this.checkCooperative(coop))) throw new SpilmanError('bad_signature', 'cooperative close not signed by the sender');
       const balance = coop ? coop.balance : rec.balance;
@@ -272,17 +427,21 @@ export class SpilmanReceiver {
       if (!signature) throw new SpilmanError('nothing_to_close', 'no payment received on this channel');
       plan = { balance, signature, keyset_id: opts.keysetId ?? rec.params.keyset_id };
     }
-    const ch = this.channelFor(channelId);
-    const funding = rec.funding.map(proofFromJSON);
-    const mine = ch.signDigest(ch.commitmentDigest(funding, plan.balance), ch.stage1SecretKey('receiver', this.secretKey));
-    const p = plan;
+    if (rec.status === 'open' && this.policy.outputCheck) {
+      const r = await this.checkCommitment(channelId, wallet, plan.balance);
+      if (r === 'blocked') throw new SpilmanError('channel_blocked', 'channel blocked: the mint already signed an output of its close');
+      if (r === 'spent') throw new SpilmanError('funding_spent', 'the funding is already spent: someone closed the channel (recoverClose)');
+    }
+    const p = plan as { balance: number; signature: string; keyset_id: string };
     this.update(rec, () => {
       rec.status = 'closing';
       rec.close = p;
     });
+    const ch = this.channelFor(channelId);
+    const req = this.swapRequest(rec, p.balance, p.signature, p.keyset_id);
     const outs = ch.commitmentOutputs(p.balance);
-    const inputs = funding.map((f, i) => ({ ...f, witness: i === 0 ? JSON.stringify({ signatures: [p.signature, mine] }) : undefined }));
-    const { signatures } = await wallet.mint.swap({ inputs, outputs: outs.map((o) => ch.blindedMessage(o, p.keyset_id)) });
+    const { signatures } = await wallet.mint.swap({ inputs: req.inputs.map(proofFromJSON), outputs: outs.map((o) => ch.blindedMessage(o, p.keyset_id)) });
+    expectSignatures(signatures, outs.length);
     const proofs: Proof[] = [];
     const sender_signatures: CloseNotice['sender_signatures'] = [];
     outs.forEach((o, i) => {
@@ -290,7 +449,10 @@ export class SpilmanReceiver {
       if (o.context === 'receiver') proofs.push(ch.unblind(o, sig, wallet.getKeyset(sig.id)));
       else sender_signatures.push(blindSigToJSON(sig));
     });
-    this.update(rec, () => (rec.status = 'closed'));
+    this.update(rec, () => {
+      rec.status = 'closed';
+      if (!proofs.length) rec.swept = true;
+    });
     return { proofs, notice: { channel_id: channelId, balance: p.balance, sender_signatures } };
   }
 
@@ -301,41 +463,82 @@ export class SpilmanReceiver {
    */
   abandon(channelId: string) {
     const rec = this.record(channelId);
-    if (rec.status !== 'open') throw new SpilmanError('channel_closed', 'channel not open');
-    this.update(rec, () => (rec.status = 'closed'));
+    if (rec.status !== 'open' && rec.status !== 'blocked') throw new SpilmanError('channel_closed', 'channel not open');
+    this.update(rec, () => {
+      rec.status = 'closed';
+      rec.swept = true;
+    });
   }
 
   /**
-   * After a close whose result was lost: restore our commitment proofs
-   * (NUT-09) at the recorded close balance, or, if no close was recorded (a
-   * crash before the record reached the disk), at the latest balance: the
-   * only one we would have closed at.
+   * After a close whose result we do not have (our answer was lost, or a
+   * watchtower or another copy of us closed it): find our commitment proofs
+   * at the mint (the draft's NUT-09 discovery loop, whatever the balance).
+   * `balances` are the balances it may have been closed at, most likely
+   * first (default: the recorded close, then the latest); the one whose
+   * outputs match what the mint signed is reported.
    */
-  async recoverClose(channelId: string, wallet: Wallet): Promise<{ proofs: Proof[]; balance: number }> {
+  async recoverClose(channelId: string, wallet: Wallet, balances: number[] = []): Promise<{ proofs: Proof[]; balance: number }> {
     const rec = this.record(channelId);
-    const balance = rec.close?.balance ?? rec.balance;
     const ch = this.channelFor(channelId);
-    const mine = ch.commitmentOutputs(balance).filter((o) => o.context === 'receiver');
-    const got = await restoreOutputs(wallet, ch, mine);
-    if (got.some((p) => !p)) throw new SpilmanError('bad_restore', `the mint has not signed our outputs at balance ${balance}`);
-    if (rec.status !== 'closed') this.update(rec, () => (rec.status = 'closed'));
-    return { proofs: got as Proof[], balance };
-  }
-
-  /** Stage 2: swap our commitment proofs into fresh wallet proofs. */
-  sweep(channelId: string, wallet: Wallet, proofs: Proof[], outputs?: OutputData[]): Promise<Proof[]> {
-    return sweepCommitmentProofs(wallet, this.channelFor(channelId), 'receiver', this.secretKey, proofs, outputs);
+    const proofs = await discoverOutputs(wallet, ch, 'receiver');
+    if (!proofs.length) throw new SpilmanError('bad_restore', 'the mint has signed none of our outputs');
+    const found = new Set(proofs.map((p) => p.secret));
+    const candidates = [...new Set([rec.close?.balance, ...balances, rec.balance].filter((b): b is number => b !== undefined))];
+    const balance =
+      candidates.find((b) => {
+        const mine = ch.commitmentOutputs(b).filter((o) => o.context === 'receiver');
+        return mine.length === found.size && mine.every((o) => found.has(o.secret));
+      }) ??
+      rec.close?.balance ??
+      rec.balance;
+    if (rec.status !== 'closed')
+      this.update(rec, () => {
+        rec.status = 'closed';
+        rec.close ??= { balance, keyset_id: rec.params.keyset_id };
+      });
+    return { proofs, balance };
   }
 
   /**
-   * Drop closed (and never-paid) records whose expiry has passed: openChannel
-   * refuses expired channels, so they can no longer be replayed. Records with
-   * an unclosed payment are kept: after expiry Charlie can still close until
-   * Alice takes her refund. Returns the ids dropped (delete them from storage).
+   * Stage 2: swap our commitment proofs into fresh wallet proofs. The outputs
+   * are persisted (in the record) before the swap; calling this again after
+   * a crash returns the same proofs from the mint.
+   */
+  async sweep(channelId: string, wallet: Wallet, proofs: Proof[]): Promise<Proof[]> {
+    const rec = this.record(channelId);
+    if (rec.sweep_outputs) {
+      const done = await restoreOwnOutputs(wallet, rec.sweep_outputs.map((o) => JSON.parse(o)));
+      if (done) {
+        if (!rec.swept) this.update(rec, () => (rec.swept = true));
+        return done;
+      }
+    }
+    const ch = this.channelFor(channelId);
+    const outputs = rec.sweep_outputs?.map((o) => OutputData.deserialize(JSON.parse(o))) ?? sweepOutputsFor(wallet, ch, proofs);
+    if (!rec.sweep_outputs) this.update(rec, () => (rec.sweep_outputs = outputs.map((o) => JSON.stringify(OutputData.serialize(o)))));
+    const swept = await sweepCommitmentProofs(wallet, ch, 'receiver', this.secretKey, proofs, outputs);
+    this.update(rec, () => (rec.swept = true));
+    return swept;
+  }
+
+  /** Record that our commitment proofs are safely in our wallet (when collected some other way than sweep()). */
+  markSwept(channelId: string) {
+    const rec = this.record(channelId);
+    if (!rec.swept) this.update(rec, () => (rec.swept = true));
+  }
+
+  /**
+   * Drop records whose expiry has passed and that hold nothing more: closed
+   * and swept (or nothing to sweep), never paid, or blocked. openChannel
+   * refuses expired channels, so they can no longer be replayed. Records
+   * with an unclosed payment are kept (Charlie can still close until Alice
+   * takes her refund), and so are closed ones whose proofs are not swept yet.
+   * Returns the ids dropped (delete them from storage).
    */
   prune(now = Math.floor(Date.now() / 1000)): string[] {
     const gone = Object.values(this.s.channels)
-      .filter((r) => r.params.expiry_timestamp <= now && (r.status === 'closed' || !r.signature))
+      .filter((r) => r.params.expiry_timestamp <= now && ((r.status === 'closed' && r.swept) || (r.status === 'open' && !r.signature) || r.status === 'blocked'))
       .map((r) => r.channel_id);
     for (const id of gone) {
       delete this.s.channels[id];

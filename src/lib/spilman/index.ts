@@ -16,6 +16,11 @@
  * replay-protection state he must retain (returned as data for the caller to
  * persist; this module persists nothing itself).
  *
+ * Known weakness of ordinary mode (docs/CHANNELS.md): Alice can block
+ * Charlie's close by having the mint sign one commitment output in advance.
+ * SpilmanReceiver can only detect it (`policy.outputCheck`, checkCommitment);
+ * the rerandomized mode is the fix.
+ *
  * NOT implemented:
  *  - Rerandomized commitment mode (`commitment_mode: "rerandomized"`, TLV
  *    record 26): it needs the opt-in mint extension of NUT-03 PR #463, which

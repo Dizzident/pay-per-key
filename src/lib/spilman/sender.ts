@@ -15,10 +15,12 @@ import {
   type SerializedOutputData,
   type Wallet,
 } from '@cashu/cashu-ts';
-import { AmountRules, keysetAmounts } from './amounts.ts';
+import { AmountRules, DEFAULT_MAX_PROOFS, keysetAmounts } from './amounts.ts';
 import {
   SpilmanChannel,
   checkFundingState,
+  checkedProof,
+  expectSignatures,
   proofFromJSON,
   proofToJSON,
   type BlindSignatureJSON,
@@ -28,7 +30,7 @@ import {
 } from './channel.ts';
 import { pubkeyOf } from './derive.ts';
 import { SpilmanError, deriveChannelSecret, isValidPubkey, normalizeMint, parseChannelParams, type ChannelParams } from './params.ts';
-import { discoverOutputs, outputKeysetId, restoreOutputs, sweepCommitmentProofs } from './settle.ts';
+import { discoverOutputs, outputKeysetId, restoreOutputs, restoreOwnOutputs, sweepCommitmentProofs, sweepOutputsFor } from './settle.ts';
 
 // ---------------------------------------------------------------- messages (transport is out of the draft's scope)
 
@@ -72,8 +74,14 @@ export interface SenderState {
   balance: number;
   signature: string | null;
   status: 'unfunded' | 'open' | 'closed' | 'refunded';
-  /** Refund outputs prepared before the refund swap: kept so that a lost mint response can be restored. */
+  /**
+   * Refund outputs, persisted before the refund swap and kept after it, so
+   * that the proofs can be restored from the mint (refundProofs) until the
+   * caller has stored them, whenever the answer or the caller's save is lost.
+   */
   refund_outputs?: SerializedOutputData[];
+  /** Stage-2 sweep outputs, persisted before the sweep swap and kept after it, for the same reason. */
+  sweep_outputs?: SerializedOutputData[];
 }
 
 export interface SenderOptions {
@@ -95,6 +103,8 @@ export interface CreateChannelOptions {
   funding_token_amount?: number;
   /** Alice's channel key; a fresh ephemeral key by default. */
   senderSecretKey?: string;
+  /** Refuse channels whose swaps would need more proofs than this (default DEFAULT_MAX_PROOFS). */
+  maxProofs?: number;
 }
 
 export type RecoverResult =
@@ -139,6 +149,12 @@ export class SpilmanSender {
     });
     if (!rules.fundingCovers(params.funding_token_amount, params.capacity))
       throw new SpilmanError('bad_params', 'funding_token_amount does not cover the capacity after both swaps');
+    if (o.keyset.final_expiry !== undefined && o.keyset.final_expiry <= params.expiry_timestamp)
+      throw new SpilmanError('bad_expiry', 'the keyset expires before the channel');
+    const most = o.maxProofs ?? DEFAULT_MAX_PROOFS;
+    const n = rules.countFor(params.funding_token_amount)!;
+    const worst = rules.countBound(params.funding_token_amount - rules.feeForInputs(n)) + rules.countBound(0);
+    if (n > most || worst > most) throw new SpilmanError('too_many_proofs', `the channel would need swaps of up to ${Math.max(n, worst)} proofs (at most ${most}): raise maximum_amount_for_one_output or lower the capacity`);
     const channel = SpilmanChannel.fromSecretKey(params, sk, o.keyset, 'sender');
     const s = new SpilmanSender(
       { params, sender_secret_key: sk, channel_id: channel.channelId, funding: [], balance: 0, signature: null, status: 'unfunded' },
@@ -300,21 +316,12 @@ export class SpilmanSender {
     if (state === 'unspent') return { status: 'open' };
     if (state !== 'spent') return { status: 'unresolved', reason: `funding proofs are ${state}` };
     if (this.s.refund_outputs?.length) {
-      const outs = this.s.refund_outputs.map((o) => OutputData.deserialize(o));
-      const res = await wallet.mint.restore({ outputs: outs.map((o) => o.blindedMessage) });
-      if (res.outputs.length === outs.length) {
-        const byB = new Map(res.outputs.map((o, i) => [o.B_, res.signatures[i]!]));
-        const proofs = outs.map((o) => {
-          const sig = byB.get(o.blindedMessage.B_);
-          if (!sig) throw new SpilmanError('bad_restore', 'refund restore incomplete');
-          return o.toProof(sig, wallet.getKeyset(sig.id));
-        });
+      const proofs = await restoreOwnOutputs(wallet, this.s.refund_outputs);
+      if (proofs) {
         this.s.status = 'refunded';
-        delete this.s.refund_outputs;
         await this.save();
         return { status: 'refunded', proofs };
       }
-      if (res.outputs.length) return { status: 'unresolved', reason: 'only part of the refund outputs were signed' };
     }
     const proofs = await discoverOutputs(wallet, this.channel, 'sender');
     if (!proofs.length) return { status: 'unresolved', reason: 'funding spent but no outputs of ours found' };
@@ -331,7 +338,7 @@ export class SpilmanSender {
    */
   async reclaim(wallet: Wallet, now = Math.floor(Date.now() / 1000)): Promise<Proof[]> {
     if (this.s.status !== 'open') throw new SpilmanError('not_open', `channel is ${this.s.status}`);
-    if (now < this.s.params.expiry_timestamp) throw new SpilmanError('not_expired', 'the refund path opens at expiry_timestamp');
+    if (now <= this.s.params.expiry_timestamp) throw new SpilmanError('not_expired', 'the refund path opens after expiry_timestamp');
     const funding = this.funding();
     const fee = wallet.getFeesForProofs(funding).toNumber();
     const keyset = wallet.getKeyset(outputKeysetId(wallet, this.channel));
@@ -343,16 +350,44 @@ export class SpilmanSender {
     const sig = this.channel.signDigest(digest, this.channel.stage1SecretKey('refund', this.s.sender_secret_key));
     const inputs = funding.map((p, i) => ({ ...p, witness: i === 0 ? JSON.stringify({ signatures: [sig] }) : undefined }));
     const { signatures } = await wallet.mint.swap({ inputs, outputs: blinded });
-    const proofs = outputs.map((o, i) => o.toProof(signatures[i]!, wallet.getKeyset(signatures[i]!.id)));
+    expectSignatures(signatures, outputs.length);
+    const proofs = outputs.map((o, i) => checkedProof(o, signatures[i], wallet.getKeyset(signatures[i]!.id)));
+    // refund_outputs stay: until the caller has stored these proofs, refundProofs() can fetch them again.
     this.s.status = 'refunded';
-    delete this.s.refund_outputs;
     await this.save();
     return proofs;
   }
 
-  /** Stage 2: swap Alice's commitment proofs into fresh wallet proofs. */
-  sweep(wallet: Wallet, proofs: Proof[], outputs?: OutputData[]): Promise<Proof[]> {
+  /** After a refund (status 'refunded'): the refund proofs again, from the mint (NUT-09). */
+  async refundProofs(wallet: Wallet): Promise<Proof[]> {
+    if (this.s.status !== 'refunded' || !this.s.refund_outputs) throw new SpilmanError('not_refunded', 'no refund to restore');
+    const proofs = await restoreOwnOutputs(wallet, this.s.refund_outputs);
+    if (!proofs) throw new SpilmanError('bad_restore', 'the mint has not signed the refund outputs');
+    return proofs;
+  }
+
+  /**
+   * Stage 2: swap Alice's commitment proofs into fresh wallet proofs. The
+   * outputs are persisted before the swap and kept after it; calling this
+   * again (after a crash, with the same commitment proofs) returns the same
+   * swept proofs from the mint instead of failing on spent inputs.
+   */
+  async sweep(wallet: Wallet, proofs: Proof[]): Promise<Proof[]> {
+    if (this.s.sweep_outputs) {
+      const done = await restoreOwnOutputs(wallet, this.s.sweep_outputs);
+      if (done) return done;
+    }
+    const outputs = this.s.sweep_outputs?.map((o) => OutputData.deserialize(o)) ?? sweepOutputsFor(wallet, this.channel, proofs);
+    if (!this.s.sweep_outputs) {
+      this.s.sweep_outputs = outputs.map((o) => OutputData.serialize(o));
+      await this.save();
+    }
     return sweepCommitmentProofs(wallet, this.channel, 'sender', this.s.sender_secret_key, proofs, outputs);
+  }
+
+  /** Swept proofs of an earlier sweep(), from the mint (undefined if there was none, or it never reached the mint). */
+  async sweptProofs(wallet: Wallet): Promise<Proof[] | undefined> {
+    return this.s.sweep_outputs ? restoreOwnOutputs(wallet, this.s.sweep_outputs) : undefined;
   }
 
   /** Restore Alice's outputs of a close at a known balance (e.g. one Charlie reported without signatures). */

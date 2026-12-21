@@ -41,6 +41,16 @@ export interface KeyServerOptions {
     /** A channel with no payment for this long may be closed early to raise cash for a commission payout. */
     idleSec?: number;
     checkMs?: number;
+    /** See ChannelReceiverOptions: detecting a payer who blocks the close. */
+    maxUnverifiedIncrease?: number;
+    checkOutputsMs?: number;
+    closeAbove?: number;
+    /**
+     * A watchtower that closes our channels before they expire if this key
+     * server is down (src/tube/watchtower.ts). Its fee for each channel is
+     * paid from the purse; with no float, the channel is not watched.
+     */
+    watchtower?: { url: string; accountSk: string; everyMs?: number; leadSec?: number };
   };
   /**
    * Where money-bearing state survives restarts: channels, accepted locked
@@ -81,6 +91,7 @@ export interface KeyServerStats {
   /** Schnorr signatures checked for channel payments (fewer than payments when viewers sign ahead). */
   channelSignatures: number;
   channelsClosed: number;
+  channelsBlocked: number;
 }
 
 /**
@@ -136,7 +147,7 @@ function httpAuth(header: string | undefined, method: string, path: string): Nos
  * receives a bearer ecash token in the `X-Cashu` header (NUT-24), redeems it at
  * the mint (which makes double-spends fail), and returns a 16-byte AES key.
  */
-export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: Server; url: string; stats: KeyServerStats; purse: () => number; flush: () => Promise<void>; collectRelease: () => Promise<void>; closeExpiringChannels: () => Promise<void>; close: () => Promise<void> }> {
+export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: Server; url: string; stats: KeyServerStats; purse: () => number; flush: () => Promise<void>; collectRelease: () => Promise<void>; closeExpiringChannels: () => Promise<void>; checkChannelOutputs: () => Promise<void>; uploadToTower: () => Promise<void>; close: () => Promise<void> }> {
   const unit = opts.unit ?? 'sat';
   const log = opts.log ?? (() => {});
   const stateFile = opts.stateFile ?? join(opts.outDir, 'private', 'state.db');
@@ -155,7 +166,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     return p;
   };
   let crashOnce = opts.crashAfterMintOnce ?? false;
-  const stats: KeyServerStats = { releaseCollected: 0, keysSold: 0, earned: 0, rejected: 0, mintRedemptions: 0, pendingLocked: 0, commissionCreditedMsat: 0, commissionPaid: 0, channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0 };
+  const stats: KeyServerStats = { releaseCollected: 0, keysSold: 0, earned: 0, rejected: 0, mintRedemptions: 0, pendingLocked: 0, commissionCreditedMsat: 0, commissionPaid: 0, channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0 };
   const purseT = db.table<string>('purse');
   const queueT = db.table<string>('locked-queue');
   const seenT = db.table<1>('locked-seen');
@@ -254,8 +265,22 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
   // ---- payment channels (shared with any service that sells per request)
   const channelSk = opts.channels ? (opts.channels.privkey ?? opts.locked?.privkey) : undefined;
   if (opts.channels && !channelSk) throw new Error('channels need a receiver key (channels.privkey or locked.privkey)');
+  /** Pay a watchtower's fee from the purse (undefined if the purse cannot cover it and the swap fee). */
+  const payTowerFee = (amount: number) =>
+    serial(async () => {
+      const have = purse.reduce((t, p) => t + p.amount.toNumber(), 0);
+      if (have < amount + wallet.getFeesForProofs(purse).toNumber()) return undefined;
+      const { keep, send: out } = await wallet.ops.send(amount, purse).includeFees(true).run();
+      db.atomic(() => {
+        setPurse(keep);
+        dw.markSaved();
+      });
+      log(`paid a watchtower ${amount} ${unit} to watch a channel`);
+      return getEncodedToken({ mint: opts.mintUrl, unit, proofs: out });
+    });
+  const watchtower = opts.channels?.watchtower && { ...opts.channels.watchtower, payFee: payTowerFee };
   const receiver = opts.channels && channelSk
-    ? startChannelReceiver({ ...opts.channels, wallet, mintUrl: opts.mintUrl, unit, privkey: channelSk, stats, items: 'keys', log, db, collect: (proofs, sk) => redeem(proofs, sk) })
+    ? startChannelReceiver({ ...opts.channels, watchtower, wallet, mintUrl: opts.mintUrl, unit, privkey: channelSk, stats, items: 'keys', log, db, collect: (proofs, sk) => redeem(proofs, sk) })
     : undefined;
 
   const cache = new Map<string, { manifest: SignedManifest['manifest']; keys: string[]; terms: ContentTerms }>();
@@ -313,7 +338,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     const channelHeader = req.headers['x-ppk-channel'];
     if (typeof channelHeader === 'string' && receiver) {
       // Channel payment: one signature, checked offline; no mint call.
-      const err = receiver.pay(channelHeader, path, `${m[1]}/${index}`, seg.price);
+      const err = await receiver.pay(channelHeader, path, `${m[1]}/${index}`, seg.price);
       if (err) {
         stats.rejected++;
         return send(400, err);
@@ -462,6 +487,8 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     flush,
     collectRelease,
     closeExpiringChannels: async () => receiver?.closeExpiring(),
+    checkChannelOutputs: async () => receiver?.checkOutputs(),
+    uploadToTower: async () => receiver?.uploadToTower(),
     close: async () => {
       if (flushTimer) clearInterval(flushTimer);
       if (releaseTimer) clearInterval(releaseTimer);
