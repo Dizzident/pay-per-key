@@ -120,3 +120,5 @@ Checked headless in Brave (`scripts/browser-smoke.ts`):
 Each key is verified within about 15 ms once prepaid. A standard HLS player only needed a custom loader: the video formats, the encryption and the playlist are all unchanged.
 
 Paying as you watch needs a small buffer. hls.js normally buffers about 30 s ahead, which would mean paying for segments the viewer may never watch. The player caps the buffer at about 8 s and buys nothing until play is pressed.
+
+**A bug the visible-window run found:** with real playback timing, hls.js sometimes cancels a key request while the key is still being bought. hls.js only asks again once the loader reports the cancellation (`onAbort`). The custom loader didn't report it, so playback froze after the first segment, having paid for a key hls.js never used. The loader now reports cancellations. A purchase already under way still completes and its key is cached, so the retry gets the key straight away without paying again. Verified in a visible Brave window: paid-to-creator equals keys bought in every run. To trace the loader in the browser console, set `localStorage.ppkDebug = "1"`.

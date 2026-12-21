@@ -11,6 +11,11 @@ const freshStats = (): LoaderStats => {
   };
 };
 
+/** Loader trace for debugging: enable with localStorage.ppkDebug = "1". */
+const debug = (msg: string) => {
+  if (globalThis.localStorage?.getItem('ppkDebug') === '1') console.log(`[ppk] ${msg}`);
+};
+
 type LoaderCtor = new (config: HlsConfig) => Loader<LoaderContext>;
 
 /**
@@ -21,31 +26,52 @@ type LoaderCtor = new (config: HlsConfig) => Loader<LoaderContext>;
 export function payingLoader(session: KeySession): LoaderCtor {
   const Base = Hls.DefaultConfig.loader as unknown as LoaderCtor;
   return class PayingLoader extends Base {
-    private aborted = false;
+    /** Bumped on every load() and abort(), so a late result from an older request is ignored. */
+    private generation = 0;
+    /** Our own (non-network) request in flight, so abort() can report back like the default loader does. */
+    private pending?: { context: LoaderContext; stats: LoaderStats; callbacks: LoaderCallbacks<LoaderContext> };
 
     override load(context: LoaderContext, config: LoaderConfiguration, callbacks: LoaderCallbacks<LoaderContext>): void {
+      const generation = ++this.generation;
       const index = context.type === 'key' ? session.indexForKeyUrl(context.url) : undefined;
       const cached = context.type === 'media-fragment' ? session.ciphers.get(context.url) : undefined;
+      debug(`load ${context.type} ${context.url.split('/').slice(-2).join('/')} -> ${index !== undefined ? 'buy key' : cached ? 'cache' : 'network'}`);
       if (index === undefined && !cached) return super.load(context, config, callbacks);
 
       this.context = context;
       this.stats = freshStats();
       const stats = this.stats;
+      this.pending = { context, stats, callbacks };
+      const current = () => generation === this.generation;
       const done = (data: ArrayBuffer) => {
-        if (this.aborted) return;
+        if (!current()) return debug(`drop stale result for ${context.url.split('/').pop()} (key stays cached)`);
+        this.pending = undefined;
         stats.loading.first = stats.loading.end = performance.now();
         stats.loaded = stats.total = data.byteLength;
-        callbacks.onSuccess({ url: context.url, data }, stats, context, null);
+        // Hand hls.js its own copy: it may transfer the buffer to its worker,
+        // which would detach (empty) the copy we keep for re-use.
+        callbacks.onSuccess({ url: context.url, data: data.slice(0) }, stats, context, null);
       };
-      if (cached) return queueMicrotask(() => done(cached));
+      // Always answer asynchronously, like a real network load would.
+      if (cached) return void setTimeout(() => done(cached), 0);
       session.buyKey(index!).then(done, (e: Error) => {
-        if (!this.aborted) callbacks.onError({ code: 402, text: e.message }, context, null, stats);
+        if (!current()) return;
+        this.pending = undefined;
+        callbacks.onError({ code: 402, text: e.message }, context, null, stats);
       });
     }
 
     override abort(): void {
-      this.aborted = true;
-      super.abort();
+      debug(`abort ${this.context?.type} ${this.context?.url.split('/').pop()}`);
+      this.generation++;
+      const p = this.pending;
+      this.pending = undefined;
+      if (!p) return super.abort();
+      // hls.js waits for onAbort before it will request this resource again
+      // (the default loader calls it too). A purchase already under way still
+      // completes and is cached, so the retry gets the key without paying twice.
+      p.stats.aborted = true;
+      p.callbacks.onAbort?.(p.stats, p.context, null);
     }
   };
 }
