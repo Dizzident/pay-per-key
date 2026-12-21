@@ -1,0 +1,198 @@
+/**
+ * A watchtower (T2): closes a creator's payment channels before they expire,
+ * while the creator's key server is down.
+ *
+ * A channel must be closed before its expiry, or the payer can take all of it
+ * back. The receiver hands the tower, for each channel, the close itself: a
+ * complete mint swap request for the latest balance, signed by both parties
+ * (SIG_ALL). Its outputs are deterministic and blinded to the parties, so
+ * submitting it can only pay them; the receiver gets its proofs later from
+ * the mint (NUT-09 restore), with or without the tower's help. The tower
+ * never holds a key or a proof it could spend.
+ *
+ * Who may write: a creator registers an account key once (paying the tower's
+ * fee). Every later upload is signed by that key and lands in that account's
+ * namespace, so a payer, who knows the channel id, cannot replace the close
+ * with a stale or broken one. Within an account, only a higher balance
+ * replaces a stored close.
+ *
+ *   GET  /tower/info
+ *   POST /tower/<account>/<channelId>   { balance, closeBy, swap, sig } + X-Cashu for a new channel
+ *   GET  /tower/<account>/<channelId>   status: waiting | submitted | closed-by-owner | failed
+ */
+import { createServer, type IncomingMessage } from 'node:http';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { schnorr } from '@noble/curves/secp256k1.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
+import { Wallet, getTokenMetadata } from '@cashu/cashu-ts';
+import { StateDb } from '../lib/state-db.ts';
+
+/** A mint swap request, as POSTed to /v1/swap. */
+export interface SwapRequest {
+  inputs: unknown[];
+  outputs: unknown[];
+}
+
+export interface TowerUpload {
+  balance: number;
+  /** Unix time by which the tower submits, unless replaced by an even later upload of a higher balance. */
+  closeBy: number;
+  swap: SwapRequest;
+  /** BIP-340 signature by the account key over towerDigest(). */
+  sig: string;
+}
+
+export const towerDigest = (channelId: string, u: Omit<TowerUpload, 'sig'>) =>
+  sha256(utf8ToBytes(JSON.stringify(['ppk-tower', channelId, u.balance, u.closeBy, u.swap])));
+
+/** The creator's side: sign an upload with the account key (x-only pubkey = schnorr.getPublicKey(sk)). */
+export function signTowerUpload(accountSk: string, channelId: string, u: Omit<TowerUpload, 'sig'>): TowerUpload {
+  return { ...u, sig: bytesToHex(schnorr.sign(towerDigest(channelId, u), hexToBytes(accountSk))) };
+}
+export const towerAccount = (accountSk: string) => bytesToHex(schnorr.getPublicKey(hexToBytes(accountSk)));
+
+type Record_ = TowerUpload & { status: 'waiting' | 'submitted' | 'closed-by-owner' | 'failed'; detail?: string; at?: number };
+
+export interface WatchtowerOptions {
+  name: string;
+  dir: string;
+  mintUrl: string;
+  unit?: string;
+  /** Fee per channel watched, in `unit` (paid once, with the first upload). */
+  fee: number;
+  port?: number;
+  host?: string;
+  checkMs?: number;
+  log?: (msg: string) => void;
+}
+
+const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-Cashu, Content-Type' };
+
+export async function startWatchtower(o: WatchtowerOptions) {
+  const unit = o.unit ?? 'sat';
+  const log = o.log ?? (() => {});
+  await mkdir(o.dir, { recursive: true, mode: 0o700 });
+  const db = new StateDb(join(o.dir, 'state.db'));
+  db.prune();
+  const watched = db.table<Record_>('watched');
+  const wallet = new Wallet(o.mintUrl, { unit });
+  await wallet.loadMint();
+  const stats = { watching: 0, submitted: 0, closedByOwner: 0, failed: 0, earned: 0 };
+  const count = () => (stats.watching = watched.all().filter(([, r]) => r.status === 'waiting').length);
+  count();
+
+  async function submit(key: string, r: Record_) {
+    try {
+      const res = await fetch(`${o.mintUrl.replace(/\/$/, '')}/v1/swap`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(r.swap), signal: AbortSignal.timeout(15_000) });
+      const text = await res.text();
+      if (res.ok) {
+        Object.assign(r, { status: 'submitted', at: Date.now(), detail: 'the mint accepted the close' });
+        stats.submitted++;
+        log(`closed channel ${key.split('/')[1]!.slice(0, 12)}… at balance ${r.balance} for its owner (before its expiry)`);
+      } else if (/already spent|11001|spent/i.test(text)) {
+        // The owner (or a payer's refund) got there first: nothing to do.
+        Object.assign(r, { status: 'closed-by-owner', at: Date.now(), detail: text.slice(0, 200) });
+        stats.closedByOwner++;
+      } else {
+        Object.assign(r, { status: 'failed', at: Date.now(), detail: `${res.status} ${text.slice(0, 200)}` });
+        stats.failed++;
+        log(`error: the mint refused the close for ${key}: ${r.detail}`);
+      }
+    } catch (e) {
+      r.detail = `mint unreachable: ${(e as Error).message}`; // stays waiting: retried next tick
+    }
+    watched.put(key, r, r.closeBy + 30 * 86_400);
+    count();
+  }
+
+  const tick = async () => {
+    const now = Math.floor(Date.now() / 1000);
+    for (const [key, r] of watched.all()) if (r.status === 'waiting' && r.closeBy <= now) await submit(key, r);
+  };
+  const timer = setInterval(() => void tick(), o.checkMs ?? 5000);
+  timer.unref();
+
+  const body = (req: IncomingMessage) =>
+    new Promise<string>((resolve, reject) => {
+      let s = '';
+      req.on('data', (c: Buffer) => {
+        s += c.toString();
+        if (s.length > 1_000_000) reject(new Error('too large'));
+      });
+      req.on('end', () => resolve(s));
+      req.on('error', reject);
+    });
+
+  const server = createServer(async (req, res) => {
+    const send = (status: number, v: unknown) => {
+      res.writeHead(status, { ...CORS, 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(v));
+    };
+    try {
+      if (req.method === 'OPTIONS') return send(204, {});
+      const path = new URL(req.url ?? '/', 'http://x').pathname;
+      if (path === '/tower/info') return send(200, { name: o.name, fee: o.fee, unit, mint: o.mintUrl, ...stats });
+      const m = /^\/tower\/([0-9a-f]{64})\/([0-9a-f]{64})$/.exec(path);
+      if (!m) return send(404, { error: 'not found' });
+      const key = `${m[1]}/${m[2]}`;
+      if (req.method === 'GET') {
+        const r = watched.get(key);
+        return r ? send(200, { balance: r.balance, closeBy: r.closeBy, status: r.status, detail: r.detail }) : send(404, { error: 'not watching this channel' });
+      }
+      if (req.method !== 'POST') return send(405, { error: 'method' });
+      let u: TowerUpload;
+      try {
+        u = JSON.parse(await body(req)) as TowerUpload;
+      } catch {
+        return send(400, { error: 'bad body' });
+      }
+      if (!Number.isSafeInteger(u.balance) || u.balance < 0 || !Number.isSafeInteger(u.closeBy) || !Array.isArray(u.swap?.inputs) || !Array.isArray(u.swap?.outputs) || typeof u.sig !== 'string')
+        return send(400, { error: 'malformed upload' });
+      let ok = false;
+      try {
+        ok = schnorr.verify(hexToBytes(u.sig), towerDigest(m[2]!, { balance: u.balance, closeBy: u.closeBy, swap: u.swap }), hexToBytes(m[1]!));
+      } catch {}
+      if (!ok) return send(403, { error: 'not signed by this account' });
+      const old = watched.get(key);
+      if (old) {
+        if (old.status !== 'waiting') return send(409, { error: `already ${old.status}` });
+        if (u.balance <= old.balance) return send(409, { error: `holding a close at balance ${old.balance}` });
+      } else if (o.fee > 0) {
+        const token = req.headers['x-cashu'];
+        if (typeof token !== 'string') return send(402, { error: `watching a channel costs ${o.fee} ${unit}`, fee: o.fee, unit, mint: o.mintUrl });
+        try {
+          const meta = getTokenMetadata(token);
+          if (meta.mint.replace(/\/$/, '') !== o.mintUrl.replace(/\/$/, '') || meta.unit !== unit) return send(400, { error: 'token from another mint or unit' });
+          const got = await wallet.receive(token);
+          const amount = got.reduce((t, p) => t + p.amount.toNumber(), 0);
+          if (amount < o.fee) return send(400, { error: `the fee is ${o.fee} ${unit}` });
+          stats.earned += amount;
+        } catch (e) {
+          return send(400, { error: `payment failed: ${(e as Error).message}` });
+        }
+      }
+      watched.put(key, { ...u, status: 'waiting' }, u.closeBy + 30 * 86_400);
+      count();
+      log(`${old ? 'updated' : 'watching'} channel ${m[2]!.slice(0, 12)}… for ${m[1]!.slice(0, 8)}…: balance ${u.balance}, will close at ${new Date(u.closeBy * 1000).toISOString()} unless its owner does`);
+      return send(200, { ok: true, balance: u.balance, closeBy: u.closeBy });
+    } catch (e) {
+      send(500, { error: (e as Error).message });
+    }
+  });
+  await new Promise<void>((r) => server.listen(o.port ?? 0, o.host ?? '127.0.0.1', r));
+  const url = `http://${o.host ?? '127.0.0.1'}:${(server.address() as { port: number }).port}`;
+  log(`watchtower ${o.name} at ${url}, ${o.fee} ${unit} per channel`);
+  return {
+    url,
+    stats,
+    tick,
+    close: async () => {
+      clearInterval(timer);
+      server.closeAllConnections();
+      await new Promise<void>((r) => server.close(() => r()));
+      db.close();
+    },
+  };
+}
