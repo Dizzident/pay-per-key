@@ -172,13 +172,243 @@ operators is the defence, and it is not built (GAPS D11).
   spare hosts. The calculator's churn figure is about the hosts that are
   there, not the ones that might join.
 
+## Endowments: paying hosts after the creator is gone (D10)
+
+Without an endowment, someone has to pay every period, after checking the
+proofs. An endowment pays for N periods at once, from standard Cashu parts
+(NUT-11 P2PK locks with a locktime and a refund key, SIG_ALL). No single party
+holds the money. Code is in `src/lib/endowment.ts` (the locks) and
+`src/tube/endowment.ts` (funding, auditors, repair).
+
+### How it works
+
+1. **One locked payment per host per period.** For host h and period p, the
+   creator mints ecash locked as follows:
+
+   | Part of the lock | Value |
+   |---|---|
+   | main path | any k of the n auditors' keys (`n_sigs` = k) |
+   | locktime | end of period p, plus a grace period |
+   | refund path | h's key alone |
+   | sigflag | `SIG_ALL` |
+
+   All of these come from one funding swap (`fundEndowment`), batched at 500
+   outputs per swap.
+2. **The host holds its payments from the start** (`POST
+   /storage/<sha>/endow`). It checks each one offline before accepting it:
+   - the exact lock;
+   - the mint's DLEQ signature;
+   - that it is unspent;
+   - that it pays at least the contract price once claimed.
+
+   It cannot spend a payment early. After each locktime it claims that period
+   with its own key (`claimSlot`). It saves the claim outputs first, so a lost
+   answer can be restored. **A host is paid by default, even if every auditor
+   has disappeared.** It keeps the piece as long as it holds unclaimed
+   payments.
+3. **Auditors check.** Each auditor gets the backup record and a copy of every
+   payment, sealed to it (NIP-44). It challenges every host twice a period
+   with the backup agent's own chunk check (`challengeHost`), and records the
+   results in a `HostLedger`.
+4. **A quorum moves a failed host's payments before the locktime.** The lead
+   auditor:
+   - rebuilds the lost piece from k others;
+   - places it on a new host whose price fits what is locked;
+   - proposes, for each period not yet claimable, a swap of that payment into
+     the same period's lock with the new host as the refund key.
+
+   A proposal carries its outputs in full (secrets and blinding factors).
+   Before signing, every auditor checks for itself (`review`):
+   - the inputs are that period's lock to the current host;
+   - every output's B_, recomputed from its secret, is the same lock to the
+     new host, and the amounts add up;
+   - the locktime is not near;
+   - the current host fails **its own** challenge;
+   - the new host passes it and owns the key named.
+
+   `SIG_ALL` binds the signatures to those exact outputs, so whoever collects
+   them cannot send the money elsewhere. The new host can fetch the moved
+   proofs from the mint (NUT-09) without any signer's help.
+5. **Auditors are paid** the same way: one locked fee per auditor per
+   period, refundable to that auditor after the locktime.
+
+```bash
+npm run tube:auditor -- --name "Auditor A" --port 7401 --lead    # and B on 7402, C on 7403
+npm run tube:backup -- --name "Ada Lattice" --title "Conway" --endow 12 \
+  --auditors http://127.0.0.1:7401,http://127.0.0.1:7402,http://127.0.0.1:7403 --threshold 2
+npm run tube:backup -- --name "Ada Lattice" --title "Conway" --status    # what each host has claimed
+```
+
+### What NUT-11 does on our mint (Nutshell 0.22.1)
+
+Checked against the live test mint (`test/endowment.test.ts`) and read in its
+`cashu/mint/conditions.py`:
+
+- **After the locktime, both paths are open.** The refund key is added to
+  the main path; it does not replace it. A quorum of auditors can still move
+  a payment the host has not yet claimed.
+- **`n_sigs` counts only on the main path.** The refund path needs
+  `n_sigs_refund` signatures (default 1) from the refund keys. A 2-of-3
+  auditor lock is claimed by the host alone. With two refund keys and
+  `n_sigs_refund` 2, one refund signature is refused.
+- **A lock past its locktime with no refund key can be spent by anyone.**
+  Every endowment lock has one.
+- **SIG_INPUTS signs only the secret,** so two auditors' signatures let
+  whoever holds them spend into outputs of their choosing (shown on the
+  mint). Under `SIG_ALL` the same signatures fail on any other outputs. The
+  cost of `SIG_ALL`: all inputs of a swap must carry the same lock, so it
+  takes one swap per payment (host × period).
+- The locktime is the mint's clock against `locktime < now`.
+
+### The race at the locktime
+
+The mint does not stop a quorum after the locktime, so there is a window
+between the locktime and the host's claim:
+- An honest auditor stops signing `marginSec` before each locktime. The
+  default is half the grace period, at least 1 s.
+- Hosts claim on their first tick after the locktime (every 5 s in the
+  demo).
+- **What is left:** a colluding quorum can take a payment the host has not
+  claimed yet. The same quorum could take it before the locktime anyway (see
+  below).
+
+A host that deletes its piece right after the last check before a locktime is
+still paid for that period. It is caught in the next one. The loss is bounded
+by one period's pay.
+
+### Checked (`test/endowment.test.ts`, `test/endowment-backup.test.ts`)
+
+Against the live mint, with periods of 2 to 4 seconds:
+- **A host is paid with every auditor gone:**
+  - its claim with its key alone succeeds after the locktime;
+  - the result is ordinary ecash in its wallet.
+- **A host cannot claim early,** and nobody else's key opens its refund path.
+- **Two of three auditors move a failed host's payment before the
+  locktime:**
+  - afterwards the old host's claim fails ("spent");
+  - the new host restores the moved proofs from the mint and claims them.
+- **One auditor cannot move a payment.** These are all refused:
+  - one auditor's signature;
+  - the same signature twice;
+  - an auditor's signature plus the host's.
+- **Signatures bind the outputs.** A quorum's signatures do not let the
+  collector swap in outputs of its own.
+- **Forged outputs are refused.** An auditor refuses a proposal whose
+  blinded messages do not match the secrets on show. Had two auditors signed
+  it, the money would have gone to the forger, as the test shows.
+- **After the locktime:**
+  - honest auditors refuse to sign;
+  - the mint still lets a quorum spend (the residual risk above).
+- **A whole endowed backup:**
+  - 5 storage hosts, 3 pieces (any 2), 3 periods, 3 auditor services;
+  - one host damages its piece and one auditor vanishes;
+  - the lead finds the damage, rebuilds the piece onto a spare host and,
+    with the second auditor's signature over HTTP, moves all three of the
+    cheat's payments;
+  - the cheat claims 0 periods, the others and the replacement 3 each, and
+    every auditor claims its fees;
+  - an auditor refuses a well-formed proposal to move an *honest* host's
+    pay, because the host passes its own check.
+
+Fail-first, each re-run with the check removed:
+- Without the auditor's own host check, it signed the proposal against the
+  honest host.
+- Without the locktime margin, an auditor would sign after the locktime.
+- The first run of the whole test caught a real bug: the cheat was paid all
+  three periods. Auditors running in one process shared one record object,
+  so the second auditor saw the lead's change as its own and refused. Each
+  auditor now keeps its own copy.
+
+### What it costs, against the calculator
+
+The calculator's "once, for good" price, c × (1 + d) / (d + g), assumes two
+things:
+- the money set aside earns d a year;
+- each year's payment falls with the storage price by g.
+
+Locked ecash does neither:
+- **No interest:** ecash earns nothing. With d = 0 the same formula gives
+  c / g, 2,990 sat for the example, not 2,093.
+- **Fixed amounts:** each period's amount is fixed when it is locked. The
+  endowment pays today's price every period. Locking a falling schedule would
+  match c / g for a perpetuity, but only if hosts accept amounts below their
+  current price. Ours do not: a host accepts a payment only if it covers its
+  contract price.
+- **Finite:** it lasts N periods, not for good. N is bounded by how long you
+  trust the mint (below).
+- **Fees:**
+  - every claim pays the mint's input fee (0.1 sat per proof here, rounded
+    up per swap, so about 1 sat a period per host);
+  - each payment carries a margin to survive one move;
+  - the auditors are paid too.
+
+For the example (three copies, 299 sat a year, `endowmentCost` in
+`src/lib/backup-math.ts`):
+
+| Term | Periods | Paid to hosts | Fees and move margin | 3 auditors at 1 sat a period | Locked | Calculator, once, for good |
+|---|---|---|---|---|---|---|
+| 5 years | monthly | 1,620 | 360 | 360 | 2,340 | 2,093 |
+| 10 years | monthly | 3,240 | 720 | 720 | 4,680 | 2,093 |
+| 20 years | monthly | 6,480 | 1,440 | 1,440 | 9,360 | 2,093 |
+| 10 years | weekly | 3,120 | 3,120 | 3,120 | 9,360 | 2,093 |
+
+- **Use long periods.** Weekly periods double the cost: at 2 sat per host per
+  period, the fee and the move margin cost as much as the storage. Daily
+  periods are absurd on a sat mint (GAPS D12). A millisat or fee-free mint
+  removes most of the gap.
+- **The calculator's price buys a little under five years** of a locked
+  endowment, not forever.
+- **The money is tied up:** spent at once, untouchable for the whole term,
+  earning nothing.
+
+### What is left
+
+- **A quorum of auditors is a custodian.** Any k of them, colluding, can
+  move every payment not yet claimed, for every host and period, to
+  themselves. NUT-11 has no way to restrict where money may go. Defences:
+  - pick independent auditors and a high k;
+  - each host's payments are under the same quorum, so separate auditor
+    sets per piece would limit what one quorum can reach (not built).
+
+  If fewer than k auditors remain, nothing can move. Hosts are still paid,
+  but failed pieces are repaired with nobody to pay the new host.
+- **The auditor set is fixed** in every lock. A vanished auditor cannot be
+  replaced without a quorum re-locking every payment (possible, not built).
+- **One mint holds years of money** (P6):
+  - funding refuses a keyset whose NUT-02 `final_expiry` falls before the
+    last claim;
+  - a mint that closes, or drops old keysets without notice, loses
+    everything;
+  - spreading an endowment over several mints is not built.
+- **Prices change; amounts don't:**
+  - **prices fall:** hosts are overpaid. Moving a healthy host to a cheaper
+    one is not built (honest auditors refuse to move a host that passes).
+  - **prices rise:** a host may walk away, and a replacement must accept
+    what is locked. If none will, the piece is lost.
+- **Auditors are paid for time, not for work.** A lazy auditor still gets
+  its fee. Its fees could be moved by the others (not built). Repairs are not
+  paid beyond the lead's fee.
+- **The public record goes stale.** The creator's signed record (kind 30066)
+  cannot be updated once the creator has gone. After a repair, only the
+  auditors and the new host know where that piece is. Restoring from the
+  record still works while k of its listed hosts hold their pieces.
+  Auditors publishing location hints is not built.
+- **Privacy:**
+  - every payment of an endowment shows the same auditor keys to the mint
+    when spent;
+  - NUT-28 blinded keys (P2BK) would hide them (not used).
+- **One swap per host per period** at claim time (the mint sees it). Paying
+  by channel costs the host no swap per period.
+- **A host that refuses its payments still received them.** They stay
+  claimable by it after the locktime unless a quorum moves them.
+
 ## What is not solved
 
-- **Someone must keep paying.** Hosts are paid per proven period, so the
-  agent (the creator's, or one they hire) has to be online once a period.
-  "Pay once, for good" is a price, not yet a mechanism: holding that money and
-  paying from it over decades needs an endowment someone trusts, or a
-  long-lived contract (GAPS D10).
+- **Someone must keep paying, or an endowment must** (above). Without one,
+  the agent (the creator's, or one they hire) has to be online once a period.
+  An endowment pays for a fixed number of periods from locked ecash. It is
+  not "for good": it is bounded by the mint's lifetime and costs more than the
+  calculator's one-time price (GAPS D10).
 - **Sybils and correlated hosts** (above).
 - **Repairs read k pieces,** that is, the whole video's size, for each loss.
   Codes with cheaper repair exist (regenerating codes, LRC); at this scale it
