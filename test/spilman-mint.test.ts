@@ -163,7 +163,8 @@ describe('NUT-XX Spilman channels against a live mint', { skip: up ? false : `no
     await charlie.receive({ open: alice.openMessage(), payment: await alice.pay(7) });
     await assert.rejects(alice.reclaim(aliceWallet), code('not_expired'));
     // Even forcing the call early, the mint enforces the locktime.
-    await assert.rejects(alice.reclaim(aliceWallet, alice.state.params.expiry_timestamp), 'mint refuses the refund path before locktime');
+    await assert.rejects(alice.reclaim(aliceWallet, alice.state.params.expiry_timestamp), code('not_expired'), 'the refund path opens only after expiry_timestamp');
+    await assert.rejects(alice.reclaim(aliceWallet, alice.state.params.expiry_timestamp + 1), 'mint refuses the refund path before locktime');
     // Alice alone cannot execute a commitment before expiry either (2-of-2).
     const ch = alice.channel;
     const funding = alice.state.funding.map(proofFromJSON);

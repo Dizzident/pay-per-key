@@ -45,6 +45,8 @@ export interface KeysetInfo {
   input_fee_ppk: number;
   keys: Record<string, string>;
   active?: boolean;
+  /** NUT-02 V2 `final_expiry`: after this the keyset's proofs can no longer be spent. */
+  final_expiry?: number;
 }
 
 /** A proof in plain JSON form (amount as a number), as sent between the parties or persisted. */
@@ -273,6 +275,9 @@ export class SpilmanChannel {
       const p = bySecret.get(o.secret) ?? bad(`missing funding proof for amount ${o.amount} index ${o.index} (wrong secret or spending conditions)`);
       const proof = proofFromJSON(p);
       if (proof.id !== this.params.keyset_id) bad('funding proof from another keyset');
+      // One encoding only: the mint compares C as given, and a C that is not
+      // the canonical compressed form may verify here yet be refused there.
+      if (!isCanonicalPoint(proof.C)) bad('funding proof C is not a canonical compressed point');
       if (proof.amount.toNumber() !== o.amount) bad('funding proof amount does not match its secret');
       if (!proof.dleq) bad('funding proof has no DLEQ proof');
       const A = keyset.keys[String(o.amount)] ?? bad(`keyset has no key for amount ${o.amount}`);
@@ -364,6 +369,39 @@ export class SpilmanChannel {
       return { ...signed, witness: typeof signed.witness === 'string' ? signed.witness : JSON.stringify(signed.witness) };
     });
   }
+}
+
+/** Is `hex` a valid secp256k1 point in canonical (lowercase, compressed) form? */
+export function isCanonicalPoint(hex: unknown): hex is string {
+  if (typeof hex !== 'string' || !/^0[23][0-9a-f]{64}$/.test(hex)) return false;
+  try {
+    return pointFromHex(hex).toHex(true) === hex;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A mint signature on one of our own (non-deterministic) outputs, made into a
+ * proof the same way as for channel outputs: matching amount and keyset, and
+ * a NUT-12 DLEQ proof that must be present and verify.
+ */
+export function checkedProof(o: OutputData, sig: SerializedBlindedSignature | undefined, keyset: HasKeysetKeys): Proof {
+  if (!sig) throw new SpilmanError('bad_signatures', 'the mint returned fewer signatures than outputs');
+  if (Amount.from(sig.amount).toNumber() !== o.blindedMessage.amount.toNumber()) throw new SpilmanError('bad_signatures', 'signature amount does not match the output');
+  if (!sig.dleq) throw new SpilmanError('bad_signatures', 'mint signature has no DLEQ proof');
+  if (keyset.id !== sig.id) throw new SpilmanError('bad_signatures', 'signature is from a different keyset than given');
+  try {
+    return o.toProof(sig, keyset);
+  } catch (e) {
+    throw new SpilmanError('bad_signatures', `mint signature does not verify: ${(e as Error).message}`);
+  }
+}
+
+/** The mint must answer a swap with exactly one signature per output. */
+export function expectSignatures<T>(signatures: T[], n: number): T[] {
+  if (signatures.length !== n) throw new SpilmanError('bad_signatures', `the mint returned ${signatures.length} signatures for ${n} outputs`);
+  return signatures;
 }
 
 /** NUT-07 Y values for proofs (or secrets). */

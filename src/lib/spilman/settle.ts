@@ -2,9 +2,9 @@
  * Mint operations both parties use: the stage-2 sweep of commitment proofs,
  * and NUT-09 restore of deterministic outputs.
  */
-import { Amount, OutputData, type Proof, type Wallet } from '@cashu/cashu-ts';
+import { Amount, OutputData, type Proof, type SerializedBlindedMessage, type SerializedOutputData, type Wallet } from '@cashu/cashu-ts';
 import { SpilmanError } from './params.ts';
-import type { DeterministicOutput, KeysetInfo, Role, SpilmanChannel } from './channel.ts';
+import { checkedProof, expectSignatures, type DeterministicOutput, type KeysetInfo, type Role, type SpilmanChannel } from './channel.ts';
 
 /** Public keyset data the receiver trusts, tied to its mint. */
 export interface TrustedKeyset extends KeysetInfo {
@@ -38,11 +38,23 @@ export function outputKeysetId(wallet: Wallet, channel: SpilmanChannel): string 
 }
 
 /**
+ * Fresh random outputs for sweeping `proofs` (their value less the input
+ * fee). Persist them (OutputData.serialize) before the swap: if its answer is
+ * lost, restoreOwnOutputs() gets the proofs back.
+ */
+export function sweepOutputsFor(wallet: Wallet, channel: SpilmanChannel, proofs: Proof[]): OutputData[] {
+  const total = proofs.reduce((s, p) => s + p.amount.toNumber(), 0);
+  const fee = wallet.getFeesForProofs(proofs).toNumber();
+  if (total <= fee) throw new SpilmanError('dust', `commitment proofs worth ${total} do not cover the ${fee} fee to sweep them`);
+  return OutputData.createRandomData(total - fee, wallet.getKeyset(outputKeysetId(wallet, channel)));
+}
+
+/**
  * Stage 2: swap one party's commitment proofs into fresh wallet proofs, each
- * input signed with its per-proof NUT-28 key. By default the new outputs are
- * random (private to this wallet, never shared channel data); pass `outputs`
- * to use your own (e.g. NUT-13 deterministic ones from your seed). The mint's
- * input fee comes out of the swept value.
+ * input signed with its per-proof NUT-28 key. Pass the `outputs` you
+ * persisted beforehand (sweepOutputsFor); without them, random outputs are
+ * made here and a lost answer loses the money. The mint's input fee comes
+ * out of the swept value.
  */
 export async function sweepCommitmentProofs(
   wallet: Wallet,
@@ -56,13 +68,43 @@ export async function sweepCommitmentProofs(
   const signed = channel.signCommitmentProofs(proofs, role, naturalSecretKeyHex);
   const total = proofs.reduce((s, p) => s + p.amount.toNumber(), 0);
   const fee = wallet.getFeesForProofs(proofs).toNumber();
-  if (total <= fee) throw new SpilmanError('dust', `commitment proofs worth ${total} do not cover the ${fee} fee to sweep them`);
-  const keyset = wallet.getKeyset(outputKeysetId(wallet, channel));
-  const outs = outputs ?? OutputData.createRandomData(total - fee, keyset);
+  const outs = outputs ?? sweepOutputsFor(wallet, channel, proofs);
   const outTotal = outs.reduce((s, o) => s + o.blindedMessage.amount.toNumber(), 0);
   if (outTotal !== total - fee) throw new SpilmanError('bad_outputs', `sweep outputs must total ${total - fee}, not ${outTotal}`);
   const { signatures } = await wallet.mint.swap({ inputs: signed, outputs: outs.map((o) => o.blindedMessage) });
-  return outs.map((o, i) => o.toProof(signatures[i]!, wallet.getKeyset(signatures[i]!.id)));
+  expectSignatures(signatures, outs.length);
+  return outs.map((o, i) => checkedProof(o, signatures[i], wallet.getKeyset(signatures[i]!.id)));
+}
+
+/**
+ * NUT-09 for outputs we made ourselves and persisted (refund or sweep
+ * outputs): the proofs if the mint signed all of them, undefined if it signed
+ * none, and an error if only some (which a single swap cannot produce).
+ */
+export async function restoreOwnOutputs(wallet: Wallet, serialized: SerializedOutputData[]): Promise<Proof[] | undefined> {
+  if (!serialized.length) return [];
+  const outs = serialized.map((o) => OutputData.deserialize(o));
+  const res = await wallet.mint.restore({ outputs: outs.map((o) => o.blindedMessage) });
+  if (!res.outputs.length) return undefined;
+  const byB = new Map(res.outputs.map((o, i) => [o.B_, res.signatures[i]!]));
+  if (outs.some((o) => !byB.has(o.blindedMessage.B_))) throw new SpilmanError('bad_restore', 'the mint signed only some of these outputs');
+  return Promise.all(
+    outs.map(async (o) => {
+      const sig = byB.get(o.blindedMessage.B_)!;
+      await wallet.ensureOperableKeysets([sig.id]).catch(() => undefined);
+      return checkedProof(o, sig, wallet.getKeyset(sig.id));
+    }),
+  );
+}
+
+/**
+ * How many of these blinded messages the mint has already signed (NUT-09,
+ * read-only), in requests of at most `batch` outputs.
+ */
+export async function countSignedOutputs(wallet: Wallet, outputs: SerializedBlindedMessage[], batch = 100): Promise<number> {
+  let n = 0;
+  for (let i = 0; i < outputs.length; i += batch) n += (await wallet.mint.restore({ outputs: outputs.slice(i, i + batch) })).outputs.length;
+  return n;
 }
 
 /**

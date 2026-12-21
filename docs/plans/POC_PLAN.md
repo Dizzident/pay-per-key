@@ -110,7 +110,8 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
   - the creator collects from the agents.
 
   Tests: `test/release.test.ts`, `scripts/release-smoke.ts`.
-- ⏳ Watchtower (T2): waits for the exact channel draft (E5), since it closes those channels.
+- ✅ **Watchtower (T2)** (2026-12-21): `src/tube/watchtower.ts` holds each channel's close (a complete swap, both signatures) per creator account and submits it before expiry; key servers upload through `channels.watchtower` and pay its fee from the purse, and recover their outputs from the mint on restart (`test/channel-guard.test.ts`).
+- ✅ **Review of the channels** (2026-12-21): proof-count caps, cheap rejection of hostile opens, canonical C, keyset expiry, the inverse scan, signature counts, crash windows (`test/spilman-review.test.ts`). The review found that a payer can block the close in the draft's ordinary mode: now detected (checks at the mint, `blocked` channels refused, `closeAbove`), not fixed; the fix is the rerandomized mode.
 - ✅ **A working market** (docs/MARKET.md):
   - supply-curve storage prices, demand-priced seeding, and binding quotes in answer to requests for bids (Nostr kinds 20067/20068);
   - a host ledger from checks, with an empirical-Bayes prior and trusted attestations (kind 30067);

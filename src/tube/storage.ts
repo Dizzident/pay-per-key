@@ -27,7 +27,7 @@ export interface StorageOptions {
   /** Largest piece accepted. */
   maxBytes?: number;
   /** Take a channel payment (the host's channel receiver). Returns an error, or undefined if paid. */
-  pay: (header: string, path: string, item: string, price: number) => string | undefined;
+  pay: (header: string, path: string, item: string, price: number) => Promise<string | undefined>;
   log: (msg: string) => void;
 }
 
@@ -193,7 +193,7 @@ export async function startStorage(o: StorageOptions) {
         send(402, `payment required: ${c.price} ${o.unit} per period`, { 'X-PPK-Channels': '/channel/info', 'X-PPK-Price': `${c.price} ${o.unit}` });
         return true;
       }
-      const err = o.pay(header, path, `${sha}/${c.periodsPaid + 1}`, c.price);
+      const err = await o.pay(header, path, `${sha}/${c.periodsPaid + 1}`, c.price);
       if (err) {
         send(400, err);
         return true;

@@ -99,6 +99,7 @@ export class ChannelPayer {
   /** Channels, with what is still unspent in each. */
   list() {
     return this.channels.map((s) => ({
+      channelId: s.channel_id,
       keyServer: s.keyServer,
       state: s.state,
       capacity: s.params.capacity,
@@ -164,14 +165,22 @@ export class ChannelPayer {
     this.channels.push(s);
     this.senders.set(s.channel_id, sender);
     await this.save();
-    const proofs = await w.sendToOutputs(s.params.funding_token_amount, sender.fundingOutputData()).catch(async (e: unknown) => {
-      // Refused before anything was locked: forget the channel.
-      this.channels.splice(this.channels.indexOf(s), 1);
-      this.senders.delete(s.channel_id);
-      await this.save();
-      throw e;
-    });
-    await sender.acceptFunding(proofs);
+    try {
+      await sender.acceptFunding(await w.sendToOutputs(s.params.funding_token_amount, sender.fundingOutputData()));
+    } catch (e) {
+      // The swap may have gone through with its answer lost: the funding
+      // outputs are deterministic, so ask the mint (NUT-09).
+      const restored = await sender.restoreFunding(w.wallet).catch(() => undefined);
+      if (!restored) {
+        if (restored === false) {
+          // The mint signed nothing: nothing is locked; forget the channel.
+          this.channels.splice(this.channels.indexOf(s), 1);
+          this.senders.delete(s.channel_id);
+        } else s.state = 'closed-remote'; // unknown: settle() finds out (and refunds after expiry)
+        await this.save();
+        throw e;
+      }
+    }
     const res = await fetch(`${keyServer}/channel/open`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -262,7 +271,7 @@ export class ChannelPayer {
       const res = await fetch(keyUrl, { headers: { ...headers, 'X-PPK-Channel': p.header } });
       if (res.status === 400 && attempt === 0) {
         const why = await res.text();
-        if (/channel closed|unknown channel|too close to expiry/.test(why)) {
+        if (/channel closed|channel blocked|unknown channel|too close to expiry/.test(why)) {
           // That last payment bought nothing: take it back, and stop using the channel.
           await p.undo();
           const s = this.channels.find((c) => c.channel_id === p.channelId && c.state === 'open');
@@ -306,19 +315,32 @@ export class ChannelPayer {
     const candidates = this.channels.filter(
       (c) => (c.state === 'closed-remote' || (c.state === 'open' && due(c))) && (!keyServer || c.keyServer === keyServer) && c.keyServer !== opts.except,
     );
+    /** Add proofs to the wallet, skipping any already spent (or already held); returns the value added. */
+    const take = async (proofs: Proof[]) => {
+      if (!proofs.length) return 0;
+      const states = await w.wallet.checkProofsStates(proofs);
+      const before = w.balance;
+      await w.add(proofs.filter((_, i) => states[i]?.state === 'UNSPENT'));
+      return w.balance - before;
+    };
     for (const s of candidates) {
       try {
         const sender = this.sender(s);
-        if (s.status === 'unfunded' && !(await sender.restoreFunding(w.wallet).catch(() => false))) {
-          // The funding swap never happened: nothing is locked.
-          s.state = 'closed';
-          await this.save();
-          continue;
+        if (s.status === 'unfunded') {
+          // The funding swap's answer was lost: did the mint sign our funding outputs?
+          const restored = await sender.restoreFunding(w.wallet).catch(() => undefined);
+          if (restored === undefined) continue; // the mint did not answer: try again later
+          if (!restored) {
+            // The funding swap never happened: nothing is locked.
+            s.state = 'closed';
+            await this.save();
+            continue;
+          }
         }
-        const expired = now >= s.params.expiry_timestamp;
+        const expired = now > s.params.expiry_timestamp;
         let proofs: Proof[] = [];
-        let done = s.status !== 'open'; // closed or refunded already (a crash before it was marked here)
-        if (!done) {
+        let refund: Proof[] | undefined;
+        if (s.status === 'open') {
           // 1. Ask the receiver to close now and hand back our outputs' signatures.
           // Signed ahead but not used (or never used): offer to settle for what we bought.
           const used = this.used(s);
@@ -333,43 +355,33 @@ export class ChannelPayer {
           }).then((r) => (r.ok ? (r.json() as Promise<CloseReply>) : undefined), () => undefined);
           if (reply?.executed) {
             const mine = sender.channel.commitmentOutputs(reply.balance).filter((o) => o.context === 'sender').length;
-            if (reply.sender_signatures.length === mine) {
-              proofs = await sender.acceptCloseNotice(w.wallet, reply as CloseNotice);
-              done = true;
-            }
+            if (reply.sender_signatures.length === mine) proofs = await sender.acceptCloseNotice(w.wallet, reply as CloseNotice);
           }
         }
-        if (!done) {
+        if (s.status === 'open') {
           // 2. The receiver is gone, silent, or recovered its close from the mint: ask the mint.
           const r = await sender.recover(w.wallet).catch(() => undefined);
-          if (r?.status === 'closed') [proofs, done] = [r.proofs, true];
-          if (r?.status === 'refunded') {
-            await w.add(r.proofs);
-            returned += sum(r.proofs);
-            done = true;
-          }
+          if (r?.status === 'closed') proofs = r.proofs;
+          if (r?.status === 'refunded') refund = r.proofs;
         }
         // 3. Never closed and past expiry: take everything back with the refund key.
-        if (!done && expired && s.status === 'open') {
-          const back = await sender.reclaim(w.wallet).catch(() => undefined);
-          if (back) {
-            await w.add(back);
-            returned += sum(back);
-            done = true;
-          } else {
-            // Spent by a close that left us nothing: nothing to wait for.
-            done = (await sender.fundingState(w.wallet).catch(() => 'unknown')) === 'spent';
-          }
+        if (s.status === 'open' && expired) refund = await sender.reclaim(w.wallet).catch(() => undefined);
+        if (s.status === 'open') {
+          // Spent by a close that left us nothing: nothing to wait for. Otherwise still open at the receiver: try later.
+          if (!expired || (await sender.fundingState(w.wallet).catch(() => 'unknown')) !== 'spent') continue;
         }
-        if (!done) continue; // still open at the receiver; try again later
-        // Sweep our (still locked) change into the wallet, unless already swept or the fee would eat all of it.
-        if (proofs.length) {
-          const states = await w.wallet.checkProofsStates(proofs).catch(() => []);
-          proofs = proofs.filter((_, i) => states[i]?.state !== 'SPENT');
-          if (proofs.length && sum(proofs) - w.wallet.getFeesForProofs(proofs).toNumber() > 0) {
-            const swept = await sender.sweep(w.wallet, proofs);
-            await w.add(swept);
-            returned += sum(swept);
+        if (s.status === 'refunded') {
+          // The refund proofs: from the swap, or again from the mint if a crash lost them.
+          returned += await take(refund ?? (await sender.refundProofs(w.wallet)));
+        }
+        if (s.status === 'closed') {
+          // Our change, still locked to our per-proof keys: sweep it into the wallet (or, after a
+          // crash, fetch what an earlier sweep gave), unless the fee would eat all of it.
+          const swept = await sender.sweptProofs(w.wallet);
+          if (swept) returned += await take(swept);
+          else {
+            if (!proofs.length) proofs = (await sender.recover(w.wallet).then((r) => (r.status === 'closed' ? r.proofs : []))) ?? [];
+            if (proofs.length && sum(proofs) - w.wallet.getFeesForProofs(proofs).toNumber() > 0) returned += await take(await sender.sweep(w.wallet, proofs));
           }
         }
         s.state = 'closed';

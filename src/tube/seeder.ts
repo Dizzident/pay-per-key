@@ -126,6 +126,7 @@ export async function startSeeder(o: SeederOptions) {
     channelPayments: 0,
     channelSignatures: 0,
     channelsClosed: 0,
+    channelsBlocked: 0,
     mintRedemptions: 0,
     rejected: 0,
     wantsSeen: 0,
@@ -445,10 +446,10 @@ export async function startSeeder(o: SeederOptions) {
           return send(402, `payment required: ${price} ${unit} per segment, by payment channel`, { 'X-PPK-Channels': '/channel/info', 'X-PPK-Price': `${price} ${unit}` });
         }
         let charge = price;
-        let err = receiver.pay(header, path, sha, charge);
+        let err = await receiver.pay(header, path, sha, charge);
         if (err?.startsWith('balance must cover') && Date.now() < previous.until && previous.price < price) {
           charge = previous.price; // paid at the price it last saw advertised
-          err = receiver.pay(header, path, sha, charge);
+          err = await receiver.pay(header, path, sha, charge);
         }
         if (err) return send(400, err);
         stats.segmentsSold++;
