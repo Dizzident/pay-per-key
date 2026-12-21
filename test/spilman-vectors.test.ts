@@ -5,11 +5,12 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { secp256k1 } from '@noble/curves/secp256k1.js';
+import { schnorr, secp256k1 } from '@noble/curves/secp256k1.js';
 import { hmac } from '@noble/hashes/hmac.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
-import { blindMessage, deriveKeysetId } from '@cashu/cashu-ts';
+import { SigAll, blindMessage, deriveKeysetId, hash_e, pointFromHex, verifyDLEQProof_reblind } from '@cashu/cashu-ts';
+import { numberToBytesBE } from '@noble/curves/utils.js';
 import {
   AmountRules,
   SpilmanChannel,
@@ -19,6 +20,7 @@ import {
   keysetAmounts,
   outputBlindingFactor,
   outputNonce,
+  outputTweak,
   parseChannelParams,
   pubkeyOf,
   stage1Scalar,
@@ -296,15 +298,26 @@ describe('NUT-XX test vectors', () => {
   });
 
   describe('spilman-test-vector-rerandomized-keysetv2', () => {
-    // Rerandomized mode (NUT-03 PR #463) is not implemented. The mode-independent
-    // derivations of this family are checked from its channel_id; the rest needs t(R),
-    // the NUT-03 #463 transcript and DLEQs with a fixed nonce, which this module lacks.
+    // The same inputs as spilman-test-vector-channel-id-keysetv2, with commitment_mode "rerandomized".
     const RR_ID = '4ac29fbee4af2638f606eb268ee68fcef5c012f23b85ce1d7bd0f0572cef4e55';
+    const RR_PARAMS: ChannelParams = { ...PARAMS, commitment_mode: 'rerandomized' };
+    const rr = new SpilmanChannel(RR_PARAMS, secretBytes, KEYSET);
+    const R = '4242424242424242424242424242424242424242424242424242424242424242';
 
     it('channel_id: the ordinary TLV with record 26 (1a0101) appended', () => {
       const tag = sha256(utf8ToBytes('Cashu_Spilman_channel_id'));
       const tlv = concatBytes(encodeChannelParamsTlv(PARAMS, secretBytes), hexToBytes('1a0101'));
       assert.equal(bytesToHex(sha256(concatBytes(tag, tag, tlv))), RR_ID);
+      // Our encoder and channel, directly and through the JSON parser.
+      assert.equal(bytesToHex(encodeChannelParamsTlv(RR_PARAMS, secretBytes)), bytesToHex(tlv));
+      assert.equal(rr.channelId, RR_ID);
+      assert.ok(rr.rerandomized && !channel.rerandomized);
+      const parsed = parseChannelParams(JSON.parse(JSON.stringify(RR_PARAMS)));
+      assert.equal(parsed.commitment_mode, 'rerandomized');
+      assert.equal(computeChannelId(parsed, secretBytes), RR_ID);
+      assert.equal(SpilmanChannel.fromSecretKey(parsed, CHARLIE_SK, KEYSET, 'receiver').channelId, RR_ID);
+      // Only the two spellings of the two modes are accepted.
+      for (const bad of ['Rerandomized', 'rerandomised', '', null, 1, true, {}]) assert.throws(() => parseChannelParams({ ...PARAMS, commitment_mode: bad }), /commitment_mode/);
     });
 
     it('stage-1 tweaks, funding nonces/blindings/B, commitment original B, first receiver output', () => {
@@ -355,7 +368,94 @@ describe('NUT-XX test vectors', () => {
       }
     });
 
-    it('t(R), authorization digest, signatures, issued points, effective blinding, DLEQ', { skip: 'rerandomized mode (NUT-03 PR #463) is not implemented' }, () => {});
+    it('t(R), authorization digest, signatures, issued points, effective blinding, DLEQ', () => {
+      assert.equal(outputTweak(R).toString(16).padStart(64, '0'), 'ea8bfdd0711f5a0cdd1377930ed729ca779722a8a5f97156242fcef09965eeb5');
+
+      // Ordinary funding for the rerandomized channel, in canonical order (C from the vector table).
+      const fundingC: Record<number, string> = {
+        4: '0328b7bc887cf2f2573ff3b0d494cec64f657b6f5fae6ba3a73033c74b01c546b1',
+        32: '021bd8b6cffd743f4bfd7273bfbcec2a72508a9097ae965a50b186d5dcef45db0b',
+        64: '0230bdb11b5cde516737a3a958f224bd0f5d50b220a0f99723544590a9ea45e2a3',
+      };
+      const funding = rr.fundingOutputs().map((o) => ({ secret: o.secret, C: fundingC[o.amount]! }));
+      assert.deepEqual(rr.fundingOutputs().map((o) => o.amount), [4, 32, 64]);
+
+      // Close balance 50: each party gets 2, 16, 32 (index 0), receiver before sender at equal amounts.
+      const outs = rr.commitmentOutputs(50);
+      assert.deepEqual(outs.map((o) => `${o.context}/${o.amount}/${o.index}`), ['receiver/2/0', 'sender/2/0', 'receiver/16/0', 'sender/16/0', 'receiver/32/0', 'sender/32/0']);
+
+      // The authorization: the tagged NUT-03 #463 digest, not the ordinary SIG_ALL one.
+      const DIGEST = '550e48d7ca225a71e32f840ded0d56cebb714614d794f45ecd9900851bc77fcf';
+      assert.equal(rr.commitmentDigest(funding, 50), DIGEST);
+      assert.notEqual(new SpilmanChannel({ ...RR_PARAMS, commitment_mode: undefined }, secretBytes, KEYSET).commitmentDigest(funding, 50), DIGEST);
+      const zeroAux = new Uint8Array(32);
+      const aliceStage1 = rr.stage1SecretKey('sender', ALICE_SK);
+      const charlieStage1 = rr.stage1SecretKey('receiver', CHARLIE_SK);
+      const ALICE_SIG = '3154dd8c95d31950c86cb268593898b4002e8787a833e03145780424853117a2d421a3c4c1de509d014fb1ba571a05ebf85f778ae3ad569a4926a889a6179431';
+      const CHARLIE_SIG = 'bc54e6d7e6070bd54d4ce60eb19b3daf5749691ce120ed5d547486314e99b1b4e9a9c46a803be695835789573fcbadb7984ff20f643f09f4a3d4bfc50f6893eb';
+      assert.equal(bytesToHex(schnorr.sign(hexToBytes(DIGEST), hexToBytes(aliceStage1), zeroAux)), ALICE_SIG);
+      assert.equal(bytesToHex(schnorr.sign(hexToBytes(DIGEST), hexToBytes(charlieStage1), zeroAux)), CHARLIE_SIG);
+      assert.ok(rr.verifySenderSignature(funding, 50, ALICE_SIG), 'Charlie accepts Alice’s rerandomized authorization');
+      assert.ok(!rr.verifySenderSignature(funding, 49, ALICE_SIG));
+      assert.ok(!rr.verifySenderSignature(funding, 50, CHARLIE_SIG));
+      // An ordinary-mode signature on the same commitment does not authorize the rerandomized channel.
+      const ordinaryDigest = SigAll.computeDigests(funding, outs.map((o) => rr.blindedMessage(o))).v0;
+      assert.ok(!rr.verifySenderSignature(funding, 50, rr.signDigest(ordinaryDigest, aliceStage1)));
+
+      // Issued (and NUT-09 query) points B + t(R)G.
+      const issued: Record<string, [string, string]> = {
+        'receiver/2': ['034fc32375077464da875f4f3d2170c88524ea8a21c4a618788b60d15dc0fed350', '02bceca6afa1aad6e4779428cfb77b41a1b21f2dd06e99ed34d02bed65e99d18a7'],
+        'sender/2': ['032b2372376b633c6cbed38f92b1a58e794798ce5c424c2c2fc98fbb1f3524224e', '0345fb6df8631bd8c9d4a07e4af4190bb231a79be0793b7c7e22c4c054b3c6174e'],
+        'receiver/16': ['031280e44c1fa64affea6bfbfb91e91a3893cb95136ebc13ff2641291e23420a6f', '0253bcc986ea2edfc0e471d602cfd66561262932efc864a82d113233aca2a66e3e'],
+        'sender/16': ['022133466acdcd19f4bc3a16b898a5345d8a6b945ad98977815a5595a24690f729', '0332c7e42a11fbf425b3de0964112dd1758264ff1b0bba3e3b0a33687f4a79314f'],
+        'receiver/32': ['0253b8c12bfbb4338b19bb1dbd39bfeeb6e137fba0d71321c368cb09417d1e5fbe', '032ddea275af1290f25e513a100869a0a5f25a44f8de57a9bd8c82c959110204eb'],
+        'sender/32': ['02f2d58fbfc9c432cd25ac303d3fa8ec5231892c7e68db7517d6c5a99afb6a2f73', '02fa7b261f4c714e0403f04d5f0e38733fa1a1d0d3a519bb211d82d92120630044'],
+      };
+      for (const o of outs) {
+        const [orig, iss] = issued[`${o.context}/${o.amount}`]!;
+        assert.equal(o.B_, orig);
+        assert.equal(rr.issuedPoint(o, R), iss);
+        assert.equal(rr.issuedOutput(o, R).blindedMessage.B_, iss);
+      }
+      // Funding is issued by an ordinary swap in both modes.
+      for (const o of rr.fundingOutputs()) assert.equal(rr.issuedPoint(o, R), o.B_);
+
+      // The complete first receiver output (amount 2, index 0).
+      const first = outs[0]!;
+      assert.equal(first.p2pk_e, '033a22797829425698ed72a87a7e064705d0dab5271465b2e9a18426a214d1ddc1');
+      const rEff = rr.issuedOutput(first, R).blindingFactor;
+      assert.equal(rEff.toString(16).padStart(64, '0'), 'e0af5558493255dcfc235793b8ab190a69a209bfada2918aca112ba7bb3edf46');
+      const sig = {
+        id: KEYSET_ID,
+        amount: 2,
+        C_: '02bfc9bb27f79b56a73abadea90ec36a2603532d8118fafca41ecd47b3e1a75a65',
+        dleq: { e: '26bb80907a6f099a36f330a836c2859b9909fa640dd8d79aab129da95bd4c1b6', s: '6f76ea6ea22f511175d3b3fe95483f783d169d6005b1ad0d9662137f5b747069' },
+      };
+      // The mint's DLEQ is on (B', C'), with the fixed test nonce 7: s·G − e·A = 7·G, s·B' − e·C' = 7·B'.
+      const A = secp256k1.Point.fromHex(KEYS['2']!);
+      const Bp = secp256k1.Point.fromHex(issued['receiver/2']![1]);
+      const Cp = secp256k1.Point.fromHex(sig.C_);
+      const e = BigInt('0x' + sig.dleq.e);
+      const sS = BigInt('0x' + sig.dleq.s);
+      const R1 = secp256k1.Point.BASE.multiply(sS).subtract(A.multiply(e));
+      const R2 = Bp.multiply(sS).subtract(Cp.multiply(e));
+      assert.ok(R1.equals(secp256k1.Point.BASE.multiply(7n)) && R2.equals(Bp.multiply(7n)), 'the DLEQ nonce is 7');
+      assert.equal(bytesToHex(hash_e([R1, R2, A, Cp])), sig.dleq.e, 'NUT-12 challenge');
+      const proof = rr.unblind(first, sig, KEYSET, R);
+      assert.equal(proof.C, '02e9a1898dd5dc3d2ba36247f5388a0757ad4b82b59794a7e84a456ef8c70ddd67');
+      assert.equal(proof.secret, first.secret);
+      assert.equal(proof.dleq?.r, bytesToHex(numberToBytesBE(rEff, 32)), 'the proof DLEQ carries r + t');
+      assert.ok(
+        verifyDLEQProof_reblind(utf8ToBytes(first.secret), { e: hexToBytes(proof.dleq!.e), s: hexToBytes(proof.dleq!.s), r: rEff }, pointFromHex(proof.C), A),
+        'the resulting proof DLEQ verifies',
+      );
+      // Missing or wrong R, or the unadjusted blinding, must fail.
+      assert.throws(() => rr.unblind(first, sig, KEYSET), /rerandomization_r/);
+      assert.throws(() => rr.unblind(first, sig, KEYSET, '43'.repeat(32)), /does not verify/);
+      for (const bad of ['AB'.repeat(32), R.slice(2), R + '42']) assert.throws(() => rr.unblind(first, sig, KEYSET, bad), /64 lowercase hex/);
+      assert.throws(() => channel.unblind(new SpilmanChannel(PARAMS, secretBytes, KEYSET).output('receiver', 2, 0), sig, KEYSET), /does not verify/);
+      assert.throws(() => rr.outputData(first).toProof(sig as never, KEYSET as never), 'ordinary completion fails');
+    });
   });
 
   describe('worked examples in the draft prose', () => {

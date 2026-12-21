@@ -112,6 +112,7 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
   Tests: `test/release.test.ts`, `scripts/release-smoke.ts`.
 - ✅ **Watchtower (T2)** (2026-12-21): `src/tube/watchtower.ts` holds each channel's close (a complete swap, both signatures) per creator account and submits it before expiry; key servers upload through `channels.watchtower` and pay its fee from the purse, and recover their outputs from the mint on restart (`test/channel-guard.test.ts`).
 - ✅ **Review of the channels** (2026-12-21): proof-count caps, cheap rejection of hostile opens, canonical C, keyset expiry, the inverse scan, signature counts, crash windows (`test/spilman-review.test.ts`). The review found that a payer can block the close in the draft's ordinary mode: now detected (checks at the mint, `blocked` channels refused, `closeAbove`), not fixed; the fix is the rerandomized mode.
+- ✅ **Rerandomized channels: the blocked close fixed (E5)** (2026-12-21): the draft's rerandomized commitment mode (`commitment_mode: "rerandomized"`, TLV 26) on the NUT-03 PR #463 extension (SatsAndSports/nuts 1d528eb): the tagged authorization digest, `rerandomize: true` closes, `t(R)` and unblinding with `r + t`, recovery by the `R` NUT-07 reports (`src/lib/spilman/rerandomize.ts`). All the rerandomized vectors pass (the skipped one included) and all of #463's (`test/nut03-rerandomized-vectors.test.ts`). Against Nutshell PR #1220 (b7e5bf0, `npm run mint:build:rr` / `mint:start:rr`, port 3341) the attack no longer blocks the close and the creator gets its full balance; the same attack on an ordinary channel there still does (`test/spilman-rerandomized.test.ts`, which also covers a watchtower close and recovery, and a refund). Payers pick the mode when the mint advertises it and the offer accepts it (`commitmentMode`); receivers can require it (`requireRerandomized`); the output check and `closeAbove` apply to ordinary channels (`capRerandomized` to extend the cap). **Note:** the demo's 0.22.1 mints lack the extension, so its channels stay ordinary (and exposed) until Nutshell ships it. The draft's claim stays a failing `todo` test for ordinary mode.
 - ✅ **A working market** (docs/MARKET.md):
   - supply-curve storage prices, demand-priced seeding, and binding quotes in answer to requests for bids (Nostr kinds 20067/20068);
   - a host ledger from checks, with an empirical-Bayes prior and trusted attestations (kind 30067);
@@ -129,7 +130,7 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
   Tests: `test/vault.test.ts`, `scripts/vault-smoke.ts`.
 
 ## Later / open
-- The channel draft's rerandomized mode and its V3 extension (MuSig2 cooperative close).
+- The channel draft's V3 extension (MuSig2 cooperative close).
 - Watchtower: close expiring channels for offline creators (separate channel and payout keys first).
 - Key-release agents holding key shares (k-of-k XOR), each paid per share.
 - Proof of work on wanted notes.

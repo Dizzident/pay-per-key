@@ -41,10 +41,14 @@ export interface KeyServerOptions {
     /** A channel with no payment for this long may be closed early to raise cash for a commission payout. */
     idleSec?: number;
     checkMs?: number;
-    /** See ChannelReceiverOptions: detecting a payer who blocks the close. */
+    /** See ChannelReceiverOptions: detecting a payer who blocks the close (ordinary channels). */
     maxUnverifiedIncrease?: number;
     checkOutputsMs?: number;
+    /** Close at this balance: ordinary channels only, unless `capRerandomized`. */
     closeAbove?: number;
+    capRerandomized?: boolean;
+    /** Refuse ordinary channels: rerandomized only (needs a mint with NUT-03 PR #463). Default false. */
+    requireRerandomized?: boolean;
     /**
      * A watchtower that closes our channels before they expire if this key
      * server is down (src/tube/watchtower.ts). Its fee for each channel is

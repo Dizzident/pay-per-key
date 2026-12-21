@@ -18,6 +18,7 @@ import {
 import { AmountRules, DEFAULT_MAX_PROOFS, keysetAmounts } from './amounts.ts';
 import {
   SpilmanChannel,
+  checkFundingSpend,
   checkFundingState,
   checkedProof,
   expectSignatures,
@@ -29,7 +30,7 @@ import {
   type ProofJSON,
 } from './channel.ts';
 import { pubkeyOf } from './derive.ts';
-import { SpilmanError, deriveChannelSecret, isValidPubkey, normalizeMint, parseChannelParams, type ChannelParams } from './params.ts';
+import { SpilmanError, deriveChannelSecret, isValidPubkey, normalizeMint, parseChannelParams, type ChannelParams, type CommitmentMode } from './params.ts';
 import { discoverOutputs, outputKeysetId, restoreOutputs, restoreOwnOutputs, sweepCommitmentProofs, sweepOutputsFor } from './settle.ts';
 
 // ---------------------------------------------------------------- messages (transport is out of the draft's scope)
@@ -55,6 +56,8 @@ export interface CloseNotice {
   channel_id: string;
   balance: number;
   sender_signatures: BlindSignatureJSON[];
+  /** Rerandomized channels: the close's `rerandomization_r` (Alice can also read it from NUT-07). */
+  rerandomization_r?: string;
 }
 
 // ---------------------------------------------------------------- state
@@ -105,6 +108,12 @@ export interface CreateChannelOptions {
   senderSecretKey?: string;
   /** Refuse channels whose swaps would need more proofs than this (default DEFAULT_MAX_PROOFS). */
   maxProofs?: number;
+  /**
+   * Commitment mode. Default: rerandomized if the keyset's mint advertises
+   * NUT-03 PR #463 (`keyset.rerandomize`), else ordinary. Rerandomized on a
+   * mint that does not advertise it is refused (`unsupported_mode`).
+   */
+  commitmentMode?: CommitmentMode;
 }
 
 export type RecoverResult =
@@ -133,6 +142,8 @@ export class SpilmanSender {
     if (!isValidPubkey(o.receiverPubkey)) throw new SpilmanError('bad_params', 'bad receiver key');
     if (o.keyset.unit !== o.unit) throw new SpilmanError('bad_params', 'keyset is for another unit');
     const max = o.maximum_amount_for_one_output ?? 0;
+    const mode = o.commitmentMode ?? (o.keyset.rerandomize ? 'rerandomized' : 'ordinary');
+    if (mode === 'rerandomized' && !o.keyset.rerandomize) throw new SpilmanError('unsupported_mode', 'the mint does not advertise rerandomized swaps (NUT-03 nuts["3"].rerandomize)');
     const rules = new AmountRules(keysetAmounts(o.keyset.keys), max, o.keyset.input_fee_ppk);
     const params = parseChannelParams({
       sender_pubkey: pubkeyOf(sk),
@@ -146,6 +157,7 @@ export class SpilmanSender {
       maximum_amount_for_one_output: max,
       setup_timestamp: o.setup_timestamp ?? Math.floor(Date.now() / 1000),
       expiry_timestamp: o.expiry_timestamp,
+      ...(mode === 'rerandomized' && { commitment_mode: 'rerandomized' }),
     });
     if (!rules.fundingCovers(params.funding_token_amount, params.capacity))
       throw new SpilmanError('bad_params', 'funding_token_amount does not cover the capacity after both swaps');
@@ -286,14 +298,20 @@ export class SpilmanSender {
 
   // ------------------------------------------------------------ after a close
 
-  /** Unblind the signatures Charlie forwarded after closing: Alice's commitment proofs (sweep them next). */
+  /**
+   * Unblind the signatures Charlie forwarded after closing: Alice's
+   * commitment proofs (sweep them next). For a rerandomized channel the
+   * close's randomness comes from the notice, else from NUT-07; either way a
+   * wrong one fails the DLEQ check.
+   */
   async acceptCloseNotice(wallet: Wallet, notice: CloseNotice): Promise<Proof[]> {
     if (notice.channel_id !== this.s.channel_id) throw new SpilmanError('unknown_channel', 'notice is for another channel');
     const mine = this.channel.commitmentOutputs(notice.balance).filter((o) => o.context === 'sender');
     if (mine.length !== notice.sender_signatures.length) throw new SpilmanError('bad_signatures', 'wrong number of signatures for this balance');
+    const R = this.channel.rerandomized && mine.length ? (notice.rerandomization_r ?? (await this.closeRandomness(wallet))) : undefined;
     const proofs = mine.map((o, i) => {
       const sig = notice.sender_signatures[i]!;
-      return this.channel.unblind(o, sig, wallet.getKeyset(sig.id));
+      return this.channel.unblind(o, sig, wallet.getKeyset(sig.id), R);
     });
     this.s.status = 'closed';
     await this.save();
@@ -305,14 +323,24 @@ export class SpilmanSender {
     return checkFundingState(wallet.mint, this.funding());
   }
 
+  /** The randomness a rerandomized close committed (NUT-07 on the funding); throws if there is none. */
+  private async closeRandomness(wallet: Wallet): Promise<string> {
+    const r = await checkFundingSpend(wallet.mint, this.funding());
+    if (!r.randomness) throw new SpilmanError('bad_randomness', r.state === 'spent' ? 'the funding was spent without (consistent) rerandomization' : `the funding is ${r.state}`);
+    return r.randomness;
+  }
+
   /**
    * Find out what happened to the funding without Charlie's help: NUT-07 on
    * the funding proofs, then (if spent) Alice's own prepared refund outputs,
-   * then NUT-09 discovery of her deterministic commitment outputs.
+   * then NUT-09 discovery of her deterministic commitment outputs (for a
+   * rerandomized channel, at the points derived from the randomness every
+   * funding proof reports).
    */
   async recover(wallet: Wallet): Promise<RecoverResult> {
     if (this.s.status === 'unfunded') return { status: 'unfunded' };
-    const state = await this.fundingState(wallet);
+    const spend = await checkFundingSpend(wallet.mint, this.funding());
+    const state = spend.state;
     if (state === 'unspent') return { status: 'open' };
     if (state !== 'spent') return { status: 'unresolved', reason: `funding proofs are ${state}` };
     if (this.s.refund_outputs?.length) {
@@ -323,7 +351,9 @@ export class SpilmanSender {
         return { status: 'refunded', proofs };
       }
     }
-    const proofs = await discoverOutputs(wallet, this.channel, 'sender');
+    if (spend.inconsistent) return { status: 'unresolved', reason: 'the funding proofs report inconsistent rerandomization' };
+    if (this.channel.rerandomized && !spend.randomness) return { status: 'unresolved', reason: 'funding spent by an ordinary swap, not a rerandomized close, and not by our refund' };
+    const proofs = await discoverOutputs(wallet, this.channel, 'sender', this.channel.rerandomized ? spend.randomness : undefined);
     if (!proofs.length) return { status: 'unresolved', reason: 'funding spent but no outputs of ours found' };
     this.s.status = 'closed';
     await this.save();
@@ -393,7 +423,8 @@ export class SpilmanSender {
   /** Restore Alice's outputs of a close at a known balance (e.g. one Charlie reported without signatures). */
   async restoreAt(wallet: Wallet, balance: number): Promise<Proof[]> {
     const mine = this.channel.commitmentOutputs(balance).filter((o) => o.context === 'sender');
-    const got = await restoreOutputs(wallet, this.channel, mine);
+    const R = this.channel.rerandomized && mine.length ? await this.closeRandomness(wallet) : undefined;
+    const got = await restoreOutputs(wallet, this.channel, mine, R);
     if (got.some((p) => !p)) throw new SpilmanError('bad_restore', `the mint has not signed our outputs at balance ${balance}`);
     return got as Proof[];
   }
