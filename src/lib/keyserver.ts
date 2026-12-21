@@ -2,18 +2,39 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { P2PKBuilder, PaymentRequest, Wallet, deserializeProofs, getEncodedToken, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
+import { P2PKBuilder, PaymentRequest, deserializeProofs, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { verifyEvent, type Event as NostrEvent } from 'nostr-tools/pure';
 import { acceptLockedProofs, secpPublicKey } from './locked.ts';
-import { startChannelReceiver } from './channel-receiver.ts';
-import { StateDb, deterministicWallet } from './state-db.ts';
+import { readBytes, startChannelReceiver } from './channel-receiver.ts';
+import { parsePaymentHeader } from './channel-wire.ts';
+import { StateDb } from './state-db.ts';
+import { MintPurse, type PurseMoveResult } from './mint-purse.ts';
+import { normalizeMint } from './multi-mint.ts';
+import { Readable } from 'node:stream';
 import type { SignedManifest } from './manifest.ts';
 
 export interface KeyServerOptions {
   /** Root written by the packager (`<out>`), containing public/ and private/. */
   outDir: string;
-  /** The single mint this creator accepts ecash from. */
+  /** The mint this creator accepts ecash from (the primary one: release agents, commission payouts and the watchtower use it). */
   mintUrl: string;
+  /**
+   * Further mints accepted (GAPS P6): tokens, locked proofs and channels at
+   * any of them are taken, and each mint's ecash is kept and reported
+   * separately (balances()).
+   */
+  mints?: string[];
+  /**
+   * The most to hold at any one mint (redeemed plus locked proofs not yet
+   * redeemed). A payment that would pass it is refused and the viewer is
+   * pointed at the other mints (they are listed first in the 402); new
+   * channels there are refused too. With `overflow: 'move'` the excess is
+   * also moved to the mint with the most room, over Lightning.
+   */
+  maxPerMint?: number;
+  overflow?: 'refuse' | 'move';
+  /** Smallest move worth its Lightning fee (default 10). */
+  minMove?: number;
   unit?: string;
   port?: number;
   host?: string;
@@ -94,6 +115,9 @@ export interface KeyServerStats {
   channelSignatures: number;
   channelsClosed: number;
   channelsBlocked: number;
+  /** Moves between mints (melt at one, mint at another) and what they cost. */
+  mintMoves: number;
+  moveFees: number;
 }
 
 /**
@@ -149,96 +173,80 @@ function httpAuth(header: string | undefined, method: string, path: string): Nos
  * receives a bearer ecash token in the `X-Cashu` header (NUT-24), redeems it at
  * the mint (which makes double-spends fail), and returns a 16-byte AES key.
  */
-export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: Server; url: string; stats: KeyServerStats; purse: () => number; flush: () => Promise<void>; collectRelease: () => Promise<void>; closeExpiringChannels: () => Promise<void>; checkChannelOutputs: () => Promise<void>; uploadToTower: () => Promise<void>; close: () => Promise<void> }> {
+export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: Server; url: string; stats: KeyServerStats; purse: () => number; balances: () => Record<string, { balance: number; pending: number }>; moveBetweenMints: (from: string, to: string, amount: number, opts?: { invoiceDescription?: string }) => Promise<PurseMoveResult>; rebalance: () => Promise<PurseMoveResult[]>; flush: () => Promise<void>; collectRelease: () => Promise<void>; closeExpiringChannels: () => Promise<void>; checkChannelOutputs: () => Promise<void>; uploadToTower: () => Promise<void>; close: () => Promise<void> }> {
   const unit = opts.unit ?? 'sat';
   const log = opts.log ?? (() => {});
   const stateFile = opts.stateFile ?? join(opts.outDir, 'private', 'state.db');
   if (stateFile !== ':memory:') await mkdir(dirname(stateFile), { recursive: true, mode: 0o700 });
   const db = new StateDb(stateFile, { groupCommitMs: opts.groupCommitMs ?? 2 });
   db.prune();
-  // Deterministic secrets: outputs of a swap we never got to save can be fetched again from the mint.
-  const dw = deterministicWallet(db);
-  const wallet = new Wallet(opts.mintUrl, { unit, ...dw.options });
-  await wallet.loadMint();
-  /** Wallet operations one at a time (see deterministicWallet). */
-  let chain: Promise<unknown> = Promise.resolve();
-  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
-    const p = chain.then(fn);
-    chain = p.catch(() => undefined);
-    return p;
-  };
   let crashOnce = opts.crashAfterMintOnce ?? false;
-  const stats: KeyServerStats = { releaseCollected: 0, keysSold: 0, earned: 0, rejected: 0, mintRedemptions: 0, pendingLocked: 0, commissionCreditedMsat: 0, commissionPaid: 0, channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0 };
-  const purseT = db.table<string>('purse');
-  const queueT = db.table<string>('locked-queue');
+  const stats: KeyServerStats = { releaseCollected: 0, keysSold: 0, earned: 0, rejected: 0, mintRedemptions: 0, pendingLocked: 0, commissionCreditedMsat: 0, commissionPaid: 0, channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0, mintMoves: 0, moveFees: 0 };
+  // One purse per accepted mint (mint-purse.ts): each keeps its own ecash,
+  // locked proofs and deterministic secrets. The first is the primary, with
+  // the table names a single-mint key server always used.
+  const hooks = {
+    log,
+    stats,
+    onRedeemed: opts.earningsFile ? (received: Proof[]) => appendFile(opts.earningsFile!, JSON.stringify(serializeProofs(received)) + '\n', { mode: 0o600 }) : undefined,
+    crashNow: () => (crashOnce ? !(crashOnce = false) : false),
+  };
+  const mintUrls = [...new Set([opts.mintUrl, ...(opts.mints ?? [])].map(normalizeMint))];
+  const purses: MintPurse[] = [];
+  for (const [i, url] of mintUrls.entries()) purses.push(await MintPurse.open(db, url, { unit, primary: i === 0, hooks }));
+  const primary = purses[0]!;
+  const purseAt = (mint: string) => purses.find((p) => p.url === normalizeMint(mint));
   const seenT = db.table<1>('locked-seen');
   /** Commission owed per referring site (by Nostr pubkey), and the last payout (locked to the site, so safe to show again). */
   const referrals = db.table<{ owedMsat: number; paid: number; lastPayout?: string }>('referrals');
-  const proofsIn = (t: typeof purseT) => deserializeProofs(t.all().map(([, v]) => v));
-  /** Redeemed proofs the key server holds (its float for paying commissions). */
-  let purse: Proof[] = proofsIn(purseT);
-  const setPurse = (next: Proof[]) => {
-    for (const [k] of purseT.all()) purseT.delete(k);
-    serializeProofs(next).forEach((v, i) => purseT.put(next[i]!.secret, v));
-    purse = next;
-  };
   const lockedPubkey = opts.locked ? secpPublicKey(opts.locked.privkey) : undefined;
   /** Secrets of locked proofs already accepted, kept until their lock expires (after that they are refused anyway). */
   const seen = {
     has: (secret: string) => seenT.has(secret),
     add: (secret: string) => seenT.put(secret, 1, lockExpiry(secret) + 86_400),
   };
-  const recovered = await dw.recover(wallet, new Set(purse.map((p) => p.secret))).catch((e) => (log(`error: recovering unsaved proofs: ${(e as Error).message}`), []));
-  if (recovered.length) {
-    db.atomic(() => {
-      setPurse([...purse, ...recovered]);
-      dw.markSaved();
-    });
-    log(`recovered ${recovered.reduce((t, p) => t + p.amount.toNumber(), 0)} ${unit} the mint had paid us but we had not saved (NUT-09 restore)`);
-  }
-  let queue: Proof[] = proofsIn(queueT);
-  stats.pendingLocked = queue.length;
-  if (purse.length || queue.length || referrals.size())
-    log(`restored from ${db.path}: ${purse.reduce((t, p) => t + p.amount.toNumber(), 0)} ${unit} in the purse, ${queue.length} locked proofs to redeem, commission owed to ${referrals.size()} sites`);
+  const pendingCount = () => purses.reduce((t, p) => t + p.pendingCount, 0);
+  stats.pendingLocked = pendingCount();
+  for (const p of purses)
+    if (p.balance || p.pendingCount) log(`restored from ${db.path}: ${p.balance} ${unit} in the purse at ${p.url}, ${p.pendingCount} locked proofs to redeem there`);
+  if (referrals.size()) log(`restored commission owed to ${referrals.size()} sites`);
+  for (const r of await MintPurse.resumeMoves(purses).catch(() => [])) log(`resumed a move between mints: ${r.state}`);
 
-  const redeem = (token: Parameters<Wallet['receive']>[0], privkey?: string) => serial(() => redeemNow(token, privkey));
-  async function redeemNow(token: Parameters<Wallet['receive']>[0], privkey?: string) {
-    stats.mintRedemptions++;
-    const received = await wallet.receive(token, privkey ? { privkey } : undefined);
-    if (crashOnce) {
-      crashOnce = false;
-      throw new Error('simulated crash after the mint answered');
-    }
-    db.atomic(() => {
-      setPurse([...purse, ...received]);
-      dw.markSaved();
-    });
-    const amount = received.reduce((s, p) => s + p.amount.toNumber(), 0);
-    stats.earned += amount;
-    if (opts.earningsFile) await appendFile(opts.earningsFile, JSON.stringify(serializeProofs(received)) + '\n', { mode: 0o600 });
-    return amount;
+  // ---- exposure: how much one mint may hold (GAPS P6)
+  const hasRoom = (p: MintPurse, amount = 0) => opts.maxPerMint === undefined || p.held + amount <= opts.maxPerMint;
+  /** Mints to offer a payer for `amount`: those with room, least held first (without a cap: all, primary first). */
+  const offerMints = (amount: number) =>
+    opts.maxPerMint === undefined ? mintUrls : purses.filter((p) => hasRoom(p, amount)).sort((a, b) => a.held - b.held).map((p) => p.url);
+  let rebalancing: Promise<PurseMoveResult[]> | undefined;
+  /** Move each full mint's excess (down to half the cap) to the mint holding least, over Lightning. */
+  function rebalance(): Promise<PurseMoveResult[]> {
+    if (rebalancing) return rebalancing;
+    rebalancing = (async () => {
+      const out: PurseMoveResult[] = [];
+      const max = opts.maxPerMint;
+      if (max === undefined) return out;
+      for (const from of purses) {
+        if (from.held < max) continue;
+        const to = purses.filter((p) => p !== from).sort((a, b) => a.held - b.held)[0];
+        if (!to) break;
+        const amount = Math.min(from.balance - Math.floor(max / 2), max - to.held);
+        if (amount < (opts.minMove ?? 10)) continue;
+        out.push(await from.moveTo(to, amount).catch((e: Error) => ({ state: 'failed' as const, amount, fee: 0, detail: e.message })));
+      }
+      return out;
+    })().finally(() => (rebalancing = undefined));
+    return rebalancing;
   }
+  const afterIncome = () => {
+    if (opts.overflow === 'move' && opts.maxPerMint !== undefined && purses.some((p) => p.held >= opts.maxPerMint!)) void rebalance();
+  };
 
-  /** Redeem queued locked proofs in one swap. Must run well before their refund locktimes. */
+  /** Redeem queued locked proofs, one swap per mint. Must run well before their refund locktimes. */
   async function flush() {
-    if (!opts.locked || queue.length === 0) return;
-    const batch = queue;
-    queue = [];
-    stats.pendingLocked = 0;
-    try {
-      const amount = await redeem(batch, opts.locked.privkey);
-      db.atomic(() => batch.forEach((p) => queueT.delete(p.secret)));
-      log(`redeemed ${batch.length} locked proofs in one swap: +${amount} ${unit}`);
-    } catch (e) {
-      // Proofs the mint says are spent were redeemed before a crash (or
-      // refunded by the viewer after their lock): retrying cannot help.
-      const states = await wallet.checkProofsStates(batch).catch(() => []);
-      const spent = new Set(batch.filter((_, i) => states[i]?.state === 'SPENT').map((p) => p.secret));
-      if (spent.size) db.atomic(() => spent.forEach((sec) => queueT.delete(sec)));
-      queue.push(...batch.filter((p) => !spent.has(p.secret)));
-      stats.pendingLocked = queue.length;
-      log(`error: batch redemption failed${spent.size ? ` (${spent.size} proofs already spent, dropped)` : ''}: ${(e as Error).message}`);
-    }
+    if (!opts.locked) return;
+    for (const p of purses) await p.flushLocked(opts.locked.privkey);
+    stats.pendingLocked = pendingCount();
+    afterIncome();
   }
   const flushTimer = opts.locked ? setInterval(() => void flush(), opts.locked.flushMs ?? 30_000) : undefined;
   flushTimer?.unref();
@@ -252,7 +260,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
         const r = (await (await fetch(`${url}/release/owed/${lockedPubkey}`, { signal: AbortSignal.timeout(5000) })).json()) as { proofs: string[] };
         const proofs = deserializeProofs(r.proofs).filter((p) => !collectedT.has(p.secret));
         if (!proofs.length) continue;
-        const amount = await redeem(proofs, opts.locked.privkey);
+        const amount = await primary.redeem(proofs, opts.locked.privkey);
         db.atomic(() => proofs.forEach((p) => collectedT.put(p.secret, 1, lockExpiry(p.secret) + 86_400)));
         stats.releaseCollected += amount;
         log(`collected ${proofs.length} payments for key shares from release agent ${url}: +${amount} ${unit}`);
@@ -267,23 +275,80 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
   // ---- payment channels (shared with any service that sells per request)
   const channelSk = opts.channels ? (opts.channels.privkey ?? opts.locked?.privkey) : undefined;
   if (opts.channels && !channelSk) throw new Error('channels need a receiver key (channels.privkey or locked.privkey)');
-  /** Pay a watchtower's fee from the purse (undefined if the purse cannot cover it and the swap fee). */
-  const payTowerFee = (amount: number) =>
-    serial(async () => {
-      const have = purse.reduce((t, p) => t + p.amount.toNumber(), 0);
-      if (have < amount + wallet.getFeesForProofs(purse).toNumber()) return undefined;
-      const { keep, send: out } = await wallet.ops.send(amount, purse).includeFees(true).run();
-      db.atomic(() => {
-        setPurse(keep);
-        dw.markSaved();
-      });
-      log(`paid a watchtower ${amount} ${unit} to watch a channel`);
-      return getEncodedToken({ mint: opts.mintUrl, unit, proofs: out });
-    });
+  /** Pay a watchtower's fee from the primary purse (undefined if the purse cannot cover it). */
+  const payTowerFee = async (amount: number) => {
+    const token = await primary.payOut(amount);
+    if (token) log(`paid a watchtower ${amount} ${unit} to watch a channel`);
+    return token;
+  };
   const watchtower = opts.channels?.watchtower && { ...opts.channels.watchtower, payFee: payTowerFee };
-  const receiver = opts.channels && channelSk
-    ? startChannelReceiver({ ...opts.channels, watchtower, wallet, mintUrl: opts.mintUrl, unit, privkey: channelSk, stats, items: 'keys', log, db, collect: (proofs, sk) => redeem(proofs, sk) })
-    : undefined;
+  /**
+   * One channel receiver per mint, each with its own tables (the primary's
+   * keep the old names). Only the primary's channels are handed to the
+   * watchtower, which closes at one mint.
+   */
+  const receivers = new Map(
+    opts.channels && channelSk
+      ? purses.map((p) => [
+          p.url,
+          startChannelReceiver({ ...opts.channels!, watchtower: p.primary ? watchtower : undefined, wallet: p.wallet, mintUrl: p.url, unit, privkey: channelSk, stats, items: 'keys', log, db: p.db, collect: (proofs, sk) => p.redeem(proofs, sk).finally(afterIncome) }),
+        ])
+      : [],
+  );
+  const receiver = receivers.get(primary.url);
+  /** Which mint each channel is at (channels opened before this table existed are the primary's). */
+  const channelMint = db.table<string>('channel-mint');
+  const receiverFor = (channelId: string) => receivers.get(channelMint.get(channelId) ?? primary.url);
+
+  /**
+   * Channel routes for several mints on one key server: /channel/info?mint=
+   * names the mint (default: the primary); an open goes to the receiver of
+   * the mint its params name; everything else by channel id.
+   */
+  async function routeChannel(req: IncomingMessage, path: string, query: URLSearchParams, send: (s: number, b: string, h?: Record<string, string>) => void): Promise<boolean> {
+    const json = { 'Content-Type': 'application/json' };
+    if (path === '/channel/info' && req.method === 'GET') {
+      const p = purseAt(query.get('mint') ?? primary.url);
+      const r = p && receivers.get(p.url);
+      if (!p || !r) return send(404, JSON.stringify({ error: 'no channels at that mint', mints: mintUrls }), json), true;
+      if (!hasRoom(p)) return send(404, JSON.stringify({ error: 'this key server holds its limit at that mint', mints: offerMints(1) }), json), true;
+      return r.route(req, path, send);
+    }
+    if (path === '/channel/open' && req.method === 'POST') {
+      let raw: Buffer;
+      try {
+        raw = await readBytes(req, 1 << 20);
+      } catch {
+        return send(400, JSON.stringify({ error: 'malformed request' }), json), true;
+      }
+      let mint = primary.url;
+      try {
+        mint = normalizeMint(String((JSON.parse(raw.toString('utf8')) as { params?: { mint?: string } }).params?.mint ?? primary.url));
+      } catch {
+        /* the receiver says what is wrong */
+      }
+      const p = purseAt(mint);
+      const r = p && receivers.get(p.url);
+      if (!p || !r) return send(400, JSON.stringify({ error: `this key server does not take ${mint}` }), json), true;
+      if (!hasRoom(p, 1)) return send(400, JSON.stringify({ error: `this key server holds its limit at ${mint}; open at one of ${offerMints(1).join(', ')}` }), json), true;
+      // The receiver reads the body itself: hand it the bytes again.
+      const again = Object.assign(Readable.from([raw]), { method: req.method, headers: req.headers, url: req.url }) as unknown as IncomingMessage;
+      return r.route(again, path, (status, body, headers) => {
+        if (status === 200) {
+          try {
+            const id = (JSON.parse(body) as { channel_id?: string }).channel_id;
+            if (id) channelMint.put(id, p.url, Math.floor(Date.now() / 1000) + 8 * 86_400 + (opts.channels?.maxLifetime ?? 7 * 86_400));
+          } catch {
+            /* not ours to judge */
+          }
+        }
+        return send(status, body, headers);
+      });
+    }
+    const m = /^\/channel\/([0-9a-f]{64})/.exec(path);
+    const r = m ? receiverFor(m[1]!) : receiver;
+    return r ? r.route(req, path, send) : false;
+  }
 
   const cache = new Map<string, { manifest: SignedManifest['manifest']; keys: string[]; terms: ContentTerms }>();
   async function load(contentId: string) {
@@ -309,8 +374,9 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       res.end(body);
     };
     if (req.method === 'OPTIONS') return send(204, '');
-    const path = new URL(req.url ?? '/', 'http://x').pathname;
-    if (path.startsWith('/channel/') && receiver && (await receiver.route(req, path, send))) return;
+    const reqUrl = new URL(req.url ?? '/', 'http://x');
+    const path = reqUrl.pathname;
+    if (path.startsWith('/channel/') && receivers.size && (await routeChannel(req, path, reqUrl.searchParams, send))) return;
     if (path === '/channel/info') return send(404, 'no channels here');
     if (path === '/referrals/claim' && req.method === 'POST') return claim(req, send);
     const owed = /^\/referrals\/([0-9a-f]{64})$/.exec(path);
@@ -326,23 +392,25 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     const key = content?.keys[index];
     if (!content || !seg || !key) return send(404, 'unknown content or segment');
 
+    // Every accepted mint with room for this payment, least held first (GAPS P6).
+    const offered = offerMints(seg.price);
     const request = new PaymentRequest(
       undefined,
       `${m[1]}:${index}:${randomBytes(4).toString('hex')}`,
       seg.price,
       unit,
-      [opts.mintUrl],
+      offered,
       `key ${index} of ${content.manifest.title}`,
       true,
       // Advertise that proofs locked to us are accepted (and preferred).
       lockedPubkey ? { kind: 'P2PK', data: lockedPubkey } : undefined,
     );
-    const unlockedRequest = new PaymentRequest(undefined, request.id, seg.price, unit, [opts.mintUrl], undefined, true);
 
     const channelHeader = req.headers['x-ppk-channel'];
-    if (typeof channelHeader === 'string' && receiver) {
-      // Channel payment: one signature, checked offline; no mint call.
-      const err = await receiver.pay(channelHeader, path, `${m[1]}/${index}`, seg.price);
+    if (typeof channelHeader === 'string' && receivers.size) {
+      // Channel payment: one signature, checked offline; no mint call. The channel's own mint's receiver takes it.
+      const chRecv = receiverFor(parsePaymentHeader(channelHeader)?.channel_id ?? '') ?? receiver!;
+      const err = await chRecv.pay(channelHeader, path, `${m[1]}/${index}`, seg.price);
       if (err) {
         stats.rejected++;
         return send(400, err);
@@ -352,7 +420,10 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     } else {
       const tokenHeader = req.headers['x-cashu'];
       const token = Array.isArray(tokenHeader) ? tokenHeader[0] : tokenHeader;
-      if (!token) return send(402, 'payment required', { 'X-Cashu': request.toEncodedCreqA(), ...(receiver ? { 'X-PPK-Channels': '/channel/info' } : {}) });
+      if (!token) {
+        if (!offered.length) return send(503, `this key server holds its limit at every mint it accepts; try later`);
+        return send(402, 'payment required', { 'X-Cashu': request.toEncodedCreqA(), ...(receivers.size ? { 'X-PPK-Channels': '/channel/info' } : {}) });
+      }
 
       // NUT-24: wrong mint, wrong unit or insufficient amount => 400.
       let meta;
@@ -362,16 +433,22 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
         stats.rejected++;
         return send(400, 'malformed token');
       }
-      if (meta.mint.replace(/\/$/, '') !== opts.mintUrl.replace(/\/$/, '') || meta.unit !== unit) {
+      const at = purseAt(meta.mint);
+      if (!at || meta.unit !== unit) {
         stats.rejected++;
         return send(400, 'token from unaccepted mint or unit');
       }
+      if (!hasRoom(at, seg.price)) {
+        stats.rejected++;
+        return send(400, `this key server holds its limit at ${at.url}; pay at ${offered.join(' or ') || 'another mint later'}`);
+      }
+      const unlockedRequest = new PaymentRequest(undefined, request.id, seg.price, unit, [at.url], undefined, true);
       try {
-        const decoded = wallet.decodeToken(token);
+        const decoded = at.wallet.decodeToken(token);
         const allLocked = decoded.proofs.length > 0 && decoded.proofs.every((p) => p.secret.startsWith('["P2PK"'));
         if (opts.locked && lockedPubkey && allLocked) {
           // Offline path: no mint call now; the proof is only spendable by us.
-          const check = await acceptLockedProofs(wallet, decoded.proofs, {
+          const check = await acceptLockedProofs(at.wallet, decoded.proofs, {
             creatorPubkey: lockedPubkey,
             minLockSeconds: opts.locked.minLockSeconds ?? 600,
             seen,
@@ -381,22 +458,22 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
             return send(400, check.ok ? 'insufficient amount' : check.reason);
           }
           // Stored before the key goes out: these proofs are the payment.
-          db.atomic(() => serializeProofs(decoded.proofs).forEach((v, i) => queueT.put(decoded.proofs[i]!.secret, v)));
-          queue.push(...decoded.proofs);
-          stats.pendingLocked = queue.length;
+          at.enqueueLocked(decoded.proofs);
+          stats.pendingLocked = pendingCount();
           stats.keysSold++;
           log(`sold key ${m[1]!.slice(0, 8)}…/${index} for a locked ${check.amount} ${unit} proof (offline)`);
-          if (queue.length >= (opts.locked.batchSize ?? 50)) void flush();
+          if (at.pendingCount >= (opts.locked.batchSize ?? 50)) void flush();
         } else {
-          if (!wallet.isPaymentRequestSatisfied(unlockedRequest, decoded.proofs)) {
+          if (!at.wallet.isPaymentRequestSatisfied(unlockedRequest, decoded.proofs)) {
             stats.rejected++;
             return send(400, 'insufficient amount');
           }
           // Online path: redeeming now is what makes the payment final and makes
           // a replayed or double-spent token fail.
-          const amount = await redeem(decoded);
+          const amount = await at.redeem(decoded);
           stats.keysSold++;
-          log(`sold key ${m[1]!.slice(0, 8)}…/${index} for ${amount} ${unit}`);
+          log(`sold key ${m[1]!.slice(0, 8)}…/${index} for ${amount} ${unit}${at.primary ? '' : ` at ${at.url}`}`);
+          afterIncome();
         }
       } catch (e) {
         stats.rejected++;
@@ -441,28 +518,25 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     const sats = Math.floor(r.owedMsat / 1000);
     if (sats < 1) return send(200, JSON.stringify({ paid: 0, owedMsat: r.owedMsat }), json);
     await flush();
-    // Channel income is only cash once a channel closes. If we are short,
-    // close idle channels (largest first) to raise it; otherwise the
-    // commission stays owed until the next close.
-    const have = () => purse.reduce((t, p) => t + p.amount.toNumber(), 0);
-    await receiver?.closeIdle(() => have() > sats, (opts.channels?.idleSec ?? 20) * 1000);
+    // Paid from the primary mint (the one sites are told about). Channel
+    // income is only cash once a channel closes. If we are short, close idle
+    // channels (largest first) to raise it; otherwise the commission stays
+    // owed until the next close.
+    await receiver?.closeIdle(() => primary.balance > sats, (opts.channels?.idleSec ?? 20) * 1000);
     try {
       const lock = new P2PKBuilder().addLockPubkey(payout).toOptions();
-      const token = await serial(async () => {
-        const { keep, send: out } = await wallet.ops.send(sats, purse).asP2PK(lock).includeFees(true).run();
-        const t = getEncodedToken({ mint: opts.mintUrl, unit, proofs: out });
-        r.owedMsat -= sats * 1000;
-        r.paid += sats;
-        // The payout is kept with the debt: if this answer never reaches the
-        // site, GET /referrals/<site> shows it again (only the site can spend it).
-        r.lastPayout = t;
-        db.atomic(() => {
-          setPurse(keep);
+      const token = await primary.payOut(sats, {
+        lock,
+        also: (t) => {
+          r.owedMsat -= sats * 1000;
+          r.paid += sats;
+          // The payout is kept with the debt: if this answer never reaches the
+          // site, GET /referrals/<site> shows it again (only the site can spend it).
+          r.lastPayout = t;
           referrals.put(auth.pubkey, r);
-          dw.markSaved();
-        });
-        return t;
+        },
       });
+      if (!token) throw new Error(`the purse holds ${primary.balance} ${unit}`);
       stats.commissionPaid += sats;
       log(`paid ${sats} ${unit} commission to site ${auth.pubkey.slice(0, 8)}, locked to its payout key`);
       return send(200, JSON.stringify({ paid: sats, token, owedMsat: r.owedMsat }), json);
@@ -486,8 +560,18 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     server,
     url,
     stats,
-    /** Ecash the key server holds (redeemed earnings not yet paid out), in its unit. */
-    purse: () => purse.reduce((t, p) => t + p.amount.toNumber(), 0),
+    /** Ecash the key server holds (redeemed earnings not yet paid out), in its unit, at all its mints. */
+    purse: () => purses.reduce((t, p) => t + p.balance, 0),
+    /** Per mint: redeemed ecash, and locked proofs accepted but not yet redeemed. */
+    balances: () => Object.fromEntries(purses.map((p) => [p.url, { balance: p.balance, pending: p.pending }])),
+    /** Move `amount` from one accepted mint to another over Lightning (NUT-05 melt, NUT-04 mint). */
+    moveBetweenMints: (from: string, to: string, amount: number, o?: { invoiceDescription?: string }) => {
+      const a = purseAt(from);
+      const b = purseAt(to);
+      if (!a || !b) throw new Error('both mints must be accepted by this key server');
+      return a.moveTo(b, amount, o);
+    },
+    rebalance,
     flush,
     collectRelease,
     closeExpiringChannels: async () => receiver?.closeExpiring(),
@@ -496,7 +580,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     close: async () => {
       if (flushTimer) clearInterval(flushTimer);
       if (releaseTimer) clearInterval(releaseTimer);
-      receiver?.stop();
+      for (const r of receivers.values()) r.stop();
       await flush();
       await new Promise<void>((r) => server.close(() => r()));
       db.close();

@@ -139,7 +139,8 @@ export class ChannelPayer {
 
   /** Define, fund and announce a new channel to `keyServer`. */
   private async open(keyServer: string, price: number, want: ChannelWant): Promise<Stored> {
-    const offer = (await fetch(`${keyServer}/channel/info`).then((r) => (r.ok ? r.json() : undefined), () => undefined)) as ChannelOffer | undefined;
+    // A receiver taking several mints answers for the one named; others ignore the query (and the mint check below catches it).
+    const offer = (await fetch(`${keyServer}/channel/info?mint=${encodeURIComponent(this.wallet.mintUrl)}`).then((r) => (r.ok ? r.json() : undefined), () => undefined)) as ChannelOffer | undefined;
     if (!offer?.receiver_pubkey) throw new Error('this key server does not take channel payments');
     const w = this.wallet;
     if (normalizeMint(offer.mint) !== normalizeMint(w.mintUrl) || offer.unit !== w.unit) throw new Error('the key server takes another mint or unit');
