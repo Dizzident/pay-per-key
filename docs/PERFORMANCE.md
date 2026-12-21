@@ -1,0 +1,95 @@
+# Performance
+
+Measured on 2026-12-21. The machine was an AMD Ryzen 7 9800X3D running Node 24, with an NVMe disk on btrfs. The mint was a local Nutshell 0.22.1 test mint, and the browser was Brave, headless, with a fresh profile for each run.
+
+Each number below comes from a script in `scripts/`, so it can be measured again. "Before" means the code at 251af82, which is where the review started.
+
+## Key server
+
+`tsx scripts/bench-keyserver.ts --viewers 100 --keys 120 --conc 64 --state disk|tmpfs|memory`
+
+How the benchmark works:
+- The key server runs in its own process.
+- Each of 100 viewers funds a real channel at the mint and signs all of its payments in advance.
+- The viewers then buy 11,900 keys over HTTP, 64 at a time, with one request in flight per viewer, as the real payer does.
+
+| | keys/s | p50 latency | CPU per key | what limits it |
+|---|---|---|---|---|
+| Before, state on disk | 529 | 104 ms | 1.19 ms | a disk flush per key (63% of a core busy) |
+| Before, state in memory | 1,007 | 54 ms | 1.01 ms | CPU: Schnorr checks in pure JavaScript (90% of busy time) |
+| + libsecp256k1, disk | 809 | 66 ms | 0.56 ms | disk flush: 0.85 ms per key |
+| + libsecp256k1, memory | 2,825 | 13 ms | 0.37 ms | CPU |
+| + group commit, disk | **2,102** | **18 ms** | 0.39 ms | CPU (one flush per ~25 keys) |
+
+Two changes made the difference:
+
+- **Signature checks use libsecp256k1.** This is bitcoinjs's `tiny-secp256k1`, a WebAssembly build of the library Bitcoin Core uses. A check takes 140 µs, against 750 µs in noble-curves. `test/verify.test.ts` runs both on 803 good and bad signatures and gets identical answers.
+  - Only servers load it. Browsers keep noble, because they sign payments rather than verify them.
+  - A native addon would be faster still: about 29 µs, measured earlier in the mint's container.
+- **Group commit.** State writes join a transaction that commits every 2 ms, with one disk flush for all of them. The key server and seeder send no response until that flush has completed (`StateDb.durable()`, awaited in their single `send`).
+  - The crash guarantee is unchanged: a key goes out only after the payment for it is on disk. `test/state-db-group.test.ts` checks this, including a process killed with SIGKILL straight after a commit.
+  - Wallet counters reach the disk before any request to the mint.
+
+A flush on its own costs 33 µs on this disk. Under load it cost 0.85 ms, because the filesystem was also flushing other recent writes. Grouping makes the server largely independent of how slow the disk's flush is.
+
+What is left: about 0.37 ms of CPU per key. Of that, 0.14 ms is the signature check. The rest is HTTP, JSON and the database. A key paid from prepaid credit (`aheadSegments`) needs no signature check at all, only a 4 µs HMAC.
+
+## Mint load from a key server
+
+The same script also counts the key server's requests to the mint.
+
+| per channel | swaps | restores (NUT-09, read-only) |
+|---|---|---|
+| open (the viewer's funding swap) | 1 (viewer) | |
+| first key: blocked-close check | | 1 |
+| each further key | | |
+| each minute the channel is paid: periodic blocked-close check | | 1 |
+| close: check, close swap, creator's sweep | 2 | 1 |
+| viewer's change sweep | 1 (viewer) | |
+
+A channel therefore costs 4 swaps (the old projection counted 3). A channel paid for 6 minutes, the average if a viewer watches 10 creators in an hour, also costs about 8 restores.
+
+The blocked-close checks, added because of a flaw in the draft's ordinary mode (see CHANNELS.md), are now the largest number of mint requests, although each is cheaper than a swap.
+
+Planned:
+- send all due channels' outputs in one restore of up to 1,000 outputs;
+- don't hold up the first key for its check;
+- skip the checks entirely in rerandomized mode.
+
+The app's default payment mode is still `online`: a mint swap for every key, about 1,800 mint operations per hour of viewing against about 4 for a channel. Channels are the scalable choice, but they link one viewer's purchases from one creator (GAPS V2). Changing the default is a product decision.
+
+## Player (browser)
+
+`PPK_BENCH_LATENCY=0|50 tsx scripts/bench-player.ts` plays "Conway's Game of Life" (24 s, six 4-second segments) in each payment mode. It reports the median of 3 runs. The simulated latency is added to every request from the click on the video onwards.
+
+| at 50 ms latency, channel mode | before | after |
+|---|---|---|
+| first frame after clicking | 645 ms | 629 ms |
+| key-server requests per key | 2.0 | **1.2** |
+| segment fetched, paid and checked | 179 ms | **116 ms** |
+
+Changes:
+
+- **Bug fixed: play pressed while the player was loading did nothing.** On a slow network a viewer who pressed play straight away fired the play event before the player's handler existed, and the video never started. At 50 ms latency it reliably stuck on "Press play". It now starts.
+- **Bug fixed: an early "Top up" click was lost.** The button was in the page before its handler was attached, which waits for the wallet to open. It is now disabled until it works. After the fix, a top-up completes 448 ms after the page opens at 50 ms latency, and 1.2 s after at 150 ms.
+- **One round trip less per key.** After the first key, channel mode reuses the price from the first 402 and pays straight away. A refusal falls back to asking.
+- **Segment hashes use WebCrypto.** A 3 MB 1080p segment hashes in 1.3 ms, against 7.3 ms in JavaScript. Each segment is hashed twice, once as ciphertext and once as plaintext.
+
+With no added latency, every mode shows a first frame in 230–350 ms. A channel segment takes 20–33 ms and an online-mode segment 75–81 ms, because each key waits for the key server's mint swap.
+
+## Home page
+
+`tsx scripts/bench-home.ts`: time until the demo site lists all 11 videos, over 2 relay connections and 8 subscription messages.
+
+| latency | 0 ms | 50 ms | 150 ms |
+|---|---|---|---|
+| all videos listed | 102 ms | 335 ms | 838 ms |
+
+That is about five round trips. Nothing here needs fixing at this scale. A real relay with millions of events would need indexed queries (NIP-50, or per-site curation), which is GAPS D3.
+
+## Not measured yet
+
+- Seeders and storage hosts under load. They share the channel receiver and group commit, but their throughput depends on bandwidth.
+- A mint under the projected load. The figures above count requests; they don't measure Nutshell's capacity.
+- Memory over hours of playback, and many tabs.
+- Real networks: the latency here is emulated, with no packet loss or bandwidth limit.

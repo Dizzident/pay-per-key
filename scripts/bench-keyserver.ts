@@ -32,14 +32,35 @@ const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
 
 // ---------------------------------------------------------------- child: the key server
 if (process.argv[2] === '--child') {
-  const [, , , outDir, stateFile, sk] = process.argv;
+  const [, , , outDir, stateFile, sk, closeMargin] = process.argv;
+  // Count the key server's requests to the mint, by path.
+  const mintCalls = new Map<string, number>();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const u = String(input instanceof Request ? input.url : input);
+    if (u.startsWith(MINT)) {
+      const k = `${init?.method ?? 'GET'} ${new URL(u).pathname.replace(/[0-9a-f-]{16,}/g, ':id')}`;
+      mintCalls.set(k, (mintCalls.get(k) ?? 0) + 1);
+    }
+    return realFetch(input, init);
+  }) as typeof fetch;
   const ks = await startKeyServer({
     outDir: outDir!, mintUrl: MINT, stateFile, port: 0, log: () => {},
-    channels: { privkey: sk!, minLifetime: 1 },
+    channels: { privkey: sk!, minLifetime: 1, ...(closeMargin ? { closeMarginSec: Number(closeMargin), checkMs: 3_600_000 } : {}) },
   });
   process.send!({ url: ks.url });
   process.on('message', async (m: { cmd: string }) => {
-    if (m.cmd === 'stats') process.send!({ stats: { ...ks.stats }, db: { ...StateDb.counters }, mem: process.memoryUsage().rss, cpu: process.cpuUsage() });
+    if (m.cmd === 'check') {
+      await ks.checkChannelOutputs();
+      process.send!({ done: true });
+    }
+    if (m.cmd === 'closeall') {
+      // As at expiry: close every channel (with its pre-close check).
+      const r = ks as unknown as { closeExpiringChannels: () => Promise<unknown> };
+      await r.closeExpiringChannels();
+      process.send!({ done: true });
+    }
+    if (m.cmd === 'stats') process.send!({ mint: Object.fromEntries(mintCalls), stats: { ...ks.stats }, db: { ...StateDb.counters }, mem: process.memoryUsage().rss, cpu: process.cpuUsage() });
     if (m.cmd === 'stop') {
       await ks.close();
       process.exit(0);
@@ -73,14 +94,23 @@ async function main() {
     a.state === 'memory' ? ':memory:' : a.state === 'tmpfs' ? join(await mkdtemp('/dev/shm/ppk-bench-'), 'state.db') : join(out, 'private', 'state.db');
   const creator = newSecpKey();
 
-  const nodeArgs = ['--import', 'tsx', ...(a.prof ? ['--cpu-prof', `--cpu-prof-dir=${a.scratch}`] : []), new URL(import.meta.url).pathname, '--child', out, stateFile, creator.sk];
-  const child = spawn(process.execPath, nodeArgs, { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
-  const ask = <T>(cmd?: string) =>
-    new Promise<T>((res) => {
-      child.once('message', (m) => res(m as T));
-      if (cmd) child.send({ cmd });
-    });
+  const startChild = (closeMargin?: number) => {
+    const nodeArgs = ['--import', 'tsx', ...(a.prof ? ['--cpu-prof', `--cpu-prof-dir=${a.scratch}`] : []), new URL(import.meta.url).pathname, '--child', out, stateFile, creator.sk, ...(closeMargin ? [String(closeMargin)] : [])];
+    const c = spawn(process.execPath, nodeArgs, { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+    const ask = <T>(cmd?: string) =>
+      new Promise<T>((res) => {
+        c.once('message', (m) => res(m as T));
+        if (cmd) c.send({ cmd });
+      });
+    return { c, ask };
+  };
+  const { c: child, ask } = startChild();
   const { url } = await ask<{ url: string }>();
+  type Mint = Record<string, number>;
+  const mintAt = async () => (await ask<{ mint: Mint }>('stats')).mint;
+  const diff = (a: Mint, b: Mint) => Object.fromEntries(Object.keys(b).map((k) => [k, (b[k] ?? 0) - (a[k] ?? 0)]).filter(([, n]) => n));
+  const perChannel = (m: Mint) => Object.entries(m).map(([k, n]) => `${k} ${(n / V).toFixed(2)}`).join(', ') || 'none';
+  const mintStart = await mintAt();
 
   // ---------------------------------------------------------------- setup: V channels, all payments signed ahead
   const offer = (await (await fetch(`${url}/channel/info`)).json()) as ChannelOffer;
@@ -105,6 +135,8 @@ async function main() {
     if (r.status !== 200) throw new Error(`viewer ${n} first key: ${r.status} ${await r.text()}`);
   })));
   console.log(`setup: ${V} channels funded and opened, ${V * K} payments signed (${((performance.now() - t0) / 1000).toFixed(1)} s)`);
+  const mintAfterOpen = await mintAt();
+  console.log(`  key server -> mint per channel, opening and first key: ${perChannel(diff(mintStart, mintAfterOpen))}`);
 
   // ---------------------------------------------------------------- the run: keys 1..K-1 per viewer, CONC in flight
   // Like the real payer (ChannelPayer.serial), each viewer has one request in flight at a time:
@@ -139,8 +171,23 @@ async function main() {
       `server CPU ${(cpuMs / lat.length).toFixed(3)} ms/key (${((cpuMs / 1000 / secs) * 100).toFixed(0)}% of a core); RSS ${(mem / 2 ** 20).toFixed(0)} MB; keysSold ${stats.keysSold}; ` +
       `db commits ${((db.commits - s0.db.commits) / lat.length).toFixed(2)}/key, ${((db.writeMs - s0.db.writeMs) / lat.length).toFixed(3)} ms/key writing`,
   );
+  const mintAfterRun = await mintAt();
+  console.log(`  key server -> mint per channel, ${K - 1} more keys: ${perChannel(diff(mintAfterOpen, mintAfterRun))}`);
+  await ask('check');
+  const mintAfterCheck = await mintAt();
+  console.log(`  key server -> mint per channel, one periodic blocked-close check (every 60 s while paid): ${perChannel(diff(mintAfterRun, mintAfterCheck))}`);
   child.send({ cmd: 'stop' });
   await new Promise((r) => child.once('exit', r));
+  if (a.state !== 'memory') {
+    // Restart on the same state with a huge close margin: it closes every channel, as at expiry.
+    const second = startChild(10 * 86_400);
+    await second.ask();
+    await second.ask('closeall');
+    const m = (await second.ask<{ mint: Mint }>('stats')).mint;
+    console.log(`  key server -> mint per channel, restart and close: ${perChannel(m)}`);
+    second.c.send({ cmd: 'stop' });
+    await new Promise((r) => second.c.once('exit', r));
+  }
   await rm(out, { recursive: true, force: true });
   if (a.state === 'tmpfs') await rm(join(stateFile, '..'), { recursive: true, force: true });
 }

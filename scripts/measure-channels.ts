@@ -74,15 +74,16 @@ const fmt = (x: number) => (x >= 1e6 ? `${(x / 1e6).toFixed(1)} M` : x >= 1e3 ? 
 const rows = [
   ['Payments (key purchases)', payments],
   ['Mint swaps, one token per segment', payments * 2],
-  ['Mint swaps, channels (open, close, creator sweep)', viewers * creatorsPerViewerDay * 3],
+  ['Mint swaps, channels (fund, close, both sweeps; measured)', viewers * creatorsPerViewerDay * 4],
+  ['Mint restores, blocked-close checks (~8 per 6-min channel, unbatched)', viewers * creatorsPerViewerDay * 8],
 ];
 console.log(`\nA billion viewers, an hour a day each, ${creatorsPerViewerDay} creators each, peak ${peak}x average:`);
 for (const [what, n] of rows) console.log(`  ${String(what).padEnd(52)} ${fmt(n as number).padStart(8)} /day  ${fmt(perSec(n as number)).padStart(8)} /s avg  ${fmt((perSec(n as number) * peak)).padStart(8)} /s peak`);
-const NATIVE_VERIFY_US = 29; // libsecp256k1, measured in the mint container (docs/CHANNELS.md)
+const NATIVE_VERIFY_US = 140; // libsecp256k1 as WASM (tiny-secp256k1), what key servers now use (docs/PERFORMANCE.md); a native addon measured 29
 for (const [label, perSig] of [['a signature per key', 1], ['a signature per 8 keys (30 s ahead)', 8], ['a signature per video (10 min)', 150]] as const) {
   const sigs = (perSec(payments) * peak) / perSig;
   const codes = perSec(payments) * peak - sigs;
   const cores = (us: number) => (sigs * us + codes * msat.requestCodeUs) / 1e6;
-  console.log(`  Key-server CPU at peak, ${label.padEnd(36)} ${fmt(cores(NATIVE_VERIFY_US)).padStart(6)} cores native, ${fmt(cores(msat.verifyUs)).padStart(6)} in JS`);
+  console.log(`  Key-server CPU at peak, ${label.padEnd(36)} ${fmt(cores(NATIVE_VERIFY_US)).padStart(6)} cores libsecp256k1, ${fmt(cores(msat.verifyUs)).padStart(6)} in JS`);
 }
 console.log(`  Key-server state: ${msat.stateBytes} bytes per open channel; ${fmt(viewers * creatorsPerViewerDay)} channels a day -> ${((viewers * creatorsPerViewerDay * msat.stateBytes) / 1e12).toFixed(1)} TB, overwritten in place, dropped at expiry`);
