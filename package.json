@@ -1,0 +1,34 @@
+{
+  "name": "pay-per-key",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Proof of concept: encrypted media distributed freely, per-segment decryption keys bought anonymously with Cashu ecash over HTTP 402.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "package": "tsx src/cli/package.ts",
+    "seeder": "tsx src/cli/seeder.ts",
+    "keyserver": "tsx src/cli/keyserver.ts",
+    "wallet": "tsx src/cli/wallet.ts",
+    "play": "tsx src/cli/play.ts",
+    "experiment:htlc": "tsx src/experiments/htlc-fair-exchange.ts",
+    "mint:start": "docker run -d --name ppk-mint -p 127.0.0.1:3338:3338 -e MINT_BACKEND_BOLT11_SAT=FakeWallet -e MINT_LISTEN_HOST=0.0.0.0 -e MINT_LISTEN_PORT=3338 -e MINT_RATE_LIMIT=FALSE -e MINT_PRIVATE_KEY=pay-per-key-local-test-only cashubtc/nutshell:0.22.1 poetry run mint",
+    "mint:stop": "docker rm -f ppk-mint",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test --test-concurrency=1 test/*.test.ts",
+    "check": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "@cashu/cashu-ts": "^4.15.0",
+    "@noble/curves": "^2.5.1",
+    "@noble/hashes": "^2.5.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
+  }
+}

@@ -1,0 +1,140 @@
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { encryptSegment, newIv, newSegmentKey, sha256Hex, type CreatorKeys } from './crypto.ts';
+import { computeContentId, signManifest, type Manifest, type SegmentEntry, type SignedManifest } from './manifest.ts';
+
+const run = promisify(execFile);
+
+export interface PackageOptions {
+  /** Input media file. If omitted, a synthetic test pattern of `generateSeconds` is used. */
+  input?: string;
+  generateSeconds?: number;
+  title: string;
+  segmentSeconds: number;
+  pricePerSegment: number;
+  unit: string;
+  keyServer: string;
+  mints: string[];
+  creator: CreatorKeys;
+  /** Output root. Public files go to <out>/public/<contentId>, secrets to <out>/private/<contentId>. */
+  outDir: string;
+}
+
+export interface PackageResult {
+  contentId: string;
+  publicDir: string;
+  privateDir: string;
+  signed: SignedManifest;
+}
+
+/** Split media into HLS segments with ffmpeg (unencrypted, in a temp dir). */
+async function segment(opts: PackageOptions, workDir: string): Promise<{ file: string; duration: number }[]> {
+  const S = opts.segmentSeconds;
+  const inputArgs = opts.input
+    ? ['-i', opts.input]
+    : [
+        '-f', 'lavfi', '-i', `testsrc2=size=640x360:rate=25:duration=${opts.generateSeconds ?? 12}`,
+        '-f', 'lavfi', '-i', `sine=frequency=440:duration=${opts.generateSeconds ?? 12}`,
+      ];
+  await run('ffmpeg', [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    ...inputArgs,
+    '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
+    '-force_key_frames', `expr:gte(t,n_forced*${S})`,
+    '-c:a', 'aac', '-b:a', '96k',
+    '-f', 'hls', '-hls_time', String(S), '-hls_playlist_type', 'vod',
+    '-hls_segment_filename', join(workDir, 'seg%03d.ts'),
+    join(workDir, 'source.m3u8'),
+  ]);
+  const playlist = await readFile(join(workDir, 'source.m3u8'), 'utf8');
+  const out: { file: string; duration: number }[] = [];
+  let pending: number | undefined;
+  for (const line of playlist.split('\n').map((l) => l.trim())) {
+    if (line.startsWith('#EXTINF:')) pending = parseFloat(line.slice(8));
+    else if (line && !line.startsWith('#') && pending !== undefined) {
+      out.push({ file: line, duration: pending });
+      pending = undefined;
+    }
+  }
+  if (out.length === 0) throw new Error('ffmpeg produced no segments');
+  return out;
+}
+
+const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
+
+/**
+ * Package media for pay-per-key distribution:
+ *  - every segment gets its own random AES-128 key and IV,
+ *  - encrypted segments + a standard HLS playlist + a signed manifest are public,
+ *  - the keys are written to a private directory for the creator's key server only.
+ */
+export async function packageContent(opts: PackageOptions): Promise<PackageResult> {
+  const work = await mkdtemp(join(tmpdir(), 'ppk-'));
+  try {
+    const segs = await segment(opts, work);
+    const createdAt = new Date().toISOString();
+    const keys: string[] = [];
+    const entries: SegmentEntry[] = [];
+    const ciphers: Buffer[] = [];
+
+    for (const [i, s] of segs.entries()) {
+      const plain = await readFile(join(work, s.file));
+      const key = newSegmentKey();
+      const iv = newIv();
+      const cipher = encryptSegment(plain, key, iv);
+      keys.push(hex(key));
+      ciphers.push(cipher);
+      entries.push({
+        index: i,
+        uri: `seg${String(i).padStart(3, '0')}.ts`,
+        duration: s.duration,
+        iv: hex(iv),
+        cipherSha256: sha256Hex(cipher),
+        plainSha256: sha256Hex(plain),
+        price: opts.pricePerSegment,
+      });
+    }
+
+    const base: Omit<Manifest, 'contentId'> = {
+      version: 1,
+      title: opts.title,
+      creator: opts.creator.publicKey,
+      keyServer: opts.keyServer.replace(/\/$/, ''),
+      unit: opts.unit,
+      mints: opts.mints,
+      createdAt,
+      segments: entries,
+    };
+    const manifest: Manifest = { ...base, contentId: computeContentId(base) };
+    const signed = signManifest(manifest, opts.creator.privateKeyPem);
+
+    const publicDir = join(opts.outDir, 'public', manifest.contentId);
+    const privateDir = join(opts.outDir, 'private', manifest.contentId);
+    await mkdir(publicDir, { recursive: true });
+    await mkdir(privateDir, { recursive: true });
+
+    for (const [i, e] of entries.entries()) await writeFile(join(publicDir, e.uri), ciphers[i]!);
+    await writeFile(join(publicDir, 'manifest.json'), JSON.stringify(signed, null, 2));
+    await writeFile(join(publicDir, 'index.m3u8'), hlsPlaylist(manifest));
+    await writeFile(join(privateDir, 'keys.json'), JSON.stringify({ contentId: manifest.contentId, keys }, null, 2), { mode: 0o600 });
+
+    return { contentId: manifest.contentId, publicDir, privateDir, signed };
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+}
+
+/** Standard HLS playlist; each segment's key URI points at the (402-paywalled) key server. */
+export function hlsPlaylist(m: Manifest): string {
+  const target = Math.ceil(Math.max(...m.segments.map((s) => s.duration)));
+  const lines = ['#EXTM3U', '#EXT-X-VERSION:3', `#EXT-X-TARGETDURATION:${target}`, '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-PLAYLIST-TYPE:VOD'];
+  for (const s of m.segments) {
+    lines.push(`#EXT-X-KEY:METHOD=AES-128,URI="${m.keyServer}/content/${m.contentId}/key/${s.index}",IV=0x${s.iv}`);
+    lines.push(`#EXTINF:${s.duration.toFixed(6)},`, s.uri);
+  }
+  lines.push('#EXT-X-ENDLIST', '');
+  return lines.join('\n');
+}
