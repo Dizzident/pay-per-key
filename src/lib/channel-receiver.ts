@@ -4,6 +4,7 @@ import {
   SpilmanError,
   SpilmanReceiver,
   keysetInfoFromWallet,
+  mintSupportsRerandomize,
   normalizeMint,
   type ChannelOpen,
   type PaymentUpdate,
@@ -90,8 +91,20 @@ export interface ChannelReceiverOptions {
    */
   maxUnverifiedIncrease?: number;
   checkOutputsMs?: number;
-  /** Close a channel once its balance reaches this (the payer goes on in a new one): caps what a blocked close can cost. */
+  /**
+   * Close a channel once its balance reaches this (the payer goes on in a
+   * new one): caps what a blocked close can cost. Ordinary channels only,
+   * unless `capRerandomized` (a rerandomized close cannot be blocked).
+   */
   closeAbove?: number;
+  capRerandomized?: boolean;
+  /**
+   * Accept only rerandomized channels (NUT-03 PR #463), whose close a payer
+   * cannot block; refuse ordinary ones. Default false: rerandomized when the
+   * mint advertises it (the payer picks it), ordinary otherwise. With a mint
+   * that does not advertise it, no channel can be opened.
+   */
+  requireRerandomized?: boolean;
   /** Most proofs in any swap of a channel (default: the mint's max_array_length, at most 1000, less 10). */
   maxProofs?: number;
   /**
@@ -191,6 +204,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       maxCapacity: o.maxCapacity ?? 1_000_000,
       maxProofs: o.maxProofs ?? Math.min(o.wallet.getMintInfo().maxArrayLength, 1000) - 10,
       outputCheck: { maxUnverifiedIncrease: o.maxUnverifiedIncrease },
+      requireRerandomized: o.requireRerandomized,
     },
     { channels: restored },
     { persist: writeRow },
@@ -201,9 +215,12 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     if (recs.length) o.log(`restored ${recs.length} channels from ${o.db!.path} (${open.length} open, ${open.reduce((t, c) => t + c.balance, 0)} ${o.unit} signed in them)`);
   }
 
+  if (o.requireRerandomized && !mintSupportsRerandomize(o.wallet))
+    o.log(`warning: rerandomized channels are required but ${o.mintUrl} does not advertise them (NUT-03 nuts["3"].rerandomize): no channel can be opened`);
   const offer = (): ChannelOffer => {
     const ks = o.wallet.getKeyset();
     if (!keysets.some((k) => k.id === ks.id)) rcv.trustKeyset(keysetInfoFromWallet(o.wallet, ks.id));
+    const rr = mintSupportsRerandomize(o.wallet);
     return {
       receiver_pubkey: rcv.pubkey,
       mint: normalizeMint(o.mintUrl),
@@ -214,6 +231,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       min_lifetime: o.minLifetime ?? 600,
       max_lifetime: o.maxLifetime ?? 7 * 86400,
       max_capacity: o.maxCapacity ?? 1_000_000,
+      commitment_modes: o.requireRerandomized ? (rr ? ['rerandomized'] : []) : rr ? ['rerandomized', 'ordinary'] : ['ordinary'],
     };
   };
 
@@ -234,7 +252,8 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       const { proofs, notice } = await rcv.close(id, o.wallet, { cooperative });
       return { proofs, reply: { ...notice, executed: true } };
     } catch (e) {
-      if (e instanceof SpilmanError && !['channel_closed', 'funding_spent'].includes(e.code)) throw e;
+      // (bad_randomness: a rerandomized close answered without its R; NUT-07 has it.)
+      if (e instanceof SpilmanError && !['channel_closed', 'funding_spent', 'bad_randomness'].includes(e.code)) throw e;
       const rec = record(id)!;
       const states = await o.wallet.checkProofsStates(rec.funding).catch(() => []);
       if (!states.length || !states.every((st) => st.state === 'SPENT')) throw e;
@@ -498,7 +517,8 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       }
     }
     const err = payNow(header, path, item, price);
-    if (!err && p && o.closeAbove !== undefined && (record(p.channel_id)?.balance ?? 0) >= o.closeAbove)
+    const paid = p && record(p.channel_id);
+    if (!err && p && paid && o.closeAbove !== undefined && paid.balance >= o.closeAbove && (o.capRerandomized || paid.params.commitment_mode !== 'rerandomized'))
       void closeChannel(p.channel_id, `balance reached ${o.closeAbove} ${o.unit}`).catch((e) => o.log(`error: closing ${p.channel_id.slice(0, 8)}: ${(e as Error).message}`));
     return err;
   }

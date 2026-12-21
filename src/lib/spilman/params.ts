@@ -17,10 +17,13 @@ export class SpilmanError extends Error {
   }
 }
 
+/** The draft's two commitment modes (see rerandomize.ts for the second). */
+export type CommitmentMode = 'ordinary' | 'rerandomized';
+
 /**
  * The channel parameters, with the draft's field names (this is also their
- * JSON form). `commitment_mode` is omitted: this module implements ordinary
- * mode only, and the draft requires JSON encoders to omit it for that mode.
+ * JSON form). `commitment_mode` is present only for rerandomized channels:
+ * the draft requires JSON encoders to omit it for ordinary mode.
  */
 export interface ChannelParams {
   /** Alice's 33-byte compressed SEC1 key, hex. May be ephemeral, for this channel only. */
@@ -42,7 +45,11 @@ export interface ChannelParams {
   setup_timestamp: number;
   /** Unix seconds; the funding proofs' NUT-11 `locktime`. */
   expiry_timestamp: number;
+  /** `"rerandomized"` for mint-rerandomized commitments (NUT-03 PR #463); absent for ordinary. */
+  commitment_mode?: 'rerandomized';
 }
+
+export const commitmentModeOf = (p: Pick<ChannelParams, 'commitment_mode'>): CommitmentMode => (p.commitment_mode === 'rerandomized' ? 'rerandomized' : 'ordinary');
 
 const PUBKEY_RE = /^0[23][0-9a-f]{64}$/;
 
@@ -70,9 +77,10 @@ const isU64 = (n: unknown): n is number => typeof n === 'number' && Number.isSaf
 
 /**
  * Validate channel parameters received as JSON (or built locally). Hex is
- * normalised to lowercase. `commitment_mode`: absent or `"ordinary"` is
- * accepted; `"rerandomized"` is refused as unsupported; anything else
- * (unknown strings, null, non-strings) is rejected, as the draft requires.
+ * normalised to lowercase. `commitment_mode`: absent or `"ordinary"` gives an
+ * ordinary channel (the field omitted), `"rerandomized"` a rerandomized one;
+ * anything else (unknown strings, null, non-strings) is rejected, as the
+ * draft requires.
  */
 export function parseChannelParams(x: unknown): ChannelParams {
   const bad = (msg: string): never => {
@@ -80,10 +88,11 @@ export function parseChannelParams(x: unknown): ChannelParams {
   };
   if (typeof x !== 'object' || x === null || Array.isArray(x)) bad('channel parameters must be an object');
   const o = x as Record<string, unknown>;
+  let rerandomized = false;
   if ('commitment_mode' in o) {
     const m = o.commitment_mode;
-    if (m === 'rerandomized') throw new SpilmanError('unsupported_mode', 'rerandomized commitment mode is not supported');
-    if (m !== 'ordinary') bad('commitment_mode must be omitted or "ordinary"');
+    if (m === 'rerandomized') rerandomized = true;
+    else if (m !== 'ordinary') bad('commitment_mode must be omitted, "ordinary" or "rerandomized"');
   }
   const str = (k: string) => (typeof o[k] === 'string' && (o[k] as string).length > 0 ? (o[k] as string) : bad(`${k} must be a non-empty string`));
   const num = (k: string) => (isU64(o[k]) ? (o[k] as number) : bad(`${k} must be a non-negative safe integer`));
@@ -105,6 +114,7 @@ export function parseChannelParams(x: unknown): ChannelParams {
     maximum_amount_for_one_output: num('maximum_amount_for_one_output'),
     setup_timestamp: num('setup_timestamp'),
     expiry_timestamp: num('expiry_timestamp'),
+    ...(rerandomized && { commitment_mode: 'rerandomized' as const }),
   };
   if (p.sender_pubkey === p.receiver_pubkey) bad('sender and receiver keys must differ');
   return p;
@@ -155,7 +165,7 @@ export function tu64(n: number | bigint): Uint8Array {
 
 const record = (type: number, value: Uint8Array) => concatBytes(bigsize(type), bigsize(value.length), value);
 
-/** The canonical channel-parameter TLV stream (records 0..24; ordinary mode has no record 26). */
+/** The canonical channel-parameter TLV stream: records 0..24, and record 26 (`0x01`) for rerandomized mode only. */
 export function encodeChannelParamsTlv(p: ChannelParams, channelSecret: Uint8Array): Uint8Array {
   if (channelSecret.length !== 32) throw new SpilmanError('bad_secret', 'channel secret must be 32 bytes');
   return concatBytes(
@@ -172,6 +182,7 @@ export function encodeChannelParamsTlv(p: ChannelParams, channelSecret: Uint8Arr
     record(20, tu64(p.setup_timestamp)),
     record(22, tu64(p.expiry_timestamp)),
     record(24, channelSecret),
+    p.commitment_mode === 'rerandomized' ? record(26, Uint8Array.of(1)) : new Uint8Array(0),
   );
 }
 

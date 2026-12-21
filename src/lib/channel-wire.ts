@@ -13,7 +13,7 @@ import { schnorr } from '@noble/curves/secp256k1.js';
 import { hmac } from '@noble/hashes/hmac.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
-import type { CloseNotice, PaymentUpdate } from './spilman/index.ts';
+import type { CloseNotice, CommitmentMode, PaymentUpdate } from './spilman/index.ts';
 
 /** What a receiver publishes about the channels it accepts: the public information the draft says Alice needs. */
 export interface ChannelOffer {
@@ -27,6 +27,12 @@ export interface ChannelOffer {
   min_lifetime: number;
   max_lifetime: number;
   max_capacity: number;
+  /**
+   * The commitment modes accepted (NUT-XX `commitment_mode`), preferred
+   * first. Absent: ordinary only (an older receiver). `rerandomized` is
+   * offered only when the mint advertises NUT-03 PR #463.
+   */
+  commitment_modes?: CommitmentMode[];
 }
 
 /**

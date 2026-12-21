@@ -4,6 +4,7 @@ import {
   keysetInfoFromWallet,
   normalizeMint,
   type CloseNotice,
+  type CommitmentMode,
   type SenderState,
 } from './spilman/index.ts';
 import {
@@ -45,6 +46,34 @@ export interface ChannelWant {
   ahead?: number;
 }
 
+export interface ChannelPayerOptions {
+  /**
+   * Commitment mode of new channels. `auto` (default): rerandomized when the
+   * mint advertises NUT-03 PR #463 (`nuts["3"].rerandomize`) and the
+   * receiver accepts it, so the receiver's close cannot be blocked; else
+   * ordinary. `ordinary`/`rerandomized`: only that mode (an error if the mint
+   * or the receiver cannot do it).
+   */
+  commitmentMode?: 'auto' | CommitmentMode;
+}
+
+/**
+ * The commitment mode for a new channel: what we want, what the mint
+ * advertises, and what the receiver's offer accepts (no `commitment_modes`:
+ * an older receiver, ordinary only).
+ */
+export function chooseCommitmentMode(want: 'auto' | CommitmentMode, mintRerandomizes: boolean, offer: Pick<ChannelOffer, 'commitment_modes'>): CommitmentMode {
+  const accepted = offer.commitment_modes ?? ['ordinary'];
+  const possible = accepted.filter((m) => m === 'ordinary' || (m === 'rerandomized' && mintRerandomizes));
+  if (want !== 'auto') {
+    if (!possible.includes(want)) throw new Error(`cannot open a ${want} channel: ${want === 'rerandomized' && !mintRerandomizes ? 'the mint does not advertise rerandomized swaps' : 'the key server does not accept it'}`);
+    return want;
+  }
+  if (possible.includes('rerandomized')) return 'rerandomized';
+  if (possible.includes('ordinary')) return 'ordinary';
+  throw new Error(`the key server accepts only ${accepted.join(', ') || 'no'} channels, which this mint cannot do`);
+}
+
 const sum = (ps: Proof[]) => ps.reduce((t, p) => t + p.amount.toNumber(), 0);
 
 /**
@@ -63,13 +92,14 @@ export class ChannelPayer {
     /** Entries in an older format, kept untouched (they are not used). */
     private readonly legacy: unknown[],
     private readonly store?: ProofStore,
+    private readonly opts: ChannelPayerOptions = {},
   ) {}
 
-  static async load(wallet: ViewerWallet, store?: ProofStore): Promise<ChannelPayer> {
+  static async load(wallet: ViewerWallet, store?: ProofStore, opts: ChannelPayerOptions = {}): Promise<ChannelPayer> {
     const saved = await store?.load();
     const all = saved ? (JSON.parse(saved) as unknown[]) : [];
     const isCurrent = (x: unknown): x is Stored => typeof x === 'object' && x !== null && 'channel_id' in x && 'sender_secret_key' in x;
-    return new ChannelPayer(wallet, all.filter(isCurrent), all.filter((x) => !isCurrent(x)), store);
+    return new ChannelPayer(wallet, all.filter(isCurrent), all.filter((x) => !isCurrent(x)), store, opts);
   }
 
   private queue: Promise<unknown> = Promise.resolve();
@@ -107,6 +137,7 @@ export class ChannelPayer {
       used: this.used(s),
       expiry: s.params.expiry_timestamp,
       unit: s.params.unit,
+      mode: s.params.commitment_mode ?? ('ordinary' as const),
     }));
   }
 
@@ -145,6 +176,7 @@ export class ChannelPayer {
     if (normalizeMint(offer.mint) !== normalizeMint(w.mintUrl) || offer.unit !== w.unit) throw new Error('the key server takes another mint or unit');
     const keyset = keysetInfoFromWallet(w.wallet, offer.keyset_id);
     if (keyset.input_fee_ppk !== offer.input_fee_ppk) throw new Error('the key server quotes a different fee than the mint');
+    const commitmentMode = chooseCommitmentMode(this.opts.commitmentMode ?? 'auto', keyset.rerandomize === true, offer);
     const now = Math.floor(Date.now() / 1000);
     const sender = await SpilmanSender.create(
       {
@@ -156,6 +188,7 @@ export class ChannelPayer {
         expiry_timestamp: now + Math.min(Math.max(want.lifetime, offer.min_lifetime), offer.max_lifetime),
         setup_timestamp: now,
         maximum_amount_for_one_output: offer.maximum_amount_for_one_output,
+        commitmentMode,
       },
       { persist: () => this.save() },
     );
