@@ -4,7 +4,7 @@ A proof of concept for an ad-free, gatekeeper-free web, in which you **pay tiny 
 
 Encrypted content is public and can be mirrored by anyone. Each segment's decryption key is sold for a few sats of [Cashu](https://cashu.space) ecash over **HTTP 402** ([NUT-24](https://cashubtc.github.io/nuts/24)). The viewer decrypts and verifies everything locally. The creator's only online component is a small key server, and it never learns who the viewer is.
 
-**New: [ppk·tube](docs/TUBE.md)**, a YouTube-style site with no platform behind it. Videos are announced on Nostr relays, stored on hash-addressed Blossom mirrors and paid for per segment. It also shows what happens when a relay and a mirror both try to drop a creator. Run it with `npm run tube:demo`.
+**New: [ppk·tube](docs/TUBE.md)**, a YouTube-style site with no platform behind it. Videos are announced on Nostr relays, stored on hash-addressed Blossom mirrors and paid for per segment. It also shows what happens when a relay and a mirror both try to drop a creator. Run it with `npm run tube:demo`. It includes three sites with different rules on the same network: a general one, a gaming-only one that pays for its viewers with an ad, and an invite-only one. Sites can take a referral commission on a video only where both the creator and the site agree to it.
 
 Read [docs/CONCEPT.md](docs/CONCEPT.md) for the idea, [docs/FINDINGS.md](docs/FINDINGS.md) for what was measured, and [docs/plans/POC_PLAN.md](docs/plans/POC_PLAN.md) for status.
 
@@ -60,13 +60,19 @@ npx tsx scripts/measure.ts http://127.0.0.1:3338   # cost and latency measuremen
 
 ```bash
 npm run mint:start      # if not already running
-npm run tube:demo       # 2 relays, 2 mirrors, 3 creators, 7 videos; first run publishes them
+npm run tube:demo       # 2 relays, 2 mirrors, 4 creators, 11 videos, 3 sites; first run publishes them
 ```
 
-Open **http://127.0.0.1:8090/**, click **Top up 100**, and watch something. To publish your own:
+| Site | URL | Rules |
+|---|---|---|
+| Commons | http://127.0.0.1:8090/ | Everything; viewers pay; 5% commission where allowed |
+| GameHub | http://127.0.0.1:8091/ | Gaming only, no politics; free to watch (the site pays, after an ad); 10% commission where allowed |
+| Calm Corner | http://127.0.0.1:8092/ | Invite-only; viewers pay |
+
+To publish your own (every site's relay answers accept or refuse):
 
 ```bash
-npm run tube:publish -- --name "Your Name" --input video.mp4 --title "My video" --tags music --price 1
+npm run tube:publish -- --name "Your Name" --input video.mp4 --title "My video" --tags gaming --price 1 --commission 10
 ```
 
 How publishing and discovery work, and the limitations, are in [docs/TUBE.md](docs/TUBE.md).
@@ -87,9 +93,11 @@ How publishing and discovery work, and the limitations, are in [docs/TUBE.md](do
 | `scripts/browser-smoke.ts` | Headless browser check of the player in both payment modes and with a budget stop |
 | `src/tube/nostr.ts` | Discovery layer: relay client, NIP-71 video events, NIP-22 comments, Blossom upload auth |
 | `src/tube/relay.ts`, `blossom.ts` | Minimal Nostr relay and Blossom server for the demo (can block an author / take content down) |
+| `src/tube/site.ts`, `site-server.ts` | Site policy (topics, creators, per-video decisions, sponsorship, commission) and the site server (curated relay, sponsor API, commission collection) |
 | `src/tube/publish.ts` | Creator identities; encrypt → upload to mirrors → announce on relays |
 | `src/web/tube/`, `tube/` | The ppk·tube site (static, no backend) |
 | `src/cli/tube-demo.ts`, `tube-publish.ts` | Run the demo network; publish a video to it |
+| `scripts/sites-smoke.ts` | Browser walk-through of the three sites (24 checks) |
 | `scripts/tube-smoke.ts` | Browser walk-through: discovery, search, paid playback past a censoring mirror, comments, subscriptions |
 | `src/experiments/htlc-fair-exchange.ts` | Atomic key-for-payment swap enforced by the mint (NUT-14 hash-locks) |
 | `scripts/measure.ts` | Cost / mint-load / latency measurements, online vs locked |

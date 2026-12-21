@@ -48,7 +48,18 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 - ✅ Tests: Node tests for relay, Blossom and publish→discover (3); a scripted browser walk-through in Brave (17 checks); played by hand in Chrome.
 - **Note:** the demo relay and Blossom server are minimal implementations of their protocols. Real ones (strfry, nostr-rs-relay, a production Blossom server) can replace them unchanged.
 
+## Phase 6: Curated sites, sponsorship and commission ✅ COMPLETED (2026-12-21)
+- ✅ Site policy: topics (any-of / none-of), creators (open with a block list, or invite-only), per-video accept and reject. One function is shared by the site's relay, its server and the browser.
+- ✅ Each site's relay accepts or refuses announcements by that policy, with the reason in the NIP-01 `OK` message. The policy also applies when events are read, and every decision goes into the site's public submissions log.
+- ✅ Sponsorship: the site's server buys keys for its viewers (with per-viewing and daily caps) after showing an ad. The viewer checks the site's keys like their own, and pays only if the site stops paying.
+- ✅ Commission: the creator sets terms per video (maximum percent, optional list of sites), published in the announcement and enforced by the key server. The site sets its rate and can waive it per video. The key server credits in millisats and pays out with ecash locked to the site's payout key (NIP-98-style auth, sender pays fees).
+- ✅ Demo: Commons, GameHub and Calm Corner over the same network, plus a gaming creator with one #politics video.
+- ✅ Tests: Node tests for the policy, the site relay, and key-server commission with a locked payout (4); a browser walk-through of the sites (24 checks); GameHub played by hand in Chrome.
+- **Deviation:** commission is credited by the creator's key server and paid out later, not split atomically at payment time. Cashu has no one-step split to two payees, and sub-sat cuts must accumulate anyway.
+
 ## Later / open
+- Sponsored playback via prepaid locked batches (fees currently double a site's cost).
+- Commission escrow or atomic splits, so a site need not trust the creator's key server to pay what it owes.
 - Curators (NIP-51 lists) as chosen recommendation sources; paying mirrors per byte with the same 402 flow; pay-to-comment against spam.
 - One creator key instead of separate Nostr and Ed25519 keys.
 - ⏳ A threshold key-release committee, so the creator doesn't need to stay online.

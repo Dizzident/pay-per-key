@@ -12,6 +12,14 @@ export interface RelayOptions {
   dataFile?: string;
   /** Pubkeys this relay refuses to carry: a stand-in for a relay that deplatforms someone. */
   blockedAuthors?: string[];
+  /**
+   * A site's curation policy: returns a refusal reason, or undefined to accept.
+   * Applied when an event is published, and again when events are read, so a
+   * site's policy changes take effect for what it already stores.
+   */
+  accept?: (ev: NostrEvent, ctx: { hasAddress: (address: string) => boolean }) => string | undefined;
+  /** Called for every published event with the relay's decision (a site's submissions log). */
+  onSubmission?: (ev: NostrEvent, accepted: boolean, reason: string) => void;
   log?: (msg: string) => void;
 }
 
@@ -26,6 +34,8 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
   const store = new Map<string, NostrEvent>(); // id -> event
   const latest = new Map<string, string>(); // replace key -> id
   const subs = new Map<WebSocket, Map<string, Filter[]>>();
+  const ctx = { hasAddress: (a: string) => latest.has(a) && store.has(latest.get(a)!) };
+  const refused = (ev: NostrEvent) => (blocked.has(ev.pubkey) ? 'blocked: this relay does not carry this author' : opts.accept?.(ev, ctx));
 
   function insert(ev: NostrEvent): string | undefined {
     if (store.has(ev.id)) return 'duplicate: already have this event';
@@ -66,9 +76,11 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
       if (msg[0] === 'EVENT') {
         const ev = msg[1] as NostrEvent;
         if (!ev || typeof ev.id !== 'string' || !verifyEvent(ev)) return send(['OK', ev?.id ?? '', false, 'invalid: bad signature or id']);
-        if (blocked.has(ev.pubkey)) {
-          log(`${opts.name}: refused event from blocked author ${ev.pubkey.slice(0, 8)}`);
-          return send(['OK', ev.id, false, 'blocked: this relay does not carry this author']);
+        const reason = refused(ev);
+        opts.onSubmission?.(ev, !reason, reason ?? '');
+        if (reason) {
+          log(`${opts.name}: refused kind ${ev.kind} from ${ev.pubkey.slice(0, 8)}: ${reason}`);
+          return send(['OK', ev.id, false, reason]);
         }
         if (!isEphemeral(ev.kind)) {
           const dup = insert(ev);
@@ -86,7 +98,7 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
         const out = new Map<string, NostrEvent>();
         for (const f of filters) {
           const matches = [...store.values()]
-            .filter((ev) => !blocked.has(ev.pubkey) && matchFilter(f, ev))
+            .filter((ev) => matchFilter(f, ev) && !refused(ev))
             .sort((a, b) => b.created_at - a.created_at)
             .slice(0, Math.min(f.limit ?? 500, 500));
           for (const ev of matches) out.set(ev.id, ev);

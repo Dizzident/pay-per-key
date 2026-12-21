@@ -1,4 +1,5 @@
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import type { ContentTerms } from '../lib/keyserver.ts';
 import { join } from 'node:path';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex } from '../lib/iso.ts';
@@ -85,6 +86,12 @@ export interface PublishVideoOptions {
   summary: string;
   hashtags: string[];
   pricePerSegment: number;
+  /**
+   * Referral terms for this video: the most a site that sends viewers may take
+   * (percent of each payment), optionally only for the listed site pubkeys.
+   * Omit or 0 for no commission.
+   */
+  commission?: { max: number; sites?: string[] };
   segmentSeconds?: number;
   unit?: string;
   mint: string;
@@ -129,6 +136,9 @@ export async function publishVideo(c: Creator, o: PublishVideoOptions): Promise<
     outDir: creatorDir(o.root, c.slug),
   });
   const m = pkg.signed.manifest;
+  // The key server enforces these terms; the announcement makes them public.
+  const terms: ContentTerms = o.commission?.max ? { commission: { max: o.commission.max, sites: o.commission.sites ?? [] } } : {};
+  await writeFile(join(pkg.privateDir, 'terms.json'), JSON.stringify(terms, null, 2), { mode: 0o600 });
   log(`${c.name}: encrypted "${m.title}" into ${m.segments.length} segments (${m.contentId})`);
 
   // 2. Upload every public blob to each mirror. All are addressed by sha256.
@@ -173,6 +183,7 @@ export async function publishVideo(c: Creator, o: PublishVideoOptions): Promise<
       price: { amount: o.pricePerSegment, unit, perSeconds: segmentSeconds },
       keyServer: keyServerUrl(c),
       mint: o.mint,
+      commission: terms.commission,
     }),
     c.nostrSk,
   );

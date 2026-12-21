@@ -8,7 +8,7 @@
 </head>
 <body>
   <header class="top">
-    <a href="#/" class="logo"><span class="play">▶</span> ppk<span>·tube</span></a>
+    <a href="#/" class="logo"><span class="play">▶</span> <span id="site-name">ppk·tube</span></a>
     <form id="search" role="search"><input id="q" type="search" placeholder="Search videos" aria-label="Search"><button>Search</button></form>
     <div class="wallet" title="Anonymous ecash wallet (test mint)">
       <span><strong id="balance">–</strong> sat</span>
@@ -21,11 +21,12 @@
       <a href="#/" data-route="home">Home</a>
       <a href="#/subs" data-route="subs">Subscriptions</a>
       <a href="#/network" data-route="network">Network &amp; wallet</a>
+      <a href="#/site" data-route="site">About this site</a>
       <a href="#/publish" data-route="publish">Publish</a>
       <a href="#/about" data-route="about">How it works</a>
       <h4>Topics</h4>
       <div id="topics" class="topics"></div>
-      <p class="fine">No ads, no account, no tracking. You pay creators directly, a few sats a minute.</p>
+      <p class="fine" id="fine"></p>
     </nav>
     <main id="view"></main>
   </div>

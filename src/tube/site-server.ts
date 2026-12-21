@@ -1,0 +1,295 @@
+/**
+ * One curated site: its own relay (which accepts or rejects announcements by
+ * the site's policy), the static app branded for it, and a small API that
+ *   - pays for viewers' keys when the site sponsors a video (e.g. with an ad),
+ *   - shows its submissions log and money in and out,
+ *   - collects the referral commission creators' key servers owe it.
+ * The policy lives in <dir>/policy.json and is re-read on use, so editing it
+ * changes the site immediately.
+ */
+import { createServer, type IncomingMessage, type Server } from 'node:http';
+import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { extname, join, normalize, resolve, sep } from 'node:path';
+import { decodePaymentRequest } from '@cashu/cashu-ts';
+import { generateSecretKey } from 'nostr-tools/pure';
+import { bytesToHex, sha256Hex } from '../lib/iso.ts';
+import { fileStore } from '../lib/file-store.ts';
+import { newSecpKey, secpPublicKey } from '../lib/locked.ts';
+import { verifyManifest, type Manifest, type SignedManifest } from '../lib/manifest.ts';
+import { ViewerWallet } from '../lib/viewer-wallet.ts';
+import { KIND, parseVideo, pubkeyOf, sign, tagValue, type VideoInfo } from './nostr.ts';
+import { startRelay } from './relay.ts';
+import { commissionTerms, judgeVideo, relayWritePolicy, sponsors, type SitePolicy } from './site.ts';
+
+export interface ServerInfo {
+  url: string;
+  name: string;
+  note: string;
+}
+
+export interface SiteOptions {
+  dir: string;
+  /** Policy to start from if <dir>/policy.json does not exist yet (pubkey is filled in). */
+  initialPolicy: Omit<SitePolicy, 'pubkey'>;
+  appDir: string;
+  port: number;
+  /** Run a relay for this site on this port (creators announce to it). */
+  relayPort?: number;
+  /** Other relays the site's app reads from (curation is then applied in the browser). */
+  readRelays?: ServerInfo[];
+  mirrors: ServerInfo[];
+  mint: string;
+  /** Claim referral commission this often. */
+  claimEveryMs?: number;
+  log?: (msg: string) => void;
+}
+
+interface SiteSecrets {
+  nostrSk: string;
+  /** secp256k1 key that commission payouts are locked to. */
+  payoutSk: string;
+}
+
+export interface Submission {
+  at: number;
+  title: string;
+  author: string;
+  address: string;
+  accepted: boolean;
+  reason: string;
+}
+
+const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.map': 'application/json' };
+
+export async function loadSiteIdentity(dir: string): Promise<{ secrets: SiteSecrets; pubkey: string }> {
+  await mkdir(dir, { recursive: true });
+  const file = join(dir, 'site.json');
+  let secrets: SiteSecrets;
+  try {
+    secrets = JSON.parse(await readFile(file, 'utf8')) as SiteSecrets;
+  } catch {
+    secrets = { nostrSk: bytesToHex(generateSecretKey()), payoutSk: newSecpKey().sk };
+    await writeFile(file, JSON.stringify(secrets, null, 2), { mode: 0o600 });
+  }
+  return { secrets, pubkey: pubkeyOf(secrets.nostrSk) };
+}
+
+export async function startSite(o: SiteOptions): Promise<{ server: Server; url: string; relayUrl?: string; pubkey: string; policyFile: string; close: () => Promise<void> }> {
+  const log = o.log ?? (() => {});
+  const { secrets, pubkey } = await loadSiteIdentity(o.dir);
+  const policyFile = join(o.dir, 'policy.json');
+  try {
+    await readFile(policyFile);
+  } catch {
+    await writeFile(policyFile, JSON.stringify({ ...o.initialPolicy, pubkey }, null, 2));
+  }
+  let policy = JSON.parse(await readFile(policyFile, 'utf8')) as SitePolicy;
+  const policyNow = async () => {
+    try {
+      policy = { ...(JSON.parse(await readFile(policyFile, 'utf8')) as SitePolicy), pubkey };
+    } catch {}
+    return policy;
+  };
+  setInterval(() => void policyNow(), 2000).unref();
+
+  // The site's relay: creators announce here and get an answer.
+  const submissionsFile = join(o.dir, 'submissions.jsonl');
+  const submissions: Submission[] = await readFile(submissionsFile, 'utf8').then((t) => t.split('\n').filter(Boolean).map((l) => JSON.parse(l) as Submission), () => []);
+  const relay = o.relayPort
+    ? await startRelay({
+        name: `${policy.name} relay`,
+        port: o.relayPort,
+        dataFile: join(o.dir, 'relay.jsonl'),
+        accept: (ev, ctx) => relayWritePolicy(policy, ctx.hasAddress)(ev),
+        onSubmission: (ev, accepted, reason) => {
+          if (ev.kind !== KIND.video) return;
+          const s: Submission = { at: ev.created_at, title: tagValue(ev, 'title') ?? '', author: ev.pubkey, address: `${KIND.video}:${ev.pubkey}:${tagValue(ev, 'd') ?? ''}`, accepted, reason };
+          submissions.push(s);
+          void appendFile(submissionsFile, JSON.stringify(s) + '\n');
+        },
+        log,
+      })
+    : undefined;
+  const relays: ServerInfo[] = [...(relay ? [{ url: relay.url, name: `${policy.name} relay`, note: `curated by ${policy.name}` }] : []), ...(o.readRelays ?? [])];
+
+  // The site's wallet pays for sponsored viewing and receives commission.
+  const wallet = await ViewerWallet.open(o.mint, { store: fileStore(join(o.dir, 'wallet.json')) });
+  const money = { sponsoredSpent: 0, sponsoredKeys: 0, sponsoredByDay: new Map<string, number>(), commissionReceived: 0, commissionOwedMsat: new Map<string, number>() };
+  const ensureFloat = async () => {
+    if ((await policyNow()).sponsor?.enabled && wallet.balance < 100) {
+      await wallet.topUp(500); // test mint: the invoice settles itself
+      log(`${policy.name}: topped up its sponsorship wallet to ${wallet.balance} sat`);
+    }
+  };
+  await ensureFloat();
+
+  // ---- what the site carries (from its own relay's store)
+  const carriedVideo = (address: string): VideoInfo | undefined => {
+    const [, pk, d] = address.split(':');
+    const ev = relay
+      ?.events()
+      .filter((e) => e.kind === KIND.video && e.pubkey === pk && tagValue(e, 'd') === d)
+      .sort((a, b) => b.created_at - a.created_at)[0];
+    const v = ev && parseVideo(ev);
+    return v && judgeVideo(policy, v).ok ? v : undefined;
+  };
+  const manifests = new Map<string, Manifest>();
+  async function manifestFor(v: VideoInfo): Promise<Manifest> {
+    const cached = manifests.get(v.manifestSha256);
+    if (cached) return cached;
+    for (const url of v.manifestUrls) {
+      try {
+        const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
+        if (sha256Hex(bytes) !== v.manifestSha256) continue;
+        const check = verifyManifest(JSON.parse(new TextDecoder().decode(bytes)) as SignedManifest);
+        if (check.ok) {
+          manifests.set(v.manifestSha256, check.manifest);
+          return check.manifest;
+        }
+      } catch {}
+    }
+    throw new Error('manifest unavailable');
+  }
+
+  // ---- sponsorship: the site buys the key and hands it to the viewer
+  const perViewer = new Map<string, { spent: number; since: number }>();
+  let sponsorQueue: Promise<unknown> = Promise.resolve();
+  async function sponsor(body: { address?: string; index?: number }, ip: string) {
+    const p = await policyNow();
+    const v = body.address ? carriedVideo(body.address) : undefined;
+    if (!v) return { status: 404, body: { error: `${p.name} does not carry this video` } };
+    if (!sponsors(p, v)) return { status: 403, body: { error: `${p.name} does not pay for this video` } };
+    const m = await manifestFor(v);
+    const seg = m.segments[Number(body.index)];
+    if (!seg) return { status: 400, body: { error: 'no such segment' } };
+    const day = new Date().toISOString().slice(0, 10);
+    const today = money.sponsoredByDay.get(day) ?? 0;
+    if (today + seg.price > p.sponsor!.dailyBudget) return { status: 402, body: { error: `${p.name}'s sponsorship budget for today is used up` } };
+    const viewerKey = `${ip}|${v.address}`;
+    const pv = perViewer.get(viewerKey);
+    const window = pv && Date.now() - pv.since < 3_600_000 ? pv : { spent: 0, since: Date.now() };
+    if (window.spent + seg.price > p.sponsor!.maxPerView) return { status: 402, body: { error: `${p.name} pays at most ${p.sponsor!.maxPerView} sat per viewing` } };
+
+    const keyUrl = `${m.keyServer}/content/${m.contentId}/key/${seg.index}`;
+    const challenge = await fetch(keyUrl);
+    const pr = decodePaymentRequest(challenge.headers.get('X-Cashu') ?? '');
+    const price = pr.amount?.toNumber() ?? NaN;
+    if (challenge.status !== 402 || !(price <= seg.price)) return { status: 502, body: { error: 'unexpected answer from the key server' } };
+    await ensureFloat();
+    const paid = await wallet.pay(price);
+    const terms = commissionTerms(p, v);
+    const res = await fetch(keyUrl, {
+      headers: { 'X-Cashu': paid.token, ...(terms.percent > 0 ? { 'X-PPK-Referrer': pubkey, 'X-PPK-Commission': String(terms.percent) } : {}) },
+    });
+    if (res.status !== 200) {
+      await paid.refund();
+      return { status: 502, body: { error: `key server refused the site's payment (${res.status})` } };
+    }
+    window.spent += price;
+    perViewer.set(viewerKey, window);
+    money.sponsoredByDay.set(day, today + price);
+    money.sponsoredSpent += price;
+    money.sponsoredKeys++;
+    const key = Buffer.from(await res.arrayBuffer()).toString('base64');
+    return { status: 200, body: { key, paid: price, credited: Number(res.headers.get('X-PPK-Commission-Credited') ?? 0) } };
+  }
+
+  // ---- commission: collect what creators' key servers owe the site
+  async function claimCommission() {
+    const p = await policyNow();
+    if (!p.commission?.percent || !relay) return;
+    const keyServers = new Set(
+      relay
+        .events()
+        .map(parseVideo)
+        .filter((v): v is VideoInfo => !!v && commissionTerms(p, v).percent > 0)
+        .map((v) => v.keyServer),
+    );
+    for (const ks of keyServers) {
+      try {
+        const url = `${ks}/referrals/claim`;
+        const auth = sign({ kind: 27235, content: '', tags: [['u', url], ['method', 'POST'], ['payout', secpPublicKey(secrets.payoutSk)]] }, secrets.nostrSk);
+        const res = await fetch(url, { method: 'POST', headers: { Authorization: `Nostr ${Buffer.from(JSON.stringify(auth)).toString('base64')}` } });
+        const r = (await res.json()) as { paid?: number; token?: string; owedMsat?: number; error?: string };
+        money.commissionOwedMsat.set(ks, r.owedMsat ?? 0);
+        if (r.token) {
+          const got = await wallet.receive(r.token, secrets.payoutSk);
+          money.commissionReceived += got;
+          log(`${p.name}: received ${got} sat commission from ${ks}`);
+        }
+      } catch (e) {
+        log(`${p.name}: commission claim from ${ks} failed: ${(e as Error).message}`);
+      }
+    }
+  }
+  const claimTimer = setInterval(() => void claimCommission(), o.claimEveryMs ?? 20_000);
+  claimTimer.unref();
+
+  // ---- HTTP: the app, its config, and the API
+  const appRoot = resolve(o.appDir);
+  const readJson = (req: IncomingMessage) =>
+    new Promise<Record<string, unknown>>((r) => {
+      let s = '';
+      req.on('data', (c) => (s.length < 10_000 ? (s += c) : undefined));
+      req.on('end', () => {
+        try {
+          r(JSON.parse(s) as Record<string, unknown>);
+        } catch {
+          r({});
+        }
+      });
+    });
+  const server = createServer(async (req, res) => {
+    const json = (status: number, body: unknown) => {
+      res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      const path = decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname);
+      if (path === '/config.json') {
+        return json(200, { mint: o.mint, relays, mirrors: o.mirrors, site: await policyNow() });
+      }
+      if (path === '/api/sponsor' && req.method === 'POST') {
+        const body = (await readJson(req)) as { address?: string; index?: number };
+        // One payment at a time: the site's wallet must not spend the same proofs twice.
+        const run = sponsorQueue.then(() => sponsor(body, req.socket.remoteAddress ?? ''));
+        sponsorQueue = run.catch(() => undefined);
+        const r = await run;
+        return json(r.status, r.body);
+      }
+      if (path === '/api/submissions') return json(200, submissions.slice(-100).reverse());
+      if (path === '/api/stats') {
+        const owed = [...money.commissionOwedMsat.values()].reduce((a, b) => a + b, 0);
+        return json(200, { wallet: wallet.balance, sponsoredSpent: money.sponsoredSpent, sponsoredKeys: money.sponsoredKeys, commissionReceived: money.commissionReceived, commissionOwedMsat: owed });
+      }
+      if (path === '/api/claim' && req.method === 'POST') {
+        await claimCommission();
+        return json(200, { ok: true });
+      }
+      if (path === '/favicon.ico') return res.writeHead(204).end();
+      let file = normalize(join(appRoot, path));
+      if (file !== appRoot && !file.startsWith(appRoot + sep)) return json(403, { error: 'forbidden' });
+      if (path.endsWith('/')) file = join(file, 'index.html');
+      const body = await readFile(file);
+      res.writeHead(200, { 'Content-Type': TYPES[extname(file)] ?? 'application/octet-stream' });
+      return res.end(body);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return json(404, { error: 'not found' });
+      log(`${policy.name}: ${(e as Error).message}`);
+      return json(500, { error: (e as Error).message });
+    }
+  });
+  await new Promise<void>((r) => server.listen(o.port, '127.0.0.1', r));
+  return {
+    server,
+    url: `http://127.0.0.1:${o.port}`,
+    relayUrl: relay?.url,
+    pubkey,
+    policyFile,
+    close: async () => {
+      clearInterval(claimTimer);
+      await relay?.close();
+      await new Promise<void>((r) => server.close(() => r()));
+    },
+  };
+}

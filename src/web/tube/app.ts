@@ -29,6 +29,7 @@ import {
   type Profile,
   type VideoInfo,
 } from '../../tube/nostr.ts';
+import { commissionTerms, describePolicy, judgeVideo, sponsors, type SitePolicy } from '../../tube/site.ts';
 
 // ------------------------------------------------------------------ helpers
 
@@ -76,8 +77,18 @@ interface Config {
   mint: string;
   relays: ServerInfo[];
   mirrors: ServerInfo[];
+  /** This site's curation, sponsorship and commission policy. */
+  site: SitePolicy;
 }
 const config = (await (await fetch('config.json')).json()) as Config;
+const site = config.site;
+document.title = site.name;
+document.documentElement.style.setProperty('--accent', site.accent);
+$('site-name').textContent = site.name;
+$('fine').textContent = site.sponsor?.enabled
+  ? `No account, no tracking. ${site.name} pays creators for what you watch, and shows one short ad per video.`
+  : 'No ads, no account, no tracking. You pay creators directly, a few sats a minute.';
+const fmtMsat = (msat: number) => (msat % 1000 ? `${(msat / 1000).toFixed(1)} sat` : `${msat / 1000} sat`);
 
 const store = {
   get<T>(k: string, d: T): T {
@@ -129,7 +140,9 @@ async function loadVideos(extra: { authors?: string[]; search?: string; tag?: st
   const out: { v: VideoInfo; seenOn: string[] }[] = [];
   for (const ev of res.events) {
     const v = parseVideo(ev);
-    if (!v) continue;
+    // The site's own relay already enforces its policy; applying it here too
+    // covers sites that read general relays.
+    if (!v || !judgeVideo(site, v).ok) continue;
     const entry = { v, seenOn: res.seenOn.get(ev.id) ?? [] };
     videos.set(v.address, entry);
     out.push(entry);
@@ -230,7 +243,7 @@ function card(e: { v: VideoInfo; seenOn: string[] }, compact = false) {
   return h(
     'a',
     { class: compact ? 'card compact' : 'card', href: `#/watch/${v.pubkey}/${encodeURIComponent(v.d)}` },
-    h('div', { class: 'thumb' }, thumb(v), h('span', { class: 'dur' }, fmtDuration(v.duration)), h('span', { class: 'price' }, `${perMinute(v)} ${v.price.unit}/min`)),
+    h('div', { class: 'thumb' }, thumb(v), h('span', { class: 'dur' }, fmtDuration(v.duration)), sponsors(site, v) ? h('span', { class: 'price free' }, 'Free · ad-supported') : h('span', { class: 'price' }, `${perMinute(v)} ${v.price.unit}/min`)),
     h(
       'div',
       { class: 'meta' },
@@ -263,7 +276,9 @@ async function home(opts: { tag?: string; search?: string } = {}) {
     h(
       'p',
       { class: 'muted small' },
-      `Assembled in your browser from ${enabledRelays().length} relay${enabledRelays().length === 1 ? '' : 's'} you chose. No ranking algorithm: newest first. `,
+      `${site.tagline} Assembled in your browser from ${enabledRelays().length} relay${enabledRelays().length === 1 ? '' : 's'}; newest first. `,
+      h('a', { href: '#/site' }, `What ${site.name} carries`),
+      ' · ',
       h('a', { href: '#/about' }, 'How discovery works'),
     ),
     relayErrors(errors),
@@ -386,6 +401,10 @@ async function watch(pk: string, d: string) {
     missing.length ? `; not returned by ${missing.map(relayName).join(', ')}` : '',
   );
 
+  const sponsored = sponsors(site, v);
+  const terms = commissionTerms(site, v);
+  const ad = sponsored && site.sponsor?.ad ? h('div', { class: 'ad', hidden: '' }) : null;
+
   const commentsBox = h('section', { class: 'comments' });
   const upNext = h('aside', { class: 'upnext' }, h('h3', {}, 'More videos'));
   for (const e of [...videos.values()].filter((e) => e.v.address !== address).sort((a, b) => b.v.publishedAt - a.v.publishedAt).slice(0, 8)) upNext.append(card(e, true));
@@ -397,7 +416,7 @@ async function watch(pk: string, d: string) {
       h(
         'div',
         { class: 'primary' },
-        h('div', { class: 'player' }, video),
+        h('div', { class: 'player' }, video, ad),
         strip,
         status,
         h('h1', { class: 'vtitle' }, v.title),
@@ -410,7 +429,14 @@ async function watch(pk: string, d: string) {
         h(
           'div',
           { class: 'desc' },
-          h('div', { class: 'small strong' }, `${ago(v.publishedAt)} · ${fmtDuration(v.duration)} · ${v.price.amount} ${v.price.unit} per ${v.price.perSeconds} s (${perMinute(v)} ${v.price.unit}/min, about ${totalPrice(v)} ${v.price.unit} for all of it)`),
+          h(
+            'div',
+            { class: 'small strong' },
+            `${ago(v.publishedAt)} · ${fmtDuration(v.duration)} · `,
+            sponsored
+              ? h('span', { class: 'freebadge' }, `Free to watch: ${site.name} pays the creator ${perMinute(v)} ${v.price.unit}/min`)
+              : `${v.price.amount} ${v.price.unit} per ${v.price.perSeconds} s (${perMinute(v)} ${v.price.unit}/min, about ${totalPrice(v)} ${v.price.unit} for all of it)`,
+          ),
           h('p', {}, v.summary),
           h('div', {}, v.hashtags.map((t) => h('a', { class: 'tag', href: `#/t/${encodeURIComponent(t)}` }, `#${t}`))),
         ),
@@ -427,9 +453,11 @@ async function watch(pk: string, d: string) {
       ...(
         [
           ['Keys bought', String(session?.keys.size ?? 0)],
-          ['Paid to creator', `${session?.spent ?? 0} sat`],
-          ['Total incl. mint fees', `${session?.cost ?? 0} sat`],
-          ['Wallet', wallet ? `${wallet.balance} sat` : '–'],
+          ...(sponsored ? [[`Paid by ${site.name}`, `${session?.sponsored ?? 0} sat`] as const] : []),
+          ['Paid by you to the creator', `${session?.spent ?? 0} sat`],
+          ['Your total incl. mint fees', `${session?.cost ?? 0} sat`],
+          [`Commission to ${site.name}`, terms.percent > 0 ? `${fmtMsat(session?.commissionMsat ?? 0)} (${terms.percent}%)` : 'none'],
+          ['Your wallet', wallet ? `${wallet.balance} sat` : '–'],
         ] as const
       ).flatMap(([k, val]) => [h('dt', {}, k), h('dd', {}, val)]),
     );
@@ -455,6 +483,8 @@ async function watch(pk: string, d: string) {
   check(true, `Price per segment (${maxPrice} ${m.unit}) is what the listing says`);
   check(null, `Keys come from the creator’s own key server (${m.keyServer}); it is paid in ecash and never learns who you are`);
   check(null, 'Each encrypted segment is checked against its hash before paying, and each key against the decrypted result before playing');
+  check(null, sponsored ? `${site.name} pays for this video${site.sponsor?.ad ? ' and shows a short ad first' : ''}; if its budget runs out, you pay` : 'You pay the creator directly');
+  check(null, `Commission: ${terms.percent > 0 ? `${terms.percent}% of each payment goes to ${site.name}, out of the creator's share` : 'none'} (${terms.why})`);
 
   if (!wallet) await openWallet();
   if (!wallet) {
@@ -485,7 +515,7 @@ async function watch(pk: string, d: string) {
         cell.className = `cell ${e.state}`;
         cell.title = `segment ${e.index}: ${e.state}${e.detail ? ` (${e.detail})` : ''}`;
       }
-      if (e.state === 'verified') addLog(`segment ${e.index}: paid ${e.detail}, key verified (${e.ms?.toFixed(0)} ms)`, 'ok');
+      if (e.state === 'verified') addLog(`segment ${e.index}: ${e.detail?.startsWith('paid by') ? e.detail : `you paid ${e.detail}`}, key verified (${e.ms?.toFixed(0)} ms)`, 'ok');
       if (e.state === 'failed') addLog(`segment ${e.index}: ${e.detail}`, 'bad');
     } else if (e.type === 'mirror') {
       const b = origin(e.url);
@@ -499,6 +529,9 @@ async function watch(pk: string, d: string) {
       }
       mirrorStats.set(b, s);
       if (e.ok) addLog(`segment ${e.index}: encrypted bytes from ${mirrorName(e.url)}, hash ok`);
+    } else if (e.type === 'sponsor-declined') {
+      addLog(`${site.name} stopped paying (${e.reason}); you pay from here`, 'bad');
+      status.textContent = `${site.name} stopped paying: ${e.reason}. Your wallet pays from here.`;
     } else if (e.type === 'prepaid') {
       addLog(`prepaid ${e.count} keys (${e.amount} sat) in one swap, locked to the creator`, 'ok');
     } else if (e.type === 'stopped') {
@@ -508,7 +541,21 @@ async function watch(pk: string, d: string) {
     }
     refreshLedger();
   };
-  session = new KeySession(m, manifestUrl, wallet, { budget: settings.budget, mode: settings.mode, onEvent, sources });
+  session = new KeySession(m, manifestUrl, wallet, {
+    budget: settings.budget,
+    mode: settings.mode,
+    onEvent,
+    sources,
+    referral: terms.percent > 0 ? { pubkey: site.pubkey, percent: terms.percent } : undefined,
+    sponsor: sponsored
+      ? async (index) => {
+          const r = await fetch('/api/sponsor', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ address: v.address, index }) });
+          const body = (await r.json()) as { key?: string; paid?: number; credited?: number; error?: string };
+          if (!r.ok || !body.key) return { refused: body.error ?? `HTTP ${r.status}` };
+          return { key: Uint8Array.from(atob(body.key), (c) => c.charCodeAt(0)).buffer, paid: body.paid ?? 0, credited: body.credited ?? 0 };
+        }
+      : undefined,
+  });
   const s = session;
 
   const playlist = URL.createObjectURL(new Blob([hlsPlaylist(m, (seg) => s.segmentUrl(seg.index))], { type: 'application/vnd.apple.mpegurl' }));
@@ -528,20 +575,41 @@ async function watch(pk: string, d: string) {
   hls.loadSource(playlist);
   hls.attachMedia(video);
   let started = false;
+  let adTimer: ReturnType<typeof setInterval> | undefined;
   video.onplay = () => {
-    if (!started) {
-      started = true;
+    if (started) return;
+    started = true;
+    const adSpec = site.sponsor?.ad;
+    if (!ad || !adSpec) return hls.startLoad();
+    // The ad that pays for the video: shown before anything is bought.
+    video.pause();
+    let left = adSpec.seconds;
+    ad.hidden = false;
+    const paint = () => ad.replaceChildren(h('div', { class: 'adlabel' }, `Ad · ${left}`), h('div', { class: 'adtext' }, adSpec.text), h('div', { class: 'small muted' }, `${site.name} pays ${nameOf(pk)} for this video, so you don't.`));
+    paint();
+    adTimer = setInterval(() => {
+      left--;
+      if (left > 0) return paint();
+      clearInterval(adTimer);
+      ad.hidden = true;
+      addLog(`ad finished; ${site.name} pays for the keys`);
       hls.startLoad();
-    }
+      void video.play();
+    }, 1000);
   };
   video.onplaying = () => {
-    status.textContent = `Playing. Budget ${settings.budget} sat for this video; ${settings.mode === 'locked' ? 'prepaying a locked batch' : 'paying per segment'}.`;
+    status.textContent = sponsored && !s.stopped && s.spent === 0 ? `Playing free: ${site.name} pays ${nameOf(pk)} for this video.` : `Playing. Budget ${settings.budget} sat for this video; ${settings.mode === 'locked' ? 'prepaying a locked batch' : 'paying per segment'}.`;
     status.classList.remove('bad');
   };
   video.onended = () => {
-    status.textContent = `Finished: ${s.keys.size} keys, ${s.spent} sat to ${nameOf(pk)}, ${s.cost} sat in total.`;
+    const parts = [`${s.keys.size} keys`];
+    if (s.sponsored) parts.push(`${s.sponsored} sat paid by ${site.name}`);
+    parts.push(`${s.spent} sat paid by you to ${nameOf(pk)}`, `${s.cost} sat from your wallet in total`);
+    if (s.commissionMsat) parts.push(`${fmtMsat(s.commissionMsat)} commission credited to ${site.name}`);
+    status.textContent = `Finished: ${parts.join(', ')}.`;
   };
   cleanup = () => {
+    clearInterval(adTimer);
     hls.destroy();
     URL.revokeObjectURL(playlist);
   };
@@ -671,7 +739,8 @@ function publishPage() {
   show(
     h('h1', {}, 'Publish a video'),
     h('p', {}, 'Publishing needs no account and no approval. Your identity is a key pair generated on your machine. Run:'),
-    h('pre', {}, 'npm run tube:publish -- --name "Your Name" --input my-video.mp4 \\\n  --title "My first video" --summary "What it is about" --tags music,live --price 1'),
+    h('pre', {}, 'npm run tube:publish -- --name "Your Name" --input my-video.mp4 \\\n  --title "My first video" --summary "What it is about" --tags gaming,speedrun \\\n  --price 1 --commission 10'),
+    h('p', {}, `The announcement goes to every relay, including each site’s own. Each site answers by its own rules: ${site.name}'s are on `, h('a', { href: '#/site' }, 'About this site'), '. Your tags decide which sites will carry you; --commission sets the most (in percent) any site may take of what viewers pay for this video, and --commission-sites limits it to the sites you name.'),
     h('ol', {}, [
       h('li', {}, 'The video is cut into 4-second segments, each encrypted with its own key. The keys stay on your machine.'),
       h('li', {}, 'The encrypted segments, a signed manifest and a preview frame are uploaded to your mirrors (Blossom servers). They are addressed by hash, so anyone can re-host them and viewers can check every byte.'),
@@ -679,6 +748,46 @@ function publishPage() {
       h('li', {}, 'Your key server sells each segment key for ecash. The money goes straight to you; nobody takes a cut except the small mint fee.'),
     ]),
     h('p', { class: 'muted' }, 'This is a command rather than a web form because the encrypting is done with ffmpeg, and because the key server is yours to run: it has to stay online for people to watch.'),
+  );
+}
+
+async function sitePage() {
+  const [stats, subs] = await Promise.all([
+    fetch('/api/stats').then((r) => r.json() as Promise<{ wallet: number; sponsoredSpent: number; sponsoredKeys: number; commissionReceived: number; commissionOwedMsat: number }>, () => undefined),
+    fetch('/api/submissions').then((r) => r.json() as Promise<{ at: number; title: string; author: string; accepted: boolean; reason: string }[]>, () => []),
+  ]);
+  await loadProfiles(subs.map((s) => s.author));
+  show(
+    h('h1', {}, `What ${site.name} carries`),
+    h('p', { class: 'muted' }, site.tagline),
+    h('ul', { class: 'rules' }, describePolicy(site).map((r) => h('li', {}, r))),
+    h('p', { class: 'muted small' }, `Site key ${short(npubEncode(site.pubkey), 20)}. Creators announce to this site’s relay; it answers each announcement with accept or refuse, using these rules. The same rules decide what this page shows. Creators set their own commission terms per video, and this site can waive its share per video.`),
+    stats
+      ? h(
+          'dl',
+          { class: 'ledger wide' },
+          ...(
+            [
+              ['Paid to creators for viewers', `${stats.sponsoredSpent} sat (${stats.sponsoredKeys} keys)`],
+              ['Commission received', `${stats.commissionReceived} sat`],
+              ['Commission credited, not yet paid out', fmtMsat(stats.commissionOwedMsat)],
+              ['Site wallet', `${stats.wallet} sat`],
+            ] as const
+          ).flatMap(([k, val]) => [h('dt', {}, k), h('dd', {}, val)]),
+        )
+      : null,
+    h('h2', {}, 'Recent announcements to this site'),
+    subs.length
+      ? h(
+          'table',
+          { class: 'net' },
+          h(
+            'tbody',
+            {},
+            subs.map((s) => h('tr', {}, h('td', { class: s.accepted ? 'ok' : 'bad' }, s.accepted ? 'accepted' : 'refused'), h('td', {}, h('strong', {}, s.title), h('div', { class: 'muted small' }, nameOf(s.author))), h('td', { class: 'small' }, s.reason))),
+          ),
+        )
+      : h('p', { class: 'muted' }, 'This site reads general relays and has no submissions of its own; its rules are applied in your browser.'),
   );
 }
 
@@ -743,6 +852,8 @@ async function route() {
         return network();
       case 'publish':
         return publishPage();
+      case 'site':
+        return await sitePage();
       case 'about':
         return about();
       default:

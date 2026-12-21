@@ -69,6 +69,93 @@ Every event is signature-checked and re-matched against the filter in the browse
 - The subscriptions feed shows only Rosa's videos.
 - **Using only Relay B, Rosa disappears.** Censorship works against viewers who rely on a single relay, and fails against those who use several. The defence is simply asking more than one.
 
+## Sites: curation, sponsorship and commission
+
+The network is open, but a site does not have to be. Anyone can run a site: a branded copy of the app, its own relay, and a policy file (`out/tube/sites/<id>/policy.json`, re-read every two seconds). The demo runs three sites over the same creators, relays and mirrors:
+
+| | Commons (:8090) | GameHub (:8091) | Calm Corner (:8092) |
+|---|---|---|---|
+| **Reads** | the general relays | its own relay | its own relay |
+| **Topics** | any | only `#gaming #speedrun #retro #procgen`; never `#politics` | any |
+| **Creators** | anyone | anyone | invite-only (Kit Fox) |
+| **Per-video decisions** | none | waives its commission on one video | declines one invited video |
+| **Who pays** | the viewer | **GameHub**, after a short ad | the viewer |
+| **Commission asked** | 5% | 10% | none |
+
+### Accepting and rejecting announcements
+
+A creator announces a video to every relay they choose, including each site's relay. The site's relay judges each announcement against the site's policy and answers in the protocol's own accept/refuse message, with a reason the creator sees immediately:
+
+```
+"Should game characters get a vote?" -> ws://127.0.0.1:7011: REFUSED (blocked: GameHub does not carry #politics)
+"Drifting across a Sierpiński fractal" -> ws://127.0.0.1:7012: REFUSED (blocked: Calm Corner is invite-only and this creator is not on its list)
+```
+
+The rules are checked in this order:
+
+1. **Creator:** a block list, or invite-only with an allow list.
+2. **Per-video overrides:** reject this video, or accept it despite the topic rules.
+3. **Topics:** tags the site never carries, then tags it requires (any one of).
+
+The relay applies the policy again when it serves events, so changing the policy also changes what the site already holds. The browser applies the same function as well, which is how Commons curates the general relays it reads. Each site's "About this site" page publishes its rules and a log of every announcement it accepted or refused.
+
+**The rejection only removes the video from that site.** Pete's #politics video is refused by GameHub but carried by Commons, from the same signed announcement and the same mirrors. That is the difference from platform moderation: a site decides what *it* shows, not whether a video exists.
+
+### The site paying instead of the viewer
+
+On GameHub every video is free to watch. The flow:
+
+1. When the viewer presses play, the page shows an ad for 3 seconds before anything is bought.
+2. For each segment, the viewer's browser asks the site server (`POST /api/sponsor`). The site pays the creator's key server from its own wallet and hands the key back.
+3. The browser checks that key exactly as it checks one it bought, against the decrypted segment's hash in the creator's signed manifest. A site therefore cannot slip the viewer a different video.
+
+The site's limits:
+- a per-viewing cap (40 sat);
+- a daily budget (2,000 sat);
+- an exclusion list.
+
+If the site stops paying (budget used up, policy changed), the viewer is told and their own wallet takes over.
+
+### Commission for the site that sent the viewer
+
+Both sides decide, per video, and the creator's side is enforced by the creator's own key server:
+
+- **The creator** sets referral terms on each video when publishing (`--commission 10`, optionally `--commission-sites gamehub`). The terms go in the signed announcement, so they are public, and next to the keys, so the key server enforces them.
+- **The site** sets the percentage it asks for, and can waive it per video (`commission.waive`).
+- **The effective rate** is the lower of the two, or zero if:
+  - the creator allows none,
+  - the creator lists other sites only,
+  - or the site waives it.
+
+How the money moves:
+
+1. With each payment, the viewer's browser (or the site, when it sponsors) tells the key server which site referred it (`X-PPK-Referrer`, `X-PPK-Commission`).
+2. The key server credits that site in millisats and reports the credit back in a response header. It never credits more than the creator's maximum, or a site the creator didn't list.
+3. Sites collect periodically. The site proves it is the site with a signed request from its Nostr key, and names a key to lock the payout to. The key server sends ecash locked to that key and pays the swap fees itself, so the site receives the full amount and nobody who intercepts the payout can spend it.
+
+The demo, checked in a browser by `scripts/sites-smoke.ts` (24 checks, all passing):
+
+| Video | Where | Creator allows | Site asks | Result |
+|---|---|---|---|---|
+| Speedrunning… (Pete) | GameHub | up to 10% | 10% | 10%: 1.2 sat credited for one viewing, 1 sat paid out, 0.2 sat still owed |
+| Should game characters get a vote? (Pete) | Commons | up to 10% | 5% | 5%: 0.3 sat credited |
+| Procedural dungeons (Pete) | GameHub | none | 10% | 0, because the creator allows none |
+| A tour of retro colour palettes (Pete) | GameHub | up to 15% | 10%, waived for this video | 0, because the site waives it |
+| Drifting across a Sierpiński fractal (Ada) | Commons | up to 5%, GameHub only | 5% | 0, because the creator only allows other sites |
+
+### What this adds to the limitations
+
+1. **A sponsoring site could buy each key once and reuse it for every viewer.** Every viewer would then watch while the creator is paid only once. The creator cannot tell a site that pays per viewing from one that caches. This is the "keys can be shared" limitation again, now at the scale of a site. Possible answers:
+   - creators charge sites a separate, higher price;
+   - creators accept sponsorship only from sites they trust;
+   - viewers report how many views they made (which costs privacy).
+2. **Self-referral.** If a creator allows commission for any site, a viewer can name their own key as the referrer and get a rebate. Creators who don't want that list the sites they allow.
+3. **Commission is credited by the creator's key server, not escrowed.** The creator, or a cheating key server, can simply not pay what is owed. A site can see the running total (`GET /referrals/<site pubkey>`) and stop sending viewers. A trustless split would need the payment itself divided at the mint, which Cashu doesn't do in one step.
+4. **Sub-sat amounts accumulate.** A 10% cut of a 2-sat segment is 0.2 sat, so payouts happen in whole sats once enough has built up.
+5. **Fees double the cost of per-segment sponsorship.** GameHub paid Pete 12 sat for one viewing, and its wallet went down by about 24 sat, because each payment costs a whole-sat mint fee. A real site would prepay locked batches as viewers can (about 1.07×).
+6. **Abuse limits are basic.** Sponsorship is capped per IP address and video per hour, and by a daily budget. A real ad-supported site would need stronger defences against people farming free keys.
+7. **Curation is only as honest as the site.** A site's relay can claim to apply one policy and apply another. The published rules and the submissions log make that visible, but they cannot prevent it.
+
 ## Limitations
 
 ### Of the pay-per-key model itself
@@ -128,6 +215,7 @@ npm run mint:start              # test mint (fake Lightning) on :3338, if not al
 npm run tube:demo               # first run publishes the demo videos (about 30 s); --fresh starts over
 # open http://127.0.0.1:8090/, click "Top up 100", pick a video, press play
 PPK_HEADED=1 npx tsx scripts/tube-smoke.ts   # watch the scripted walk-through in a browser window
+PPK_HEADED=1 npx tsx scripts/sites-smoke.ts  # the three sites: curation, sponsorship, commission
 ```
 
 | Port | What |
@@ -135,6 +223,7 @@ PPK_HEADED=1 npx tsx scripts/tube-smoke.ts   # watch the scripted walk-through i
 | 7001, 7002 | Relay A (carries everyone), Relay B (refuses Rosa Quill) |
 | 7101, 7102 | Mirror A (took Rosa's videos down: HTTP 451), Mirror B |
 | 7201+ | One key server per creator |
-| 8090 | The site (static files) |
+| 7011, 7012 | GameHub's and Calm Corner's relays (they accept or refuse announcements) |
+| 8090, 8091, 8092 | The sites: Commons, GameHub, Calm Corner |
 
 The Network & wallet page lets you switch relays and mirrors off to see what each one contributes.

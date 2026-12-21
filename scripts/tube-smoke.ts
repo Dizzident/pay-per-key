@@ -30,7 +30,7 @@ await page.reload();
 await page.waitForSelector('.grid .card');
 await page.waitForFunction(() => [...document.querySelectorAll('.grid img')].every((i) => (i as HTMLImageElement).complete));
 let list = await cards();
-expect(list.length === 7, `home lists all 7 videos from 3 creators (${list.length})`);
+expect(list.length === 11, `home lists all 11 videos from 4 creators (${list.length})`);
 const rosa = list.filter((c) => c.by === 'Rosa Quill');
 expect(rosa.length === 2 && rosa.every((c) => c.sub.includes('on 1 of 2 relays')), "Rosa's videos are found, though only on 1 of 2 relays");
 expect(list.filter((c) => c.by !== 'Rosa Quill').every((c) => c.sub.includes('on 2 of 2 relays')), 'everyone else is on both relays');
@@ -94,7 +94,7 @@ await page.locator('table.net tr', { hasText: 'Relay A' }).locator('input').unch
 await page.goto(APP);
 await page.waitForSelector('.grid .card');
 list = await cards();
-expect(list.length === 5 && !list.some((c) => c.by === 'Rosa Quill'), `with only Relay B, Rosa disappears (${list.length} videos): censorship works only if you rely on one relay`);
+expect(list.length === 9 && !list.some((c) => c.by === 'Rosa Quill'), `with only Relay B, Rosa disappears (${list.length} videos): censorship works only if you rely on one relay`);
 await page.goto(`${APP}#/network`);
 await page.locator('table.net tr', { hasText: 'Relay A' }).locator('input').check();
 await page.screenshot({ path: `${shots}/tube-network.png`, fullPage: true });

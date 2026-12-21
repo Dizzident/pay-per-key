@@ -86,6 +86,14 @@ export class ViewerWallet {
     return send;
   }
 
+  /** Take in a token (e.g. a commission payout), unlocking it with `privkey` if it is P2PK-locked to us. */
+  async receive(token: string, privkey?: string): Promise<number> {
+    const got = await this.wallet.receive(token, privkey ? { privkey } : undefined);
+    this.proofs.push(...got);
+    await this.save();
+    return total(got);
+  }
+
   /**
    * Split off exactly `amount` as a cashuB token. Returns the token and a
    * `refund` function that reclaims it if the payee rejected it unspent.

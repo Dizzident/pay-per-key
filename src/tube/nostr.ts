@@ -269,6 +269,12 @@ export interface VideoInfo {
   price: { amount: number; unit: string; perSeconds: number };
   keyServer: string;
   mint: string;
+  /**
+   * The creator's per-video referral terms: the most a site may take, as a
+   * percentage of each payment, and optionally which sites (by pubkey) may.
+   * Absent means no commission. The creator's key server enforces this.
+   */
+  commission: { max: number; sites: string[] };
 }
 
 const PPK_MANIFEST_MIME = 'application/vnd.pay-per-key.manifest+json';
@@ -287,6 +293,7 @@ export function videoEvent(v: {
   price: { amount: number; unit: string; perSeconds: number };
   keyServer: string;
   mint: string;
+  commission?: { max: number; sites?: string[] };
   publishedAt?: number;
 }): Omit<EventTemplate, 'created_at'> {
   const [url, ...fallbacks] = v.manifestUrls;
@@ -313,6 +320,7 @@ export function videoEvent(v: {
       ['ppk-price', String(v.price.amount), v.price.unit, String(v.price.perSeconds)],
       ['ppk-keyserver', v.keyServer],
       ['ppk-mint', v.mint],
+      ['ppk-commission', String(v.commission?.max ?? 0), ...(v.commission?.sites ?? [])],
     ],
   };
 }
@@ -344,6 +352,11 @@ export function parseVideo(ev: NostrEvent): VideoInfo | undefined {
     price: { amount: Number(price[1]), unit: price[2] ?? 'sat', perSeconds: Number(price[3] ?? 4) },
     keyServer: tagValue(ev, 'ppk-keyserver') ?? '',
     mint: tagValue(ev, 'ppk-mint') ?? '',
+    commission: (() => {
+      const t = ev.tags.find((x) => x[0] === 'ppk-commission');
+      const max = Number(t?.[1] ?? 0);
+      return { max: Number.isFinite(max) && max > 0 ? Math.min(max, 100) : 0, sites: (t?.slice(2) ?? []).filter((s) => /^[0-9a-f]{64}$/.test(s)) };
+    })(),
   };
 }
 

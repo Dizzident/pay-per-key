@@ -1,26 +1,30 @@
 /**
  * Runs a small, complete pay-per-key video network on this machine:
- *   two Nostr relays (one refuses to carry Rosa), two Blossom mirrors (one has
- *   taken Rosa's videos down), one key server per creator, and the web app.
+ *   - two general Nostr relays (Relay B refuses to carry Rosa Quill),
+ *   - two Blossom mirrors (Mirror A has taken Rosa's videos down),
+ *   - one key server per creator,
+ *   - three sites with their own rules: Commons (open, reads the general
+ *     relays), GameHub (gaming only, no politics, ad-supported, 10% commission)
+ *     and Calm Corner (invite-only).
  * Publishes the demo videos the first time. Needs the test mint running.
  */
 import { rm, mkdir, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { startKeyServer } from '../lib/keyserver.ts';
-import { startSeeder } from '../lib/seeder.ts';
 import { buildWeb } from '../web/build.ts';
 import { startBlossom } from '../tube/blossom.ts';
-import { DEMO } from '../tube/demo-content.ts';
+import { DEMO, SITES, type SiteId } from '../tube/demo-content.ts';
 import { RelayPool, pubkeyOf } from '../tube/nostr.ts';
 import { creatorDir, listCreators, loadOrCreateCreator, publishProfile, publishVideo } from '../tube/publish.ts';
 import { startRelay } from '../tube/relay.ts';
+import { loadSiteIdentity, startSite } from '../tube/site-server.ts';
+import type { SitePolicy } from '../tube/site.ts';
 
 const { values: a } = parseArgs({
   options: {
     root: { type: 'string', default: 'out/tube' },
     mint: { type: 'string', default: 'http://127.0.0.1:3338' },
-    port: { type: 'string', default: '8090' },
     fresh: { type: 'boolean', default: false },
   },
 });
@@ -34,9 +38,12 @@ if (!(await fetch(`${mint}/v1/info`).then((r) => r.ok, () => false))) {
 if (a.fresh) await rm(root, { recursive: true, force: true });
 await mkdir(root, { recursive: true });
 
-// Identities first: the censoring relay and mirror need to know whom to refuse.
-const creators = [];
+// Identities first: policies name creators, and creators name sites.
+const creators: ({ demo: (typeof DEMO)[number] } & Awaited<ReturnType<typeof loadOrCreateCreator>>)[] = [];
 for (const d of DEMO) creators.push({ demo: d, ...(await loadOrCreateCreator(root, d.name, d.about)) });
+const creatorPk = (name: string) => pubkeyOf(creators.find((c) => c.creator.name === name)!.creator.nostrSk);
+const sitePk = new Map<SiteId, string>();
+for (const s of SITES) sitePk.set(s.id, (await loadSiteIdentity(join(root, 'sites', s.id))).pubkey);
 const censored = creators.filter((c) => c.demo.censored).map((c) => pubkeyOf(c.creator.nostrSk));
 
 const say = (m: string) => console.log(m);
@@ -44,18 +51,14 @@ const relayA = await startRelay({ name: 'Relay A', port: 7001, dataFile: join(ro
 const relayB = await startRelay({ name: 'Relay B', port: 7002, dataFile: join(root, 'relay-b.jsonl'), blockedAuthors: censored, log: say });
 const mirrorA = await startBlossom({ name: 'Mirror A', port: 7101, dir: join(root, 'mirror-a'), takenDown: censored, log: say });
 const mirrorB = await startBlossom({ name: 'Mirror B', port: 7102, dir: join(root, 'mirror-b'), log: say });
-const network = {
-  mint,
-  relays: [
-    { url: relayA.url, name: 'Relay A', note: 'carries everyone' },
-    { url: relayB.url, name: 'Relay B', note: 'refuses to carry Rosa Quill' },
-  ],
-  mirrors: [
-    { url: mirrorA.url, name: 'Mirror A', note: "took Rosa Quill's videos down (HTTP 451)" },
-    { url: mirrorB.url, name: 'Mirror B', note: 'serves everything' },
-  ],
-};
-await writeFile(join(root, 'network.json'), JSON.stringify(network, null, 2));
+const generalRelays = [
+  { url: relayA.url, name: 'Relay A', note: 'carries everyone' },
+  { url: relayB.url, name: 'Relay B', note: 'refuses to carry Rosa Quill' },
+];
+const mirrors = [
+  { url: mirrorA.url, name: 'Mirror A', note: "took Rosa Quill's videos down (HTTP 451)" },
+  { url: mirrorB.url, name: 'Mirror B', note: 'serves everything' },
+];
 
 // One key server per creator: each creator runs (or rents) their own.
 const running = new Map<string, Awaited<ReturnType<typeof startKeyServer>>>();
@@ -81,49 +84,77 @@ async function startKeyServers() {
 await startKeyServers();
 setInterval(() => void startKeyServers(), 5000).unref();
 
-// Publish the demo videos once.
+// The sites. The app is the same static files for each, branded by its policy.
+const { tube } = await buildWeb();
+const sites: ({ spec: (typeof SITES)[number] } & Awaited<ReturnType<typeof startSite>>)[] = [];
+for (const s of SITES) {
+  const site = await startSite({
+    dir: join(root, 'sites', s.id),
+    initialPolicy: s.policy(creatorPk),
+    appDir: tube,
+    port: s.port,
+    relayPort: s.relayPort,
+    readRelays: s.readsGeneralRelays ? generalRelays : [],
+    mirrors,
+    mint,
+    claimEveryMs: 15_000,
+    log: say,
+  });
+  sites.push({ spec: s, ...site });
+}
+const allRelays = [...generalRelays, ...sites.filter((s) => s.relayUrl).map((s) => ({ url: s.relayUrl!, name: `${s.spec.id} relay`, note: 'site relay' }))];
+await writeFile(join(root, 'network.json'), JSON.stringify({ mint, relays: allRelays, mirrors, sites: sites.map((s) => ({ id: s.spec.id, url: s.url, pubkey: s.pubkey })) }, null, 2));
+
+// Publish the demo videos once, to every relay; each site's relay answers by its rules.
 const marker = join(root, 'demo-published.json');
 if (!(await readFile(marker).then(() => true, () => false))) {
   console.log('\nPublishing the demo videos (first run only)…');
-  const pool = new RelayPool(network.relays.map((r) => r.url));
-  const blossoms = network.mirrors.map((m) => m.url);
+  const pool = new RelayPool(allRelays.map((r) => r.url));
+  const blossoms = mirrors.map((m) => m.url);
+  const addresses = new Map<string, string>();
   for (const { creator, demo } of creators) {
     await publishProfile(creator, pool, blossoms, say);
-    for (const v of demo.videos)
-      await publishVideo(creator, {
+    for (const v of demo.videos) {
+      const r = await publishVideo(creator, {
         generate: { source: v.source, seconds: v.seconds, tone: v.tone },
         title: v.title,
         summary: v.summary,
         hashtags: v.hashtags,
         pricePerSegment: demo.price,
+        commission: v.commission ? { max: v.commission.max, sites: v.commission.onlyFor?.map((id) => sitePk.get(id)!) } : undefined,
         mint,
         blossoms,
         relays: pool,
         root,
         log: say,
       });
+      addresses.set(v.title, r.address);
+    }
   }
   pool.close();
-  await writeFile(marker, JSON.stringify({ at: new Date().toISOString() }));
+  // Per-video decisions the sites make once the videos exist.
+  for (const s of sites) {
+    if (!s.spec.afterPublish) continue;
+    const p = JSON.parse(await readFile(s.policyFile, 'utf8')) as SitePolicy;
+    await writeFile(s.policyFile, JSON.stringify(s.spec.afterPublish(p, (t) => addresses.get(t)!), null, 2));
+  }
+  await writeFile(marker, JSON.stringify({ at: new Date().toISOString(), addresses: Object.fromEntries(addresses) }, null, 2));
 }
-
-// The app is static files with no backend: it could be served from anywhere, or opened from disk.
-const { tube } = await buildWeb();
-await writeFile(join(tube, 'config.json'), JSON.stringify(network, null, 2));
-const app = await startSeeder({ port: Number(a.port), roots: { '/': tube } });
 
 console.log(`
 Network up:
-  relays   ${network.relays.map((r) => `${r.url} (${r.name}: ${r.note})`).join('\n           ')}
-  mirrors  ${network.mirrors.map((m) => `${m.url} (${m.name}: ${m.note})`).join('\n           ')}
-  mint     ${mint}
+  general relays ${generalRelays.map((r) => `${r.url} (${r.name}: ${r.note})`).join('\n                 ')}
+  mirrors        ${mirrors.map((m) => `${m.url} (${m.name}: ${m.note})`).join('\n                 ')}
+  mint           ${mint}
 
-Open the app: ${app.url}/
-Publish your own video: npm run tube:publish -- --name "Your Name" --input video.mp4 --title "…"
+Sites (same open network, different rules):
+${sites.map((s) => `  ${s.url}/  ${s.spec.policy(creatorPk).name}${s.relayUrl ? ` (relay ${s.relayUrl})` : ''}  policy: ${s.policyFile}`).join('\n')}
+
+Publish your own video: npm run tube:publish -- --name "Your Name" --input video.mp4 --title "…" --tags gaming --commission 10
 `);
 const shutdown = async () => {
   for (const ks of running.values()) await ks.close();
-  await Promise.all([relayA.close(), relayB.close(), mirrorA.close(), mirrorB.close(), app.close()]);
+  await Promise.all([relayA.close(), relayB.close(), mirrorA.close(), mirrorB.close(), ...sites.map((s) => s.close())]);
   process.exit(0);
 };
 for (const sig of ['SIGINT', 'SIGTERM'] as const) process.on(sig, () => void shutdown());

@@ -131,3 +131,15 @@ The ppk·tube demo announces videos on Nostr relays and stores them on Blossom m
 - **One signature covers everything.** The video event pins the manifest by hash, and the manifest pins every segment by hash. A relay can withhold events but not forge them, and a mirror can refuse bytes but not alter them.
 - **Discovery is weaker than a platform's.** There are no global view counts or trending lists, and search depends on each relay supporting it. Recommendations would have to come from curators that viewers choose.
 - **The economics are unchanged.** A 20-second video paid per segment cost 5 sat to the creator and 14 sat in total, and nobody pays the mirrors yet.
+
+## 9. Curated sites can sit on the open network (Phase 6)
+
+See [TUBE.md](TUBE.md#sites-curation-sponsorship-and-commission).
+
+- **A site's own relay is enough for curation.** Creators announce to it and get an immediate, explained answer. GameHub refused 8 of 11 announcements (off-topic, or #politics) and Calm Corner refused everything from creators it hadn't invited. The refused videos stayed available on Commons.
+- **Ad-supported viewing works without the viewer paying or trusting the site.** On GameHub a viewer with an empty wallet watched a 24-second video. GameHub paid Pete 12 sat, and every key the site provided was checked against Pete's signed manifest.
+- **Per-video commission needs both sides, and the key server enforces the creator's side.** A site that asked for 50% was credited the creator's 10%. A site the creator hadn't listed was credited nothing. Only the site's own key could claim the payout, which arrived locked to the site's payout key with fees paid by the creator.
+- **The costs and gaps:**
+  - In per-segment mode GameHub's wallet went down by about 24 sat to pay 12 sat, because of mint fees.
+  - A 10% cut of 2-sat segments is 0.2 sat each, so commission has to accumulate before it can be paid.
+  - Nothing stops a sponsoring site from reusing keys across viewers.

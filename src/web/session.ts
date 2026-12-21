@@ -12,6 +12,8 @@ export type SessionEvent =
   /** One attempt to fetch an encrypted segment from a mirror (ok: it matched the manifest hash). */
   | { type: 'mirror'; index: number; url: string; ok: boolean; detail?: string }
   | { type: 'ledger' }
+  /** The sponsoring site declined (budget, policy); the viewer pays from here on. */
+  | { type: 'sponsor-declined'; reason: string }
   | { type: 'stopped'; reason: string };
 
 export interface SessionOptions {
@@ -25,6 +27,13 @@ export interface SessionOptions {
    * relative to the manifest URL.
    */
   sources?: (index: number) => string[];
+  /**
+   * A site that pays for this viewing (e.g. ad-supported): asked first for each
+   * key. Returns the key it bought, or undefined to let the viewer pay.
+   */
+  sponsor?: (index: number) => Promise<{ key: ArrayBuffer; paid: number; credited: number } | { refused: string }>;
+  /** The site that referred this viewing, credited a commission by the creator's key server where the creator allows it. */
+  referral?: { pubkey: string; percent: number };
 }
 
 /**
@@ -40,6 +49,11 @@ export class KeySession {
   /** Verified encrypted segments, by index. */
   readonly ciphers = new Map<number, ArrayBuffer>();
   spent = 0;
+  /** Paid by the sponsoring site rather than the viewer. */
+  sponsored = 0;
+  /** Commission credited to the referring site, in millisats. */
+  commissionMsat = 0;
+  private sponsorDeclined = false;
   stopped?: string;
   purse?: PrepaidPurse;
   readonly startBalance: number;
@@ -146,6 +160,17 @@ export class KeySession {
     return p;
   }
 
+  /** Does this key decrypt the segment to the plaintext hash in the signed manifest? */
+  private async keyMatches(key: ArrayBuffer, iv: string, plainSha256: string, cipher: ArrayBuffer): Promise<boolean> {
+    try {
+      const k = await crypto.subtle.importKey('raw', key, 'AES-CBC', false, ['decrypt']);
+      const plain = await crypto.subtle.decrypt({ name: 'AES-CBC', iv: hexToBytes(iv) }, k, cipher);
+      return sha256Hex(new Uint8Array(plain)) === plainSha256;
+    } catch {
+      return false;
+    }
+  }
+
   private async purchase(index: number): Promise<ArrayBuffer> {
     if (this.stopped) throw new Error(this.stopped);
     const seg = this.manifest.segments[index];
@@ -167,8 +192,26 @@ export class KeySession {
       return fail((e as Error).message);
     }
 
-    // 2. HTTP 402 challenge.
+    // 2a. A sponsoring site may buy the key for us. Its key is checked exactly
+    // like one we bought, so a site cannot slip us anything else.
     emit('paying');
+    if (this.opts.sponsor && !this.sponsorDeclined) {
+      const s = await this.opts.sponsor(index).catch((e: Error) => ({ refused: e.message }));
+      if ('refused' in s) {
+        this.sponsorDeclined = true;
+        this.opts.onEvent({ type: 'sponsor-declined', reason: s.refused });
+      } else {
+        if (!(await this.keyMatches(s.key, seg.iv, seg.plainSha256, cipher))) return fail('the sponsoring site sent a wrong key');
+        this.sponsored += s.paid;
+        this.commissionMsat += s.credited;
+        this.keys.set(index, s.key);
+        this.opts.onEvent({ type: 'ledger' });
+        emit('verified', `paid by the site (${s.paid} ${this.manifest.unit})`, performance.now() - t0);
+        return s.key;
+      }
+    }
+
+    // 2b. HTTP 402 challenge.
     const challenge = await fetch(this.keyUrl(index));
     if (challenge.status !== 402) return fail(`expected 402, got ${challenge.status}`);
     const pr = decodePaymentRequest(challenge.headers.get('X-Cashu') ?? '');
@@ -196,25 +239,22 @@ export class KeySession {
       token = paid.token;
       reclaim = paid.refund;
     }
-    const res = await fetch(this.keyUrl(index), { headers: { 'X-Cashu': token } });
+    const ref = this.opts.referral;
+    const res = await fetch(this.keyUrl(index), {
+      headers: { 'X-Cashu': token, ...(ref && ref.percent > 0 ? { 'X-PPK-Referrer': ref.pubkey, 'X-PPK-Commission': String(ref.percent) } : {}) },
+    });
     if (res.status !== 200) {
       const back = await reclaim!();
       if (!back) this.spent += price;
       return fail(`key server refused payment (${res.status}: ${await res.text()})`);
     }
     this.spent += price;
+    this.commissionMsat += Number(res.headers.get('X-PPK-Commission-Credited') ?? 0);
     this.opts.onEvent({ type: 'ledger' });
     const key = await res.arrayBuffer();
 
     // 4. Check the key before hls.js uses it.
-    let plain: ArrayBuffer;
-    try {
-      const k = await crypto.subtle.importKey('raw', key, 'AES-CBC', false, ['decrypt']);
-      plain = await crypto.subtle.decrypt({ name: 'AES-CBC', iv: hexToBytes(seg.iv) }, k, cipher);
-    } catch {
-      plain = new ArrayBuffer(0);
-    }
-    if (sha256Hex(new Uint8Array(plain)) !== seg.plainSha256) return fail(`sold a wrong key; stopped after losing ${price} ${this.manifest.unit}`);
+    if (!(await this.keyMatches(key, seg.iv, seg.plainSha256, cipher))) return fail(`sold a wrong key; stopped after losing ${price} ${this.manifest.unit}`);
 
     this.keys.set(index, key);
     emit('verified', `${price} ${this.manifest.unit}`, performance.now() - t0);
