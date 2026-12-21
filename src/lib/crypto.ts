@@ -10,6 +10,7 @@ import {
   verify,
   type KeyObject,
 } from 'node:crypto';
+import { canonicalJson } from './canonical.ts';
 
 export const sha256Hex = (data: Uint8Array | string): string =>
   createHash('sha256').update(data).digest('hex');
@@ -55,4 +56,12 @@ export function verifyEd25519(message: string, signature: string, publicKeyX: st
   } catch {
     return false;
   }
+}
+
+/** Sign a manifest (Node only; verification lives in the isomorphic manifest.ts). */
+export function signManifest(
+  manifest: import('./manifest.ts').Manifest,
+  creatorPrivateKeyPem: string,
+): import('./manifest.ts').SignedManifest {
+  return { manifest, signature: signEd25519(canonicalJson(manifest), creatorPrivateKeyPem) };
 }

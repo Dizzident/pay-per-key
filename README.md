@@ -31,9 +31,16 @@ Requires Node 22+, ffmpeg and Docker.
 ```bash
 npm install
 npm run mint:start                 # local Nutshell test mint (fake Lightning) on :3338
-npm run package -- --generate 12   # or: --input my-video.mp4 --title "My video"
-npm run keyserver &                # :8082
-npm run seeder &                   # :8081
+npm run package -- --generate 60 --title "Test pattern"   # or: --input my-video.mp4 --title "My video"
+npm run keyserver -- --locked &    # :8082 (--locked also accepts prepaid batches)
+npm run seeder &                   # :8081, also builds and serves the web player
+```
+
+Then open **http://127.0.0.1:8081/player/**, click **Top up 50 sat**, pick a video and press play. A strip of cells shows each 4-second segment turning green once its key has been bought and verified. The ledger shows what the creator received and what fees cost, and you can switch between paying per segment and prepaying a locked batch. The player needs a browser that plays H.264 (tested headless in Brave; Chrome and Edge should work too).
+
+Or watch from the command line:
+
+```bash
 npm run wallet -- --wallet out/viewer.wallet.json --topup 50
 npm run play -- --wallet out/viewer.wallet.json \
   --manifest http://127.0.0.1:8081/content/$(ls out/public | head -1)/manifest.json
@@ -58,6 +65,9 @@ npx tsx scripts/measure.ts http://127.0.0.1:3338   # cost and latency measuremen
 | `src/lib/viewer-wallet.ts` | Minimal Cashu wallet (top up, pay, reclaim) |
 | `src/lib/player.ts` | Viewer: verify, pay, decrypt, check, with a budget |
 | `src/lib/locked.ts` | Fee-amortised mode: prepaid proofs locked to the creator, accepted offline, redeemed in batches |
+| `src/web/` | Browser player: `session.ts` (buy, check and cache keys), `paying-loader.ts` (hls.js loader that pays on 402), `main.ts` (UI) |
+| `player/` | Player page and styles (`app.js` is built by `npm run build:web` / the seeder) |
+| `scripts/browser-smoke.ts` | Headless browser check of the player in both payment modes and with a budget stop |
 | `src/experiments/htlc-fair-exchange.ts` | Atomic key-for-payment swap enforced by the mint (NUT-14 hash-locks) |
 | `scripts/measure.ts` | Cost / mint-load / latency measurements, online vs locked |
 | `test/` | Offline unit tests + end-to-end tests against a local mint |

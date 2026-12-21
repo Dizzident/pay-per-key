@@ -3,3 +3,4 @@ out/
 *.wallet.json
 earnings*.json
 .env
+player/app.js*

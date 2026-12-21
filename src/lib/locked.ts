@@ -1,14 +1,21 @@
 import { secp256k1 } from '@noble/curves/secp256k1.js';
-import { bytesToHex } from '@noble/hashes/utils.js';
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import {
   P2PKBuilder,
   getEncodedToken,
   parseP2PKSecret,
   verifyMintSignatures,
+  type P2PKOptions,
   type Proof,
   type Wallet,
 } from '@cashu/cashu-ts';
-import type { ViewerWallet } from './viewer-wallet.ts';
+
+/** Anything that can lock part of its balance to someone else's key (Node or browser wallet). */
+export interface LockingWallet {
+  readonly mintUrl: string;
+  readonly unit: string;
+  lockOut(amount: number, lock: P2PKOptions, denoms?: number[]): Promise<Proof[]>;
+}
 
 /**
  * Fee-amortised payments (Phase 2).
@@ -28,7 +35,7 @@ export const newSecpKey = () => {
   const sk = secp256k1.utils.randomSecretKey();
   return { sk: bytesToHex(sk), pk: bytesToHex(secp256k1.getPublicKey(sk, true)) };
 };
-export const secpPublicKey = (skHex: string) => bytesToHex(secp256k1.getPublicKey(Buffer.from(skHex, 'hex'), true));
+export const secpPublicKey = (skHex: string) => bytesToHex(secp256k1.getPublicKey(hexToBytes(skHex), true));
 
 /** Prepaid proofs the viewer holds for one creator. */
 export interface PrepaidPurse {
@@ -42,7 +49,7 @@ export interface PrepaidPurse {
 }
 
 export async function prepayLocked(
-  viewer: ViewerWallet,
+  viewer: LockingWallet,
   opts: { creatorPubkey: string; count: number; price: number; lockSeconds: number },
 ): Promise<PrepaidPurse> {
   const refund = newSecpKey();

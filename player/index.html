@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pay-per-key player</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>pay-per-key</h1>
+    <p>Encrypted video from any mirror. Each 4-second key bought anonymously with ecash, then decrypted and verified on your machine.</p>
+  </header>
+
+  <main>
+    <section class="stage">
+      <video id="video" controls playsinline></video>
+      <div id="status" class="status">Choose something to watch.</div>
+      <div id="strip" class="strip" aria-label="Segments"></div>
+      <div class="legend">
+        <span><i class="cell pending"></i>not bought</span>
+        <span><i class="cell paying"></i>buying</span>
+        <span><i class="cell verified"></i>bought and verified</span>
+        <span><i class="cell failed"></i>refused</span>
+      </div>
+      <h2>Activity</h2>
+      <ol id="log" class="log"></ol>
+    </section>
+
+    <aside>
+      <div class="card">
+        <h2>Catalog</h2>
+        <ul id="catalog" class="catalog"><li class="muted">Loading…</li></ul>
+      </div>
+
+      <div class="card">
+        <h2>Wallet <span class="muted small">(test mint, fake Lightning)</span></h2>
+        <label>Mint <input id="mint" value="http://127.0.0.1:3338"></label>
+        <div class="balance"><span id="balance">–</span> <span class="muted">sat</span></div>
+        <div class="row">
+          <button id="topup">Top up 50 sat</button>
+          <button id="clear" class="secondary">Empty wallet</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Paying</h2>
+        <label class="radio"><input type="radio" name="mode" value="online" checked> Per segment <span class="muted small">(a fresh token for each key)</span></label>
+        <label class="radio"><input type="radio" name="mode" value="locked"> Prepaid batch <span class="muted small">(locked to the creator; fewer fees)</span></label>
+        <label>Budget for this video <input id="budget" type="number" min="1" value="30"> <span class="muted">sat</span></label>
+      </div>
+
+      <div class="card">
+        <h2>This viewing</h2>
+        <dl class="ledger">
+          <dt>Keys bought</dt><dd id="keys">0</dd>
+          <dt>Paid to creator</dt><dd id="spent">0</dd>
+          <dt>Total incl. mint fees</dt><dd id="cost">0</dd>
+          <dt>Prepaid, still unused</dt><dd id="unused">0</dd>
+        </dl>
+        <p class="muted small">The key server learns <em>which</em> segment was bought, never <em>who</em> bought it. The mint can't link your top-up to your spending.</p>
+      </div>
+
+      <div class="card">
+        <h2>Content</h2>
+        <dl id="info" class="info"><dt>–</dt><dd></dd></dl>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

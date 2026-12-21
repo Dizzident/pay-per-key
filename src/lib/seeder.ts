@@ -8,6 +8,10 @@ const TYPES: Record<string, string> = {
   '.json': 'application/json',
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.map': 'application/json',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
 };
 
 /**
@@ -21,6 +25,8 @@ export async function startSeeder(opts: { roots: Record<string, string>; port?: 
     const headers = { 'Access-Control-Allow-Origin': '*' };
     try {
       const path = decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname);
+      if (path === '/favicon.ico') return res.writeHead(204, headers).end();
+      if (path === '/' && roots.some(([p]) => p === '/player')) return res.writeHead(302, { ...headers, Location: '/player/' }).end();
       for (const [prefix, dir] of roots) {
         if (path !== prefix && !path.startsWith(prefix + '/')) continue;
         let file = normalize(join(dir, path.slice(prefix.length)));

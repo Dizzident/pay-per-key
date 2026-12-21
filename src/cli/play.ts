@@ -1,6 +1,7 @@
 import { parseArgs } from 'node:util';
 import { play } from '../lib/player.ts';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
+import { fileStore } from '../lib/file-store.ts';
 
 const { values: a } = parseArgs({
   options: {
@@ -13,7 +14,7 @@ const { values: a } = parseArgs({
   },
 });
 if (!a.manifest) throw new Error('--manifest <url> is required');
-const wallet = await ViewerWallet.open(a.mint!, { file: a.wallet });
+const wallet = await ViewerWallet.open(a.mint!, { store: fileStore(a.wallet!) });
 const before = wallet.balance;
 const r = await play({ manifestUrl: a.manifest, wallet, budget: Number(a.budget), expectedCreator: a.creator, outFile: a.out, log: console.log });
 const avg = r.timings.length ? r.timings.reduce((s, t) => s + t.totalMs, 0) / r.timings.length : 0;

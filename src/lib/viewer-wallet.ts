@@ -1,4 +1,3 @@
-import { readFile, writeFile } from 'node:fs/promises';
 import {
   Wallet,
   MintQuoteState,
@@ -11,9 +10,15 @@ import {
 
 const total = (proofs: Proof[]) => proofs.reduce((sum, p) => sum + p.amount.toNumber(), 0);
 
+/** Where a wallet keeps its proofs: a file in Node, localStorage in the browser, or nothing. */
+export interface ProofStore {
+  load(): Promise<string | null>;
+  save(data: string): Promise<void>;
+}
+
 /**
- * Minimal ecash wallet for a viewer: holds bearer proofs from one mint in a
- * JSON file. The mint cannot link a withdrawal (top-up) to a later spend: that
+ * Minimal ecash wallet for a viewer (Node or browser): holds bearer proofs
+ * from one mint in a pluggable store. The mint cannot link a withdrawal (top-up) to a later spend: that
  * unlinkability is what makes the viewer anonymous to the key server.
  */
 export class ViewerWallet {
@@ -22,22 +27,16 @@ export class ViewerWallet {
     readonly mintUrl: string,
     readonly unit: string,
     private proofs: Proof[],
-    private readonly file?: string,
+    private readonly store?: ProofStore,
   ) {}
 
-  static async open(mintUrl: string, opts: { file?: string; unit?: string } = {}): Promise<ViewerWallet> {
+  static async open(mintUrl: string, opts: { store?: ProofStore; unit?: string } = {}): Promise<ViewerWallet> {
     const unit = opts.unit ?? 'sat';
     const wallet = new Wallet(mintUrl, { unit });
     await wallet.loadMint();
-    let proofs: Proof[] = [];
-    if (opts.file) {
-      try {
-        proofs = deserializeProofs(JSON.parse(await readFile(opts.file, 'utf8')) as string[]);
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-      }
-    }
-    return new ViewerWallet(wallet, mintUrl, unit, proofs, opts.file);
+    const saved = await opts.store?.load();
+    const proofs = saved ? deserializeProofs(JSON.parse(saved) as string[]) : [];
+    return new ViewerWallet(wallet, mintUrl, unit, proofs, opts.store);
   }
 
   get balance(): number {
@@ -45,7 +44,13 @@ export class ViewerWallet {
   }
 
   private async save() {
-    if (this.file) await writeFile(this.file, JSON.stringify(serializeProofs(this.proofs)), { mode: 0o600 });
+    await this.store?.save(JSON.stringify(serializeProofs(this.proofs)));
+  }
+
+  /** Drop all proofs (e.g. after switching to a fresh test mint). */
+  async clear() {
+    this.proofs = [];
+    await this.save();
   }
 
   /**

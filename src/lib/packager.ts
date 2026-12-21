@@ -3,8 +3,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { encryptSegment, newIv, newSegmentKey, sha256Hex, type CreatorKeys } from './crypto.ts';
-import { computeContentId, signManifest, type Manifest, type SegmentEntry, type SignedManifest } from './manifest.ts';
+import { encryptSegment, newIv, newSegmentKey, sha256Hex, signManifest, type CreatorKeys } from './crypto.ts';
+import { computeContentId, type Manifest, type SegmentEntry, type SignedManifest } from './manifest.ts';
 
 const run = promisify(execFile);
 
@@ -120,6 +120,15 @@ export async function packageContent(opts: PackageOptions): Promise<PackageResul
     await writeFile(join(publicDir, 'manifest.json'), JSON.stringify(signed, null, 2));
     await writeFile(join(publicDir, 'index.m3u8'), hlsPlaylist(manifest));
     await writeFile(join(privateDir, 'keys.json'), JSON.stringify({ contentId: manifest.contentId, keys }, null, 2), { mode: 0o600 });
+    await addToCatalog(join(opts.outDir, 'public'), {
+      contentId: manifest.contentId,
+      title: manifest.title,
+      segments: entries.length,
+      duration: entries.reduce((t, e) => t + e.duration, 0),
+      price: opts.pricePerSegment,
+      unit: opts.unit,
+      createdAt,
+    });
 
     return { contentId: manifest.contentId, publicDir, privateDir, signed };
   } finally {
@@ -137,4 +146,21 @@ export function hlsPlaylist(m: Manifest): string {
   }
   lines.push('#EXT-X-ENDLIST', '');
   return lines.join('\n');
+}
+
+export interface CatalogEntry {
+  contentId: string;
+  title: string;
+  segments: number;
+  duration: number;
+  price: number;
+  unit: string;
+  createdAt: string;
+}
+
+/** Public list of packaged content (unsigned convenience index; each manifest is signed). */
+async function addToCatalog(publicRoot: string, entry: CatalogEntry) {
+  const file = join(publicRoot, 'catalog.json');
+  const list: CatalogEntry[] = await readFile(file, 'utf8').then((t) => JSON.parse(t) as CatalogEntry[], () => []);
+  await writeFile(file, JSON.stringify([...list.filter((e) => e.contentId !== entry.contentId), entry], null, 2));
 }

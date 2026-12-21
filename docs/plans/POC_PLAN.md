@@ -30,8 +30,14 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 - ✅ If the seller never redeems, the viewer reclaims the token after the locktime.
 - ⏳ Not yet part of the player or key server. It needs a per-sale offer step (hash + wrapped key) before the 402.
 
-## Phase 4: Browser player ⏳
-- hls.js with a key loader that answers 402s by paying from an in-browser Cashu wallet.
+## Phase 4: Browser player ✅ COMPLETED (2026-12-21)
+- ✅ hls.js with a custom loader: AES-128 key requests go to a `KeySession`, which answers the 402, pays, checks the key against the signed manifest, then hands it to hls.js.
+- ✅ An in-browser Cashu wallet (cashu-ts, proofs in localStorage), topped up from the test mint.
+- ✅ Both payment modes: a fresh token per segment, or a prepaid locked batch.
+- ✅ Pay as you watch: nothing is bought until you press play, the buffer holds at most about 2 segments, and keys are cached so seeking back is free.
+- ✅ Visible state: a segment strip, a ledger (paid to the creator vs total with fees), an activity log, and the manifest signature status.
+- ✅ The manifest check and wallet code are now shared between Node and the browser (`iso.ts`, pluggable `ProofStore`).
+- ✅ Checked headless in Brave: both modes play through; a budget stop halts buying before the next payment.
 
 ## Later / open
 - ⏳ A threshold key-release committee, so the creator doesn't need to stay online.

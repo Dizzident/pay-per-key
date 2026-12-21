@@ -109,3 +109,14 @@ Verified behaviour:
 This is the closest working version of "the key is locked; whoever pays and has the right data unlocks it, with no trusted server". The mint enforces the exchange and learns *r*, but it never sees the wrapped key, so it can't decrypt anything.
 
 What's missing for full fair exchange: proof, **before paying**, that the wrapped key is correct. That is a zero-knowledge contingent payment. It needs a SNARK showing that `sha256(r) = h` and that the unwrapped key decrypts the segment to the hash in the signed manifest. Until then, the plaintext hash in the manifest still limits the buyer's loss to one segment.
+
+## 7. The browser player matches the command-line results
+
+Checked headless in Brave (`scripts/browser-smoke.ts`):
+- **20 s clip, paying per segment:** 5 keys, 5 sat to the creator, 13 sat in total.
+- **60 s clip, prepaid locked batch:** 15 keys, 15 sat to the creator, 16 sat in total.
+- **Budget of 2:** playback stops before the third payment.
+
+Each key is verified within about 15 ms once prepaid. A standard HLS player only needed a custom loader: the video formats, the encryption and the playlist are all unchanged.
+
+Paying as you watch needs a small buffer. hls.js normally buffers about 30 s ahead, which would mean paying for segments the viewer may never watch. The player caps the buffer at about 8 s and buys nothing until play is pressed.

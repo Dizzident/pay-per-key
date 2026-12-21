@@ -1,5 +1,5 @@
 import { canonicalJson } from './canonical.ts';
-import { sha256Hex, signEd25519, verifyEd25519 } from './crypto.ts';
+import { sha256Hex, verifyEd25519 } from './iso.ts';
 
 /**
  * Public description of one piece of content. Anyone may host and mirror it
@@ -42,10 +42,6 @@ export interface SignedManifest {
 
 export function computeContentId(m: Omit<Manifest, 'contentId'>): string {
   return sha256Hex(canonicalJson({ creator: m.creator, title: m.title, createdAt: m.createdAt, segments: m.segments.map((s) => s.cipherSha256) })).slice(0, 32);
-}
-
-export function signManifest(manifest: Manifest, creatorPrivateKeyPem: string): SignedManifest {
-  return { manifest, signature: signEd25519(canonicalJson(manifest), creatorPrivateKeyPem) };
 }
 
 export type ManifestCheck = { ok: true; manifest: Manifest } | { ok: false; reason: string };

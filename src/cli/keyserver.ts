@@ -1,5 +1,7 @@
+import { readFile, writeFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { startKeyServer } from '../lib/keyserver.ts';
+import { newSecpKey } from '../lib/locked.ts';
 
 const { values: a } = parseArgs({
   options: {
@@ -7,15 +9,34 @@ const { values: a } = parseArgs({
     mint: { type: 'string', default: 'http://127.0.0.1:3338' },
     port: { type: 'string', default: '8082' },
     earnings: { type: 'string', default: 'out/earnings.jsonl' },
+    /** Also accept prepaid proofs locked to the creator (offline, batch-redeemed). */
+    locked: { type: 'boolean', default: false },
+    'lock-key': { type: 'string', default: 'out/creator-lock.json' },
     'cheat-from': { type: 'string' },
   },
 });
+
+let locked;
+if (a.locked) {
+  let sk: string;
+  try {
+    sk = (JSON.parse(await readFile(a['lock-key']!, 'utf8')) as { sk: string }).sk;
+  } catch {
+    sk = newSecpKey().sk;
+    await writeFile(a['lock-key']!, JSON.stringify({ sk }), { mode: 0o600 });
+  }
+  locked = { privkey: sk, flushMs: 15_000 };
+}
+
 const ks = await startKeyServer({
   outDir: a.out!,
   mintUrl: a.mint!,
   port: Number(a.port),
   earningsFile: a.earnings,
+  locked,
   cheatFromSegment: a['cheat-from'] === undefined ? undefined : Number(a['cheat-from']),
   log: console.log,
 });
-console.log(`key server listening on ${ks.url} (accepting ecash from ${a.mint})`);
+console.log(`key server listening on ${ks.url} (accepting ecash from ${a.mint}${locked ? '; prepaid locked proofs accepted' : ''})`);
+for (const sig of ['SIGINT', 'SIGTERM'] as const)
+  process.on(sig, () => void ks.close().then(() => process.exit(0)));
