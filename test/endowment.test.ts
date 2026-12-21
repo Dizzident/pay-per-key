@@ -5,6 +5,7 @@ import { OutputData, P2PKBuilder, Wallet, signP2PKProof, type Proof } from '@cas
 import { bytesToHex } from '../src/lib/iso.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
+import { endowmentCost } from '../src/lib/backup-math.ts';
 import {
   afterSwaps,
   budget,
@@ -45,6 +46,23 @@ test('endowment arithmetic: the locked amount covers the claim fee (and a redire
   assert.equal(grossFor(10, 0), 10, 'a fee-free mint locks exactly the price');
   const b = budget([{ period: 0, payee: 'x', role: 'host', amount: 11 }, { period: 1, payee: 'x', role: 'host', amount: 11 }], 100);
   assert.deepEqual(b, { locked: 22, net: 20, claimFees: 2, slots: 2 });
+});
+
+test('endowment cost against the calculator: fixed amounts, no interest, a fee per claim', () => {
+  // BACKUPS.md's example: three copies of an hour of video, 299 sat a year.
+  const monthly = endowmentCost({ annualCost: 299, years: 10, periodsPerYear: 12, hosts: 3, auditors: 3, auditorFee: 1, feePpk: 100 });
+  assert.equal(Math.round(monthly.calculator), 2093, 'the calculator: a perpetuity earning 5%, prices falling 10% a year');
+  assert.equal(Math.round(monthly.calculatorNoInterest), 2990, 'the same perpetuity with money that earns nothing');
+  assert.equal(monthly.storage, 120 * 3 * 9, '120 periods × 3 hosts × 9 sat (299 / 12 / 3, rounded up)');
+  assert.equal(monthly.locked, 4680, 'plus a fee margin per claim and per move, plus three auditors at 1 sat a month');
+  const weekly = endowmentCost({ annualCost: 299, years: 10, periodsPerYear: 52, hosts: 3, auditors: 0, auditorFee: 0, feePpk: 100 });
+  assert.equal(weekly.fees, weekly.storage, 'weekly periods: fees as large as the storage (a 2-sat price needs 4 locked)');
+});
+
+test('endowment: refuses to lock past the keyset’s final expiry', async () => {
+  const fake = { mint: { mintUrl: 'http://m' }, getKeyset: () => ({ id: '00', unit: 'sat', fee: 0, keys: {}, expiry: nowSec() + 60 }) } as unknown as Wallet;
+  const t: EndowmentTerms = { id: 'x', mint: 'http://m', unit: 'sat', auditors: [newSecpKey().pk], threshold: 1, start: nowSec(), periodSec: 3600, periods: 2, graceSec: 60 };
+  await assert.rejects(fundEndowment({ sendToOutputs: async () => [] }, fake, t, [{ period: 1, payee: newSecpKey().pk, role: 'host', amount: 4 }]), /expires/);
 });
 
 /** A funded endowment: 3 auditors (2 to move money), a host, a spare host, and `periods` short periods. */

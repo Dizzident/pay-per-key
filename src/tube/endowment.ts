@@ -555,13 +555,8 @@ export interface EndowOptions {
   start?: number;
 }
 
-/**
- * Fund an endowment for a backup and hand it out: each host its own locked
- * payments (POST /storage/<sha>/endow), each auditor with a URL the record
- * and every payment sealed to it (PUT /auditor/endowment). Returns the terms,
- * every slot, the record and what was locked.
- */
-export async function endowBackup(o: EndowOptions): Promise<{ terms: EndowmentTerms; slots: Slot[]; record: EndowmentRecord; budget: EndowmentBudget; refused: string[] }> {
+/** The terms and every payment an endowment would lock, with each host's endowment key (asked of the host). */
+export async function planEndowment(o: Omit<EndowOptions, 'funder'>): Promise<{ terms: EndowmentTerms; specs: SlotSpec[]; record: EndowmentRecord; budget: EndowmentBudget }> {
   const fee = o.wallet.getKeyset().fee;
   const infos = await Promise.all(
     o.pieces.map(async (p) => {
@@ -577,25 +572,37 @@ export async function endowBackup(o: EndowOptions): Promise<{ terms: EndowmentTe
   const swaps = o.movable === false ? 1 : 2;
   const specs: SlotSpec[] = [];
   for (let period = 0; period < o.periods; period++) {
+    // A host's price per its own period, scaled to the endowment's period; enough left after the fees.
     for (const p of infos) specs.push({ period, payee: p.payee, role: 'host', piece: p.index, amount: grossFor(Math.ceil((p.price * o.periodSec) / p.periodSec), fee, swaps) });
     if ((o.auditorFee ?? 1) > 0) for (const a of o.auditors) specs.push({ period, payee: a.pubkey, role: 'auditor', amount: grossFor(o.auditorFee ?? 1, fee) });
   }
-  const slots = await fundEndowment(o.funder, o.wallet, terms, specs);
   const record: EndowmentRecord = {
     terms, descriptor: o.descriptor,
     placements: infos.map((p) => ({ piece: p.index, url: p.host, payee: p.payee })),
     ...(o.auditors.every((a) => a.url) && { auditorUrls: o.auditors.map((a) => a.url!) }),
   };
+  return { terms, specs, record, budget: budget(specs, fee) };
+}
+
+/**
+ * Fund an endowment for a backup and hand it out: each host its own locked
+ * payments (POST /storage/<sha>/endow), each auditor with a URL the record
+ * and every payment sealed to it (PUT /auditor/endowment). Returns the terms,
+ * every slot, the record, what was locked, and any refusals.
+ */
+export async function endowBackup(o: EndowOptions, plan?: Awaited<ReturnType<typeof planEndowment>>): Promise<{ terms: EndowmentTerms; slots: Slot[]; record: EndowmentRecord; budget: EndowmentBudget; refused: string[] }> {
+  const { terms, specs, record, budget: b } = plan ?? (await planEndowment(o));
+  const slots = await fundEndowment(o.funder, o.wallet, terms, specs);
   const refused: string[] = [];
-  for (const p of infos) {
-    const mine = slots.filter((s) => s.role === 'host' && s.piece === p.index);
-    const r = await fetch(`${p.host}/storage/${o.descriptor.pieces[p.index]!.sha256}/endow`, { method: 'POST', body: JSON.stringify({ terms, slots: mine.map((s) => ({ period: s.period, proofs: serializeProofs(s.proofs) })) }) });
-    if (!r.ok) refused.push(`${p.host}: ${r.status} ${await r.text()}`);
+  for (const pl of record.placements) {
+    const mine = slots.filter((s) => s.role === 'host' && s.piece === pl.piece);
+    const r = await fetch(`${pl.url}/storage/${o.descriptor.pieces[pl.piece]!.sha256}/endow`, { method: 'POST', body: JSON.stringify({ terms, slots: mine.map((s) => ({ period: s.period, proofs: serializeProofs(s.proofs) })) }) });
+    if (!r.ok) refused.push(`${pl.url}: ${r.status} ${await r.text()}`);
   }
   for (const a of o.auditors) {
     if (!a.url) continue;
     const r = await fetch(`${a.url}/auditor/endowment`, { method: 'PUT', body: JSON.stringify({ record, box: sealSlots(slots, a.pubkey) }) });
     if (!r.ok) refused.push(`${a.url}: ${r.status} ${await r.text()}`);
   }
-  return { terms, slots, record, budget: budget(specs, fee), refused };
+  return { terms, slots, record, budget: b, refused };
 }

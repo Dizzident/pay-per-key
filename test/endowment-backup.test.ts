@@ -10,13 +10,12 @@ import { bytesToHex } from '../src/lib/iso.ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { ChannelPayer } from '../src/lib/channel-payer.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
-import { HostLedger } from '../src/lib/market.ts';
 import { openSlots, proposeRedirect, sealSlots, slotLocktime } from '../src/lib/endowment.ts';
 import { KIND, RelayPool, parseStorageOffer } from '../src/tube/nostr.ts';
 import { startRelay } from '../src/tube/relay.ts';
 import { startSeeder } from '../src/tube/seeder.ts';
 import { BackupAgent } from '../src/tube/backup.ts';
-import { EndowmentAuditor, endowBackup } from '../src/tube/endowment.ts';
+import { endowBackup, startAuditor } from '../src/tube/endowment.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
 const newSk = () => bytesToHex(generateSecretKey());
@@ -55,27 +54,31 @@ test('endowed backup: hosts paid with the creator gone; auditors catch a cheat a
   const spares = hosts.filter((h) => !holders.includes(h));
   assert.equal(spares.length, 2);
 
-  // Three hired auditors, any two of whom can move a payment.
+  // Three hired auditors, each its own service, any two of whom can move a payment.
   const wallet = new Wallet(MINT, { unit: 'sat' });
   await wallet.loadMint();
-  const keys = [newSecpKey(), newSecpKey(), newSecpKey()];
-  const auditors = await Promise.all(keys.map((k) => EndowmentAuditor.load({ sk: k.sk, wallet, ledger: HostLedger.from(null), marginSec: 1, log: process.env.DEBUG_ENDOW ? console.log : undefined })));
+  const servers = await Promise.all(
+    [0, 1, 2].map((i) => startAuditor({ name: `Auditor ${i}`, dir: join(root, `auditor-${i}`), mintUrl: MINT, sk: newSecpKey().sk, tickMs: 3_600_000, log: process.env.DEBUG_ENDOW ? console.log : undefined })),
+  );
+  t.after(async () => {
+    for (const s of servers) await s.close().catch(() => undefined);
+  });
+  const auditors = servers.map((s) => s.auditor);
 
-  // The creator funds three periods at once and hands everything out.
+  // The creator funds three periods at once and hands everything out: each
+  // host its own payments, each auditor the record and every payment, sealed to it.
   const before = creator.balance;
   const e = await endowBackup({
     funder: creator, wallet, descriptor: agent.descriptor, pieces: agent.report.pieces,
-    auditors: auditors.map((a) => ({ pubkey: a.pubkey })), threshold: 2, periods: 3, periodSec: PERIOD, graceSec: 2,
+    auditors: servers.map((s) => ({ pubkey: s.pubkey, url: s.url })), threshold: 2, periods: 3, periodSec: PERIOD, graceSec: 2,
   });
-  assert.deepEqual(e.refused, [], 'every host took its payments');
+  assert.deepEqual(e.refused, [], 'every host and auditor took its part');
   assert.equal(e.slots.length, 3 * (3 + 3), 'a payment per host and per auditor, per period');
   const paid = before - creator.balance;
   assert.ok(paid > e.budget.locked && paid <= e.budget.locked + 3, `the creator pays what is locked (${e.budget.locked}) plus the input fee of one funding swap (paid ${paid})`);
-  for (const [i, a] of auditors.entries()) {
-    const box = sealSlots(e.slots, a.pubkey);
-    assert.throws(() => openSlots(box, keys[(i + 1) % 3]!.sk), 'sealed to this auditor only');
-    assert.equal(await a.adopt(e.record, openSlots(box, keys[i]!.sk)), undefined);
-  }
+  for (const a of auditors) assert.equal(a.slots(e.terms.id).length, e.slots.length, 'each auditor holds a copy of every payment');
+  const box = sealSlots(e.slots.slice(0, 1), servers[0]!.pubkey);
+  assert.throws(() => openSlots(box, newSecpKey().sk), 'copies are sealed to one auditor');
   // The creator is gone from here on: nothing below uses its keys or wallet.
 
   // A host silently damages its piece.
@@ -93,9 +96,10 @@ test('endowed backup: hosts paid with the creator gone; auditors catch a cheat a
   const rogue = proposeRedirect(wallet, e.terms, honestSlot, spares[1]!.storage!.endowKey!, { reason: 'trust me', toUrl: spares[1]!.url });
   assert.deepEqual(await auditors[1]!.review(rogue), { refused: 'the host passed my own check' });
 
-  // Auditor 2 has vanished. The lead (0) checks, finds the cheat, rebuilds its
-  // piece onto a spare host and, with auditor 1's signature, moves its pay.
-  const failed = await auditors[0]!.tick({ lead: true, peers: () => [auditors[1]!], candidates: async () => spares.map((h) => h.url) });
+  // Auditor 2 vanishes. The lead (0) checks, finds the cheat, rebuilds its
+  // piece onto a spare host and, with auditor 1's signature (asked over HTTP), moves its pay.
+  await servers[2]!.close();
+  const failed = await auditors[0]!.tick({ lead: true, candidates: async () => spares.map((h) => h.url) });
   assert.deepEqual(failed.map((f) => [f.piece, f.result]), [[cheatPiece, 'failed']]);
   const now = auditors[0]!.endowments[0]!.placements.find((p) => p.piece === cheatPiece)!;
   const replacement = hosts.find((h) => h.url === now.url)!;
@@ -112,7 +116,7 @@ test('endowed backup: hosts paid with the creator gone; auditors catch a cheat a
   assert.equal(replacement.storage!.stats.endowClaimed, 3, 'the replacement claims them');
   for (const h of hosts) assert.ok(h.storage!.stats.earned >= h.storage!.stats.endowClaimed, 'at least the price, net of fees');
 
-  // Auditors' fees: each claims its own, including the one that vanished (when it comes back).
+  // Auditors' fees: each claims its own, the one that vanished too (whenever it comes back).
   for (const a of auditors) {
     await a.sync();
     assert.equal(await a.claimFees(), 3, 'one sat a period, net');

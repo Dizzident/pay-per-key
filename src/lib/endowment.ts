@@ -176,26 +176,9 @@ export function checkSlotProofs(t: EndowmentTerms, period: number, payee: string
 
 // ---- money
 
-const popcount = (n: number) => {
-  let c = 0;
-  for (let x = n; x > 0; x = Math.floor(x / 2)) c += x % 2;
-  return c;
-};
-
-/** The mint's input fee for spending `proofCount` proofs in one swap (NUT-02: rounded up per swap). */
-export const swapFee = (proofCount: number, feePpk: number) => Math.ceil((proofCount * feePpk) / 1000);
-
-/** What is left of `amount` (in power-of-two proofs) after `swaps` swaps, each paying the input fee. */
-export function afterSwaps(amount: number, feePpk: number, swaps = 1): number {
-  let a = amount;
-  for (let i = 0; i < swaps; i++) a = a - swapFee(popcount(a), feePpk);
-  return a;
-}
-
-/** The smallest amount to lock so the payee nets at least `net` after `swaps` swaps (1: its claim; 2: a redirect, then a claim). */
-export function grossFor(net: number, feePpk: number, swaps = 1): number {
-  for (let a = net; ; a++) if (afterSwaps(a, feePpk, swaps) >= net) return a;
-}
+// The fee arithmetic lives with the other pure money functions (the calculator uses it too).
+export { afterSwaps, grossFor, swapFee } from './backup-math.ts';
+import { afterSwaps } from './backup-math.ts';
 
 export interface EndowmentBudget {
   /** Locked in total. */

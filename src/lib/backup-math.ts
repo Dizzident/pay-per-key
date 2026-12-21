@@ -171,3 +171,70 @@ export function plan(o: PlanInput, layouts = LAYOUTS): PlanRow[] {
 export function cheapestFor(rows: PlanRow[], target: number): PlanRow | undefined {
   return rows.filter((r) => r.n > 1 && r.loss <= target).sort((a, b) => a.cost - b.cost || a.n - b.n)[0];
 }
+
+// ---- endowments (lib/endowment.ts): paying for years up front, in locked ecash
+
+const popcount = (n: number) => {
+  let c = 0;
+  for (let x = n; x > 0; x = Math.floor(x / 2)) c += x % 2;
+  return c;
+};
+
+/** The mint's input fee for spending `proofCount` proofs in one swap (NUT-02: rounded up per swap). */
+export const swapFee = (proofCount: number, feePpk: number) => Math.ceil((proofCount * feePpk) / 1000);
+
+/** What is left of `amount` (in power-of-two proofs) after `swaps` swaps, each paying the input fee. */
+export function afterSwaps(amount: number, feePpk: number, swaps = 1): number {
+  let a = amount;
+  for (let i = 0; i < swaps; i++) a = a - swapFee(popcount(a), feePpk);
+  return a;
+}
+
+/** The smallest amount to lock so the payee nets at least `net` after `swaps` swaps (1: its claim; 2: a redirect, then a claim). */
+export function grossFor(net: number, feePpk: number, swaps = 1): number {
+  for (let a = net; ; a++) if (afterSwaps(a, feePpk, swaps) >= net) return a;
+}
+
+/**
+ * What an endowment locks to keep a backup for `years`, against the
+ * calculator's one-time price. The calculator discounts future payments at
+ * `discountRate` (money set aside earns it) and lets them fall by
+ * `priceDecline` a year (storage gets cheaper). Locked ecash does neither: it
+ * earns nothing, and each period's amount is fixed when it is locked, so the
+ * endowment pays today's price every period, plus a mint fee for every claim
+ * (and a margin for one redirect, if `movable`), plus the auditors.
+ */
+export function endowmentCost(o: {
+  annualCost: number;
+  years: number;
+  periodsPerYear: number;
+  hosts: number;
+  auditors: number;
+  /** Each auditor's net fee per period. */
+  auditorFee: number;
+  feePpk: number;
+  movable?: boolean;
+  priceDecline?: number;
+  discountRate?: number;
+}) {
+  const periods = Math.round(o.years * o.periodsPerYear);
+  // One host's price per period: at least one whole unit (GAPS D12).
+  const price = Math.max(1, Math.ceil(o.annualCost / o.periodsPerYear / o.hosts));
+  const hostSlot = grossFor(price, o.feePpk, o.movable === false ? 1 : 2);
+  const auditorSlot = o.auditorFee > 0 ? grossFor(o.auditorFee, o.feePpk) : 0;
+  const storage = periods * o.hosts * price;
+  const locked = periods * (o.hosts * hostSlot + o.auditors * auditorSlot);
+  return {
+    periods,
+    /** What the hosts are paid, at today's price, for the whole term. */
+    storage,
+    /** Mint fees and the margin to move a payment once. */
+    fees: periods * o.hosts * (hostSlot - price),
+    auditors: periods * o.auditors * auditorSlot,
+    locked,
+    /** The calculator's "once, for good" (a perpetuity, earning `discountRate`, prices falling). */
+    calculator: oneTimePrice({ annualCost: o.annualCost, priceDecline: o.priceDecline ?? 0.1, discountRate: o.discountRate ?? 0.05 }),
+    /** The same perpetuity if the money earns nothing (ecash): annualCost × 1 / priceDecline. Only reachable if hosts accept falling amounts. */
+    calculatorNoInterest: oneTimePrice({ annualCost: o.annualCost, priceDecline: o.priceDecline ?? 0.1, discountRate: 0 }),
+  };
+}
