@@ -358,7 +358,11 @@ export class SpilmanChannel {
 
   /** Sign commitment proofs (SIG_INPUTS) for their stage-2 sweep. */
   signCommitmentProofs(proofs: Proof[], role: Role, naturalSecretKeyHex: string): Proof[] {
-    return proofs.map((p) => signP2PKProof({ ...p, witness: undefined }, this.commitmentSecretKey(p, role, naturalSecretKeyHex)));
+    return proofs.map((p) => {
+      const signed = signP2PKProof({ ...p, witness: undefined }, this.commitmentSecretKey(p, role, naturalSecretKeyHex));
+      // The mint takes the witness as a JSON string.
+      return { ...signed, witness: typeof signed.witness === 'string' ? signed.witness : JSON.stringify(signed.witness) };
+    });
   }
 }
 
