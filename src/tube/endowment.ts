@@ -1,0 +1,601 @@
+/**
+ * Backup endowments, the creator's and auditors' sides (GAPS D10; the locks
+ * are in lib/endowment.ts).
+ *
+ * `endowBackup`: the creator pays for N future periods of a backup at once.
+ * Each host is handed its locked payments up front; each auditor gets the
+ * record and copies of every payment, sealed to it.
+ *
+ * Auditors: hired parties who check a
+ * backup's hosts after the creator has gone, and who together (any
+ * `threshold` of them) can move a failed host's future payments to the host
+ * that replaces it. Hosts are paid by default: an auditor that does nothing,
+ * or disappears, changes nothing for a host that keeps its piece.
+ *
+ * Each auditor:
+ * - keeps the backup's public record (pieces' hashes, Merkle roots, sizes)
+ *   and copies of every period's locked payment, sealed to it;
+ * - challenges every host a few times per period, with the backup agent's own
+ *   chunk check (backup.ts `challengeHost`), recording each result in a
+ *   HostLedger;
+ * - signs a proposal to move a payment only after its own checks: the paid
+ *   host fails *its* challenge, the new host passes it and owns the key named,
+ *   the outputs are what they claim, and there is time left before the
+ *   locktime (`checkRedirect`);
+ * - claims its own fee for each period after that period's locktime, like a
+ *   host.
+ *
+ * One auditor (the `lead`) also repairs: rebuilds the lost piece from k
+ * others, places it on a new host whose price fits what is locked, gathers
+ * signatures, submits the redirects, and hands the new proofs to the new host.
+ *
+ *   GET  /auditor/info        its key
+ *   PUT  /auditor/endowment   a creator hands over { record, box } (box: slots sealed to this auditor)
+ *   POST /auditor/review      a redirect proposal: 200 { signature } or 409 { refused }
+ */
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { OutputData, Wallet, serializeProofs, type Proof } from '@cashu/cashu-ts';
+import { rebuild } from '../lib/erasure.ts';
+import { HostLedger } from '../lib/market.ts';
+import { secpPublicKey } from '../lib/locked.ts';
+import {
+  afterSwaps,
+  budget,
+  fundEndowment,
+  grossFor,
+  sealSlots,
+  type EndowmentBudget,
+  type Funder,
+  type SlotSpec,
+  checkRedirect,
+  checkSlotProofs,
+  checkTerms,
+  claimOutputs,
+  claimSlot,
+  cosignRedirect,
+  openSlots,
+  proposalInputs,
+  proposeRedirect,
+  redirectedProofs,
+  restoreClaim,
+  slotFromJSON,
+  slotLocktime,
+  slotState,
+  slotToJSON,
+  submitRedirect,
+  type EndowmentTerms,
+  type RedirectProposal,
+  type Slot,
+  type SlotJSON,
+} from '../lib/endowment.ts';
+import { HOST_CHECK_WHY, challengeHost, fetchPiece, type BackupDescriptor, type HostCheck, type Store } from './backup.ts';
+
+/** What the creator gives every auditor besides the sealed slots. */
+export interface EndowmentRecord {
+  terms: EndowmentTerms;
+  descriptor: BackupDescriptor;
+  /** Who stores each piece now, and the key its payments refund to. */
+  placements: { piece: number; url: string; payee: string }[];
+  /** Where to reach each auditor (same order as terms.auditors), for the lead to gather signatures. */
+  auditorUrls?: string[];
+}
+
+/** Anyone who can be asked to co-sign a redirect: an auditor here, or one over HTTP. */
+export interface Cosigner {
+  pubkey: string;
+  review(p: RedirectProposal): Promise<{ signature: string } | { refused: string }>;
+}
+
+interface Held {
+  record: EndowmentRecord;
+  slots: (SlotJSON & { outputs?: ReturnType<typeof OutputData.serialize>[] })[];
+  lastCheck: Record<number, number>;
+  /** Checks in a row a piece's host could not be reached. */
+  unreachable: Record<number, number>;
+  /** Moves this auditor agreed to, as "piece:from:to". */
+  approved: string[];
+  /** Proposals it signed, until their outcome is known. */
+  signed: RedirectProposal[];
+}
+
+export interface AuditorOptions {
+  sk: string;
+  /** A loaded wallet on the endowments' mint (it only reads keysets, swaps and restores). */
+  wallet: Wallet;
+  ledger?: HostLedger;
+  /** Chunks per challenge. Default 16. */
+  samples?: number;
+  /** Checks of each host per period. Default 2. */
+  checksPerPeriod?: number;
+  /** Stop signing redirects this long before a locktime. Default: half the grace time, at least 1 s. */
+  marginSec?: number;
+  /** Unreachable this many checks in a row: replaced. Default 2. */
+  unreachableLimit?: number;
+  store?: Store;
+  /** Where the auditor's own fees go once claimed. */
+  deposit?: (proofs: Proof[]) => Promise<unknown>;
+  log?: (m: string) => void;
+}
+
+const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+const sum = (ps: Proof[]) => ps.reduce((s, p) => s + p.amount.toNumber(), 0);
+const nowSec = () => Math.floor(Date.now() / 1000);
+
+export class EndowmentAuditor implements Cosigner {
+  readonly pubkey: string;
+  private held = new Map<string, Held>();
+
+  private constructor(private readonly o: AuditorOptions) {
+    this.pubkey = secpPublicKey(o.sk);
+  }
+
+  static async load(o: AuditorOptions): Promise<EndowmentAuditor> {
+    const a = new EndowmentAuditor(o);
+    const raw = await o.store?.load();
+    if (raw) for (const h of JSON.parse(raw) as Held[]) a.held.set(h.record.terms.id, h);
+    return a;
+  }
+
+  private log(m: string) {
+    this.o.log?.(`auditor ${this.pubkey.slice(2, 10)}: ${m}`);
+  }
+  private async save() {
+    await this.o.store?.save(JSON.stringify([...this.held.values()]));
+  }
+  private margin(t: EndowmentTerms) {
+    return this.o.marginSec ?? Math.max(1, Math.floor(t.graceSec / 2));
+  }
+
+  /** The endowments held, with each piece's current host. */
+  get endowments() {
+    return [...this.held.values()].map((h) => ({ id: h.record.terms.id, placements: h.record.placements.map((p) => ({ ...p })), slots: h.slots.length }));
+  }
+  /** This auditor's copy of an endowment's slots (as the mint last told it). */
+  slots(id: string): Slot[] {
+    return (this.held.get(id)?.slots ?? []).map(slotFromJSON);
+  }
+
+  /** Take on an endowment: its record and this auditor's copies of the slots. Returns what is wrong, if anything. */
+  async adopt(given: EndowmentRecord, slots: Slot[]): Promise<string | undefined> {
+    const record = structuredClone(given); // ours to update as hosts are replaced
+    const t = record.terms;
+    const why = checkTerms(t);
+    if (why) return why;
+    if (!t.auditors.includes(this.pubkey)) return 'these terms do not name this auditor';
+    if (t.mint !== this.o.wallet.mint.mintUrl) return 'another mint';
+    if (record.placements.length !== record.descriptor.n) return 'a placement for every piece is needed';
+    for (const s of slots) {
+      const payee = s.role === 'host' ? record.placements.find((p) => p.piece === s.piece)?.payee : t.auditors.find((a) => a === s.payee);
+      if (payee !== s.payee) return `period ${s.period}: paid to someone the record does not name`;
+      if (s.role === 'host' && t.auditors.some((a) => a.slice(2) === s.payee.slice(2))) return 'a host is also an auditor';
+      const bad = checkSlotProofs(t, s.period, s.payee, s.proofs);
+      if (bad) return `period ${s.period}: ${bad}`;
+    }
+    const h = this.held.get(t.id);
+    if (h && JSON.stringify(h.record.terms) !== JSON.stringify(t)) return 'different terms for the same endowment';
+    const held: Held = h ?? { record, slots: [], lastCheck: {}, unreachable: {}, approved: [], signed: [] };
+    const have = new Set(held.slots.map((s) => slotFromJSON(s).proofs[0]!.secret));
+    for (const s of slots) if (!have.has(s.proofs[0]!.secret)) held.slots.push(slotToJSON(s));
+    this.held.set(t.id, held);
+    await this.save();
+    this.log(`auditing endowment ${t.id.slice(0, 8)}: ${record.descriptor.n} pieces, ${t.periods} periods of ${t.periodSec} s, ${held.slots.length} payments held (any ${t.threshold} of ${t.auditors.length} auditors move one)`);
+    return undefined;
+  }
+
+  /**
+   * Challenge each piece's host, `checksPerPeriod` times a period (or now,
+   * with `force`), while the endowment lasts. Returns the failures.
+   */
+  async check(force = false): Promise<{ id: string; piece: number; url: string; result: HostCheck; inARow: number }[]> {
+    const out: { id: string; piece: number; url: string; result: HostCheck; inARow: number }[] = [];
+    for (const h of this.held.values()) {
+      const t = h.record.terms;
+      if (nowSec() > slotLocktime(t, t.periods - 1)) continue; // over
+      const every = (t.periodSec * 1000) / (this.o.checksPerPeriod ?? 2);
+      const d = h.record.descriptor;
+      await Promise.all(
+        h.record.placements.map(async (pl) => {
+          if (!force && Date.now() - (h.lastCheck[pl.piece] ?? 0) < every) return;
+          h.lastCheck[pl.piece] = Date.now();
+          const r = await challengeHost(pl.url, d.pieces[pl.piece]!, d.chunkSize, this.o.samples ?? 16);
+          this.o.ledger?.record(pl.payee, r === 'ok');
+          h.unreachable[pl.piece] = r === 'unreachable' ? (h.unreachable[pl.piece] ?? 0) + 1 : 0;
+          if (r !== 'ok') {
+            this.log(`piece ${pl.piece} on ${pl.url}: ${HOST_CHECK_WHY[r]}`);
+            out.push({ id: t.id, piece: pl.piece, url: pl.url, result: r, inARow: h.unreachable[pl.piece] || 1 });
+          }
+        }),
+      );
+    }
+    await this.save();
+    return out;
+  }
+
+  /** Our own check of a host, retried once if it could not be reached (a blip should not cost a host its pay). */
+  private async ownCheck(url: string, h: Held, piece: number): Promise<HostCheck> {
+    const d = h.record.descriptor;
+    let r = await challengeHost(url, d.pieces[piece]!, d.chunkSize, this.o.samples ?? 16);
+    if (r === 'unreachable') {
+      await new Promise((res) => setTimeout(res, 1000));
+      r = await challengeHost(url, d.pieces[piece]!, d.chunkSize, this.o.samples ?? 16);
+    }
+    return r;
+  }
+
+  /**
+   * Asked to co-sign moving one period's payment. Signs only after its own
+   * checks; never on the proposer's word.
+   */
+  async review(p: RedirectProposal): Promise<{ signature: string } | { refused: string }> {
+    const h = this.held.get(p.endowment);
+    if (!h) return { refused: 'unknown endowment' };
+    const t = h.record.terms;
+    const bad = checkRedirect(this.o.wallet, t, p, { marginSec: this.margin(t) });
+    if (bad) return { refused: bad };
+    if (p.piece === undefined) return { refused: 'only a host’s payments are moved' };
+    const move = `${p.piece}:${p.from}:${p.to}`;
+    if (!h.approved.includes(move)) {
+      const cur = h.record.placements.find((x) => x.piece === p.piece);
+      if (!cur || cur.payee !== p.from) return { refused: 'that is not the host paid for this piece' };
+      const old = await this.ownCheck(cur.url, h, p.piece);
+      this.o.ledger?.record(cur.payee, old === 'ok');
+      if (old === 'ok') return { refused: 'the host passed my own check' };
+      if (!p.toUrl) return { refused: 'no new host named' };
+      if (h.record.placements.some((x) => x.url === p.toUrl)) return { refused: 'the new host already holds a piece of this video' };
+      const info = (await fetch(`${p.toUrl}/storage/info`).then((r) => r.json(), () => undefined)) as { endowKey?: string } | undefined;
+      if (info?.endowKey !== p.to) return { refused: 'the new host does not own the key named' };
+      if ((await this.ownCheck(p.toUrl, h, p.piece)) !== 'ok') return { refused: 'the new host does not hold the piece' };
+      h.approved.push(move);
+      cur.url = p.toUrl;
+      cur.payee = p.to;
+      this.log(`agreed: piece ${p.piece} moves to ${p.toUrl} (${HOST_CHECK_WHY[old]})`);
+    }
+    h.signed.push(p);
+    await this.save();
+    return { signature: cosignRedirect(p, this.o.sk) };
+  }
+
+  /**
+   * Bring our copies up to date with the mint: redirects we signed that went
+   * through (their outputs, fetched by NUT-09, become the new payee's slot),
+   * and payments that are over (claimed, or past their locktime by a period).
+   */
+  async sync(): Promise<void> {
+    for (const h of this.held.values()) {
+      const t = h.record.terms;
+      for (const p of [...h.signed]) {
+        const first = proposalInputs(p)[0]!.secret;
+        const i = h.slots.findIndex((s) => slotFromJSON(s).proofs[0]!.secret === first);
+        const got = i >= 0 ? await redirectedProofs(this.o.wallet, p).catch(() => undefined) : undefined;
+        if (got) h.slots[i] = slotToJSON({ ...slotFromJSON(h.slots[i]!), payee: p.to, proofs: got });
+        if (got || i < 0 || nowSec() > slotLocktime(t, p.period)) h.signed = h.signed.filter((x) => x !== p);
+      }
+      h.slots = h.slots.filter((s) => s.payee === this.pubkey || nowSec() <= slotLocktime(t, s.period) + t.periodSec);
+    }
+    await this.save();
+  }
+
+  /** Claim our own fee for every period whose locktime has passed. Returns what was claimed. */
+  async claimFees(): Promise<number> {
+    let total = 0;
+    for (const h of this.held.values()) {
+      for (const s of h.slots.filter((x) => x.payee === this.pubkey && slotLocktime(h.record.terms, x.period) < Date.now() / 1000 - 1)) {
+        const proofs = slotFromJSON(s).proofs;
+        if (!s.outputs) {
+          s.outputs = claimOutputs(this.o.wallet, proofs).map((x) => OutputData.serialize(x));
+          await this.save();
+        }
+        let got: Proof[] | undefined;
+        try {
+          got = await claimSlot(this.o.wallet, proofs, this.o.sk, s.outputs.map((x) => OutputData.deserialize(x)));
+        } catch (e) {
+          got = await restoreClaim(this.o.wallet, s.outputs).catch(() => undefined);
+          if (!got && (await slotState(this.o.wallet, proofs).catch(() => 'unknown')) !== 'spent') {
+            this.log(`could not claim the fee for period ${s.period} yet: ${(e as Error).message}`);
+            continue;
+          }
+        }
+        h.slots = h.slots.filter((x) => x !== s);
+        if (got) {
+          await this.o.deposit?.(got);
+          total += sum(got);
+        }
+        await this.save();
+      }
+    }
+    return total;
+  }
+
+  /**
+   * As the lead: move a failed piece. Rebuild it from k others, place it on
+   * the first candidate host whose price fits what is locked for each period
+   * (after the fee for moving it), move every period not yet claimable with
+   * `threshold` signatures (ours first, then `peers`), and hand the moved
+   * payments to the new host. Returns the new host's URL, or undefined.
+   */
+  async replace(id: string, piece: number, candidates: string[], peers: Cosigner[], reason: string): Promise<string | undefined> {
+    const h = this.held.get(id);
+    if (!h) return undefined;
+    const t = h.record.terms;
+    const d = h.record.descriptor;
+    const cur = h.record.placements.find((x) => x.piece === piece)!;
+    const from = cur.payee;
+    // The payments still movable: this piece's, to its current host, before their locktime.
+    const due = h.slots.map(slotFromJSON).filter((s) => s.role === 'host' && s.piece === piece && s.payee === from && slotLocktime(t, s.period) - this.margin(t) > nowSec());
+    const shards: (Uint8Array | undefined)[] = Array(d.n).fill(undefined);
+    let got = 0;
+    for (const pl of h.record.placements) {
+      if (pl.piece === piece || got >= d.k) continue;
+      const b = await fetchPiece(pl.url, d.pieces[pl.piece]!.sha256);
+      if (b) {
+        shards[pl.piece] = b;
+        got++;
+      }
+    }
+    if (got < d.k) {
+      this.log(`cannot rebuild piece ${piece}: only ${got} of the ${d.k} pieces needed are reachable`);
+      return undefined;
+    }
+    const shard = rebuild(shards, d.k, d.n, piece);
+    if (sha256(shard) !== d.pieces[piece]!.sha256) throw new Error('rebuilt piece does not match its hash');
+    const fee = this.o.wallet.getKeyset().fee;
+    const net = due.length ? Math.min(...due.map((s) => afterSwaps(sum(s.proofs), fee, 2))) : Infinity;
+    for (const url of candidates) {
+      if (h.record.placements.some((x) => x.url === url)) continue;
+      const info = (await fetch(`${url}/storage/info`).then((r) => r.json(), () => undefined)) as { endowKey?: string; mint?: string; unit?: string } | undefined;
+      if (!info?.endowKey || info.mint !== t.mint || info.unit !== t.unit) continue;
+      const put = await fetch(`${url}/storage/${d.pieces[piece]!.sha256}`, { method: 'PUT', body: shard as unknown as BodyInit }).catch(() => undefined);
+      if (!put?.ok) continue;
+      const c = (await put.json()) as { root: string; price: number; periodSec: number };
+      if (c.root !== d.pieces[piece]!.root) continue;
+      const need = Math.ceil((c.price * t.periodSec) / c.periodSec);
+      if (need > net) {
+        this.log(`${url} wants ${need} ${t.unit} a period; ${net} is locked`);
+        continue; // it drops the piece, unpaid, after its grace time
+      }
+      const moved: { period: number; proofs: string[] }[] = [];
+      for (const s of due) {
+        const p = proposeRedirect(this.o.wallet, t, s, info.endowKey, { reason, toUrl: url });
+        const sigs: string[] = [];
+        for (const c of [this as Cosigner, ...peers]) {
+          if (sigs.length >= t.threshold) break;
+          const r = await c.review(p).catch((e: Error) => ({ refused: e.message }));
+          if ('signature' in r) sigs.push(r.signature);
+          else this.log(`auditor ${c.pubkey.slice(2, 10)} refused to move period ${s.period}: ${r.refused}`);
+        }
+        if (sigs.length < t.threshold) break;
+        const proofs = await submitRedirect(this.o.wallet, p, sigs);
+        moved.push({ period: s.period, proofs: serializeProofs(proofs) });
+        const i = h.slots.findIndex((x) => slotFromJSON(x).proofs[0]!.secret === s.proofs[0]!.secret);
+        if (i >= 0) h.slots[i] = slotToJSON({ ...s, payee: info.endowKey, proofs });
+      }
+      await this.sync();
+      if (due.length && !moved.length) return undefined;
+      if (moved.length) {
+        const r = await fetch(`${url}/storage/${d.pieces[piece]!.sha256}/endow`, { method: 'POST', body: JSON.stringify({ terms: t, slots: moved }) }).catch(() => undefined);
+        if (!r?.ok) this.log(`${url} did not take the moved payments (${r?.status} ${await r?.text()}); it can still fetch them from the mint`);
+      }
+      if (cur.payee === from) {
+        // Nothing was left to move (or no review ran): record the new host ourselves.
+        cur.url = url;
+        cur.payee = info.endowKey;
+      }
+      d.pieces[piece]!.hosts = [url];
+      await this.save();
+      this.log(`rebuilt piece ${piece} onto ${url}; moved ${moved.length} of its payments there (${reason})`);
+      return url;
+    }
+    this.log(`no candidate host takes piece ${piece} at what is locked`);
+    return undefined;
+  }
+
+  /**
+   * One round: sync with the mint, claim our fees, check every host; as the
+   * lead, replace hosts that failed (or were unreachable `unreachableLimit`
+   * times in a row).
+   */
+  async tick(o: { lead?: boolean; peers?: (r: EndowmentRecord) => Cosigner[]; candidates?: () => Promise<string[]> } = {}) {
+    await this.sync();
+    await this.claimFees();
+    const failed = await this.check();
+    if (!o.lead) return failed;
+    for (const f of failed) {
+      if (f.result === 'unreachable' && f.inARow < (this.o.unreachableLimit ?? 2)) continue;
+      const h = this.held.get(f.id)!;
+      const peers = o.peers?.(h.record) ?? httpPeers(h.record, this.pubkey);
+      await this.replace(f.id, f.piece, (await o.candidates?.()) ?? [], peers, HOST_CHECK_WHY[f.result as Exclude<HostCheck, 'ok'>]).catch((e: Error) => this.log(`repair of piece ${f.piece} failed: ${e.message}`));
+    }
+    return failed;
+  }
+}
+
+/** An auditor reached over HTTP. */
+export const httpCosigner = (url: string, pubkey: string): Cosigner => ({
+  pubkey,
+  review: async (p) => {
+    const r = await fetch(`${url}/auditor/review`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(p) });
+    return (await r.json()) as { signature: string } | { refused: string };
+  },
+});
+
+/** The other auditors of a record, over HTTP (if the record says where they are). */
+export const httpPeers = (r: EndowmentRecord, self: string): Cosigner[] =>
+  (r.auditorUrls ?? []).flatMap((url, i) => (r.terms.auditors[i] && r.terms.auditors[i] !== self ? [httpCosigner(url, r.terms.auditors[i]!)] : []));
+
+export interface AuditorServerOptions {
+  name: string;
+  dir: string;
+  mintUrl: string;
+  unit?: string;
+  sk: string;
+  port?: number;
+  host?: string;
+  /** Repair failed pieces (one lead per endowment is enough). */
+  lead?: boolean;
+  /** Storage hosts to repair onto (e.g. from storage offers on the relays). */
+  candidates?: () => Promise<string[]>;
+  tickMs?: number;
+  log?: (m: string) => void;
+}
+
+/** An auditor as a service: the endpoints above, and a round every `tickMs`. */
+export async function startAuditor(o: AuditorServerOptions) {
+  const log = o.log ?? (() => {});
+  await mkdir(o.dir, { recursive: true, mode: 0o700 });
+  const wallet = new Wallet(o.mintUrl, { unit: o.unit ?? 'sat' });
+  await wallet.loadMint();
+  const file = join(o.dir, 'auditor.json');
+  const ledgerFile = join(o.dir, 'hosts.json');
+  const ledger = HostLedger.from(await readFile(ledgerFile, 'utf8').catch(() => null));
+  const earnedFile = join(o.dir, 'earned.json');
+  const auditor = await EndowmentAuditor.load({
+    sk: o.sk, wallet, ledger, log,
+    store: { load: () => readFile(file, 'utf8').catch(() => null), save: (d) => writeFile(file, d, { mode: 0o600 }) },
+    // A real auditor would keep these in its wallet; the demo keeps them in a file.
+    deposit: async (ps) => {
+      const had = JSON.parse(await readFile(earnedFile, 'utf8').catch(() => '[]')) as string[];
+      await writeFile(earnedFile, JSON.stringify([...had, ...serializeProofs(ps)]), { mode: 0o600 });
+    },
+  });
+  const body = (req: IncomingMessage) =>
+    new Promise<string>((resolve, reject) => {
+      let s = '';
+      req.on('data', (c: Buffer) => {
+        s += c.toString();
+        if (s.length > 16_000_000) reject(new Error('too large'));
+      });
+      req.on('end', () => resolve(s));
+      req.on('error', reject);
+    });
+  async function handle(req: IncomingMessage, res: ServerResponse) {
+    const json = (status: number, v: unknown) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(v));
+    };
+    const path = new URL(req.url ?? '/', 'http://x').pathname;
+    if (path === '/auditor/info') return json(200, { name: o.name, pubkey: auditor.pubkey, mint: o.mintUrl, endowments: auditor.endowments.length });
+    if (path === '/auditor/endowment' && req.method === 'PUT') {
+      let x: { record: EndowmentRecord; box: { from: string; sealed: string[] } };
+      let slots: Slot[];
+      try {
+        x = JSON.parse(await body(req)) as typeof x;
+        slots = openSlots(x.box, o.sk);
+      } catch {
+        return json(400, { error: 'expected { record, box } with slots sealed to this auditor' });
+      }
+      const why = await auditor.adopt(x.record, slots);
+      return why ? json(400, { error: why }) : json(200, { held: slots.length });
+    }
+    if (path === '/auditor/review' && req.method === 'POST') {
+      let p: RedirectProposal;
+      try {
+        p = JSON.parse(await body(req)) as RedirectProposal;
+      } catch {
+        return json(400, { refused: 'malformed proposal' });
+      }
+      const r = await auditor.review(p);
+      return json('signature' in r ? 200 : 409, r);
+    }
+    return json(404, { error: 'not found' });
+  }
+  const server = createServer((req, res) =>
+    void handle(req, res).catch((e) => {
+      log(`${o.name}: error: ${(e as Error).message}`);
+      if (!res.headersSent) res.writeHead(500);
+      res.end('internal error');
+    }),
+  );
+  await new Promise<void>((r) => server.listen(o.port ?? 0, o.host ?? '127.0.0.1', r));
+  const url = `http://${o.host ?? '127.0.0.1'}:${(server.address() as { port: number }).port}`;
+  let busy = false;
+  const timer = setInterval(() => {
+    if (busy) return;
+    busy = true;
+    void auditor
+      .tick({ lead: o.lead, candidates: o.candidates })
+      .then(() => writeFile(ledgerFile, JSON.stringify(ledger)))
+      .catch((e: Error) => log(`${o.name}: ${e.message}`))
+      .finally(() => (busy = false));
+  }, o.tickMs ?? 5_000);
+  timer.unref();
+  log(`${o.name}: endowment auditor at ${url}${o.lead ? ' (lead: repairs)' : ''}`);
+  return {
+    url,
+    pubkey: auditor.pubkey,
+    auditor,
+    close: async () => {
+      clearInterval(timer);
+      server.closeAllConnections();
+      await new Promise<void>((r) => server.close(() => r()));
+    },
+  };
+}
+
+// ---- the creator's side
+
+export interface EndowOptions {
+  /** The creator's wallet (pays), and a loaded cashu-ts wallet on the same mint (keysets). */
+  funder: Funder;
+  wallet: Wallet;
+  descriptor: BackupDescriptor;
+  /** Each piece's host and its contract (price per host period), e.g. from BackupAgent.report.pieces. */
+  pieces: { index: number; host: string; price: number; periodSec: number }[];
+  auditors: { pubkey: string; url?: string }[];
+  threshold: number;
+  periods: number;
+  periodSec: number;
+  graceSec: number;
+  /** Each auditor's fee per period, net of the mint fee. Default 1. 0: unpaid auditors. */
+  auditorFee?: number;
+  /** Lock enough to survive one redirect as well as the claim (default true). */
+  movable?: boolean;
+  start?: number;
+}
+
+/**
+ * Fund an endowment for a backup and hand it out: each host its own locked
+ * payments (POST /storage/<sha>/endow), each auditor with a URL the record
+ * and every payment sealed to it (PUT /auditor/endowment). Returns the terms,
+ * every slot, the record and what was locked.
+ */
+export async function endowBackup(o: EndowOptions): Promise<{ terms: EndowmentTerms; slots: Slot[]; record: EndowmentRecord; budget: EndowmentBudget; refused: string[] }> {
+  const fee = o.wallet.getKeyset().fee;
+  const infos = await Promise.all(
+    o.pieces.map(async (p) => {
+      const info = (await fetch(`${p.host}/storage/info`).then((r) => r.json())) as { endowKey?: string };
+      if (!info.endowKey) throw new Error(`${p.host} does not take endowments`);
+      return { ...p, payee: info.endowKey };
+    }),
+  );
+  const terms: EndowmentTerms = {
+    id: `${o.descriptor.manifestSha256.slice(0, 16)}-${Date.now().toString(36)}`, mint: o.wallet.mint.mintUrl, unit: o.wallet.unit,
+    auditors: o.auditors.map((a) => a.pubkey), threshold: o.threshold, start: o.start ?? nowSec(), periodSec: o.periodSec, periods: o.periods, graceSec: o.graceSec,
+  };
+  const swaps = o.movable === false ? 1 : 2;
+  const specs: SlotSpec[] = [];
+  for (let period = 0; period < o.periods; period++) {
+    for (const p of infos) specs.push({ period, payee: p.payee, role: 'host', piece: p.index, amount: grossFor(Math.ceil((p.price * o.periodSec) / p.periodSec), fee, swaps) });
+    if ((o.auditorFee ?? 1) > 0) for (const a of o.auditors) specs.push({ period, payee: a.pubkey, role: 'auditor', amount: grossFor(o.auditorFee ?? 1, fee) });
+  }
+  const slots = await fundEndowment(o.funder, o.wallet, terms, specs);
+  const record: EndowmentRecord = {
+    terms, descriptor: o.descriptor,
+    placements: infos.map((p) => ({ piece: p.index, url: p.host, payee: p.payee })),
+    ...(o.auditors.every((a) => a.url) && { auditorUrls: o.auditors.map((a) => a.url!) }),
+  };
+  const refused: string[] = [];
+  for (const p of infos) {
+    const mine = slots.filter((s) => s.role === 'host' && s.piece === p.index);
+    const r = await fetch(`${p.host}/storage/${o.descriptor.pieces[p.index]!.sha256}/endow`, { method: 'POST', body: JSON.stringify({ terms, slots: mine.map((s) => ({ period: s.period, proofs: serializeProofs(s.proofs) })) }) });
+    if (!r.ok) refused.push(`${p.host}: ${r.status} ${await r.text()}`);
+  }
+  for (const a of o.auditors) {
+    if (!a.url) continue;
+    const r = await fetch(`${a.url}/auditor/endowment`, { method: 'PUT', body: JSON.stringify({ record, box: sealSlots(slots, a.pubkey) }) });
+    if (!r.ok) refused.push(`${a.url}: ${r.status} ${await r.text()}`);
+  }
+  return { terms, slots, record, budget: budget(specs, fee), refused };
+}

@@ -147,7 +147,7 @@ export async function restore(d: BackupDescriptor, log: (m: string) => void = ()
   return unbundle(decode(shards, d.k, d.n, d.size), d.blobs);
 }
 
-async function fetchPiece(host: string, sha: string): Promise<Uint8Array | undefined> {
+export async function fetchPiece(host: string, sha: string): Promise<Uint8Array | undefined> {
   try {
     const res = await fetch(`${host}/storage/${sha}`);
     if (!res.ok) return undefined;
@@ -156,6 +156,35 @@ async function fetchPiece(host: string, sha: string): Promise<Uint8Array | undef
   } catch {
     return undefined;
   }
+}
+
+export type HostCheck = 'ok' | 'unreachable' | 'missing' | 'failed';
+export const HOST_CHECK_WHY: Record<Exclude<HostCheck, 'ok'>, string> = {
+  unreachable: 'unreachable',
+  missing: 'says it no longer has the piece',
+  failed: 'failed the chunk check (piece altered or partly missing)',
+};
+
+/**
+ * One check of one host: `samples` random chunks of the piece, each with its
+ * Merkle path to the root the checker kept. A host that has lost a fraction f
+ * of the piece passes with probability (1 − f)^samples. Used by the backup
+ * agent and by endowment auditors.
+ */
+export async function challengeHost(url: string, piece: { sha256: string; root: string; size: number }, chunkSize = CHUNK, samples = 16): Promise<HostCheck> {
+  const indices = randomIndices(piece.size, samples, chunkSize);
+  let proofs: ChunkProof[] | undefined;
+  let status = 0;
+  try {
+    const res = await fetch(`${url}/storage/${piece.sha256}/challenge`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ indices }) });
+    status = res.status;
+    if (res.ok) proofs = ((await res.json()) as { proofs: ChunkProof[] }).proofs;
+  } catch {
+    status = 0;
+  }
+  if (status === 0 || status >= 500) return 'unreachable';
+  const ok = !!proofs && proofs.length === indices.length && proofs.every((pr, i) => pr.index === indices[i] && verifyProof(piece.root, piece.size, pr, chunkSize));
+  return ok ? 'ok' : status === 404 ? 'missing' : 'failed';
 }
 
 const lastStamp = new Map<string, number>();
@@ -221,7 +250,7 @@ export class BackupAgent {
   }
   get report() {
     const { spent, checks, failedChecks, repairs } = this.s;
-    return { spent, checks, failedChecks, repairs, moves: this.s.moves ?? 0, pieces: this.s.placements.map((p) => ({ index: p.index, host: p.host, state: p.state, periodsPaid: p.periodsPaid, why: p.why })) };
+    return { spent, checks, failedChecks, repairs, moves: this.s.moves ?? 0, pieces: this.s.placements.map((p) => ({ index: p.index, host: p.host, hostKey: p.hostKey, state: p.state, price: p.price, periodSec: p.periodSec, periodsPaid: p.periodsPaid, why: p.why })) };
   }
 
   static async load(o: AgentOptions & { store: Store }): Promise<BackupAgent | undefined> {
@@ -310,31 +339,21 @@ export class BackupAgent {
     await Promise.all(
       due.map(async (p) => {
         const piece = this.s.descriptor.pieces[p.index]!;
-        const indices = randomIndices(piece.size, this.o.samples ?? 16, this.s.descriptor.chunkSize);
         this.s.checks++;
         p.lastCheck = Date.now();
-        let proofs: ChunkProof[] | undefined;
-        let status = 0;
-        try {
-          const res = await fetch(`${p.host}/storage/${piece.sha256}/challenge`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ indices }) });
-          status = res.status;
-          if (res.ok) proofs = ((await res.json()) as { proofs: ChunkProof[] }).proofs;
-        } catch {
-          status = 0;
-        }
-        if (status === 0 || status >= 500) {
-          // Unreachable: maybe a blip. Not paid; gone after a few in a row.
+        const r = await challengeHost(p.host, piece, this.s.descriptor.chunkSize, this.o.samples ?? 16);
+        if (r === 'unreachable') {
+          // Maybe a blip. Not paid; gone after a few in a row.
           this.s.failedChecks++;
           this.o.ledger?.hosts.record(p.hostKey, false);
           if (++p.unreachable >= (this.o.unreachableLimit ?? 2)) lost += this.markLost(p, 'unreachable');
           return;
         }
         p.unreachable = 0;
-        const ok = !!proofs && proofs.length === indices.length && proofs.every((pr, i) => pr.index === indices[i] && verifyProof(piece.root, piece.size, pr, this.s.descriptor.chunkSize));
-        this.o.ledger?.hosts.record(p.hostKey, ok);
-        if (!ok) {
+        this.o.ledger?.hosts.record(p.hostKey, r === 'ok');
+        if (r !== 'ok') {
           this.s.failedChecks++;
-          lost += this.markLost(p, status === 404 ? 'says it no longer has the piece' : 'failed the chunk check (piece altered or partly missing)');
+          lost += this.markLost(p, HOST_CHECK_WHY[r]);
           return;
         }
         try {

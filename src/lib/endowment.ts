@@ -53,6 +53,9 @@ import {
   type SerializedOutputData,
   type Wallet,
 } from '@cashu/cashu-ts';
+import * as nip44 from 'nostr-tools/nip44';
+import { secp256k1 } from '@noble/curves/secp256k1.js';
+import { bytesToHex, hexToBytes } from './iso.ts';
 import { checkedProof, expectSignatures } from './spilman/channel.ts';
 import { restoreOwnOutputs } from './spilman/settle.ts';
 
@@ -109,7 +112,6 @@ export const slotLocktime = (t: EndowmentTerms, period: number) => t.start + (pe
 
 /** The lock on period p's payment to `payee`. */
 export function slotLock(t: EndowmentTerms, period: number, payee: string): P2PKOptions {
-  if (t.auditors.some((a) => a.slice(2) === payee.slice(2))) throw new Error('a payee cannot also be an auditor of its own payments');
   return new P2PKBuilder().addLockPubkey(t.auditors).requireLockSignatures(t.threshold).lockUntil(slotLocktime(t, period)).addRefundPubkey(payee).sigAll().toOptions();
 }
 
@@ -230,6 +232,8 @@ export interface Funder {
 export async function fundEndowment(funder: Funder, wallet: Wallet, t: EndowmentTerms, specs: SlotSpec[], maxOutputs = 500): Promise<Slot[]> {
   const why = checkTerms(t);
   if (why) throw new Error(`bad endowment terms: ${why}`);
+  // A host that was also an auditor would be one signature closer to taking others' pay, and its own early.
+  if (specs.some((s) => s.role === 'host' && t.auditors.some((a) => a.slice(2) === s.payee.slice(2)))) throw new Error('a host cannot also be an auditor');
   if (t.mint !== wallet.mint.mintUrl) throw new Error('the wallet is for another mint');
   const keyset = wallet.getKeyset();
   // A keyset the mint will retire before the last payment can be claimed would strand it (NUT-02 final_expiry).
@@ -424,4 +428,34 @@ export async function acceptSlots(wallet: Wallet, t: EndowmentTerms, payee: stri
   const { invalid } = await verifyMintSignatures(slots.flatMap((s) => s.proofs), (id) => wallet.getKeyset(id), { require: true });
   if (invalid.length) return 'missing or invalid DLEQ (not signed by the mint)';
   return undefined;
+}
+
+// ---- handing slots to auditors
+
+/** A slot as JSON (proofs serialized). */
+export interface SlotJSON {
+  period: number;
+  payee: string;
+  role: 'host' | 'auditor';
+  piece?: number;
+  proofs: string[];
+}
+export const slotToJSON = (s: Slot): SlotJSON => ({ ...s, proofs: serializeProofs(s.proofs.map(strip)) });
+export const slotFromJSON = (s: SlotJSON): Slot => ({ ...s, proofs: deserializeProofs(s.proofs) });
+
+/**
+ * Copies of the slots for one auditor, encrypted to its key (NIP-44 v2, from
+ * a throwaway sender key), one message per slot (NIP-44 caps a message at
+ * 64 KiB). Knowing a slot gives nobody its money, but there is no reason for
+ * anyone in between to learn the schedule.
+ */
+export function sealSlots(slots: Slot[], auditorPk: string): { from: string; sealed: string[] } {
+  const sender = secp256k1.utils.randomSecretKey();
+  const key = nip44.getConversationKey(sender, auditorPk.slice(2));
+  return { from: bytesToHex(secp256k1.getPublicKey(sender, true)).slice(2), sealed: slots.map((s) => nip44.encrypt(JSON.stringify(slotToJSON(s)), key)) };
+}
+
+export function openSlots(box: { from: string; sealed: string[] }, auditorSk: string): Slot[] {
+  const key = nip44.getConversationKey(hexToBytes(auditorSk), box.from);
+  return box.sealed.map((x) => slotFromJSON(JSON.parse(nip44.decrypt(x, key)) as SlotJSON));
 }
