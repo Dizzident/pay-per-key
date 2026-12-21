@@ -180,6 +180,22 @@ export class StateDb {
     }
   }
 
+  /**
+   * The same database with every table name prefixed, so several wallets or
+   * channel receivers (one per mint) can share one file without seeing each
+   * other's rows. Transactions, group commit and durable() stay shared.
+   */
+  scoped(prefix: string): StateDb {
+    if (!prefix) return this;
+    return new Proxy(this, {
+      get: (target, prop) => {
+        if (prop === 'table') return <T>(ns: string) => target.table<T>(prefix + ns);
+        const v = Reflect.get(target, prop, target) as unknown;
+        return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+      },
+    });
+  }
+
   /** Remove rows whose `expires` has passed. */
   prune(now = Math.floor(Date.now() / 1000)): number {
     return Number(this.st.prune.run(now).changes);

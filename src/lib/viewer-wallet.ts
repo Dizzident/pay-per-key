@@ -1,5 +1,6 @@
 import {
   Wallet,
+  MeltQuoteState,
   MintQuoteState,
   deserializeProofs,
   getEncodedToken,
@@ -10,6 +11,21 @@ import {
 } from '@cashu/cashu-ts';
 
 const total = (proofs: Proof[]) => proofs.reduce((sum, p) => sum + p.amount.toNumber(), 0);
+
+/** A Lightning payment (NUT-05 melt) whose outcome the mint has not told us yet: its proofs are held aside, not spendable, not lost. */
+interface PendingMelt {
+  quote: string;
+  proofs: string[];
+}
+
+/** What came of paying an invoice. `fee` is what it cost beyond the invoice amount (Lightning fee plus input fees). */
+export interface InvoicePayment {
+  state: 'paid' | 'failed' | 'pending';
+  amount: number;
+  fee: number;
+  quote: string;
+  detail?: string;
+}
 
 /** Where a wallet keeps its proofs: a file in Node, localStorage in the browser, or nothing. */
 export interface ProofStore {
@@ -29,6 +45,7 @@ export class ViewerWallet {
     readonly unit: string,
     private proofs: Proof[],
     private readonly store?: ProofStore,
+    private pendingMelts: PendingMelt[] = [],
   ) {}
 
   static async open(
@@ -39,8 +56,16 @@ export class ViewerWallet {
     const wallet = new Wallet(mintUrl, { ...opts.walletOptions, unit });
     await wallet.loadMint();
     const saved = await opts.store?.load();
-    const proofs = saved ? deserializeProofs(JSON.parse(saved) as string[]) : [];
-    return new ViewerWallet(wallet, mintUrl, unit, proofs, opts.store);
+    // A plain array of proofs; or, only while a Lightning payment is unresolved, { proofs, pendingMelts }.
+    const data = saved ? (JSON.parse(saved) as string[] | { proofs: string[]; pendingMelts?: PendingMelt[] }) : [];
+    const list = Array.isArray(data) ? data : data.proofs;
+    const pending = Array.isArray(data) ? [] : (data.pendingMelts ?? []);
+    return new ViewerWallet(wallet, mintUrl, unit, deserializeProofs(list), opts.store, pending);
+  }
+
+  /** Value held aside in Lightning payments the mint has not settled or failed yet (see settlePending). */
+  get pendingBalance(): number {
+    return this.pendingMelts.reduce((t, m) => t + total(deserializeProofs(m.proofs)), 0);
   }
 
   get balance(): number {
@@ -60,7 +85,8 @@ export class ViewerWallet {
   }
 
   private async save() {
-    await this.store?.save(JSON.stringify(serializeProofs(this.proofs)));
+    const proofs = serializeProofs(this.proofs);
+    await this.store?.save(JSON.stringify(this.pendingMelts.length ? { proofs, pendingMelts: this.pendingMelts } : proofs));
   }
 
   /** Drop all proofs (e.g. after switching to a fresh test mint). */
@@ -78,18 +104,99 @@ export class ViewerWallet {
   async topUp(amount: number, onInvoice?: (bolt11: string) => void, timeoutMs = 60_000): Promise<number> {
     const quote = await this.wallet.createMintQuoteBolt11(amount);
     onInvoice?.(quote.request);
+    return this.claimQuote(quote.quote, amount, timeoutMs);
+  }
+
+  /**
+   * Wait for a mint quote's invoice to be paid (NUT-04), then mint its ecash
+   * into this wallet. Used by top-ups, and by moves between mints: the other
+   * mint pays the invoice.
+   */
+  async claimQuote(quote: string, amount: number, timeoutMs = 60_000): Promise<number> {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
-      const q = await this.wallet.checkMintQuoteBolt11(quote.quote);
+      const q = await this.wallet.checkMintQuoteBolt11(quote);
       if (q.state === MintQuoteState.PAID || q.state === MintQuoteState.ISSUED) break;
       if (Date.now() > deadline) throw new Error('invoice not paid in time');
       await new Promise((r) => setTimeout(r, 500));
     }
     return this.serial(async () => {
-      const minted = await this.wallet.mintProofsBolt11(amount, quote.quote);
+      const minted = await this.wallet.mintProofsBolt11(amount, quote);
       this.proofs.push(...minted);
       await this.save();
       return this.balance;
+    });
+  }
+
+  /**
+   * Pay a Lightning invoice from this wallet (NUT-05 melt). Proofs are picked
+   * offline, covering the amount and the mint's fee reserve; whatever the
+   * payment did not use comes back as change (NUT-08). If the mint fails the
+   * payment the proofs stay ours. If it is still in flight they are held
+   * aside (saved, not spendable) until settlePending() learns the outcome.
+   */
+  async payInvoice(bolt11: string): Promise<InvoicePayment> {
+    const q = await this.wallet.createMeltQuoteBolt11(bolt11);
+    const amount = q.amount.toNumber();
+    const need = amount + q.fee_reserve.toNumber();
+    return this.serial(async () => {
+      const { keep, send } = this.wallet.selectProofsToSend(this.proofs, need, true);
+      const inputFee = this.wallet.getFeesForProofs(send).toNumber();
+      if (!send.length || total(send) - inputFee < need) throw new Error(`insufficient balance: have ${this.balance}, need ${need + inputFee} (invoice, fee reserve and input fee)`);
+      // Held aside (and saved) before the mint sees them: a crash mid-payment leaves them pending, not lost.
+      const held: PendingMelt = { quote: q.quote, proofs: serializeProofs(send) };
+      this.proofs = keep;
+      this.pendingMelts.push(held);
+      await this.save();
+      const drop = () => this.pendingMelts.splice(this.pendingMelts.indexOf(held), 1);
+      try {
+        const r = await this.wallet.meltProofsBolt11(q, send);
+        if (r.quote.state === MeltQuoteState.PAID) {
+          drop();
+          this.proofs.push(...r.change);
+          await this.save();
+          return { state: 'paid', amount, fee: total(send) - total(r.change) - amount, quote: q.quote };
+        }
+        if (r.quote.state === MeltQuoteState.UNPAID) {
+          drop();
+          this.proofs.push(...send);
+          await this.save();
+          return { state: 'failed', amount, fee: 0, quote: q.quote, detail: 'the mint could not pay the invoice' };
+        }
+        return { state: 'pending', amount, fee: 0, quote: q.quote, detail: 'payment in flight' };
+      } catch (e) {
+        // No answer, or an error: the proofs' state at the mint says what happened.
+        const states = await this.wallet.checkProofsStates(send).catch(() => []);
+        if (states.length === send.length && states.every((st) => st.state === 'UNSPENT')) {
+          drop();
+          this.proofs.push(...send);
+          await this.save();
+          return { state: 'failed', amount, fee: 0, quote: q.quote, detail: (e as Error).message };
+        }
+        if (states.length === send.length && states.every((st) => st.state === 'SPENT')) {
+          // Paid, but the answer (and with it any change) was lost.
+          drop();
+          await this.save();
+          return { state: 'paid', amount, fee: total(send) - amount, quote: q.quote, detail: 'change lost with the answer' };
+        }
+        return { state: 'pending', amount, fee: 0, quote: q.quote, detail: (e as Error).message };
+      }
+    });
+  }
+
+  /** Ask the mint about Lightning payments still in flight: failed ones give their proofs back. Returns how many were resolved. */
+  settlePending(): Promise<number> {
+    return this.serial(async () => {
+      let resolved = 0;
+      for (const m of [...this.pendingMelts]) {
+        const q = await this.wallet.checkMeltQuoteBolt11(m.quote).catch(() => undefined);
+        if (!q || q.state === MeltQuoteState.PENDING) continue;
+        this.pendingMelts.splice(this.pendingMelts.indexOf(m), 1);
+        if (q.state === MeltQuoteState.UNPAID) this.proofs.push(...deserializeProofs(m.proofs));
+        resolved++;
+      }
+      if (resolved) await this.save();
+      return resolved;
     });
   }
 

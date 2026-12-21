@@ -129,6 +129,25 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 
   Tests: `test/vault.test.ts`, `scripts/vault-smoke.ts`.
 
+## Phase 11: Resilience of money and identity ✅ COMPLETED (2026-12-21)
+- ✅ **Money at several mints (P6)** (docs/WALLET.md):
+  - key servers accept several mints (`mints`), keep one purse per mint (`src/lib/mint-purse.ts`) and report per-mint balances; channels open at the payer's mint (`/channel/info?mint=`);
+  - viewers keep a wallet per mint (`MultiMintWallet`, `src/lib/multi-mint.ts`) and pay at a mint the creator accepts, preferred or fullest; ppk·tube shows and manages them when a site lists several mints;
+  - a cap per mint (`maxPerMint`): refuse there, or move the excess;
+  - moves are NUT-05 melt into NUT-04 mint, recorded step by step and resumed after a crash; a payment in flight is held aside, not lost;
+  - `npm run tube:demo -- --extra-mints http://127.0.0.1:3339` (off by default).
+
+  Tests: `test/multi-mint.test.ts`, against two independent local mints.
+- ✅ **One secret per creator, and recovery (D5)** (docs/TUBE.md):
+  - 12 words → the Nostr key (NIP-06); the lock key and manifest key derived from it (HKDF); the lock key announced in NIP-61 `kind:10019`;
+  - recovery by the open NIP-D8 draft (PR #2114): a cold recovery key committed at creation (`kind:260`) names a successor (`kind:261`), and `npm run tube:rotate` re-announces under the new key;
+  - the app and site relays follow the chain (`src/tube/identity.ts`, `src/web/tube/resilience.ts`); conflicting commitments make it contested, and clients pin on first use.
+
+  Tests: `test/identity.test.ts`.
+- **Finding:** two FakeWallet mints cannot pay each other. Each marks its own invoices paid and "pays" any invoice without contacting anyone, so the moves are tested for protocol and bookkeeping, not for value crossing mints.
+- **Finding:** no Nostr key-rotation NIP is merged (checked 2026-12-21). NIP-D8 is the open draft that keeps the identity key as the identifier.
+- **Deviation:** no OpenTimestamps. Conflicts are contested instead of ordered, and pins are trust on first use.
+
 ## Later / open
 - The channel draft's V3 extension (MuSig2 cooperative close).
 - Watchtower: close expiring channels for offline creators (separate channel and payout keys first).
@@ -137,7 +156,8 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 - Backups: an endowment that pays hosts after the creator is gone; spreading pieces by operator, network or region.
 - Commission escrow or atomic splits, so a site need not trust the creator's key server to pay what it owes.
 - Curators (NIP-51 lists) as chosen recommendation sources; paying mirrors per byte with the same 402 flow; pay-to-comment against spam.
-- One creator key instead of separate Nostr and Ed25519 keys.
+- OpenTimestamps (NIP-03) on key-rotation events, so conflicting commitments can be ordered.
+- Mints on real Lightning (regtest) to show a move between mints end to end; federated mints.
 - ⏳ A threshold key-release committee, so the creator doesn't need to stay online.
 - ⏳ A ZK eligibility proof (age) via Longfellow ZK or Self.
 - ⏳ Manifest discovery and distribution over Nostr; segment distribution over BitTorrent or IPFS.

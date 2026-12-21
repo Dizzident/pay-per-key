@@ -722,8 +722,8 @@ export function parseHostAttestation(ev: NostrEvent): HostAttestation | undefine
 // ---- threshold key release (lib/release.ts)
 
 /** The creator's signed release terms for a video. Trust them only from the author of the video event. */
-export function keyReleaseEvent(t: ReleaseTerms, sk: string): NostrEvent {
-  return sign({ kind: KIND.keyRelease, content: JSON.stringify(t), tags: [['d', t.contentId], ...t.agents.map((a) => ['r', a.url])] }, sk);
+export function keyReleaseEvent(t: ReleaseTerms, sk: string, extraTags: string[][] = []): NostrEvent {
+  return sign({ kind: KIND.keyRelease, content: JSON.stringify(t), tags: [['d', t.contentId], ...t.agents.map((a) => ['r', a.url]), ...extraTags] }, sk);
 }
 
 export function parseKeyRelease(ev: NostrEvent): (ReleaseTerms & { author: string }) | undefined {

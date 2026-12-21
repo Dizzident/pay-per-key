@@ -42,6 +42,8 @@ export interface SiteOptions {
   readRelays?: ServerInfo[];
   mirrors: ServerInfo[];
   mint: string;
+  /** Mints the app's viewers keep money at (GAPS P6), `mint` first; default: just `mint`. The site's own wallet stays at `mint`. */
+  viewerMints?: string[];
   /** Claim referral commission this often. */
   claimEveryMs?: number;
   log?: (msg: string) => void;
@@ -103,7 +105,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
         name: `${policy.name} relay`,
         port: o.relayPort,
         dataFile: join(o.dir, 'relay.jsonl'),
-        accept: (ev, ctx) => relayWritePolicy(policy, ctx.hasAddress)(ev),
+        accept: (ev, ctx) => relayWritePolicy(policy, ctx.hasAddress, ctx.eventsOfKinds)(ev),
         onSubmission: (ev, accepted, reason) => {
           if (ev.kind !== KIND.video) return;
           const s: Submission = { at: ev.created_at, title: tagValue(ev, 'title') ?? '', author: ev.pubkey, address: `${KIND.video}:${ev.pubkey}:${tagValue(ev, 'd') ?? ''}`, accepted, reason };
@@ -264,7 +266,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     try {
       const path = decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname);
       if (path === '/config.json') {
-        return json(200, { mint: o.mint, relays, mirrors: o.mirrors, site: await policyNow(), ...(o.vault ? { vault: o.vault } : {}) });
+        return json(200, { mint: o.mint, ...(o.viewerMints?.length ? { mints: o.viewerMints } : {}), relays, mirrors: o.mirrors, site: await policyNow(), ...(o.vault ? { vault: o.vault } : {}) });
       }
       if (path === '/api/sponsor' && req.method === 'POST') {
         const body = (await readJson(req)) as { address?: string; index?: number };
