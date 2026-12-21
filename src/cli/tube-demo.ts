@@ -35,6 +35,15 @@ const { values: a } = parseArgs({
   options: {
     root: { type: 'string', default: 'out/tube' },
     mint: { type: 'string', default: 'http://127.0.0.1:3338' },
+    /**
+     * More mints, comma-separated (e.g. http://127.0.0.1:3339): key servers
+     * accept them too, manifests list them, and the sites' viewers keep money
+     * at each (GAPS P6). Off by default.
+     */
+    'extra-mints': { type: 'string', default: '' },
+    /** Most a key server holds at any one mint before it refuses payment there (and, with --move-excess, moves the excess). */
+    'max-per-mint': { type: 'string' },
+    'move-excess': { type: 'boolean', default: false },
     fresh: { type: 'boolean', default: false },
     /** Segments per second each mirror serves before answering "busy" (default: unlimited). */
     'mirror-capacity': { type: 'string' },
@@ -43,6 +52,8 @@ const { values: a } = parseArgs({
 const capacity = a['mirror-capacity'] ? { perSecond: Number(a['mirror-capacity']), replicationPerSecond: Math.max(1, Math.ceil(Number(a['mirror-capacity']) / 2)) } : {};
 const root = a.root!;
 const mint = a.mint!.replace(/\/$/, '');
+const extraMints = a['extra-mints']!.split(',').map((m) => m.trim().replace(/\/$/, '')).filter((m) => m && m !== mint);
+const allMints = [mint, ...extraMints];
 
 if (!(await fetch(`${mint}/v1/info`).then((r) => r.ok, () => false))) {
   console.error(`No mint at ${mint}. Start the test mint first: npm run mint:start`);
@@ -109,6 +120,8 @@ async function startKeyServers() {
       const ks = await startKeyServer({
         outDir: creatorDir(root, c.slug),
         mintUrl: mint,
+        mints: extraMints,
+        ...(a['max-per-mint'] ? { maxPerMint: Number(a['max-per-mint']), overflow: a['move-excess'] ? ('move' as const) : ('refuse' as const) } : {}),
         port: c.keyServerPort,
         earningsFile: join(creatorDir(root, c.slug), 'earnings.jsonl'),
         locked: { privkey: c.lockSk, flushMs: 15_000 },
@@ -153,6 +166,7 @@ for (const s of SITES) {
     readRelays: s.readsGeneralRelays ? generalRelays : [],
     mirrors,
     mint,
+    viewerMints: allMints,
     vault: vaultUrl,
     claimEveryMs: 15_000,
     log: say,
@@ -160,7 +174,7 @@ for (const s of SITES) {
   sites.push({ spec: s, ...site });
 }
 const allRelays = [...generalRelays, ...sites.filter((s) => s.relayUrl).map((s) => ({ url: s.relayUrl!, name: `${s.spec.id} relay`, note: 'site relay' }))];
-await writeFile(join(root, 'network.json'), JSON.stringify({ mint, relays: allRelays, mirrors, sites: sites.map((s) => ({ id: s.spec.id, url: s.url, pubkey: s.pubkey })) }, null, 2));
+await writeFile(join(root, 'network.json'), JSON.stringify({ mint, mints: allMints, relays: allRelays, mirrors, sites: sites.map((s) => ({ id: s.spec.id, url: s.url, pubkey: s.pubkey })) }, null, 2));
 
 // Publish the demo videos once, to every relay; each site's relay answers by its rules.
 const marker = join(root, 'demo-published.json');
@@ -170,7 +184,7 @@ if (!(await readFile(marker).then(() => true, () => false))) {
   const blossoms = mirrors.map((m) => m.url);
   const addresses = new Map<string, string>();
   for (const { creator, demo } of creators) {
-    await publishProfile(creator, pool, blossoms, say);
+    await publishProfile(creator, pool, blossoms, say, { mints: allMints });
     for (const v of demo.videos) {
       const r = await publishVideo(creator, {
         generate: { source: v.source, seconds: v.seconds, tone: v.tone },
@@ -181,6 +195,7 @@ if (!(await readFile(marker).then(() => true, () => false))) {
         renditions: [{ height: 240, videoKbps: 300 }, { height: 144, videoKbps: 120 }],
         commission: v.commission ? { max: v.commission.max, sites: v.commission.onlyFor?.map((id) => sitePk.get(id)!) } : undefined,
         mint,
+        mints: allMints,
         blossoms,
         relays: pool,
         root,

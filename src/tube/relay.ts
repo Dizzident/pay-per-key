@@ -17,7 +17,7 @@ export interface RelayOptions {
    * Applied when an event is published, and again when events are read, so a
    * site's policy changes take effect for what it already stores.
    */
-  accept?: (ev: NostrEvent, ctx: { hasAddress: (address: string) => boolean }) => string | undefined;
+  accept?: (ev: NostrEvent, ctx: { hasAddress: (address: string) => boolean; eventsOfKinds: (kinds: number[]) => NostrEvent[] }) => string | undefined;
   /** Called for every published event with the relay's decision (a site's submissions log). */
   onSubmission?: (ev: NostrEvent, accepted: boolean, reason: string) => void;
   log?: (msg: string) => void;
@@ -34,7 +34,11 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
   const store = new Map<string, NostrEvent>(); // id -> event
   const latest = new Map<string, string>(); // replace key -> id
   const subs = new Map<WebSocket, Map<string, Filter[]>>();
-  const ctx = { hasAddress: (a: string) => latest.has(a) && store.has(latest.get(a)!) };
+  const ctx = {
+    hasAddress: (a: string) => latest.has(a) && store.has(latest.get(a)!),
+    /** Stored events of these kinds (e.g. key-chain events, to check who speaks for whom). */
+    eventsOfKinds: (kinds: number[]) => [...store.values()].filter((e) => kinds.includes(e.kind)),
+  };
   const refused = (ev: NostrEvent) => (blocked.has(ev.pubkey) ? 'blocked: this relay does not carry this author' : opts.accept?.(ev, ctx));
 
   function insert(ev: NostrEvent): string | undefined {

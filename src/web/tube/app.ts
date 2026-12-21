@@ -39,6 +39,7 @@ import {
 } from '../../tube/nostr.ts';
 import { commissionTerms, describePolicy, judgeVideo, sponsors, type SitePolicy } from '../../tube/site.ts';
 import { cheapestFor, plan, videoValue } from '../../lib/backup-math.ts';
+import { TubeMints, authorsFor, followCreators, forSiteRules, identities } from './resilience.ts';
 
 // ------------------------------------------------------------------ helpers
 
@@ -84,6 +85,8 @@ interface ServerInfo {
 }
 interface Config {
   mint: string;
+  /** Every mint this site's wallet keeps money at (GAPS P6); `mint` is the primary. */
+  mints?: string[];
   relays: ServerInfo[];
   mirrors: ServerInfo[];
   /** This site's curation, sponsorship and commission policy. */
@@ -155,6 +158,8 @@ const serverLists = new Map<string, string[]>();
 const mirrorStats = new Map<string, { served: number; refused: number; last?: string }>();
 
 async function loadVideos(extra: { authors?: string[]; search?: string; tag?: string } = {}) {
+  // A creator who moved to a new key (GAPS D5) is still the same creator: query every key of its chain.
+  if (extra.authors) extra = { ...extra, authors: await authorsFor(pool, extra.authors) };
   const filter = { kinds: [KIND.video], '#t': [extra.tag ?? PPK_TAG], limit: 200, ...(extra.authors ? { authors: extra.authors } : {}), ...(extra.search ? { search: extra.search } : {}) };
   const res = await pool.query([filter]);
   const out: { v: VideoInfo; seenOn: string[] }[] = [];
@@ -162,11 +167,14 @@ async function loadVideos(extra: { authors?: string[]; search?: string; tag?: st
     const v = parseVideo(ev);
     // The site's own relay already enforces its policy; applying it here too
     // covers sites that read general relays.
-    if (!v || !judgeVideo(site, v).ok) continue;
-    const entry = { v, seenOn: res.seenOn.get(ev.id) ?? [] };
-    videos.set(v.address, entry);
-    out.push(entry);
+    if (!v) continue;
+    out.push({ v, seenOn: res.seenOn.get(ev.id) ?? [] });
   }
+  // Through creators' key chains: retired keys' later events dropped, re-announced videos replace the old ones.
+  const { kept, replaced } = await followCreators(pool, out);
+  out.splice(0, out.length, ...kept.filter((e) => judgeVideo(site, forSiteRules(e.v)).ok));
+  for (const e of out) videos.set(e.v.address, e);
+  for (const [old, e] of replaced) if (out.includes(e)) videos.set(old, e);
   await loadProfiles(out.map((e) => e.v.pubkey));
   renderTopics();
   return { list: out.sort((a, b) => b.v.publishedAt - a.v.publishedAt), errors: res.errors };
@@ -213,30 +221,26 @@ function thumb(v: VideoInfo) {
 
 // ------------------------------------------------------------------ wallet
 
+/** The wallet and channels in use: the primary mint's, or the mint the video being watched is paid at. */
 let wallet: ViewerWallet | undefined;
 /** Open payment channels (their keys are money, so they are kept next to the wallet). */
 let channels: ChannelPayer | undefined;
+/** Money at every mint the site lists (GAPS P6; resilience.ts). */
+let tubeMints: TubeMints | undefined;
 async function openWallet() {
   try {
-    wallet = await ViewerWallet.open(config.mint, {
-      store: { load: async () => localStorage.getItem(`tube-wallet:${config.mint}`), save: async (d) => localStorage.setItem(`tube-wallet:${config.mint}`, d) },
-    });
-    channels = await ChannelPayer.load(wallet, {
-      load: async () => localStorage.getItem(`tube-channels:${config.mint}`),
-      save: async (d) => localStorage.setItem(`tube-channels:${config.mint}`, d),
-    });
+    tubeMints = await TubeMints.open(config.mints ?? [config.mint], config.mint);
+    ({ wallet, channels } = tubeMints.active());
     // Nothing is playing yet, so settle every channel left from an earlier
     // visit (e.g. a closed tab): unused prepaid credit and change come back.
-    const ch = channels;
-    void ch.refresh().then(() => ch.settle()).then(refreshBalance, () => undefined);
+    void tubeMints.settleAll().then(refreshBalance, () => undefined);
   } catch {
     wallet = undefined;
   }
   refreshBalance();
 }
 function refreshBalance() {
-  const held = channels?.lockedRemaining ?? 0;
-  $('balance').textContent = wallet ? `${wallet.balance}${held ? ` (+${held} in channels)` : ''}` : 'mint offline';
+  $('balance').textContent = wallet && tubeMints ? tubeMints.balanceText() : 'mint offline';
 }
 /** Close a channel and take the change back; logs what came back. */
 async function settleChannel(keyServer: string, say?: (msg: string) => void) {
@@ -447,8 +451,11 @@ async function watch(pk: string, d: string) {
     show(h('p', { class: 'warn' }, 'This video was not found on the selected relays.'));
     return;
   }
-  await loadProfiles([pk]);
   const { v, seenOn } = entry;
+  // An old link to a creator's retired key opens the successor's announcement (GAPS D5).
+  pk = v.pubkey;
+  await loadProfiles([pk]);
+  const moved = identities.note(pk);
 
   const video = h('video', { controls: '', playsinline: '' });
   const strip = h('div', { class: 'strip' });
@@ -463,6 +470,7 @@ async function watch(pk: string, d: string) {
 
   const missing = enabledRelays().filter((r) => !seenOn.includes(r));
   check(true, 'Announcement signed by ', h('a', { href: `#/c/${pk}` }, nameOf(pk)), ` (${short(npubEncode(pk), 16)})`);
+  if (moved) check(moved.ok, moved.text);
   check(
     missing.length ? null : true,
     `Found on ${seenOn.map(relayName).join(', ')}`,
@@ -563,10 +571,14 @@ async function watch(pk: string, d: string) {
     status.classList.add('bad');
     return;
   }
-  if (!m.mints.includes(wallet.mintUrl)) {
-    check(false, `The creator only accepts ecash from ${m.mints.join(', ')}`);
+  // Pay at a mint the creator accepts: the preferred one, else the one holding most (GAPS P6).
+  const pick = await tubeMints!.pickFor(m);
+  if (typeof pick === 'string') {
+    check(false, pick);
     return;
   }
+  ({ wallet, channels } = pick);
+  if (tubeMints!.mints.length > 1) check(null, pick.why);
 
   // Mirror order: the creator's servers and the announced locations, minus
   // anything switched off; mirrors that refused earlier go to the back.
@@ -814,9 +826,11 @@ async function loadComments(v: VideoInfo, box: HTMLElement) {
     await refresh();
   };
   const refresh = async () => {
-    const res = await pool.query([{ kinds: [KIND.comment], '#A': [v.address], limit: 200 }]);
-    await loadProfiles(res.events.map((e) => e.pubkey));
-    render(res.events);
+    // Under every address the video's creator announced it with (one per key), minus a retired key's later posts.
+    const res = await pool.query([{ kinds: [KIND.comment], '#A': identities.addresses(v.pubkey, v.d), limit: 200 }]);
+    const events = res.events.filter((e) => identities.accepts(e));
+    await loadProfiles(events.map((e) => e.pubkey));
+    render(events);
   };
   box.replaceChildren(
     heading,
@@ -947,7 +961,9 @@ function network() {
             : [`Keeping money in this page's storage: lost if you clear site data, and readable by this site's scripts. `, h('button', { id: 'use-vault', onclick: () => (localStorage.setItem('ppkUseVault', '1'), location.reload()) }, 'Use my wallet instead'), ' ', h('a', { href: config.vault, target: '_blank' }, 'open it')],
         )
       : null,
-    h('p', {}, `Mint: ${config.mint} (test mint; its Lightning invoices settle themselves). Balance: ${wallet?.balance ?? '–'} sat. `, h('button', { class: 'secondary', onclick: async () => (await wallet?.clear(), refreshBalance(), network()) }, 'Empty wallet')),
+    tubeMints && tubeMints.mints.length > 1
+      ? tubeMints.panel(() => (refreshBalance(), network()))
+      : h('p', {}, `Mint: ${config.mint} (test mint; its Lightning invoices settle themselves). Balance: ${wallet?.balance ?? '–'} sat. `, h('button', { class: 'secondary', onclick: async () => (await wallet?.clear(), refreshBalance(), network()) }, 'Empty wallet')),
     h('h2', {}, 'Paying'),
     mode('online', 'Per segment', '(a fresh ecash token for each key)'),
     mode('locked', 'Prepaid batch', '(one swap up front, locked to the creator; fewer fees, but unused keys stay locked for an hour)'),

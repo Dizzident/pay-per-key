@@ -8,7 +8,7 @@ A site like YouTube bundles five jobs into one company. Here each job is done by
 
 | Job | On a platform | Here | Who can stop it |
 |---|---|---|---|
-| **Identity** | An account the platform can suspend | A key pair the creator generates. Their name and bio are a signed profile (Nostr kind 0). | Nobody. Losing the key is the only way to lose the channel. |
+| **Identity** | An account the platform can suspend | A key pair the creator generates. Their name and bio are a signed profile (Nostr kind 0). | Nobody. Losing the key loses the channel, unless the recovery key the creator committed in advance moves it to a new key (NIP-D8 draft). |
 | **Announcing** | Upload page, platform database | A signed video event (Nostr NIP-71, kind 34235) sent to many relays | Each relay can refuse it; the others still carry it. |
 | **Storage and delivery** | Platform CDN | Encrypted segments, manifest and thumbnail on Blossom servers ("mirrors"), addressed by sha256 | Each mirror can refuse; any other mirror can serve the same bytes, and nobody can alter them undetected. |
 | **Getting paid** | Ads, platform cut | Each 4-second key sold by the creator's own key server for Cashu ecash (HTTP 402) | The creator's key server is the one piece that must stay up (see the limitations). |
@@ -23,7 +23,7 @@ npm run tube:publish -- --name "Your Name" --input my-video.mp4 \
   --title "My first video" --summary "What it is about" --tags music,live --price 1
 ```
 
-1. **Identity.** On first use a creator gets a Nostr key, a manifest-signing key and a key for receiving prepaid ecash (`out/tube/creators/<name>/creator.json`). No sign-up is involved.
+1. **Identity.** On first use a creator gets 12 words, from which come its Nostr key (NIP-06) and, derived from that, a manifest-signing key and a key for receiving prepaid ecash (`out/tube/creators/<name>/creator.json`). It also gets a cold recovery key, committed on the relays and written to `recovery.json` to be copied offline and deleted (see [Identity](#identity-one-secret-and-a-way-back)). No sign-up is involved.
 2. **Encrypt.** ffmpeg cuts the video into 4-second HLS segments, and each is encrypted with its own AES-128 key. The keys stay in the creator's private directory.
 3. **Upload.** The encrypted segments, the signed manifest and an unencrypted preview frame are PUT to every mirror on the creator's list. Each upload is authorized by a short-lived signed event naming the blob's hash (Blossom BUD-02). Mirrors store bytes by hash, so the same blob has the same address everywhere.
 4. **Announce.** The publisher sends three signed events to every relay:
@@ -158,6 +158,135 @@ The demo, checked in a browser by `scripts/sites-smoke.ts` (24 checks, all passi
 6. **Abuse limits are basic.** Sponsorship is capped per IP address and video per hour, and by a daily budget. A real ad-supported site would need stronger defences against people farming free keys.
 7. **Curation is only as honest as the site.** A site's relay can claim to apply one policy and apply another. The published rules and the submissions log make that visible, but they cannot prevent it.
 
+## Identity: one secret, and a way back
+
+GAPS D5. Before this, a creator was three random keys (Nostr, Ed25519 for
+manifests, secp256k1 for ecash locks) and losing the Nostr key lost the
+channel for good.
+
+### One secret
+
+A new creator gets **12 words** (BIP-39). The Nostr key comes from them by
+NIP-06, and the other two keys are derived from the Nostr key with
+HKDF-SHA256, one label per purpose (`src/tube/creator-keys.ts`):
+- **The lock key** that prepaid ecash and payment channels are locked to.
+  It cannot simply be the Nostr key. NIP-61 (nutzaps, merged) says ecash
+  MUST NOT be locked to the main Nostr key, and this key lives on the
+  always-online key server, which should not hold the identity. Derived, it
+  is still one thing to back up, and a key server that leaks it gives away
+  money, not the identity. It is normalised to an even-y point, so its
+  `02…` form is the x-only key NIP-61 clients lock to, and it is announced
+  in the creator's NIP-61 `kind:10019` with the mints the creator accepts.
+- **The manifest key** (Ed25519). The manifest format predates the Nostr
+  layer; the video event pins the manifest's hash in any case.
+
+Creators made earlier keep their three keys; nothing about them changes.
+
+### Recovery: what Nostr standardises
+
+Checked in nostr-protocol/nips on 2026-12-21:
+- **Nothing for key rotation or migration is merged.** There is no `41.md`.
+- **Merged, and related:** NIP-05 (a DNS name pointing at a key; the domain's
+  owner can point it at a new key, which moves trust to the domain, not to
+  the creator); NIP-06 (keys from words); NIP-46 (a remote signer keeps the
+  key off the device); NIP-49 (an encrypted key export); NIP-26 (delegation,
+  marked unrecommended); NIP-61 (above).
+- **Open drafts:** NIP-41 "simple account migration" (#829, 2023: a
+  whitelisted key, OpenTimestamps, a 60-day wait); key revocation (#1056,
+  2024); key migration and revocation (#1452, 2024); **NIP-D8 "Key Rotation"
+  (#2114, 2025-11)**; a newer NIP-41 "Key migration" by the same author
+  (#2137, 2025-11: a precommitted migration key, dedicated migration relays,
+  social recovery of that key, and deliberately no link between old and new
+  identity); NIP-A1 "simpler key migration" (#2139: the old key names the new
+  one, and people judge it socially); post-quantum rotatable identities
+  (#2566, December 2026, much larger in scope).
+
+We follow **NIP-D8**. It defines exactly the scheme the brief asked for:
+- the identity key names a single-purpose **migration key** in advance
+  (`kind:260`), with a proof that whoever holds that key agreed (a Schnorr
+  signature over the identity pubkey, deliberately not an event signature);
+- if the identity key is lost or stolen, the migration key signs one
+  `kind:261` naming the successor key (with the successor's proof) and an
+  optional `as_of`, after which the old key's events are void;
+- the identity pubkey stays the identifier, and events by the successor carry
+  an `=` tag naming it.
+
+Keeping the identity is what a video site needs: subscriptions, links, a
+site's invitations and per-video decisions all name the creator's key.
+#2137 is simpler but starts a new identity on purpose.
+
+### How it works here
+
+- **At creation** the publisher generates the recovery key (its own 12 words),
+  signs the `kind:260`, and publishes it with the profile. The words go to
+  `recovery.json`, not `creator.json`.
+- **`npm run tube:rotate -- --name "…" [--recovery "<words>"] [--as-of <unix>]`**
+  (`rotateCreator` in `src/tube/publish.ts`) does the rest:
+  1. creates new words and keys, and signs the `kind:261` with the recovery key;
+  2. signs a new `kind:260` with the new key, naming a fresh recovery key;
+  3. re-announces the profile, the server list and every video the old key
+     signed before `as_of`, under the new key with the `=` tag, plus a new
+     `kind:10019` naming the new lock key.
+
+  Release-agent terms name the old lock key, so they are not re-announced:
+  entrust the keys again. Close the key server's channels first; they are
+  locked to the old lock key.
+- **The app** (`src/web/tube/resilience.ts`, `IdentityBook` in
+  `src/tube/identity.ts`):
+  - resolves the chains of the creators it shows (two relay round trips when
+    nobody has rotated, cached for a minute);
+  - queries every key of a subscribed creator's chain;
+  - drops a retired key's events after `as_of`;
+  - prefers the successor's announcement of a video, so an old link opens the
+    successor's version;
+  - gathers comments under every address of the video;
+  - says on the watch page when a creator has moved.
+- **Site relays** carry `kind:260/261` from anyone (they are small and check
+  themselves). They judge a successor's events as the identity's, if the
+  chain stored on that relay confirms it. An invite-only site therefore keeps
+  carrying a creator who moved, and a stranger cannot claim the identity.
+
+### The trade-offs
+
+1. **Ordering without timestamps.** NIP-D8 says the first `kind:260` (and the
+   first `kind:261`) wins, and leaves "first" to OpenTimestamps attestations
+   (NIP-03). We have none: getting them means sending event hashes to public
+   calendar servers, which this private proof of concept does not do. A
+   thief with the identity key can sign a second `kind:260`, backdated, naming
+   their own migration key, and nobody can tell which came first. So:
+   - two different migration keys for one key, or two successors from one
+     migration key, make the chain **contested**. The old key is still
+     retired at the earliest migration, but no successor is followed. A
+     thief can freeze the identity, but cannot take it over;
+   - a client that saw the genuine `kind:260` first **pins** it (trust on
+     first use, kept in the browser) and keeps following the owner. It is not
+     fooled either if the thief has the original deleted from relays.
+2. **Commit early.** A creator with no committed recovery key can be taken
+   over by whoever steals the key: the thief commits their own. This is the
+   draft's own stated trade-off. New creators commit at creation; creators
+   from before have no recovery key.
+3. **A stolen recovery key** can move the identity away. If the owner also
+   still holds the main key, it can contest; it cannot undo the move. Keep
+   the recovery words offline; they are needed only once.
+4. **Backdating.** `as_of` voids the old key's events by their `created_at`,
+   which a thief can forge. A thief can still publish events that claim to
+   predate `as_of`. Re-announcing every video under the successor limits
+   this: for the same video, the successor's version wins. Timestamps would
+   close it.
+5. **One secret means one theft takes both.** Whoever steals the words or the
+   Nostr key can also derive the lock key, so locked proofs and channels still
+   open at the time are at risk until the creator rotates and the key server
+   switches keys. With an independent lock key (the old scheme), a stolen
+   Nostr key exposed no money; but there were three secrets to keep, and the
+   key server held one of them anyway.
+6. **Clients without NIP-D8** see the successor as a new creator. It has the
+   same name (its profile is re-announced), an `=` tag, and the old key's
+   videos stay valid until `as_of`.
+7. **Signers.** Deriving the lock key needs the raw Nostr secret. A creator who
+   keeps the key in a NIP-46 signer would need the signer to derive it, or
+   would keep an independent lock key and announce it in `kind:10019`, which
+   NIP-61 allows.
+
 ## Limitations
 
 ### Of the pay-per-key model itself
@@ -175,7 +304,7 @@ The demo, checked in a browser by `scripts/sites-smoke.ts` (24 checks, all passi
    - It cannot see what you buy, because ecash uses blind signatures.
    - It could run off with balances, or be shut down.
 
-   Spread money over several mints, and let creators accept several.
+   Spread money over several mints, and let creators accept several: both are built now, with a cap on what any one mint holds ([WALLET.md](WALLET.md#money-at-several-mints-p6)). The demo runs one mint unless started with `--extra-mints`.
 5. **You pay before you get the key.** If a key server takes the money and sends a bad key, the viewer loses one segment's price and stops. The HTLC experiment (Phase 3) shows a fully trustless exchange is possible, but the demo doesn't use it.
 6. **Prepaid batches lock money.** Keys you don't use stay locked to the creator for an hour before you can reclaim them. A channel returns the unspent part when you leave the video.
 7. **Metadata still leaks.**
@@ -202,8 +331,7 @@ The demo, checked in a browser by `scripts/sites-smoke.ts` (24 checks, all passi
    - Relays and mirrors choose what they carry; clients can apply mute lists and third-party labels (NIP-32).
    - Mirrors store ciphertext they cannot inspect. Their legal position is unclear, and some will refuse unknown encrypted blobs.
    - Truly illegal content is still reportable at the key server, which is the creator's own service.
-5. **Identity is only a key.** Lose it and the channel is gone; leak it and someone can impersonate you. There is no account recovery. DNS-based names (NIP-05) help people check that a key belongs to who they think.
-   - The demo uses two signing keys per creator (Nostr and Ed25519). A real version should use one.
+5. **Identity is a key, with a recovery key beside it.** Lose the main key and the cold recovery key moves the channel to a new one ([Identity](#identity-one-secret-and-a-way-back)); leak both and it is gone. Without timestamps, a thief can freeze an identity, though not take it over. DNS-based names (NIP-05) still help people check that a key belongs to who they think.
 6. **Titles, descriptions and thumbnails are public.** Only the media is paywalled. Free previews (a price of 0 for the first segment) would be easy to add.
 7. **Comments are linkable to each other.** They are signed with one pseudonymous key per browser, which isn't linked to the wallet but does link all of that browser's comments together.
 8. **The demo servers are minimal.** The relay and Blossom server here are about 150 lines each, enough for the demo. Real deployments would use existing ones (strfry, nostr-rs-relay, a production Blossom server); the site and publisher only speak the protocols.
@@ -218,6 +346,8 @@ npm run tube:demo               # first run publishes the demo videos (about 30 
 # open http://127.0.0.1:8090/, click "Top up 100", pick a video, press play
 PPK_HEADED=1 npx tsx scripts/tube-smoke.ts   # watch the scripted walk-through in a browser window
 PPK_HEADED=1 npx tsx scripts/sites-smoke.ts  # the three sites: curation, sponsorship, commission
+npm run tube:demo -- --fresh --extra-mints http://127.0.0.1:3339   # creators accept two mints; viewers keep money at both
+npm run tube:rotate -- --name "Ada Lattice"   # move a creator to a new key with its recovery key (restart the demo after)
 ```
 
 | Port | What |

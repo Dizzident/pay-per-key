@@ -11,6 +11,7 @@
  * (sponsorship) and the browser app (display), so all three agree.
  */
 import { KIND, PPK_TAG, parseVideo, tagValue, type NostrEvent, type VideoInfo } from './nostr.ts';
+import { IDENTITY_KIND, asIdentity, resolveChain, validIn } from './identity.ts';
 
 export interface SitePolicy {
   name: string;
@@ -85,20 +86,38 @@ export function judgeVideo(p: SitePolicy, v: Pick<VideoInfo, 'pubkey' | 'address
  * server lists only from creators the site admits; comments only on videos it
  * carries. Returns a refusal reason, or undefined to accept.
  */
-export function relayWritePolicy(p: SitePolicy, carried: (address: string) => boolean) {
+export function relayWritePolicy(p: SitePolicy, carried: (address: string) => boolean, stored?: (kinds: number[]) => NostrEvent[]) {
+  /**
+   * Who an event speaks for: a creator's successor key (NIP-D8 draft) speaks
+   * for the identity in its `=` tag if the key chain this relay holds says
+   * so; then the site's rules for that identity apply (invites, blocks,
+   * per-video decisions, by the identity's address).
+   */
+  const speaker = (ev: NostrEvent) => {
+    const claim = tagValue(ev, '=');
+    if (!claim || claim === ev.pubkey || !stored) return ev.pubkey;
+    const chain = resolveChain(claim, stored([IDENTITY_KIND.migrationKey, IDENTITY_KIND.migrate]));
+    return validIn(chain, ev.pubkey, ev.created_at) ? claim : ev.pubkey;
+  };
   return (ev: NostrEvent): string | undefined => {
     switch (ev.kind) {
       case KIND.video: {
         const v = parseVideo(ev);
         if (!v || !ev.tags.some((t) => t[0] === 't' && t[1] === PPK_TAG)) return 'invalid: not a pay-per-key video';
-        const verdict = judgeVideo(p, v);
+        const verdict = judgeVideo(p, asIdentity(v, speaker(ev)));
         return verdict.ok ? undefined : `blocked: ${verdict.reason}`;
       }
       case KIND.profile:
-      case KIND.blossomServers: {
-        const verdict = judgeCreator(p, ev.pubkey);
+      case KIND.blossomServers:
+      case IDENTITY_KIND.nutzapInfo: {
+        const verdict = judgeCreator(p, speaker(ev));
         return verdict.ok ? undefined : `blocked: ${verdict.reason}`;
       }
+      // Key-chain events (NIP-D8 draft) are small and check themselves: carried for anyone,
+      // so viewers of this site can follow a creator who moves to a new key.
+      case IDENTITY_KIND.migrationKey:
+      case IDENTITY_KIND.migrate:
+        return undefined;
       case KIND.comment: {
         const target = tagValue(ev, 'A');
         return target && carried(target) ? undefined : `blocked: ${p.name} only stores comments on videos it carries`;
