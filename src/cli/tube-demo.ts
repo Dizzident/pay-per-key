@@ -25,6 +25,7 @@ import { DEMO, SITES, type SiteId } from '../tube/demo-content.ts';
 import { RelayPool, pubkeyOf } from '../tube/nostr.ts';
 import { creatorDir, entrustKeys, listCreators, loadOrCreateCreator, publishProfile, publishVideo } from '../tube/publish.ts';
 import { startReleaseAgent } from '../tube/release-agent.ts';
+import { startWatchtower } from '../tube/watchtower.ts';
 import type { SignedManifest } from '../lib/manifest.ts';
 import { startRelay } from '../tube/relay.ts';
 import { loadSiteIdentity, startSite } from '../tube/site-server.ts';
@@ -85,6 +86,20 @@ for (const [i, name] of ['Agent Ash', 'Agent Birch', 'Agent Cedar'].entries()) {
   releaseAgents.push(await startReleaseAgent({ name, dir, mintUrl: mint, sk: id.sk, fee: [1, 1, 2][i]!, port: 7401 + i, flushMs: 20_000, log: (m) => console.log(`[${name}] ${m}`) }));
 }
 
+// A watchtower: each key server hands it the latest signed close of every
+// channel (fee 1 sat per channel), and it closes them before expiry if the
+// key server is down then (docs/CHANNELS.md).
+const tower = await startWatchtower({ name: 'Night Watch', dir: join(root, 'watchtower'), mintUrl: mint, fee: 1, port: 7411, log: (m) => console.log(`[Night Watch] ${m}`) });
+console.log(`watchtower: ${tower.url}`);
+
+/** Each creator's account key at the watchtower (only identifies their uploads). */
+async function towerAccountSk(dir: string): Promise<string> {
+  const f = join(dir, 'tower-account.json');
+  const id = (await readFile(f, 'utf8').then((t) => JSON.parse(t) as { sk: string }, () => undefined)) ?? { sk: newSecpKey().sk };
+  await writeFile(f, JSON.stringify(id), { mode: 0o600 });
+  return id.sk;
+}
+
 // One key server per creator: each creator runs (or rents) their own.
 const running = new Map<string, Awaited<ReturnType<typeof startKeyServer>>>();
 async function startKeyServers() {
@@ -97,7 +112,9 @@ async function startKeyServers() {
         port: c.keyServerPort,
         earningsFile: join(creatorDir(root, c.slug), 'earnings.jsonl'),
         locked: { privkey: c.lockSk, flushMs: 15_000 },
-        channels: { maxLifetime: 86_400 },
+        // closeAbove bounds what one channel can hold, and so what a payer who
+        // blocks the close (a NUT-XX ordinary-mode flaw) can take.
+        channels: { maxLifetime: 86_400, closeAbove: 500, watchtower: { url: tower.url, accountSk: await towerAccountSk(creatorDir(root, c.slug)) } },
         releaseAgents: { urls: () => releaseAgents.map((x) => x.url), everyMs: 20_000 },
         log: (m) => console.log(`[${c.name}'s key server] ${m}`),
       });

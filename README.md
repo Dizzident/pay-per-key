@@ -36,6 +36,7 @@ Read [docs/CONCEPT.md](docs/CONCEPT.md) for the idea, [docs/FINDINGS.md](docs/FI
   See [docs/BACKUPS.md](docs/BACKUPS.md).
 - **Your money stays in your wallet:** a separate-origin wallet with a 12-word backup gives sites only the allowances you approve. See [docs/WALLET.md](docs/WALLET.md).
 - **No single key server:** a creator can split its keys among release agents, any two of three releasing a key; the creator still gets paid. See [docs/KEY_RELEASE.md](docs/KEY_RELEASE.md).
+- **A watchtower:** each key server hands a tower the latest signed close of its channels, so they still close before expiry if the key server is down. The demo runs one on :7411. A payer can still block a close in the draft's ordinary mode, so channels close at 500 sat and start afresh; see [docs/CHANNELS.md](docs/CHANNELS.md).
 - **Prices set themselves:** hosts price by how full they are, seeders by demand, buyers ask for binding quotes and weigh price against shared records of hosts' checks. See [docs/MARKET.md](docs/MARKET.md). Every known gap is listed in [docs/GAPS.md](docs/GAPS.md).
 
 Details and numbers are in [docs/FINDINGS.md](docs/FINDINGS.md).
