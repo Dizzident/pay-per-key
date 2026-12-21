@@ -270,6 +270,9 @@ $('topup').addEventListener('click', async (e) => {
     refreshBalance();
   }
 });
+// The button is disabled in the HTML until this handler exists: a click before it would be lost.
+($('topup') as HTMLButtonElement).disabled = false;
+$('topup').removeAttribute('title');
 if (vault) {
   const back = h('button', { class: 'secondary', id: 'return', title: 'Hand everything this site holds back to your wallet' }, 'Return');
   $('topup').after(back);
