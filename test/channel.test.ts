@@ -3,44 +3,37 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { serializeProofs } from '@cashu/cashu-ts';
+import { proofFromJSON, proofToJSON } from '../src/lib/spilman/index.ts';
 import { generateCreatorKeys } from '../src/lib/crypto.ts';
 import { packageContent, type PackageResult } from '../src/lib/packager.ts';
 import { startKeyServer } from '../src/lib/keyserver.ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
-import { ChannelPayer, closeMessage } from '../src/lib/channel-payer.ts';
-import { schnorr } from '@noble/curves/secp256k1.js';
-import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
-import {
-  allocation,
-  commitmentsFor,
-  fundingAmount,
-  grossFor,
-  openChannel,
-  payHeader,
-  refundChannel,
-  splitAmount,
-  swapFee,
-  valueAfterSweep,
-  type ChannelOffer,
-} from '../src/lib/channel.ts';
+import { ChannelPayer } from '../src/lib/channel-payer.ts';
+import { encodePaymentHeader, requestCode, signCloseRequest, type ChannelOffer } from '../src/lib/channel-wire.ts';
+import { AmountRules, SpilmanChannel, SpilmanSender, keysetInfoFromWallet, keysetAmounts } from '../src/lib/spilman/index.ts';
 
 describe('channel arithmetic', () => {
   it('splits every balance so both sides are paid and the mint gets exactly its fee', () => {
-    for (const feePpk of [0, 100, 400, 1000]) {
+    const keys: Record<string, string> = {};
+    for (let i = 0; i < 20; i++) keys[String(2 ** i)] = '02' + '11'.repeat(32);
+    for (const fee of [0, 100, 400, 1000]) {
+      const keyset = { id: '00', unit: 'sat', input_fee_ppk: fee, keys };
+      const rules = new AmountRules(keysetAmounts(keys), 0, fee);
       for (const capacity of [1, 2, 15, 100, 9000]) {
-        const p = { v: 1, mint: '', unit: 'sat', keysetId: '', feePpk, sender: '', refund: '', receiver: '', capacity, expiry: 0, salt: '' } as const;
-        assert.equal(valueAfterSweep(feePpk, grossFor(feePpk, capacity)) >= capacity, true);
+        const funding = rules.minimumFundingAmount(capacity);
+        const params = {
+          sender_pubkey: '02' + '22'.repeat(32), receiver_pubkey: '02' + '33'.repeat(32), mint: 'http://m', unit: 'sat', capacity,
+          funding_token_amount: funding, keyset_id: '00', input_fee_ppk: fee, maximum_amount_for_one_output: 0, setup_timestamp: 1, expiry_timestamp: 2,
+        };
+        const ch = new SpilmanChannel(params, new Uint8Array(32), keyset);
         for (const b of [0, 1, Math.floor(capacity / 2), capacity]) {
-          const a = allocation(p, b);
-          assert.equal(a.funding, fundingAmount(p));
-          assert.equal(a.sender + a.receiver + a.closeFee, a.funding, `fee ${feePpk} cap ${capacity} bal ${b}`);
-          assert.equal(a.closeFee, swapFee(feePpk, splitAmount(a.funding).length));
-          assert.ok(valueAfterSweep(feePpk, a.receiver) >= b, 'the receiver nets at least the balance after its sweep');
+          const a = ch.allocation(b);
+          assert.equal(a.sender + a.receiver + a.stage1Fee, funding, `fee ${fee} cap ${capacity} bal ${b}`);
+          assert.ok(a.receiverAfterSweep >= b, 'the receiver nets at least the balance after its sweep');
           assert.ok(a.sender >= 0);
         }
-        assert.throws(() => allocation(p, capacity + 1));
+        assert.throws(() => ch.allocation(capacity + 1), /outside the channel/);
       }
     }
   });
@@ -67,6 +60,20 @@ for (const [MINT, unit, price] of [
     const startKs = (channels: Parameters<typeof startKeyServer>[0]['channels'] = {}) =>
       startKeyServer({ outDir: out, mintUrl: MINT, unit, stateFile: ':memory:', channels: { privkey: creator.sk, minLifetime: 1, checkMs: 3_600_000, ...channels } });
 
+    /** A channel opened by hand (no ChannelPayer): defined from the offer and funded, not yet announced. */
+    const fundedChannel = async (server: string, capacity: number, lifetime = 3600) => {
+      const offer = (await (await fetch(`${server}/channel/info`)).json()) as ChannelOffer;
+      const sender = await SpilmanSender.create({
+        receiverPubkey: offer.receiver_pubkey, mint: offer.mint, unit: offer.unit, keyset: keysetInfoFromWallet(wallet.wallet, offer.keyset_id),
+        capacity, expiry_timestamp: Math.floor(Date.now() / 1000) + lifetime,
+      });
+      await sender.acceptFunding(await wallet.sendToOutputs(sender.state.params.funding_token_amount, sender.fundingOutputData()));
+      return sender;
+    };
+    const postOpen = (server: string, body: unknown) => fetch(`${server}/channel/open`, { method: 'POST', body: JSON.stringify(body) });
+    const header = async (s: SpilmanSender, balance: number, path?: string) =>
+      encodePaymentHeader({ ...(await s.pay(balance)), ...(path && { code: requestCode(s.channel.channelSecret, s.channelId, path, balance) }) });
+
     before(async () => {
       out = await mkdtemp(join(tmpdir(), 'ppk-channel-'));
       ks = await startKs();
@@ -88,7 +95,7 @@ for (const [MINT, unit, price] of [
       assert.equal(r402.status, 402);
       assert.equal(r402.headers.get('X-PPK-Channels'), '/channel/info');
       const offer = (await (await fetch(`${ks.url}/channel/info`)).json()) as ChannelOffer;
-      assert.equal(offer.receiver, creator.pk);
+      assert.equal(offer.receiver_pubkey, creator.pk);
 
       const payer = await ChannelPayer.load(wallet);
       const before = wallet.balance;
@@ -115,74 +122,76 @@ for (const [MINT, unit, price] of [
     });
 
     it('rejects bad signatures, underpayment, overdraft and unknown channels, and serves a re-request free', async () => {
-      const ksOffer = (await (await fetch(`${ks.url}/channel/info`)).json()) as ChannelOffer;
-      const c = await openChannel(wallet, ksOffer, { capacity: 2 * price, lifetime: 3600 });
-      const cm = commitmentsFor(c);
-      const open = await fetch(`${ks.url}/channel/open`, { method: 'POST', body: JSON.stringify({ params: c.params, funding: serializeProofs(c.funding) }) });
-      assert.equal(open.status, 200);
-      const again = await fetch(`${ks.url}/channel/open`, { method: 'POST', body: JSON.stringify({ params: { ...c.params, salt: '00' }, funding: serializeProofs(c.funding) }) });
-      assert.equal(again.status, 409, 'one funding cannot back two channels');
+      const c = await fundedChannel(ks.url, 2 * price);
+      const open = c.openMessage();
+      assert.equal((await postOpen(ks.url, open)).status, 200);
+      assert.equal((await postOpen(ks.url, open)).status, 200, 'announcing the same channel twice is harmless');
+      const other = await postOpen(ks.url, { ...open, params: { ...open.params, setup_timestamp: open.params.setup_timestamp - 1 } });
+      assert.equal(other.status, 400, 'one funding cannot back two channels');
+      assert.match(await other.text(), /bad_funding/);
 
-      const good = payHeader(c, cm, price);
-      const bad = good.slice(0, -2) + (good.endsWith('00') ? '11' : '00');
+      const good = await c.pay(price);
+      const bad = encodePaymentHeader({ ...good, signature: good.signature.slice(0, -2) + (good.signature.endsWith('00') ? '11' : '00') });
       assert.equal((await buy(0, bad)).status, 400, 'tampered signature');
-      assert.equal((await buy(0, payHeader({ ...c }, cm, price - 1 || 0))).status, 400, 'balance below the price');
-      assert.match(await (await buy(0, `${'ab'.repeat(32)}.${price}.${'00'.repeat(64)}`)).text(), /unknown channel/);
+      assert.equal((await buy(0, encodePaymentHeader(c.signBalance(price - 1)))).status, 400, 'balance below the price');
+      assert.match(await (await buy(0, encodePaymentHeader({ ...good, channel_id: 'ab'.repeat(32) }))).text(), /unknown channel/);
+      assert.match(await (await buy(0, `${c.channelId}.${price}.${good.signature}`)).text(), /malformed/);
 
-      assert.equal((await buy(0, good)).status, 200);
-      assert.equal((await buy(0, good)).status, 200, 'the same key again costs nothing more');
-      assert.equal((await buy(1, good)).status, 400, 'a second key needs a higher balance');
-      assert.equal((await buy(1, payHeader(c, cm, 2 * price))).status, 200);
-      assert.throws(() => payHeader(c, cm, 3 * price), /outside the channel/);
-      const state = (await (await fetch(`${ks.url}/channel/${cm.id}`)).json()) as { consumed: number };
+      assert.equal((await buy(0, encodePaymentHeader(good))).status, 200);
+      assert.equal((await buy(0, encodePaymentHeader(good))).status, 200, 'the same key again costs nothing more');
+      assert.equal((await buy(1, encodePaymentHeader(good))).status, 400, 'a second key needs a higher balance');
+      assert.equal((await buy(1, await header(c, 2 * price))).status, 200);
+      assert.throws(() => c.signBalance(2 * price + 1), /outside the channel/);
+      assert.match(await (await buy(2, encodePaymentHeader({ ...good, balance: 2 * price + 1 }))).text(), /above capacity/);
+      const state = (await (await fetch(`${ks.url}/channel/${c.channelId}`)).json()) as { consumed: number };
       assert.equal(state.consumed, 2 * price);
     });
 
     it('refuses funding the sender could spend alone, or that expires too soon', async () => {
-      const offer = (await (await fetch(`${ks.url}/channel/info`)).json()) as ChannelOffer;
-      const c = await openChannel(wallet, offer, { capacity: price, lifetime: 3600 });
-      const post = (params: unknown, funding = c.funding) => fetch(`${ks.url}/channel/open`, { method: 'POST', body: JSON.stringify({ params, funding: serializeProofs(funding) }) });
-      // Same proofs, but claimed under different terms: the lock no longer matches.
-      assert.match(await (await post({ ...c.params, expiry: c.params.expiry + 10 })).text(), /not the channel lock/);
-      assert.match(await (await post({ ...c.params, capacity: c.params.capacity * 4 })).text(), /amounts do not match/);
-      assert.match(await (await post({ ...c.params, receiver: newSecpKey().pk })).text(), /another receiver/);
+      const c = await fundedChannel(ks.url, price);
+      const open = c.openMessage();
+      const post = (params: unknown, funding: unknown = open.funding) => postOpen(ks.url, { params, funding });
+      // Same proofs, but claimed under different terms: other terms make another channel, with other locks.
+      assert.match(await (await post({ ...open.params, expiry_timestamp: open.params.expiry_timestamp + 10 })).text(), /bad_funding/);
+      assert.match(await (await post({ ...open.params, capacity: open.params.capacity * 4 })).text(), /bad_params/);
+      assert.match(await (await post({ ...open.params, receiver_pubkey: newSecpKey().pk })).text(), /another receiver/);
       // A proof locked to the sender alone, dressed up as funding.
-      const lone = await wallet.lockOut(fundingAmount(c.params), { pubkey: c.params.sender }, splitAmount(fundingAmount(c.params)));
-      assert.match(await (await post(c.params, lone)).text(), /not the channel lock/);
+      const lone = await wallet.lockOut(open.params.funding_token_amount, { pubkey: open.params.sender_pubkey });
+      assert.match(await (await post(open.params, lone.map(proofToJSON))).text(), /bad_funding/);
       // Forged mint signature.
-      const forged = c.funding.map((p) => ({ ...p, C: p.C.slice(0, -2) + (p.C.endsWith('00') ? '11' : '00') }));
-      assert.equal((await post({ ...c.params }, forged)).status, 400);
+      const forged = open.funding.map((p) => ({ ...p, C: p.C.slice(0, -2) + (p.C.endsWith('00') ? '11' : '00') }));
+      assert.equal((await post(open.params, forged)).status, 400);
       const strict = await startKs({ minLifetime: 7200 });
-      const short = await fetch(`${strict.url}/channel/open`, { method: 'POST', body: JSON.stringify({ params: c.params, funding: serializeProofs(c.funding) }) });
-      assert.match(await short.text(), /expiry out of range/);
+      const short = await postOpen(strict.url, open);
+      assert.match(await short.text(), /expiry too soon/);
       await strict.close();
     });
 
     it('pays before each key is served: the viewer cannot back out once it has the keys', async (t) => {
       const own = await startKs();
       t.after(() => own.close());
-      const offer = (await (await fetch(`${own.url}/channel/info`)).json()) as ChannelOffer;
-      const c = await openChannel(wallet, offer, { capacity: 4 * price, lifetime: 3600 });
-      const cm = commitmentsFor(c);
-      await fetch(`${own.url}/channel/open`, { method: 'POST', body: JSON.stringify({ params: c.params, funding: serializeProofs(c.funding) }) });
+      const c = await fundedChannel(own.url, 4 * price);
+      assert.equal((await postOpen(own.url, c.openMessage())).status, 200);
       // No key without a signed balance that already covers it.
       assert.equal((await fetch(keyUrl(0, own.url))).status, 402);
-      for (let i = 0; i < 2; i++) assert.equal((await buy(i, payHeader(c, cm, (i + 1) * price), own.url)).status, 200);
+      for (let i = 0; i < 2; i++) assert.equal((await buy(i, await header(c, (i + 1) * price), own.url)).status, 200);
 
       // The viewer now has two keys and tries to get its money back.
-      await assert.rejects(refundChannel(wallet.wallet, c), 'the refund key does nothing before expiry');
-      const own0 = cm.outputsAt(0).map((o) => o.data.blindedMessage);
-      const alone = cm.inputs.map((p, i) => ({ ...p, witness: i === 0 ? JSON.stringify({ signatures: [cm.sign(0, c.senderSk)] }) : undefined }));
+      const funding = c.openMessage().funding;
+      await assert.rejects(c.reclaim(wallet.wallet, Number.MAX_SAFE_INTEGER), 'the refund key does nothing before expiry (the mint checks the locktime)');
+      const ch = c.channel;
+      const own0 = ch.commitmentOutputs(0).map((o) => ch.blindedMessage(o, ch.params.keyset_id));
+      const alone = funding.map((p, i) => ({ ...proofFromJSON(p), witness: i === 0 ? JSON.stringify({ signatures: [c.signBalance(0).signature] }) : undefined }));
       await assert.rejects(wallet.wallet.mint.swap({ inputs: alone, outputs: own0 }), 'the viewer cannot close at balance 0 alone');
-      const closeReq = await fetch(`${own.url}/channel/${cm.id}/close`, { method: 'POST', body: JSON.stringify({ sig: 'ab'.repeat(64) }) });
+      const closeReq = await fetch(`${own.url}/channel/${c.channelId}/close`, { method: 'POST', body: JSON.stringify({ sig: 'ab'.repeat(64) }) });
       assert.equal(closeReq.status, 401, 'nobody else can ask the creator to close');
 
       // Whenever it likes, the creator cashes what it was signed.
       await own.closeExpiringChannels();
       assert.equal(own.stats.channelsClosed, 0, 'nothing forces the creator to close early');
-      const early = await fetch(`${own.url}/channel/${cm.id}/close`, {
+      const early = await fetch(`${own.url}/channel/${c.channelId}/close`, {
         method: 'POST',
-        body: JSON.stringify({ sig: bytesToHex(schnorr.sign(hexToBytes(closeMessage(cm.id)), hexToBytes(c.senderSk))), final: { balance: 0, sig: cm.sign(0, c.senderSk) } }),
+        body: JSON.stringify({ sig: signCloseRequest(c.channelId, c.state.sender_secret_key), final: c.signBalance(0) }),
       });
       assert.equal(early.status, 200);
       assert.equal(((await early.json()) as { balance: number }).balance, 2 * price, 'a viewer cannot settle for less than the keys it bought');
@@ -202,7 +211,8 @@ for (const [MINT, unit, price] of [
       // Someone who copies a header cannot spend the viewer's credit on another key.
       const { header } = await payer.pay(own.url, price, want, new URL(keyUrl(1, own.url)).pathname);
       assert.match(await (await buy(2, header, own.url)).text(), /request code/, 'the code is for another key');
-      assert.match(await (await buy(2, header.split('.').slice(0, 3).join('.'), own.url)).text(), /request code/, 'and the credit needs a code');
+      const { code: _, ...bare } = JSON.parse(header) as { code: string };
+      assert.match(await (await buy(2, JSON.stringify(bare), own.url)).text(), /request code/, 'and the credit needs a code');
 
       // Leaving early: settle for what was used, not what was signed.
       const before = wallet.balance;

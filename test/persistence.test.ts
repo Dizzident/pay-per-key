@@ -9,16 +9,14 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { P2PKBuilder, getEncodedToken, serializeProofs } from '@cashu/cashu-ts';
+import { P2PKBuilder, getEncodedToken } from '@cashu/cashu-ts';
 import { generateCreatorKeys } from '../src/lib/crypto.ts';
 import { packageContent } from '../src/lib/packager.ts';
 import { startKeyServer } from '../src/lib/keyserver.ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
-import { commitmentsFor, openChannel, payHeader, type ChannelOffer } from '../src/lib/channel.ts';
-import { closeMessage } from '../src/lib/channel-payer.ts';
-import { schnorr } from '@noble/curves/secp256k1.js';
-import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { encodePaymentHeader, requestCode, signCloseRequest, type ChannelOffer } from '../src/lib/channel-wire.ts';
+import { SpilmanReceiver, SpilmanSender, keysetInfoFromWallet } from '../src/lib/spilman/index.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
 
@@ -53,11 +51,14 @@ test('a key server restart loses no money and reopens no replays', async (t) => 
 
   // ---- a channel with prepaid credit: signed for 3, used 2
   const offer = (await (await fetch(`${ks.url}/channel/info`)).json()) as ChannelOffer;
-  const c = await openChannel(wallet, offer, { capacity: 4, lifetime: 3600 });
-  const cm = commitmentsFor(c);
-  assert.equal((await fetch(`${ks.url}/channel/open`, { method: 'POST', body: JSON.stringify({ params: c.params, funding: serializeProofs(c.funding) }) })).status, 200);
-  assert.equal((await buy(0, { 'X-PPK-Channel': payHeader(c, cm, 3) })).status, 200, 'one signature prepays three keys');
-  assert.equal((await buy(1, { 'X-PPK-Channel': payHeader(c, cm, 3, path(1)) })).status, 200, 'the second from credit');
+  const keyset = keysetInfoFromWallet(wallet.wallet, offer.keyset_id);
+  const c = await SpilmanSender.create({ receiverPubkey: offer.receiver_pubkey, mint: offer.mint, unit: offer.unit, keyset, capacity: 4, expiry_timestamp: Math.floor(Date.now() / 1000) + 3600 });
+  await c.acceptFunding(await wallet.sendToOutputs(c.state.params.funding_token_amount, c.fundingOutputData()));
+  assert.equal((await fetch(`${ks.url}/channel/open`, { method: 'POST', body: JSON.stringify(c.openMessage()) })).status, 200);
+  const payHeader = async (balance: number, p?: string) =>
+    encodePaymentHeader({ ...(await c.pay(balance)), ...(p && { code: requestCode(c.channel.channelSecret, c.channelId, p, balance) }) });
+  assert.equal((await buy(0, { 'X-PPK-Channel': await payHeader(3) })).status, 200, 'one signature prepays three keys');
+  assert.equal((await buy(1, { 'X-PPK-Channel': await payHeader(3, path(1)) })).status, 200, 'the second from credit');
 
   // ---- locked proofs accepted offline, not yet redeemed
   const lock = new P2PKBuilder().addLockPubkey(creator.pk).toOptions();
@@ -67,10 +68,10 @@ test('a key server restart loses no money and reopens no replays', async (t) => 
 
   await restart();
 
-  const st = (await (await fetch(`${ks.url}/channel/${cm.id}`)).json()) as { balance: number; consumed: number; closed: unknown };
+  const st = (await (await fetch(`${ks.url}/channel/${c.channelId}`)).json()) as { balance: number; consumed: number; closed: unknown };
   assert.deepEqual([st.balance, st.consumed, st.closed], [3, 2, null], 'the channel, its signed balance and the credit used are all back');
-  assert.equal((await buy(2, { 'X-PPK-Channel': payHeader(c, cm, 3, path(2)) })).status, 200, 'the last prepaid key');
-  const over = await buy(3, { 'X-PPK-Channel': payHeader(c, cm, 3, path(3)) });
+  assert.equal((await buy(2, { 'X-PPK-Channel': await payHeader(3, path(2)) })).status, 200, 'the last prepaid key');
+  const over = await buy(3, { 'X-PPK-Channel': await payHeader(3, path(3)) });
   assert.equal(over.status, 400, 'the same credit cannot be spent twice across a restart');
   assert.match(await over.text(), /must cover 4/);
   const replay = await buy(3, { 'X-Cashu': lockedToken });
@@ -85,7 +86,9 @@ test('a key server restart loses no money and reopens no replays', async (t) => 
 
   // ---- the mint closes the channel but the server crashes before recording it:
   // done here by hand with the creator's key, as the server would have.
-  await cm.close(wallet.wallet, 3, cm.sign(3, c.senderSk), creator.sk);
+  const byHand = new SpilmanReceiver(creator.sk, { keysets: [{ ...keyset, mint: offer.mint }], minLifetimeSec: 0, closeMarginSec: 0 });
+  byHand.receive({ open: c.openMessage(), payment: await c.pay(3) });
+  await byHand.close(c.channelId, wallet.wallet);
   await restart();
   // And the server crashes once more at the worst moment: the mint has
   // swapped its outputs into the server's wallet, nothing is saved yet.
@@ -95,19 +98,19 @@ test('a key server restart loses no money and reopens no replays', async (t) => 
   const purseBefore = ks.purse();
   const before = ks.stats.earned;
   // The payer asks for the close (as it does when leaving a video).
-  const sig = bytesToHex(schnorr.sign(hexToBytes(closeMessage(cm.id)), hexToBytes(c.senderSk)));
-  const closeReq = await fetch(`${ks.url}/channel/${cm.id}/close`, { method: 'POST', body: JSON.stringify({ sig }) });
+  const sig = signCloseRequest(c.channelId, c.state.sender_secret_key);
+  const closeReq = await fetch(`${ks.url}/channel/${c.channelId}/close`, { method: 'POST', body: JSON.stringify({ sig }) });
   assert.equal(closeReq.status, 503, 'the crash: the mint paid the server, the server saved nothing');
   assert.equal(ks.stats.earned - before, 0);
   await restart();
-  const lost = (await (await fetch(`${ks.url}/channel/${cm.id}`)).json()) as { closed: unknown };
+  const lost = (await (await fetch(`${ks.url}/channel/${c.channelId}`)).json()) as { closed: unknown };
   assert.equal(lost.closed, null, 'after the restart the channel still looks open');
-  const retry = await fetch(`${ks.url}/channel/${cm.id}/close`, { method: 'POST', body: JSON.stringify({ sig }) });
+  const retry = await fetch(`${ks.url}/channel/${c.channelId}/close`, { method: 'POST', body: JSON.stringify({ sig }) });
   assert.equal(retry.status, 200, await retry.clone().text());
   // The sweep's outputs were recovered at start-up (deterministic secrets),
   // and the channel's own outputs again from the mint; their second sweep is
   // refused as already spent, so the money is counted once, in the purse.
   assert.ok(ks.purse() - purseBefore >= 3, `the 3 sat signed reached the purse despite two crashes (+${ks.purse() - purseBefore} sat)`);
-  const after = (await (await fetch(`${ks.url}/channel/${cm.id}`)).json()) as { closed: { balance: number } | null };
+  const after = (await (await fetch(`${ks.url}/channel/${c.channelId}`)).json()) as { closed: { balance: number } | null };
   assert.equal(after.closed?.balance, 3, 'recorded as closed at the signed balance');
 });

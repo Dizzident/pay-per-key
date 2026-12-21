@@ -4,6 +4,7 @@ import {
   deserializeProofs,
   getEncodedToken,
   serializeProofs,
+  type OutputDataLike,
   type P2PKOptions,
   type Proof,
 } from '@cashu/cashu-ts';
@@ -123,6 +124,21 @@ export class ViewerWallet {
       }
       await this.save();
       return getEncodedToken({ mint: this.mintUrl, unit: this.unit, proofs: send });
+    });
+  }
+
+  /**
+   * Swap `amount` into outputs someone else prepared (e.g. a payment
+   * channel's deterministic funding outputs), in one mint swap. Returns the
+   * mint-signed proofs for those outputs; the change stays in this wallet.
+   */
+  sendToOutputs(amount: number, outputs: OutputDataLike[]): Promise<Proof[]> {
+    return this.serial(async () => {
+      if (amount > this.balance) throw new Error(`insufficient balance: have ${this.balance}, need ${amount}`);
+      const { keep, send } = await this.wallet.ops.send(amount, this.proofs).asCustom(outputs).run();
+      this.proofs = keep;
+      await this.save();
+      return send;
     });
   }
 

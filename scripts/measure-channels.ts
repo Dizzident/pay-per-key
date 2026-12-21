@@ -6,10 +6,10 @@
  *
  * Usage: tsx scripts/measure-channels.ts [sat mint] [msat mint]
  */
-import { serializeProofs } from '@cashu/cashu-ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
-import { allocation, checkFunding, commitmentsFor, openChannel, swapFee, type ChannelOffer } from '../src/lib/channel.ts';
+import { requestCode } from '../src/lib/channel-wire.ts';
+import { SpilmanReceiver, SpilmanSender, keysetInfoFromWallet } from '../src/lib/spilman/index.ts';
 
 const SAT_MINT = process.argv[2] ?? 'http://127.0.0.1:3338';
 const MSAT_MINT = process.argv[3] ?? 'http://127.0.0.1:3340';
@@ -19,41 +19,39 @@ async function hourOfViewing(mint: string, unit: string, price: number) {
   const w = await ViewerWallet.open(mint, { unit });
   const capacity = HOUR * price;
   await w.topUp(capacity * 2);
-  const receiver = newSecpKey();
-  const ks = w.wallet.getKeyset();
-  const offer: ChannelOffer = { receiver: receiver.pk, mint, unit, keysetId: ks.id, feePpk: ks.fee, minLifetime: 60, maxLifetime: 86400, maxCapacity: 1e12 };
+  const receiverKey = newSecpKey();
+  const keyset = { ...keysetInfoFromWallet(w.wallet), mint };
   const start = w.balance;
   let mintOps = 0;
 
-  const c = await openChannel(w, offer, { capacity, lifetime: 3600 });
+  const alice = await SpilmanSender.create({ receiverPubkey: receiverKey.pk, mint, unit, keyset, capacity, expiry_timestamp: Math.floor(Date.now() / 1000) + 3600 });
+  await alice.acceptFunding(await w.sendToOutputs(alice.state.params.funding_token_amount, alice.fundingOutputData()));
   mintOps++;
-  const check = await checkFunding(w.wallet, c.params, c.funding, { receiverSk: receiver.sk, offer });
-  if (!check.ok) throw new Error(check.reason);
-  const sender = commitmentsFor(c);
-  const sigs: string[] = [];
+  const charlie = new SpilmanReceiver(receiverKey.sk, { keysets: [keyset], minLifetimeSec: 60, closeMarginSec: 0 });
+  charlie.openChannel(alice.openMessage());
+  const updates = [];
   let t = performance.now();
-  for (let i = 1; i <= HOUR; i++) sigs.push(sender.sign(i * price, c.senderSk));
+  for (let i = 1; i <= HOUR; i++) updates.push(await alice.pay(i * price));
   const signUs = ((performance.now() - t) * 1000) / HOUR;
   // Receiver: what each payment costs the key server (outputs are cached after the first few).
   t = performance.now();
-  for (let i = 1; i <= HOUR; i++) if (!check.commitments.verify(i * price, sigs[i - 1]!)) throw new Error('verify failed');
+  for (const u of updates) charlie.receivePayment(u);
   const verifyUs = ((performance.now() - t) * 1000) / HOUR;
   // Signing ahead: keys paid from prepaid credit carry an HMAC request code instead.
   t = performance.now();
-  for (let i = 1; i <= HOUR; i++) check.commitments.requestCode(`/content/${'ab'.repeat(16)}/key/${i}`, capacity);
+  const secret = charlie.channelFor(alice.channelId).channelSecret;
+  for (let i = 1; i <= HOUR; i++) requestCode(secret, alice.channelId, `/content/${'ab'.repeat(16)}/key/${i}`, capacity);
   const codeUs = ((performance.now() - t) * 1000) / HOUR;
 
-  const closed = await check.commitments.close(w.wallet, capacity, sigs[HOUR - 1]!, receiver.sk);
+  const closed = await charlie.close(alice.channelId, w.wallet);
   mintOps++;
-  const creatorGross = closed.receiver.reduce((s, p) => s + p.amount.toNumber(), 0);
-  const creatorNet = creatorGross - swapFee(ks.fee, closed.receiver.length);
+  const a = alice.channel.allocation(capacity);
   mintOps++; // the creator's sweep (or its next batch redemption)
-  const state = JSON.stringify({ params: c.params, funding: serializeProofs(c.funding), balance: capacity, sig: sigs[HOUR - 1], consumed: capacity });
-  const a = allocation(c.params, capacity);
+  const state = JSON.stringify(charlie.state.channels[alice.channelId]);
   return {
     unit, price, payments: HOUR,
-    viewerCost: start - w.balance, creatorNet, fees: start - w.balance - creatorNet,
-    fundingProofs: c.funding.length, closeFee: a.closeFee,
+    viewerCost: start - w.balance, creatorNet: a.receiverAfterSweep, fees: start - w.balance - a.receiverAfterSweep,
+    fundingProofs: alice.state.funding.length, closeFee: a.stage1Fee, receiverOutputs: closed.proofs.length,
     mintOps, mintOpsPerSegmentOnline: 2 * HOUR,
     signUs: +signUs.toFixed(0), verifyUs: +verifyUs.toFixed(0), requestCodeUs: +codeUs.toFixed(1),
     stateBytes: state.length,

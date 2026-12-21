@@ -102,7 +102,7 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 
 ## Phase 10: Hardening, and the roles that keep creators online ⏳ IN PROGRESS (2026-12-21)
 - ✅ **Persistence (E1):** `src/lib/state-db.ts` (Node's built-in SQLite, WAL, synchronous=FULL). The receiver stores each channel before accepting a payment; the key server stores unredeemed locked proofs, used secrets, its purse and commission owed. Unrecorded closes are recovered from the mint (NUT-09); service wallets use deterministic secrets (NUT-13) with a persistent counter, so unsaved swap results are restored at start-up. Wallet operations are serialised. Seeders get the same. `test/persistence.test.ts` crashes a key server three times, at the worst moments.
-- ⏳ Channels follow the Cashu draft exactly (E5).
+- ✅ **Channels follow the Cashu draft exactly (E5)** (2026-12-21): `src/lib/spilman/` implements NUT-XX (cashubtc/nuts PR #296 at 0b88306) in its ordinary mode and passes its test vectors (`test/spilman-vectors.test.ts`, `test/spilman-mint.test.ts`). `channel-payer.ts` and `channel-receiver.ts` now run on it, with a new JSON wire format (`src/lib/channel-wire.ts`); `src/lib/channel.ts` is gone. Per-proof blinded keys also fix most of V3. **Not built:** the rerandomized mode and the draft's planned V3 extension. Channels from before the switch are ignored, not migrated.
 - ✅ **Key-release agents (T1)** (docs/KEY_RELEASE.md):
   - Shamir shares from an audited library;
   - 2-of-2 locked payments the agent cannot spend;
@@ -128,7 +128,7 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
   Tests: `test/vault.test.ts`, `scripts/vault-smoke.ts`.
 
 ## Later / open
-- Implement the channel draft exactly (blinded keys, test vectors).
+- The channel draft's rerandomized mode and its V3 extension (MuSig2 cooperative close).
 - Watchtower: close expiring channels for offline creators (separate channel and payout keys first).
 - Key-release agents holding key shares (k-of-k XOR), each paid per share.
 - Proof of work on wanted notes.

@@ -73,7 +73,7 @@ describe('NUT-XX Spilman channels against a live mint', { skip: up ? false : `no
     const { keep, funding } = await alice.fund(aliceWallet, pool);
     pool = keep;
     const fundingFee = before - total(keep) - total(funding);
-    const charlie = new SpilmanReceiver(charlieSk, policy(), receiverState, { persist: (s) => void (saved.charlie = structuredClone(s)) });
+    const charlie = new SpilmanReceiver(charlieSk, policy(), receiverState, { persist: (rec) => void ((saved.charlie ??= { channels: {} }).channels[rec.channel_id] = structuredClone(rec)) });
     return { alice, charlie, saved, fundingFee };
   }
 
@@ -145,7 +145,7 @@ describe('NUT-XX Spilman channels against a live mint', { skip: up ? false : `no
     assert.deepEqual(await alice.recover(aliceWallet), { status: 'open' }, 'before the close the funding is unspent');
 
     const { proofs: closed } = await charlie.close(alice.channelId, charlieWallet); // notice never sent
-    const again = await charlie.recoverClose(alice.channelId, charlieWallet);
+    const { proofs: again } = await charlie.recoverClose(alice.channelId, charlieWallet);
     assert.deepEqual(again.map((p) => p.C), closed.map((p) => p.C), 'Charlie can restore his own close outputs');
 
     const r = await alice.recover(aliceWallet);
@@ -177,7 +177,7 @@ describe('NUT-XX Spilman channels against a live mint', { skip: up ? false : `no
     );
 
     while (now() <= alice.state.params.expiry_timestamp) await new Promise((r) => setTimeout(r, 250));
-    await assert.rejects(charlie.receivePayment(await alice.pay(8)), code('channel_expiring'));
+    await assert.rejects(async () => charlie.receivePayment(await alice.pay(8)), code('channel_expiring'));
     assert.deepEqual(charlie.dueForClose(), [alice.channelId]);
     const back = await alice.reclaim(aliceWallet);
     const p = alice.state.params;
@@ -194,44 +194,44 @@ describe('NUT-XX Spilman channels against a live mint', { skip: up ? false : `no
 
     // Wrong funding, each caught offline.
     const forged = open.funding.map((f, i) => (i === 0 ? { ...f, C: open.funding[1]!.C } : f));
-    await assert.rejects(charlie.openChannel({ ...open, funding: forged }), code('bad_funding'), 'a C that is not the mint signature');
-    await assert.rejects(charlie.openChannel({ ...open, funding: open.funding.slice(1) }), code('bad_funding'), 'missing proof');
-    await assert.rejects(charlie.openChannel({ ...open, funding: open.funding.map(({ dleq: _, ...f }) => f) }), code('bad_funding'), 'no DLEQ');
-    await assert.rejects(charlie.openChannel({ ...open, params: { ...open.params, capacity: 39 } }), code('bad_funding'), 'other terms, other channel, other secrets');
-    await assert.rejects(charlie.openChannel({ ...open, params: { ...open.params, capacity: 41 } }), code('bad_params'), 'capacity the funding cannot cover');
-    await assert.rejects(charlie.openChannel({ ...open, params: { ...open.params, expiry_timestamp: open.params.expiry_timestamp + 60 } }), code('bad_funding'), 'locktime differs');
-    await assert.rejects(charlie.openChannel({ ...open, params: { ...open.params, receiver_pubkey: pubkeyOf(randomSk()) } }), code('not_for_us'));
-    await assert.rejects(charlie.openChannel({ ...open, params: { ...open.params, input_fee_ppk: 0 } }), code('bad_params'));
-    await assert.rejects(charlie.openChannel({ ...open, params: { ...open.params, commitment_mode: 'rerandomized' } as never }), code('unsupported_mode'));
-    await assert.rejects(charlie.openChannel({ ...open, params: { ...open.params, commitment_mode: null } as never }), code('bad_params'));
+    await assert.rejects(async () => charlie.openChannel({ ...open, funding: forged }), code('bad_funding'), 'a C that is not the mint signature');
+    await assert.rejects(async () => charlie.openChannel({ ...open, funding: open.funding.slice(1) }), code('bad_funding'), 'missing proof');
+    await assert.rejects(async () => charlie.openChannel({ ...open, funding: open.funding.map(({ dleq: _, ...f }) => f) }), code('bad_funding'), 'no DLEQ');
+    await assert.rejects(async () => charlie.openChannel({ ...open, params: { ...open.params, capacity: 39 } }), code('bad_funding'), 'other terms, other channel, other secrets');
+    await assert.rejects(async () => charlie.openChannel({ ...open, params: { ...open.params, capacity: 41 } }), code('bad_params'), 'capacity the funding cannot cover');
+    await assert.rejects(async () => charlie.openChannel({ ...open, params: { ...open.params, expiry_timestamp: open.params.expiry_timestamp + 60 } }), code('bad_funding'), 'locktime differs');
+    await assert.rejects(async () => charlie.openChannel({ ...open, params: { ...open.params, receiver_pubkey: pubkeyOf(randomSk()) } }), code('not_for_us'));
+    await assert.rejects(async () => charlie.openChannel({ ...open, params: { ...open.params, input_fee_ppk: 0 } }), code('bad_params'));
+    await assert.rejects(async () => charlie.openChannel({ ...open, params: { ...open.params, commitment_mode: 'rerandomized' } as never }), code('unsupported_mode'));
+    await assert.rejects(async () => charlie.openChannel({ ...open, params: { ...open.params, commitment_mode: null } as never }), code('bad_params'));
     const strict = new SpilmanReceiver(charlieSk, { ...policy(), minLifetimeSec: 7200 });
-    await assert.rejects(strict.openChannel(open), code('bad_expiry'));
+    await assert.rejects(async () => strict.openChannel(open), code('bad_expiry'));
     const other = new SpilmanReceiver(charlieSk, { ...policy(), keysets: [] });
-    await assert.rejects(other.openChannel(open), code('untrusted_keyset'));
+    await assert.rejects(async () => other.openChannel(open), code('untrusted_keyset'));
     // Ordinary ecash of the right amounts, not locked to the channel.
     const loose = await aliceWallet.ops.send(alice.state.params.funding_token_amount, pool).asRandom(alice.state.funding.map((f) => f.amount)).run();
     pool = [...loose.keep];
-    await assert.rejects(charlie.openChannel({ ...open, funding: loose.send.map(proofToJSON) }), code('bad_funding'));
+    await assert.rejects(async () => charlie.openChannel({ ...open, funding: loose.send.map(proofToJSON) }), code('bad_funding'));
     pool.push(...loose.send);
-    await assert.rejects(charlie.receivePayment(await alice.pay(1)), code('unknown_channel'), 'nothing accepted before a verified open');
+    await assert.rejects(async () => charlie.receivePayment(await alice.pay(1)), code('unknown_channel'), 'nothing accepted before a verified open');
 
     // The genuine channel.
     await charlie.openChannel(open);
     const p10 = await alice.pay(10);
     await charlie.receivePayment(p10);
     const flip = (sig: string) => sig.slice(0, -2) + (sig.endsWith('00') ? '01' : '00');
-    await assert.rejects(charlie.receivePayment({ ...(await alice.pay(12)), signature: flip(alice.state.signature!) }), code('bad_signature'));
-    await assert.rejects(charlie.receivePayment({ ...p10, balance: 12 }), code('bad_signature'), 'a signature is for one balance only');
+    await assert.rejects(async () => charlie.receivePayment({ ...(await alice.pay(12)), signature: flip(alice.state.signature!) }), code('bad_signature'));
+    await assert.rejects(async () => charlie.receivePayment({ ...p10, balance: 12 }), code('bad_signature'), 'a signature is for one balance only');
     await charlie.receivePayment(await alice.pay(12));
-    await assert.rejects(charlie.receivePayment(p10), code('balance_decreased'));
+    await assert.rejects(async () => charlie.receivePayment(p10), code('balance_decreased'));
     assert.equal((await charlie.receivePayment(await alice.pay(12))).increase, 0, 'a re-sent update adds nothing');
-    await assert.rejects(charlie.receivePayment({ ...p10, balance: 41 }), code('bad_balance'));
+    await assert.rejects(async () => charlie.receivePayment({ ...p10, balance: 41 }), code('bad_balance'));
     assert.throws(() => alice.channel.allocation(41), code('bad_balance'));
 
     // Close, then Alice tries to reuse the channel.
     const { proofs } = await charlie.close(alice.channelId, charlieWallet);
-    await assert.rejects(charlie.openChannel(open), code('replay'));
-    await assert.rejects(charlie.receive({ open, payment: await alice.pay(20) }), code('channel_closed'));
+    await assert.rejects(async () => charlie.openChannel(open), code('replay'));
+    await assert.rejects(async () => charlie.receive({ open, payment: await alice.pay(20) }), code('channel_closed'));
     // A fresh receiver that lost its state would accept it offline: this is why the state must be kept.
     const amnesiac = new SpilmanReceiver(charlieSk, policy());
     await amnesiac.openChannel(open);
@@ -252,7 +252,7 @@ describe('NUT-XX Spilman channels against a live mint', { skip: up ? false : `no
     const alice2 = SpilmanSender.load(JSON.parse(JSON.stringify(saved.alice)) as SenderState, keyset);
     const charlie2 = new SpilmanReceiver(charlieSk, policy(), JSON.parse(JSON.stringify(saved.charlie)) as ReceiverState);
     await assert.rejects(alice2.pay(2), code('balance_decreased'), 'the sender state remembers too');
-    await assert.rejects(charlie2.receivePayment({ ...(await alice.pay(3)), balance: 2 }), code('balance_decreased'), 'and so does the receiver state');
+    await assert.rejects(async () => charlie2.receivePayment({ ...(await alice.pay(3)), balance: 2 }), code('balance_decreased'), 'and so does the receiver state');
     assert.equal((await charlie2.receivePayment(await alice2.pay(9))).increase, 6);
     const { proofs, notice } = await charlie2.close(alice2.channelId, charlieWallet);
     const mine = await alice2.acceptCloseNotice(aliceWallet, notice);

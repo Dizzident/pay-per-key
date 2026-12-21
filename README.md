@@ -132,7 +132,7 @@ How publishing and discovery work, and the limitations, are in [docs/TUBE.md](do
 | `src/lib/seeder.ts` | Untrusted static mirror |
 | `src/lib/viewer-wallet.ts` | Minimal Cashu wallet (top up, pay, reclaim) |
 | `src/lib/player.ts` | Viewer: verify, pay, decrypt, check, with a budget |
-| `src/lib/channel.ts`, `channel-payer.ts`, `channel-receiver.ts` | Payment channels: 2-of-2 funding, signed commitments checked offline, close/recover/refund; the payer's channel manager; the receiving side any service can use |
+| `src/lib/spilman/`, `channel-wire.ts`, `channel-payer.ts`, `channel-receiver.ts` | Payment channels: Cashu NUT-XX (Spilman) exactly, in its ordinary mode (2-of-2 funding, signed commitments checked offline, close/recover/refund); our HTTP wire format; the payer's channel manager; the receiving side any service can use |
 | `src/lib/locked.ts` | Fee-amortised mode: prepaid proofs locked to the creator, accepted offline, redeemed in batches |
 | `src/web/` | Browser player: `session.ts` (buy, check and cache keys), `paying-loader.ts` (hls.js loader that pays on 402), `main.ts` (UI) |
 | `player/` | Player page and styles (`app.js` is built by `npm run build:web` / the seeder) |

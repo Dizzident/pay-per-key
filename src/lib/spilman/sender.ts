@@ -185,6 +185,17 @@ export class SpilmanSender {
     return this.setFunding(proofs);
   }
 
+  /** The funding outputs as cashu-ts OutputData, for a wallet that swaps into custom outputs (then call acceptFunding). */
+  fundingOutputData(): OutputData[] {
+    return this.channel.fundingOutputs().map((o) => this.channel.outputData(o));
+  }
+
+  /** Store the funding token (proofs the mint signed on the funding outputs), after checking it as Charlie will. */
+  acceptFunding(proofs: ProofLike[]): Promise<Proof[]> {
+    if (this.s.status !== 'unfunded') throw new SpilmanError('already_funded', 'channel already funded');
+    return this.setFunding(proofs);
+  }
+
   private async setFunding(proofs: ProofLike[]): Promise<Proof[]> {
     const ordered = this.channel.verifyFunding(proofs);
     this.s.funding = ordered.map(proofToJSON);
@@ -201,9 +212,22 @@ export class SpilmanSender {
   async fund(wallet: Wallet, proofs: ProofLike[]): Promise<{ keep: Proof[]; funding: Proof[] }> {
     if (this.s.status !== 'unfunded') throw new SpilmanError('already_funded', 'channel already funded');
     if (normalizeMint(wallet.mint.mintUrl) !== this.channel.mint) throw new SpilmanError('wrong_mint', 'wallet is for another mint');
-    const outputs = this.channel.fundingOutputs().map((o) => this.channel.outputData(o));
+    const outputs = this.fundingOutputData();
     const { keep, send } = await wallet.ops.send(this.s.params.funding_token_amount, proofs).asCustom(outputs).run();
     return { keep, funding: await this.setFunding(send) };
+  }
+
+  /**
+   * If a funding swap went through but its answer was lost (crash, network):
+   * restore the funding proofs from the mint (NUT-09; the outputs are
+   * deterministic). Returns true if the channel is now funded.
+   */
+  async restoreFunding(wallet: Wallet): Promise<boolean> {
+    if (this.s.status !== 'unfunded') return true;
+    const got = await restoreOutputs(wallet, this.channel, this.channel.fundingOutputs());
+    if (got.some((p) => !p)) return false;
+    await this.setFunding(got as Proof[]);
+    return true;
   }
 
   /** What Charlie needs, once, to verify the channel offline. */
@@ -228,6 +252,19 @@ export class SpilmanSender {
     this.s.balance = balance;
     this.s.signature = signature;
     await this.save();
+    return { channel_id: this.s.channel_id, balance, signature };
+  }
+
+  /**
+   * Alice's signature for `balance` without recording it as a payment: for a
+   * cooperative close at a lower balance than signed (e.g. credit prepaid but
+   * not used), or at 0 for a channel never used. Charlie decides whether to
+   * accept it.
+   */
+  signBalance(balance: number): PaymentUpdate {
+    if (this.s.status !== 'open') throw new SpilmanError('not_open', `channel is ${this.s.status}`);
+    const ch = this.channel;
+    const signature = ch.signDigest(ch.commitmentDigest(this.funding(), balance), ch.stage1SecretKey('sender', this.s.sender_secret_key));
     return { channel_id: this.s.channel_id, balance, signature };
   }
 
