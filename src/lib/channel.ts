@@ -215,6 +215,17 @@ export class Commitments {
     return SigAll.signDigest(this.digest(balance), sk);
   }
 
+  /**
+   * A short code binding one key request to the balance it is paid from. When
+   * one signature prepays several keys ("signing ahead"), each later request
+   * carries this instead of a new signature: one HMAC instead of one Schnorr
+   * check, and only the two parties can compute it, so a copied header cannot
+   * spend the viewer's credit on other keys.
+   */
+  requestCode(path: string, balance: number): string {
+    return bytesToHex(hmac(sha256, this.secret, utf8ToBytes(`ppk-key-request/${path}/${balance}`))).slice(0, 32);
+  }
+
   verify(balance: number, sig: string, pubkey = this.params.sender): boolean {
     try {
       return schnorr.verify(hexToBytes(sig), hexToBytes(this.digest(balance)), hexToBytes(pubkey).slice(1));
@@ -321,16 +332,19 @@ export async function openChannel(w: FundingWallet, offer: ChannelOffer, opts: {
 
 export const commitmentsFor = (c: Pick<SenderChannel, 'params' | 'funding' | 'senderSk'>) => new Commitments(c.params, c.funding, sharedSecret(c.params, c.senderSk));
 
-/** Sender: sign over `balance` and encode it for the X-PPK-Channel header. */
-export function payHeader(c: SenderChannel, cm: Commitments, balance: number): string {
-  c.sig = cm.sign(balance, c.senderSk);
+/**
+ * Sender: sign over `balance` and encode it for the X-PPK-Channel header. With
+ * `path`, the header also carries the request code for that key URL path.
+ */
+export function payHeader(c: SenderChannel, cm: Commitments, balance: number, path?: string): string {
+  if (balance !== c.balance || !c.sig) c.sig = cm.sign(balance, c.senderSk);
   c.balance = balance;
-  return `${cm.id}.${balance}.${c.sig}`;
+  return `${cm.id}.${balance}.${c.sig}${path ? `.${cm.requestCode(path, balance)}` : ''}`;
 }
 
-export function parsePayHeader(h: string): { id: string; balance: number; sig: string } | undefined {
-  const m = /^([0-9a-f]{64})\.(\d+)\.([0-9a-f]{128})$/.exec(h);
-  return m ? { id: m[1]!, balance: Number(m[2]), sig: m[3]! } : undefined;
+export function parsePayHeader(h: string): { id: string; balance: number; sig: string; code?: string } | undefined {
+  const m = /^([0-9a-f]{64})\.(\d+)\.([0-9a-f]{128})(?:\.([0-9a-f]{32}))?$/.exec(h);
+  return m ? { id: m[1]!, balance: Number(m[2]), sig: m[3]!, code: m[4] } : undefined;
 }
 
 export type FundingCheck = { ok: true; commitments: Commitments } | { ok: false; reason: string };

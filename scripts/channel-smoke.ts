@@ -25,11 +25,17 @@ const expect = (ok: boolean, what: string) => {
 async function newPage() {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   page.on('pageerror', (e) => errors.push(e.message));
-  page.on('console', (m) => m.type() === 'error' && !/status of (402|451)/.test(m.text()) && errors.push(m.text()));
+  page.on('console', (m) => m.type() === 'error' && !/status of (400|402|451)/.test(m.text()) && errors.push(m.text()));
+  page.on('response', (r) => r.status() === 400 && errors.push(`400 from ${r.request().method()} ${r.url()}`));
   return page;
 }
 const ledger = (page: Page) =>
   page.$$eval('.ledger dt', (dts) => Object.fromEntries(dts.map((dt) => [dt.textContent!, dt.nextElementSibling!.textContent!])));
+const allClosed = (page: Page) =>
+  page.waitForFunction(() => {
+    const raw = Object.entries(localStorage).find(([k]) => k.startsWith('tube-channels:'))?.[1];
+    return raw !== undefined && (JSON.parse(raw) as { state: string }[]).every((c) => c.state === 'closed');
+  }, null, { timeout: 20_000 }).catch(() => {});
 async function watch(page: Page, title: string) {
   await page.locator('.grid .card', { hasText: title }).click();
   await page.waitForSelector('.checks li:has-text("signature is valid")', { timeout: 15_000 });
@@ -74,6 +80,55 @@ async function watch(page: Page, title: string) {
   expect(saved.length === 1 && saved[0]!.state === 'closed', 'the channel is recorded as closed');
   await page.screenshot({ path: `${shots}/channel-watch.png`, fullPage: true });
   await page.close();
+}
+
+// ---- 1b. Prepay the whole video with one signature, leave early, get the unused part back
+{
+  const page = await newPage();
+  await page.goto(COMMONS);
+  await page.evaluate(() => localStorage.clear());
+  await page.goto(`${COMMONS}#/network`);
+  await page.locator('label.radio', { hasText: 'Payment channel' }).locator('input').check();
+  await page.selectOption('label.budget select', '0');
+  await page.click('#topup');
+  await page.waitForFunction(() => parseInt(document.querySelector('#balance')?.textContent ?? '0') >= 100, null, { timeout: 30_000 });
+  const start = parseInt(await page.locator('#balance').innerText());
+  await page.goto(COMMONS);
+  await page.waitForSelector('.grid .card');
+  await page.locator('.grid .card', { hasText: 'Zone plate' }).click();
+  await page.waitForSelector('.checks li:has-text("signature is valid")', { timeout: 15_000 });
+  await page.evaluate(() => {
+    const v = document.querySelector('video')!;
+    v.muted = true;
+    void v.play().catch(() => {});
+  });
+  await page.waitForFunction(() => document.querySelectorAll('.strip .cell.verified').length >= 2, null, { timeout: 30_000 });
+  const total = await page.$$eval('.strip .cell', (cs) => cs.length);
+  await page.click('nav a:has-text("Home")'); // leave part-way: the channel is settled for what was used
+  await allClosed(page);
+  const end = parseInt(await page.locator('#balance').innerText());
+  const saved = await page.evaluate(() => JSON.parse(Object.entries(localStorage).find(([k]) => k.startsWith('tube-channels:'))?.[1] ?? '[]') as { state: string; balance: number; used: number; params: { capacity: number } }[]);
+  const ch = saved[0]!;
+  expect(ch.params.capacity === total * 2 && ch.balance === ch.params.capacity, `one signature prepaid the whole video (${ch.balance} sat for ${total} keys)`);
+  expect(ch.state === 'closed' && ch.used < ch.balance, `left after ${ch.used / 2} keys; the channel closed`);
+  expect(start - end <= ch.used + 4, `paid ${start - end} sat: the ${ch.used} sat used plus fees, not the ${ch.balance} sat prepaid`);
+  // Closing the tab instead: the next visit settles what was left open.
+  await page.locator('.grid .card', { hasText: 'Zone plate' }).click();
+  await page.waitForSelector('.checks li:has-text("signature is valid")', { timeout: 15_000 });
+  await page.evaluate(() => void document.querySelector('video')!.play().catch(() => {}));
+  await page.waitForFunction(() => document.querySelectorAll('.strip .cell.verified').length >= 1, null, { timeout: 30_000 });
+  const beforeClose = parseInt(await page.locator('#balance').innerText());
+  const storage = await page.evaluate(() => JSON.stringify(localStorage));
+  await page.close();
+  const again = await newPage();
+  await again.goto(COMMONS);
+  await again.evaluate((s) => Object.entries(JSON.parse(s) as Record<string, string>).forEach(([k, v]) => localStorage.setItem(k, v)), storage);
+  await again.reload();
+  await allClosed(again);
+  await again.waitForTimeout(500);
+  const back = parseInt(await again.locator('#balance').innerText());
+  expect(back > beforeClose, `after closing the tab mid-video, the next visit got the unused credit back (${beforeClose} -> ${back} sat)`);
+  await again.close();
 }
 
 // ---- 2. A site sponsors through a channel

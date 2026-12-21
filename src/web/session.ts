@@ -24,6 +24,8 @@ export interface SessionOptions {
   mode: 'online' | 'locked' | 'channel';
   /** Channel state (mode 'channel'); falls back to per-segment tokens if the key server offers no channels. */
   channels?: ChannelPayer;
+  /** Keys to prepay with each channel signature (1: sign every key; 0: the whole rest of the video at once). */
+  aheadSegments?: number;
   onEvent: (e: SessionEvent) => void;
   /**
    * Where the encrypted bytes of a segment can be fetched, in order of
@@ -242,7 +244,9 @@ export class KeySession {
       const capacity = Math.max(price, Math.min(remaining * price, this.opts.budget - this.spent));
       let res: Response;
       try {
-        const r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600 }, refHeaders);
+        const n = this.opts.aheadSegments ?? 1;
+        const ahead = n === 0 ? capacity : Math.min(capacity, n * price);
+        const r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead }, refHeaders);
         res = r.res;
         if (r.opened) this.opts.onEvent({ type: 'channel', capacity: r.opened.capacity });
       } catch (e) {

@@ -68,7 +68,7 @@ Status as of 2026-12-21. The gap chosen for a fix in this round is **P1**, along
 |---|---|---|---|
 | M1 | **One quality level,** no adaptive bitrate, no live streaming, 4-second price steps. | **breaks** on real networks. | Open. Per-rendition keys priced the same; live streams with keys published as they are made. |
 | E1 | **Key-server state lives in memory:** the used-secrets list for batches and the channel states. A restart before a flush or close loses money or allows replays. | **breaks** | Open. Persist one row per channel, overwritten in place (about 6 KB each, measured). |
-| E2 | **Signature checks cost about 0.8 ms in JavaScript.** | **costly:** about 25,000 cores at the projected peak. | A native secp256k1 library measured 29 µs, about 900 cores worldwide. Use one in production key servers. |
+| E2 | **Signature checks cost about 0.8 ms in JavaScript.** | **costly:** about 25,000 cores at the projected peak. | A native secp256k1 library measured 29 µs, about 900 cores worldwide. Viewers signing ahead (30 s per signature) bring it to about 220; the other keys cost a 4 µs HMAC. |
 | E3 | **Sponsorship abuse limits are per IP address,** which is easy to evade. | **costly** for ad-funded sites. | Open. |
 | E4 | **Site policy is a JSON file;** there is no admin interface. | **fine** | Open. |
 | E5 | **Channels follow a draft standard loosely.** The design matches cashubtc/nuts PR #296 in structure, but leaves out its blinded keys, deterministic amount table and cooperative MuSig2 close. | **fine** for a proof of concept. | Implement the draft exactly once it settles, so wallets and key servers interoperate. |

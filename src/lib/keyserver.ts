@@ -62,6 +62,8 @@ export interface KeyServerStats {
   /** Payment channels opened, paid through (one signature each, no mint call) and closed. */
   channelsOpened: number;
   channelPayments: number;
+  /** Schnorr signatures checked for channel payments (fewer than payments when viewers sign ahead). */
+  channelSignatures: number;
   channelsClosed: number;
 }
 
@@ -128,7 +130,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
   const log = opts.log ?? (() => {});
   const wallet = new Wallet(opts.mintUrl, { unit });
   await wallet.loadMint();
-  const stats: KeyServerStats = { keysSold: 0, earned: 0, rejected: 0, mintRedemptions: 0, pendingLocked: 0, commissionCreditedMsat: 0, commissionPaid: 0, channelsOpened: 0, channelPayments: 0, channelsClosed: 0 };
+  const stats: KeyServerStats = { keysSold: 0, earned: 0, rejected: 0, mintRedemptions: 0, pendingLocked: 0, commissionCreditedMsat: 0, commissionPaid: 0, channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0 };
   /** Redeemed proofs the key server holds (its float for paying commissions). */
   let purse: Proof[] = [];
   /** Commission owed per referring site (by Nostr pubkey). */
@@ -200,9 +202,16 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
   };
 
   /** Execute the latest commitment at the mint (one swap) and sweep our outputs (one more). */
-  async function closeChannel(id: string, why: string) {
+  async function closeChannel(id: string, why: string, final?: { balance: number; sig: string }) {
     const ch = channels.get(id);
     if (!ch || ch.closed) return ch?.closed;
+    // The viewer may settle for less than it signed (credit it prepaid but did
+    // not use), never for less than the keys it actually bought.
+    if (final && final.balance >= ch.consumed && final.balance < ch.balance && ch.cm.verify(final.balance, final.sig)) {
+      log(`channel ${id.slice(0, 8)}: closing at ${final.balance} ${unit} used instead of ${ch.balance} signed (unused credit back to the viewer)`);
+      ch.balance = final.balance;
+      ch.sig = final.sig;
+    }
     if (ch.balance === 0 || !ch.sig) {
       ch.closed = { balance: 0, sender: [] }; // nothing to claim: the sender refunds after expiry
       return ch.closed;
@@ -264,14 +273,15 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     if (m[2] && req.method === 'POST') {
       // Only the sender may ask for an early close (it gets its change back now).
       let sig = '';
+      let final: { balance: number; sig: string } | undefined;
       try {
-        sig = (JSON.parse(await readBody(req)) as { sig: string }).sig;
+        ({ sig, final } = JSON.parse(await readBody(req)) as { sig: string; final?: { balance: number; sig: string } });
       } catch {
         /* fall through */
       }
       if (!verifyCloseRequest(m[1]!, sig, ch.params.sender)) return send(401, JSON.stringify({ error: 'close must be signed by the sender' }), json), true;
       try {
-        const closed = await closeChannel(m[1]!, 'asked by the viewer');
+        const closed = await closeChannel(m[1]!, 'asked by the viewer', final);
         return send(200, JSON.stringify(closed), json), true;
       } catch (e) {
         return send(503, JSON.stringify({ error: `cannot close yet: ${(e as Error).message}` }), json), true;
@@ -281,7 +291,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
   }
 
   /** Pay for one key from a channel. Returns an error message, or undefined if paid. */
-  async function channelPay(header: string, contentId: string, index: number, price: number): Promise<string | undefined> {
+  async function channelPay(header: string, path: string, contentId: string, index: number, price: number): Promise<string | undefined> {
     const p = parsePayHeader(header);
     if (!p) return 'malformed X-PPK-Channel header';
     const ch = channels.get(p.id);
@@ -296,9 +306,16 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     if (p.balance > ch.params.capacity) return 'balance above capacity';
     if (p.balance < ch.consumed + price) return `balance must cover ${ch.consumed + price} ${unit}`;
     if (p.balance > ch.balance) {
+      // A new, higher balance: one Schnorr check.
       if (!ch.cm.verify(p.balance, p.sig)) return 'bad channel signature';
+      stats.channelSignatures++;
       ch.balance = p.balance;
       ch.sig = p.sig;
+    } else {
+      // Paid from credit the viewer signed earlier ("signing ahead"): the
+      // request must carry the code only the viewer and we can compute.
+      if (p.balance !== ch.balance || p.sig !== ch.sig) return 'stale balance';
+      if (!p.code || p.code !== ch.cm.requestCode(path, p.balance)) return 'missing or wrong request code';
     }
     ch.consumed += price;
     ch.bought.set(item, Date.now());
@@ -362,7 +379,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     const channelHeader = req.headers['x-ppk-channel'];
     if (typeof channelHeader === 'string' && channelSk) {
       // Channel payment: one signature, checked offline; no mint call.
-      const err = await channelPay(channelHeader, m[1]!, index, seg.price);
+      const err = await channelPay(channelHeader, path, m[1]!, index, seg.price);
       if (err) {
         stats.rejected++;
         return send(400, err);

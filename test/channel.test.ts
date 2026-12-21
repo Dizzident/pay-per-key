@@ -9,7 +9,9 @@ import { packageContent, type PackageResult } from '../src/lib/packager.ts';
 import { startKeyServer } from '../src/lib/keyserver.ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
-import { ChannelPayer } from '../src/lib/channel-payer.ts';
+import { ChannelPayer, closeMessage } from '../src/lib/channel-payer.ts';
+import { schnorr } from '@noble/curves/secp256k1.js';
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import {
   allocation,
   commitmentsFor,
@@ -17,6 +19,7 @@ import {
   grossFor,
   openChannel,
   payHeader,
+  refundChannel,
   splitAmount,
   swapFee,
   valueAfterSweep,
@@ -153,6 +156,61 @@ for (const [MINT, unit, price] of [
       const short = await fetch(`${strict.url}/channel/open`, { method: 'POST', body: JSON.stringify({ params: c.params, funding: serializeProofs(c.funding) }) });
       assert.match(await short.text(), /expiry out of range/);
       await strict.close();
+    });
+
+    it('pays before each key is served: the viewer cannot back out once it has the keys', async (t) => {
+      const own = await startKs();
+      t.after(() => own.close());
+      const offer = (await (await fetch(`${own.url}/channel/info`)).json()) as ChannelOffer;
+      const c = await openChannel(wallet, offer, { capacity: 4 * price, lifetime: 3600 });
+      const cm = commitmentsFor(c);
+      await fetch(`${own.url}/channel/open`, { method: 'POST', body: JSON.stringify({ params: c.params, funding: serializeProofs(c.funding) }) });
+      // No key without a signed balance that already covers it.
+      assert.equal((await fetch(keyUrl(0, own.url))).status, 402);
+      for (let i = 0; i < 2; i++) assert.equal((await buy(i, payHeader(c, cm, (i + 1) * price), own.url)).status, 200);
+
+      // The viewer now has two keys and tries to get its money back.
+      await assert.rejects(refundChannel(wallet.wallet, c), 'the refund key does nothing before expiry');
+      const own0 = cm.outputsAt(0).map((o) => o.data.blindedMessage);
+      const alone = cm.inputs.map((p, i) => ({ ...p, witness: i === 0 ? JSON.stringify({ signatures: [cm.sign(0, c.senderSk)] }) : undefined }));
+      await assert.rejects(wallet.wallet.mint.swap({ inputs: alone, outputs: own0 }), 'the viewer cannot close at balance 0 alone');
+      const closeReq = await fetch(`${own.url}/channel/${cm.id}/close`, { method: 'POST', body: JSON.stringify({ sig: 'ab'.repeat(64) }) });
+      assert.equal(closeReq.status, 401, 'nobody else can ask the creator to close');
+
+      // Whenever it likes, the creator cashes what it was signed.
+      await own.closeExpiringChannels();
+      assert.equal(own.stats.channelsClosed, 0, 'nothing forces the creator to close early');
+      const early = await fetch(`${own.url}/channel/${cm.id}/close`, {
+        method: 'POST',
+        body: JSON.stringify({ sig: bytesToHex(schnorr.sign(hexToBytes(closeMessage(cm.id)), hexToBytes(c.senderSk))), final: { balance: 0, sig: cm.sign(0, c.senderSk) } }),
+      });
+      assert.equal(early.status, 200);
+      assert.equal(((await early.json()) as { balance: number }).balance, 2 * price, 'a viewer cannot settle for less than the keys it bought');
+      assert.ok(own.stats.earned >= 2 * price - 1, `the creator was paid (${own.stats.earned} ${unit})`);
+    });
+
+    it('can prepay several keys with one signature, bound to each request, and settle for what it used', async (t) => {
+      const own = await startKs();
+      t.after(() => own.close());
+      const payer = await ChannelPayer.load(wallet);
+      const want = { capacity: 8 * price, lifetime: 3600, ahead: 2 * price };
+      for (let i = 0; i < 3; i++) assert.equal((await payer.buy(own.url, keyUrl(i, own.url), price, want)).res.status, 200);
+      assert.equal(own.stats.channelPayments, 3);
+      assert.equal(own.stats.channelSignatures, 2, 'three keys, two signatures: each prepaid two keys');
+      assert.deepEqual(payer.list().map((c) => [c.balance, c.used]), [[4 * price, 3 * price]]);
+
+      // Someone who copies a header cannot spend the viewer's credit on another key.
+      const { header } = await payer.pay(own.url, price, want, new URL(keyUrl(1, own.url)).pathname);
+      assert.match(await (await buy(2, header, own.url)).text(), /request code/, 'the code is for another key');
+      assert.match(await (await buy(2, header.split('.').slice(0, 3).join('.'), own.url)).text(), /request code/, 'and the credit needs a code');
+
+      // Leaving early: settle for what was used, not what was signed.
+      const before = wallet.balance;
+      await payer.settle(own.url);
+      assert.equal(own.stats.channelsClosed, 1);
+      const earnedFor = own.stats.earned;
+      assert.ok(earnedFor <= 4 * price && earnedFor >= 3 * price - 1, `the creator was paid for the keys used (${earnedFor} ${unit}), not all the credit`);
+      assert.ok(wallet.balance > before);
     });
 
     it('lets the viewer recover its change from the mint after the creator closes and disappears', async () => {

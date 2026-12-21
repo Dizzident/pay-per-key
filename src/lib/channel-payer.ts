@@ -22,9 +22,25 @@ export interface CloseReply {
 
 interface Stored extends Omit<SenderChannel, 'funding'> {
   keyServer: string;
+  /** Value of the keys actually bought. `balance` (signed) can be higher when signing ahead. */
+  used?: number;
   funding: string[];
   /** closed-remote: the key server closed it; our change is still to be collected. */
   state: 'open' | 'closed-remote' | 'closed';
+}
+
+/** How a viewer wants a channel: its size, its lifetime, and how much to prepay with each signature. */
+export interface ChannelWant {
+  capacity: number;
+  lifetime: number;
+  /** Don't reuse a channel this close (seconds) to its expiry. */
+  margin?: number;
+  /**
+   * Sign for this much at a time instead of one key's price ("signing ahead").
+   * Fewer signatures to make and check; the viewer risks losing up to this
+   * much if the key server takes it and stops serving.
+   */
+  ahead?: number;
 }
 
 /** The message a sender signs to ask for a cooperative close. */
@@ -77,12 +93,16 @@ export class ChannelPayer {
 
   /** Open channels, with what is still unspent in each. */
   list() {
-    return this.channels.map((s) => ({ keyServer: s.keyServer, state: s.state, capacity: s.params.capacity, balance: s.balance, expiry: s.params.expiry, unit: s.params.unit }));
+    return this.channels.map((s) => ({ keyServer: s.keyServer, state: s.state, capacity: s.params.capacity, balance: s.balance, used: s.used ?? s.balance, expiry: s.params.expiry, unit: s.params.unit }));
   }
 
-  /** Total value locked in open channels and not yet signed over. */
+  /**
+   * Value in open channels not yet used for keys: what comes back when they
+   * close (including credit signed ahead, which an honest key server refunds
+   * on a cooperative close).
+   */
   get lockedRemaining() {
-    return this.channels.filter((s) => s.state === 'open').reduce((t, s) => t + s.params.capacity - s.balance, 0);
+    return this.channels.filter((s) => s.state !== 'closed').reduce((t, s) => t + s.params.capacity - (s.used ?? s.balance), 0);
   }
 
   /**
@@ -90,10 +110,11 @@ export class ChannelPayer {
    * channel (one mint swap) if there is none with room left; otherwise no
    * mint call at all.
    */
-  async pay(keyServer: string, price: number, want: { capacity: number; lifetime: number; margin?: number }): Promise<{ header: string; opened?: { capacity: number } }> {
+  async pay(keyServer: string, price: number, want: ChannelWant, path?: string): Promise<{ header: string; opened?: { capacity: number }; undo: () => Promise<void> }> {
     const now = Math.floor(Date.now() / 1000);
     const margin = want.margin ?? 120;
-    let s = this.channels.find((c) => c.keyServer === keyServer && c.state === 'open' && c.params.capacity - c.balance >= price && c.params.expiry - now > margin);
+    const used = (c: Stored) => c.used ?? c.balance;
+    let s = this.channels.find((c) => c.keyServer === keyServer && c.state === 'open' && c.params.capacity - used(c) >= price && c.params.expiry - now > margin);
     let opened: { capacity: number } | undefined;
     if (!s) {
       const offer = (await fetch(`${keyServer}/channel/info`).then((r) => (r.ok ? r.json() : undefined))) as ChannelOffer | undefined;
@@ -110,12 +131,23 @@ export class ChannelPayer {
       if (!res.ok) throw new Error(`key server refused the channel: ${await res.text()} (the funding is refundable after expiry)`);
       opened = { capacity: c.params.capacity };
     }
+    const before = { balance: s.balance, sig: s.sig, used: used(s) };
+    const spentAfter = before.used + price;
+    // Pay from credit already signed if it covers this key; otherwise sign a
+    // new balance, `ahead` beyond what this key needs (capped at capacity).
+    const balance = spentAfter <= s.balance && s.sig ? s.balance : Math.min(s.params.capacity, Math.max(spentAfter, before.used + (want.ahead ?? price)));
     const sc = this.sender(s);
-    const header = payHeader(sc, this.commitments(s), s.balance + price);
+    const header = payHeader(sc, this.commitments(s), balance, path);
     s.balance = sc.balance;
     s.sig = sc.sig;
+    s.used = spentAfter;
     await this.save();
-    return { header, opened };
+    const st = s;
+    const undo = async () => {
+      Object.assign(st, before);
+      await this.save();
+    };
+    return { header, opened, undo };
   }
 
   /** Ask each key server about our open channels, and note any it has closed (their change is collected by `settle`). */
@@ -144,21 +176,23 @@ export class ChannelPayer {
     keyServer: string,
     keyUrl: string,
     price: number,
-    want: { capacity: number; lifetime: number },
+    want: ChannelWant,
     headers: Record<string, string> = {},
   ): Promise<{ res: Response; opened?: { capacity: number } }> {
     let opened: { capacity: number } | undefined;
+    const path = new URL(keyUrl).pathname;
     for (let attempt = 0; ; attempt++) {
-      const p = await this.pay(keyServer, price, want);
+      const p = await this.pay(keyServer, price, want, path);
       opened ??= p.opened;
       const res = await fetch(keyUrl, { headers: { ...headers, 'X-PPK-Channel': p.header } });
       if (res.status === 400 && attempt === 0) {
         const why = await res.text();
         if (/channel closed|unknown channel/.test(why)) {
-          const s = this.channels.find((c) => c.keyServer === keyServer && c.state === 'open' && `${this.commitments(c).id}.${c.balance}.${c.sig}` === p.header);
+          // That last payment bought nothing: take it back, and stop using the channel.
+          await p.undo();
+          const s = this.channels.find((c) => c.keyServer === keyServer && c.state === 'open' && p.header.startsWith(`${this.commitments(c).id}.`));
           if (s) {
             s.state = 'closed-remote';
-            s.balance -= price; // that last signature bought nothing
             await this.save();
           }
           continue;
@@ -190,7 +224,11 @@ export class ChannelPayer {
         const reply = await fetch(`${s.keyServer}/channel/${cm.id}/close`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sig: bytesToHex(schnorr.sign(hexToBytes(closeMessage(cm.id)), hexToBytes(s.senderSk))) }),
+          body: JSON.stringify({
+            sig: bytesToHex(schnorr.sign(hexToBytes(closeMessage(cm.id)), hexToBytes(s.senderSk))),
+            // Signed ahead but not used: offer to settle for what we actually bought.
+            final: (s.used ?? s.balance) < s.balance ? { balance: s.used, sig: cm.sign(s.used!, s.senderSk) } : undefined,
+          }),
         }).then((r) => (r.ok ? (r.json() as Promise<CloseReply>) : undefined), () => undefined);
         if (reply) {
           proofs = cm.unblindSender(this.wallet.wallet, reply.sender.map((x) => ({ amount: x.amount, sig: x.sig as never })));

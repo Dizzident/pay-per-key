@@ -110,6 +110,8 @@ const settings = {
   subs: new Set(store.get<string[]>('subs', [])),
   mode: store.get<'online' | 'locked' | 'channel'>('mode', 'online'),
   budget: store.get<number>('budget', 40),
+  /** Channel mode: keys prepaid per signature (1, 8, or 0 for the whole video). */
+  ahead: store.get<number>('ahead', 1),
 };
 function saveSettings() {
   store.set('disabledRelays', [...settings.disabledRelays]);
@@ -117,6 +119,7 @@ function saveSettings() {
   store.set('subs', [...settings.subs]);
   store.set('mode', settings.mode);
   store.set('budget', settings.budget);
+  store.set('ahead', settings.ahead);
 }
 
 const relayName = (url: string) => config.relays.find((r) => r.url === url)?.name ?? url;
@@ -206,9 +209,10 @@ async function openWallet() {
       load: async () => localStorage.getItem(`tube-channels:${config.mint}`),
       save: async (d) => localStorage.setItem(`tube-channels:${config.mint}`, d),
     });
-    // Collect change from channels the key servers closed while we were away, and refunds of expired ones.
+    // Nothing is playing yet, so settle every channel left from an earlier
+    // visit (e.g. a closed tab): unused prepaid credit and change come back.
     const ch = channels;
-    void ch.refresh().then(() => ch.settle(undefined, { dueWithin: 0 })).then(refreshBalance, () => undefined);
+    void ch.refresh().then(() => ch.settle()).then(refreshBalance, () => undefined);
   } catch {
     wallet = undefined;
   }
@@ -566,6 +570,7 @@ async function watch(pk: string, d: string) {
     budget: settings.budget,
     mode: settings.mode,
     channels,
+    aheadSegments: settings.ahead,
     onEvent,
     sources,
     referral: terms.percent > 0 ? { pubkey: site.pubkey, percent: terms.percent } : undefined,
@@ -760,6 +765,23 @@ function network() {
           h('button', { class: 'secondary', onclick: async () => (await channels?.settle(), refreshBalance(), network()) }, 'Close all and take the change back'),
         ]
       : []),
+    h(
+      'label',
+      { class: 'budget' },
+      'With a channel, prepay per signature: ',
+      h(
+        'select',
+        { onchange: (e: Event) => ((settings.ahead = Number((e.target as HTMLSelectElement).value)), saveSettings()) },
+        ...(
+          [
+            [1, 'one key (4 s): you risk the least'],
+            [8, 'about 30 seconds: 8× fewer signatures'],
+            [0, 'the whole video: one signature'],
+          ] as const
+        ).map(([val, label]) => h('option', { value: String(val), ...(settings.ahead === val ? { selected: '' } : {}) }, label)),
+      ),
+      h('span', { class: 'muted small' }, ' (unused prepaid keys are refunded when you leave the video; if the key server stops serving, you lose what you prepaid)'),
+    ),
     h(
       'label',
       { class: 'budget' },

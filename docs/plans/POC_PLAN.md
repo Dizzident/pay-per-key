@@ -69,7 +69,8 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 - ✅ Key server: `/channel/info`, `/channel/open`, `X-PPK-Channel` payments, a signed cooperative close, closing before expiry, and closing idle channels to fund commission payouts.
 - ✅ Viewer side (`ChannelPayer`): opens on first use, pays by signature, recovers if the key server closed a channel, settles. The CLI player, browser session, ppk·tube (a "Payment channel" option) and GameHub's sponsorship all use it.
 - ✅ A millisat test mint (`npm run mint:start:msat`) for prices below 1 sat.
-- ✅ Tests: 13 channel tests on the sat and msat mints (arithmetic, attacks, cooperative close, recovery without the creator, refund after expiry, creator closing mid-use); `scripts/channel-smoke.ts` (11 browser checks); measurements in `scripts/measure.ts` and `scripts/measure-channels.ts`.
+- ✅ Tests: 17 channel tests on the sat and msat mints (arithmetic, attacks, cooperative close, recovery without the creator, refund after expiry, creator closing mid-use); `scripts/channel-smoke.ts` (15 browser checks); measurements in `scripts/measure.ts` and `scripts/measure-channels.ts`.
+- ✅ Signing ahead: one signature prepays several keys; later requests carry an HMAC request code. A cooperative close settles for what was used, refunding unused credit, also after a closed tab. There is a test showing a served viewer can't back out.
 - **Deviation:** plain keys instead of the draft's blinded keys, binary amount splits, and no MuSig2 cooperative close. Interoperability needs the exact draft.
 
 ## Later / open

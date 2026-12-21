@@ -79,11 +79,47 @@ viewer                                creator's key server                     m
 
 Fees are fixed at open. The funding covers the close fee and the creator's sweep fee, so the creator nets exactly the balance. The viewer pays every fee: open, close and sweeps.
 
+### When is the creator paid? Before each key, not at the close
+
+Each key is bought with a signature, **before** the key server releases it. That signature *is* the payment: a complete, valid mint transaction that pays the creator. Only the creator can add the second signature it needs.
+
+From that moment:
+- the viewer cannot cancel it, close the channel itself, or withdraw the locked money;
+- until expiry the funding moves only with both signatures, and the creator will never sign a lower balance than the keys it sold.
+
+The close only turns the signatures the creator holds into spendable ecash, like settling a bar tab run on a pre-authorised card hold. The test `pays before each key is served: the viewer cannot back out once it has the keys` tries every way out after receiving two keys, and each one fails:
+- the refund key before expiry is refused by the mint;
+- a swap at balance 0 signed by the viewer alone is refused by the mint;
+- a close request not signed by the viewer is refused by the key server;
+- a cooperative close asking for less than the keys bought is ignored.
+
+The creator then closes whenever it likes and is paid.
+
+The real risk is on the creator's side: **it must close before expiry**, or the viewer can take everything back (T2 in GAPS.md). That is a liveness requirement, not a hole in the payment.
+
+### Buying more of the video per signature ("signing ahead")
+
+A viewer can sign for more than one key at a time: 30 seconds' worth, or the whole video. The key server then releases the following keys against that credit without a new signature.
+
+Each such request carries a short code (an HMAC over the key's URL and the balance, keyed by the secret only the two parties share). A copied header therefore can't spend the viewer's credit on other keys.
+
+If the viewer leaves early, it closes cooperatively with a second signature for what it actually used. The key server accepts any balance down to the keys it sold, so unused credit comes back. A closed tab is settled the same way on the next visit.
+
+| Prepaid per signature | Viewer's risk if the key server takes the credit and stops serving | Key-server CPU at a billion viewers' peak (native) |
+|---|---|---|
+| One key (the default) | one segment | about 900 cores |
+| About 30 seconds (8 keys) | 8 segments | about 220 cores |
+| The whole video (e.g. 10 minutes, 150 keys) | the rest of the video | about 120 cores |
+
+A key paid from credit costs the key server one HMAC (about 4 µs in JavaScript) instead of a Schnorr check (0.79 ms in JavaScript, 29 µs native).
+
+Prepaying never protects the creator more: one key per signature already pays before every key. It moves risk to the viewer in exchange for less work per key. ppk·tube offers it under Network & wallet → "With a channel, prepay per signature".
+
 ### Who can do what
 
 | | Can | Cannot |
 |---|---|---|
-| **Viewer** | Stop paying at any time; close early and get the change at once; recover the change from the mint if the creator vanishes; reclaim everything after expiry if the creator never closed | Spend the funding alone before expiry; take back a balance it has signed; fund two channels with the same proofs |
+| **Viewer** | Stop paying at any time; close early and get the change at once, including credit it signed ahead but didn't use; recover the change from the mint if the creator vanishes; reclaim everything after expiry if the creator never closed | Spend the funding alone before expiry; take back a balance it has signed; settle for less than the keys it bought; fund two channels with the same proofs |
 | **Creator** | Close at any time at the highest balance it holds | Take more than the viewer signed; spend the viewer's change (locked to the viewer); learn who the viewer is (it sees one pseudonymous key per channel) |
 | **Mint** | See one swap at open and one at close; see that it is a two-party lock | See individual payments, or link the funding to the viewer's top-up (blind signatures) |
 | **Someone who copies a payment header** | Nothing | Replay it (balances only go up) or spend it (it needs the creator's signature too) |
@@ -121,8 +157,9 @@ All runs were local, on 2026-12-21, against three Nutshell 0.22.1 test mints:
 - checking (key server): 0.79 ms in JavaScript (noble-curves), and **29 µs** with a native secp256k1 library on the same machine (measured in the mint's container, including hashing a 1.5 kB message);
 - state per open channel: about 6 KB (parameters, funding proofs, latest balance and signature).
 
-**In the browser** (`scripts/channel-smoke.ts`, 11 checks, against the running demo):
+**In the browser** (`scripts/channel-smoke.ts`, 15 checks, against the running demo):
 - **A viewer on Commons** watched Kit Fox's 32-second video: 8 keys at 2 sat, all paid by signature. That was one channel open, then a close when the video ended. Total 19 sat for 16 sat of keys.
+- **Prepaying the whole video:** one signature covered all 4 keys of a video (8 sat). The viewer left after 2 keys and paid 4 sat plus fees. Closing the tab instead got the unused credit back on the next visit.
 - **GameHub** paid for Pete's video from a 200-sat channel it keeps with Pete: 12 sat out of the channel, no fee per key. Before channels, the same viewing cost GameHub about 24 sat.
 
 ## At a billion viewers
@@ -133,7 +170,7 @@ Same assumptions, plus a channel per creator watched per day (10 per viewer):
 |---|---|---|
 | Mint swaps with a token per key | 21 million | 62 million |
 | **Mint swaps with channels** (open, close, sweep) | **347 thousand** | **1.0 million** |
-| Signature checks at key servers | 10.4 million | 31 million: about 900 cores worldwide with a native library (25,000 in JavaScript) |
+| Signature checks at key servers | 10.4 million | 31 million: about 900 cores worldwide with a native library (25,000 in JavaScript), or about 220 if viewers prepay 30 seconds per signature |
 | Channel state | about 60 TB a day, spread over every creator's key servers, overwritten in place and dropped at expiry | |
 
 That is **60× fewer mint operations**, and the number now scales with viewer–creator relationships, not with seconds watched. Longer channels cut it further: one per creator per week is about 10× fewer again, at a privacy cost (see below).
@@ -164,7 +201,7 @@ Key servers scale out too:
   - the cooperative MuSig2 close.
 
   Interoperating with other wallets means implementing the draft exactly.
-- **Checking is CPU-bound in JavaScript (E2).** Use a native library in production.
+- **Checking is CPU-bound in JavaScript (E2).** Use a native library in production, and let viewers sign ahead.
 
 ## Next steps
 

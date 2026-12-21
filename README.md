@@ -114,7 +114,7 @@ How publishing and discovery work, and the limitations, are in [docs/TUBE.md](do
 | `src/tube/publish.ts` | Creator identities; encrypt → upload to mirrors → announce on relays |
 | `src/web/tube/`, `tube/` | The ppk·tube site (static, no backend) |
 | `src/cli/tube-demo.ts`, `tube-publish.ts` | Run the demo network; publish a video to it |
-| `scripts/channel-smoke.ts` | Browser walk-through of channel payments: a viewer, and a site sponsoring through its channel (11 checks) |
+| `scripts/channel-smoke.ts` | Browser walk-through of channel payments: a viewer, and prepaying and leaving early, a site sponsoring through its channel (15 checks) |
 | `scripts/measure-channels.ts` | An hour of channel payments on the sat and msat mints, per-payment CPU, state size, projection to a billion viewers |
 | `scripts/sites-smoke.ts` | Browser walk-through of the three sites (24 checks) |
 | `scripts/tube-smoke.ts` | Browser walk-through: discovery, search, paid playback past a censoring mirror, comments, subscriptions |

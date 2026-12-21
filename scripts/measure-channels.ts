@@ -38,6 +38,10 @@ async function hourOfViewing(mint: string, unit: string, price: number) {
   t = performance.now();
   for (let i = 1; i <= HOUR; i++) if (!check.commitments.verify(i * price, sigs[i - 1]!)) throw new Error('verify failed');
   const verifyUs = ((performance.now() - t) * 1000) / HOUR;
+  // Signing ahead: keys paid from prepaid credit carry an HMAC request code instead.
+  t = performance.now();
+  for (let i = 1; i <= HOUR; i++) check.commitments.requestCode(`/content/${'ab'.repeat(16)}/key/${i}`, capacity);
+  const codeUs = ((performance.now() - t) * 1000) / HOUR;
 
   const closed = await check.commitments.close(w.wallet, capacity, sigs[HOUR - 1]!, receiver.sk);
   mintOps++;
@@ -51,7 +55,7 @@ async function hourOfViewing(mint: string, unit: string, price: number) {
     viewerCost: start - w.balance, creatorNet, fees: start - w.balance - creatorNet,
     fundingProofs: c.funding.length, closeFee: a.closeFee,
     mintOps, mintOpsPerSegmentOnline: 2 * HOUR,
-    signUs: +signUs.toFixed(0), verifyUs: +verifyUs.toFixed(0),
+    signUs: +signUs.toFixed(0), verifyUs: +verifyUs.toFixed(0), requestCodeUs: +codeUs.toFixed(1),
     stateBytes: state.length,
   };
 }
@@ -76,6 +80,11 @@ const rows = [
 ];
 console.log(`\nA billion viewers, an hour a day each, ${creatorsPerViewerDay} creators each, peak ${peak}x average:`);
 for (const [what, n] of rows) console.log(`  ${String(what).padEnd(52)} ${fmt(n as number).padStart(8)} /day  ${fmt(perSec(n as number)).padStart(8)} /s avg  ${fmt((perSec(n as number) * peak)).padStart(8)} /s peak`);
-const verifyCores = (perSec(payments) * peak * msat.verifyUs) / 1e6;
-console.log(`  Key-server CPU for signature checks at peak: ${fmt(verifyCores)} cores at ${msat.verifyUs} µs each (pure JS), spread over every creator's key servers`);
+const NATIVE_VERIFY_US = 29; // libsecp256k1, measured in the mint container (docs/CHANNELS.md)
+for (const [label, perSig] of [['a signature per key', 1], ['a signature per 8 keys (30 s ahead)', 8], ['a signature per video (10 min)', 150]] as const) {
+  const sigs = (perSec(payments) * peak) / perSig;
+  const codes = perSec(payments) * peak - sigs;
+  const cores = (us: number) => (sigs * us + codes * msat.requestCodeUs) / 1e6;
+  console.log(`  Key-server CPU at peak, ${label.padEnd(36)} ${fmt(cores(NATIVE_VERIFY_US)).padStart(6)} cores native, ${fmt(cores(msat.verifyUs)).padStart(6)} in JS`);
+}
 console.log(`  Key-server state: ${msat.stateBytes} bytes per open channel; ${fmt(viewers * creatorsPerViewerDay)} channels a day -> ${((viewers * creatorsPerViewerDay * msat.stateBytes) / 1e12).toFixed(1)} TB, overwritten in place, dropped at expiry`);
