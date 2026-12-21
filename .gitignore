@@ -4,3 +4,5 @@ out/
 earnings*.json
 .env
 player/app.js*
+tube/app.js*
+tube/config.json

@@ -20,16 +20,21 @@
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test --test-concurrency=1 test/*.test.ts",
     "check": "npm run typecheck && npm test",
-    "build:web": "tsx src/web/build.ts"
+    "build:web": "tsx src/web/build.ts",
+    "tube:demo": "tsx src/cli/tube-demo.ts",
+    "tube:publish": "tsx src/cli/tube-publish.ts"
   },
   "dependencies": {
     "@cashu/cashu-ts": "^4.15.0",
     "@noble/curves": "^2.5.1",
     "@noble/hashes": "^2.5.1",
-    "hls.js": "^1.7.5"
+    "hls.js": "^1.7.5",
+    "nostr-tools": "^2.26.1",
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
+    "@types/ws": "^8.18.2",
     "esbuild": "^0.28.2",
     "playwright-core": "^1.66.1",
     "tsx": "^4.23.16",

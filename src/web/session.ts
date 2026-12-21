@@ -9,6 +9,8 @@ export type SegmentState = 'pending' | 'fetching' | 'paying' | 'verified' | 'fai
 export type SessionEvent =
   | { type: 'segment'; index: number; state: SegmentState; detail?: string; ms?: number }
   | { type: 'prepaid'; count: number; amount: number }
+  /** One attempt to fetch an encrypted segment from a mirror (ok: it matched the manifest hash). */
+  | { type: 'mirror'; index: number; url: string; ok: boolean; detail?: string }
   | { type: 'ledger' }
   | { type: 'stopped'; reason: string };
 
@@ -16,6 +18,13 @@ export interface SessionOptions {
   budget: number;
   mode: 'online' | 'locked';
   onEvent: (e: SessionEvent) => void;
+  /**
+   * Where the encrypted bytes of a segment can be fetched, in order of
+   * preference. Mirrors are interchangeable because every segment is checked
+   * against its hash in the signed manifest. Default: the segment's path
+   * relative to the manifest URL.
+   */
+  sources?: (index: number) => string[];
 }
 
 /**
@@ -28,12 +37,15 @@ export interface SessionOptions {
  */
 export class KeySession {
   readonly keys = new Map<number, ArrayBuffer>();
-  readonly ciphers = new Map<string, ArrayBuffer>();
+  /** Verified encrypted segments, by index. */
+  readonly ciphers = new Map<number, ArrayBuffer>();
   spent = 0;
   stopped?: string;
   purse?: PrepaidPurse;
   readonly startBalance: number;
   private inflight = new Map<number, Promise<ArrayBuffer>>();
+  private cipherInflight = new Map<number, Promise<ArrayBuffer>>();
+  private readonly urlIndex = new Map<string, number>();
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(
@@ -43,14 +55,66 @@ export class KeySession {
     readonly opts: SessionOptions,
   ) {
     this.startBalance = wallet.balance;
+    manifest.segments.forEach((_, i) => this.urlIndex.set(this.segmentUrl(i), i));
   }
 
   get cost() {
     return this.startBalance - this.wallet.balance;
   }
 
+  /** The URL the HLS playlist uses for a segment (requests for it are answered by fetchCipher). */
   segmentUrl(index: number) {
     return new URL(this.manifest.segments[index]!.uri, this.manifestUrl).href;
+  }
+
+  indexForSegmentUrl(url: string): number | undefined {
+    return this.urlIndex.get(url);
+  }
+
+  /**
+   * The encrypted bytes of a segment, from the first source whose bytes match
+   * the manifest hash. A mirror that is down, refuses, or serves altered data
+   * is skipped; nothing is ever paid for unverified bytes.
+   */
+  fetchCipher(index: number): Promise<ArrayBuffer> {
+    const done = this.ciphers.get(index);
+    if (done) return Promise.resolve(done);
+    let p = this.cipherInflight.get(index);
+    if (!p) {
+      p = this.fetchFromMirrors(index);
+      this.cipherInflight.set(index, p);
+      p.finally(() => this.cipherInflight.delete(index)).catch(() => {});
+    }
+    return p;
+  }
+
+  private async fetchFromMirrors(index: number): Promise<ArrayBuffer> {
+    const seg = this.manifest.segments[index];
+    if (!seg) throw new Error(`no segment ${index}`);
+    const sources = this.opts.sources?.(index) ?? [this.segmentUrl(index)];
+    let tampered = false;
+    for (const url of sources) {
+      const attempt = (ok: boolean, detail?: string) => this.opts.onEvent({ type: 'mirror', index, url, ok, detail });
+      try {
+        const res = await fetch(url);
+        if (!res.ok) {
+          attempt(false, `${res.status} ${res.headers.get('X-Reason') ?? res.statusText}`.trim());
+          continue;
+        }
+        const bytes = await res.arrayBuffer();
+        if (sha256Hex(new Uint8Array(bytes)) !== seg.cipherSha256) {
+          tampered = true;
+          attempt(false, 'bytes do not match the manifest hash');
+          continue;
+        }
+        attempt(true);
+        this.ciphers.set(index, bytes);
+        return bytes;
+      } catch (e) {
+        attempt(false, `unreachable (${(e as Error).message})`);
+      }
+    }
+    throw new Error(tampered ? 'mirror served tampered data (nothing paid)' : `no mirror could serve segment ${index} (nothing paid)`);
   }
 
   keyUrl(index: number) {
@@ -96,12 +160,11 @@ export class KeySession {
 
     // 1. Encrypted bytes from any mirror, checked before paying.
     emit('fetching');
-    const url = this.segmentUrl(index);
-    let cipher = this.ciphers.get(url);
-    if (!cipher) {
-      cipher = await (await fetch(url)).arrayBuffer();
-      if (sha256Hex(new Uint8Array(cipher)) !== seg.cipherSha256) return fail('mirror served tampered data (nothing paid)');
-      this.ciphers.set(url, cipher);
+    let cipher: ArrayBuffer;
+    try {
+      cipher = await this.fetchCipher(index);
+    } catch (e) {
+      return fail((e as Error).message);
     }
 
     // 2. HTTP 402 challenge.

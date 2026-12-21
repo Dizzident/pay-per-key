@@ -1,0 +1,50 @@
+/** Publish a video to the network started by `npm run tube:demo`, as any creator. */
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { RelayPool, pubkeyOf } from '../tube/nostr.ts';
+import { loadOrCreateCreator, publishProfile, publishVideo } from '../tube/publish.ts';
+
+const { values: a } = parseArgs({
+  options: {
+    root: { type: 'string', default: 'out/tube' },
+    name: { type: 'string' },
+    about: { type: 'string', default: '' },
+    input: { type: 'string' },
+    generate: { type: 'string', default: '20' },
+    title: { type: 'string' },
+    summary: { type: 'string', default: '' },
+    tags: { type: 'string', default: '' },
+    price: { type: 'string', default: '1' },
+  },
+});
+if (!a.name || !a.title) {
+  console.error('usage: npm run tube:publish -- --name "Creator Name" --title "Video title" [--input file.mp4 | --generate seconds] [--summary …] [--tags a,b] [--price sat-per-segment]');
+  process.exit(1);
+}
+const network = JSON.parse(await readFile(join(a.root!, 'network.json'), 'utf8').catch(() => {
+  console.error('No network found: start it first with npm run tube:demo');
+  process.exit(1);
+})) as { mint: string; relays: { url: string }[]; mirrors: { url: string }[] };
+
+const { creator, created } = await loadOrCreateCreator(a.root!, a.name, a.about);
+if (created) console.log(`new creator ${creator.name} (npub hex ${pubkeyOf(creator.nostrSk)}); key server port ${creator.keyServerPort}`);
+const pool = new RelayPool(network.relays.map((r) => r.url));
+const blossoms = network.mirrors.map((m) => m.url);
+await publishProfile(creator, pool, blossoms, console.log);
+const r = await publishVideo(creator, {
+  input: a.input,
+  generate: a.input ? undefined : { source: 'testsrc2=size=640x360:rate=25', seconds: Number(a.generate), tone: 440 },
+  title: a.title,
+  summary: a.summary!,
+  hashtags: a.tags!.split(',').map((t) => t.trim()).filter(Boolean),
+  pricePerSegment: Number(a.price),
+  mint: network.mint,
+  blossoms,
+  relays: pool,
+  root: a.root!,
+  log: console.log,
+});
+pool.close();
+console.log(`published ${r.address}`);
+if (created) console.log('The running demo starts this creator\'s key server within 5 seconds.');

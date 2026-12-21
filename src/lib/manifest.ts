@@ -62,3 +62,19 @@ export function verifyManifest(signed: SignedManifest, expectedCreator?: string)
     return { ok: false, reason: 'malformed segments' };
   return { ok: true, manifest: m };
 }
+
+/**
+ * Standard HLS playlist; each segment's key URI points at the (402-paywalled)
+ * key server. `segmentUri` lets a client point segments somewhere other than
+ * the relative paths in the manifest (e.g. hash-addressed mirrors).
+ */
+export function hlsPlaylist(m: Manifest, segmentUri: (s: SegmentEntry) => string = (s) => s.uri): string {
+  const target = Math.ceil(Math.max(...m.segments.map((s) => s.duration)));
+  const lines = ['#EXTM3U', '#EXT-X-VERSION:3', `#EXT-X-TARGETDURATION:${target}`, '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-PLAYLIST-TYPE:VOD'];
+  for (const s of m.segments) {
+    lines.push(`#EXT-X-KEY:METHOD=AES-128,URI="${m.keyServer}/content/${m.contentId}/key/${s.index}",IV=0x${s.iv}`);
+    lines.push(`#EXTINF:${s.duration.toFixed(6)},`, segmentUri(s));
+  }
+  lines.push('#EXT-X-ENDLIST', '');
+  return lines.join('\n');
+}

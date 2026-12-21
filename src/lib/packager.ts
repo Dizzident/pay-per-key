@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { encryptSegment, newIv, newSegmentKey, sha256Hex, signManifest, type CreatorKeys } from './crypto.ts';
-import { computeContentId, type Manifest, type SegmentEntry, type SignedManifest } from './manifest.ts';
+import { computeContentId, hlsPlaylist, type Manifest, type SegmentEntry, type SignedManifest } from './manifest.ts';
 
 const run = promisify(execFile);
 
@@ -12,6 +12,12 @@ export interface PackageOptions {
   /** Input media file. If omitted, a synthetic test pattern of `generateSeconds` is used. */
   input?: string;
   generateSeconds?: number;
+  /** ffmpeg lavfi video source for generated content (default testsrc2), e.g. `mandelbrot=size=640x360:rate=25`. */
+  generateSource?: string;
+  /** Tone frequency for generated audio (default 440 Hz). */
+  generateTone?: number;
+  /** Also write an unencrypted preview frame (`thumb.jpg`) to the public directory. */
+  thumbnail?: boolean;
   title: string;
   segmentSeconds: number;
   pricePerSegment: number;
@@ -28,6 +34,8 @@ export interface PackageResult {
   publicDir: string;
   privateDir: string;
   signed: SignedManifest;
+  /** Path of the preview frame, when `thumbnail` was requested. */
+  thumbnail?: string;
 }
 
 /** Split media into HLS segments with ffmpeg (unencrypted, in a temp dir). */
@@ -36,8 +44,9 @@ async function segment(opts: PackageOptions, workDir: string): Promise<{ file: s
   const inputArgs = opts.input
     ? ['-i', opts.input]
     : [
-        '-f', 'lavfi', '-i', `testsrc2=size=640x360:rate=25:duration=${opts.generateSeconds ?? 12}`,
-        '-f', 'lavfi', '-i', `sine=frequency=440:duration=${opts.generateSeconds ?? 12}`,
+        '-f', 'lavfi', '-i', opts.generateSource ?? 'testsrc2=size=640x360:rate=25',
+        '-f', 'lavfi', '-i', `sine=frequency=${opts.generateTone ?? 440}`,
+        '-t', String(opts.generateSeconds ?? 12),
       ];
   await run('ffmpeg', [
     '-hide_banner', '-loglevel', 'error', '-y',
@@ -119,6 +128,13 @@ export async function packageContent(opts: PackageOptions): Promise<PackageResul
     for (const [i, e] of entries.entries()) await writeFile(join(publicDir, e.uri), ciphers[i]!);
     await writeFile(join(publicDir, 'manifest.json'), JSON.stringify(signed, null, 2));
     await writeFile(join(publicDir, 'index.m3u8'), hlsPlaylist(manifest));
+    let thumbnail: string | undefined;
+    if (opts.thumbnail) {
+      // A free, unencrypted preview frame from the middle of the video.
+      thumbnail = join(publicDir, 'thumb.jpg');
+      const mid = segs[Math.floor(segs.length / 2)]!;
+      await run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', join(work, mid.file), '-frames:v', '1', '-vf', 'scale=480:-2:out_range=full,format=yuvj420p', '-q:v', '4', thumbnail]);
+    }
     await writeFile(join(privateDir, 'keys.json'), JSON.stringify({ contentId: manifest.contentId, keys }, null, 2), { mode: 0o600 });
     await addToCatalog(join(opts.outDir, 'public'), {
       contentId: manifest.contentId,
@@ -130,23 +146,13 @@ export async function packageContent(opts: PackageOptions): Promise<PackageResul
       createdAt,
     });
 
-    return { contentId: manifest.contentId, publicDir, privateDir, signed };
+    return { contentId: manifest.contentId, publicDir, privateDir, signed, thumbnail };
   } finally {
     await rm(work, { recursive: true, force: true });
   }
 }
 
-/** Standard HLS playlist; each segment's key URI points at the (402-paywalled) key server. */
-export function hlsPlaylist(m: Manifest): string {
-  const target = Math.ceil(Math.max(...m.segments.map((s) => s.duration)));
-  const lines = ['#EXTM3U', '#EXT-X-VERSION:3', `#EXT-X-TARGETDURATION:${target}`, '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-PLAYLIST-TYPE:VOD'];
-  for (const s of m.segments) {
-    lines.push(`#EXT-X-KEY:METHOD=AES-128,URI="${m.keyServer}/content/${m.contentId}/key/${s.index}",IV=0x${s.iv}`);
-    lines.push(`#EXTINF:${s.duration.toFixed(6)},`, s.uri);
-  }
-  lines.push('#EXT-X-ENDLIST', '');
-  return lines.join('\n');
-}
+export { hlsPlaylist } from './manifest.ts';
 
 export interface CatalogEntry {
   contentId: string;

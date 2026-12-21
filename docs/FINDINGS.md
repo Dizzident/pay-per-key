@@ -122,3 +122,12 @@ Each key is verified within about 15 ms once prepaid. A standard HLS player only
 Paying as you watch needs a small buffer. hls.js normally buffers about 30 s ahead, which would mean paying for segments the viewer may never watch. The player caps the buffer at about 8 s and buys nothing until play is pressed.
 
 **A bug the visible-window run found:** with real playback timing, hls.js sometimes cancels a key request while the key is still being bought. hls.js only asks again once the loader reports the cancellation (`onAbort`). The custom loader didn't report it, so playback froze after the first segment, having paid for a key hls.js never used. The loader now reports cancellations. A purchase already under way still completes and its key is cached, so the retry gets the key straight away without paying again. Verified in a visible Brave window: paid-to-creator equals keys bought in every run. To trace the loader in the browser console, set `localStorage.ppkDebug = "1"`.
+
+## 8. Publishing and discovery need no platform (Phase 5)
+
+The ppk·tube demo announces videos on Nostr relays and stores them on Blossom mirrors; see [TUBE.md](TUBE.md).
+
+- **Censorship by one relay or one mirror fails, provided the viewer uses more than one.** In the demo, Relay B refuses Rosa Quill and Mirror A answers 451 for her content, yet her videos are listed ("on 1 of 2 relays") and play to the end, served by Mirror B with every segment hash-checked. Only a viewer who uses Relay B alone loses her.
+- **One signature covers everything.** The video event pins the manifest by hash, and the manifest pins every segment by hash. A relay can withhold events but not forge them, and a mirror can refuse bytes but not alter them.
+- **Discovery is weaker than a platform's.** There are no global view counts or trending lists, and search depends on each relay supporting it. Recommendations would have to come from curators that viewers choose.
+- **The economics are unchanged.** A 20-second video paid per segment cost 5 sat to the creator and 14 sat in total, and nobody pays the mirrors yet.

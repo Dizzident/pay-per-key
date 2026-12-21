@@ -39,7 +39,18 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 - ✅ The manifest check and wallet code are now shared between Node and the browser (`iso.ts`, pluggable `ProofStore`).
 - ✅ Checked headless in Brave: both modes play through; a budget stop halts buying before the next payment.
 
+## Phase 5: Publishing and discovery, a YouTube-style site ✅ COMPLETED (2026-12-21)
+- ✅ Creators are Nostr key pairs. Videos are announced as NIP-71 events (kind 34235) that pin the signed manifest by sha256.
+- ✅ Storage on Blossom mirrors (BUD-01/02/03), addressed by hash. The player fetches each segment from the first mirror whose bytes match, and pays only after that.
+- ✅ The ppk·tube site, with no backend: home, topics, search (NIP-50), channels, subscriptions kept in the browser, comments (NIP-22), and a network page to switch relays and mirrors off.
+- ✅ Demo network: Relay B refuses one creator and Mirror A takes her videos down (451). She stays reachable through the others.
+- ✅ Publishing CLI for any new creator; the running demo starts their key server automatically.
+- ✅ Tests: Node tests for relay, Blossom and publish→discover (3); a scripted browser walk-through in Brave (17 checks); played by hand in Chrome.
+- **Note:** the demo relay and Blossom server are minimal implementations of their protocols. Real ones (strfry, nostr-rs-relay, a production Blossom server) can replace them unchanged.
+
 ## Later / open
+- Curators (NIP-51 lists) as chosen recommendation sources; paying mirrors per byte with the same 402 flow; pay-to-comment against spam.
+- One creator key instead of separate Nostr and Ed25519 keys.
 - ⏳ A threshold key-release committee, so the creator doesn't need to stay online.
 - ⏳ A ZK eligibility proof (age) via Longfellow ZK or Self.
 - ⏳ Manifest discovery and distribution over Nostr; segment distribution over BitTorrent or IPFS.

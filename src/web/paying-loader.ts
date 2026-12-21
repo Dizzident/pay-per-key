@@ -20,8 +20,9 @@ type LoaderCtor = new (config: HlsConfig) => Loader<LoaderContext>;
 
 /**
  * An hls.js loader that routes AES-128 key requests through the KeySession
- * (which answers HTTP 402s by paying) and serves segments the session already
- * downloaded and verified from memory. Everything else uses the default loader.
+ * (which answers HTTP 402s by paying) and serves segments through the session,
+ * which fetches them from any mirror and checks them against the signed
+ * manifest. Everything else (the playlist) uses the default loader.
  */
 export function payingLoader(session: KeySession): LoaderCtor {
   const Base = Hls.DefaultConfig.loader as unknown as LoaderCtor;
@@ -33,10 +34,10 @@ export function payingLoader(session: KeySession): LoaderCtor {
 
     override load(context: LoaderContext, config: LoaderConfiguration, callbacks: LoaderCallbacks<LoaderContext>): void {
       const generation = ++this.generation;
-      const index = context.type === 'key' ? session.indexForKeyUrl(context.url) : undefined;
-      const cached = context.type === 'media-fragment' ? session.ciphers.get(context.url) : undefined;
-      debug(`load ${context.type} ${context.url.split('/').slice(-2).join('/')} -> ${index !== undefined ? 'buy key' : cached ? 'cache' : 'network'}`);
-      if (index === undefined && !cached) return super.load(context, config, callbacks);
+      const keyIndex = context.type === 'key' ? session.indexForKeyUrl(context.url) : undefined;
+      const segIndex = context.type === 'media-fragment' ? session.indexForSegmentUrl(context.url) : undefined;
+      debug(`load ${context.type} ${context.url.split('/').slice(-2).join('/')} -> ${keyIndex !== undefined ? 'buy key' : segIndex !== undefined ? 'verified mirrors' : 'network'}`);
+      if (keyIndex === undefined && segIndex === undefined) return super.load(context, config, callbacks);
 
       this.context = context;
       this.stats = freshStats();
@@ -52,13 +53,16 @@ export function payingLoader(session: KeySession): LoaderCtor {
         // which would detach (empty) the copy we keep for re-use.
         callbacks.onSuccess({ url: context.url, data: data.slice(0) }, stats, context, null);
       };
-      // Always answer asynchronously, like a real network load would.
-      if (cached) return void setTimeout(() => done(cached), 0);
-      session.buyKey(index!).then(done, (e: Error) => {
-        if (!current()) return;
-        this.pending = undefined;
-        callbacks.onError({ code: 402, text: e.message }, context, null, stats);
-      });
+      const work = keyIndex !== undefined ? session.buyKey(keyIndex) : session.fetchCipher(segIndex!);
+      // Answer asynchronously even when cached, like a real network load would.
+      work.then(
+        (data) => setTimeout(() => done(data), 0),
+        (e: Error) => {
+          if (!current()) return;
+          this.pending = undefined;
+          callbacks.onError({ code: keyIndex !== undefined ? 402 : 404, text: e.message }, context, null, stats);
+        },
+      );
     }
 
     override abort(): void {

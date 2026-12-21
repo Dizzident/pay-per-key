@@ -1,0 +1,420 @@
+/**
+ * The discovery layer, shared by the browser app, the publisher and the tests.
+ *
+ * Publishing and finding videos uses Nostr: a creator is a keypair, a video is
+ * a signed event (NIP-71, kind 34235) sent to any number of relays, and a
+ * client reads from whichever relays it chooses. No relay is special: if one
+ * drops a creator, the same signed event is still on the others.
+ *
+ * Only pure helpers from nostr-tools are used (signing, verifying, encoding);
+ * the relay connections are a small client over the standard WebSocket so the
+ * app can show exactly which relay said what.
+ */
+import { finalizeEvent, getPublicKey, verifyEvent, type Event as NostrEvent, type EventTemplate } from 'nostr-tools/pure';
+import { hexToBytes } from '../lib/iso.ts';
+
+export type { NostrEvent };
+
+export interface Filter {
+  ids?: string[];
+  authors?: string[];
+  kinds?: number[];
+  since?: number;
+  until?: number;
+  limit?: number;
+  /** NIP-50 full-text search (relays that do not support it ignore it). */
+  search?: string;
+  [tag: `#${string}`]: string[] | undefined;
+}
+
+export const KIND = {
+  profile: 0,
+  deletion: 5,
+  comment: 1111, // NIP-22
+  blossomServers: 10063, // BUD-03
+  blossomAuth: 24242, // BUD-02
+  video: 34235, // NIP-71, addressable (editable) normal video
+} as const;
+
+export const now = () => Math.floor(Date.now() / 1000);
+
+export function sign(template: Omit<EventTemplate, 'created_at'> & { created_at?: number }, skHex: string): NostrEvent {
+  return finalizeEvent({ created_at: now(), ...template }, hexToBytes(skHex));
+}
+
+export const pubkeyOf = (skHex: string) => getPublicKey(hexToBytes(skHex));
+export const tagValue = (ev: NostrEvent, name: string) => ev.tags.find((t) => t[0] === name)?.[1];
+export const tagValues = (ev: NostrEvent, name: string) => ev.tags.filter((t) => t[0] === name).map((t) => t[1]!);
+
+export const isReplaceable = (k: number) => k === 0 || k === 3 || (k >= 10000 && k < 20000);
+export const isAddressable = (k: number) => k >= 30000 && k < 40000;
+export const isEphemeral = (k: number) => k >= 20000 && k < 30000;
+
+/** The key under which only the newest version of an event is kept (NIP-01), or undefined for regular events. */
+export function replaceKey(ev: NostrEvent): string | undefined {
+  if (isReplaceable(ev.kind)) return `${ev.kind}:${ev.pubkey}`;
+  if (isAddressable(ev.kind)) return `${ev.kind}:${ev.pubkey}:${tagValue(ev, 'd') ?? ''}`;
+  return undefined;
+}
+
+/** Text a NIP-50 search matches against: content, title, summary and hashtags. */
+export function searchableText(ev: NostrEvent): string {
+  return [ev.content, tagValue(ev, 'title'), tagValue(ev, 'summary'), ...tagValues(ev, 't')].join(' ').toLowerCase();
+}
+
+export function matchFilter(f: Filter, ev: NostrEvent): boolean {
+  if (f.ids && !f.ids.includes(ev.id)) return false;
+  if (f.authors && !f.authors.includes(ev.pubkey)) return false;
+  if (f.kinds && !f.kinds.includes(ev.kind)) return false;
+  if (f.since !== undefined && ev.created_at < f.since) return false;
+  if (f.until !== undefined && ev.created_at > f.until) return false;
+  for (const [k, values] of Object.entries(f)) {
+    if (!k.startsWith('#') || !Array.isArray(values)) continue;
+    const name = k.slice(1);
+    if (!ev.tags.some((t) => t[0] === name && values.includes(t[1]!))) return false;
+  }
+  if (f.search) {
+    const text = searchableText(ev);
+    if (!f.search.toLowerCase().split(/\s+/).filter(Boolean).every((w) => text.includes(w))) return false;
+  }
+  return true;
+}
+
+export type RelayStatus = 'connecting' | 'open' | 'failed';
+
+export interface QueryResult {
+  events: NostrEvent[];
+  /** Event id -> relays that returned it. */
+  seenOn: Map<string, string[]>;
+  /** Relay -> why it returned nothing (unreachable, timed out, CLOSED reason). */
+  errors: Map<string, string>;
+}
+
+type Listener = (msg: unknown[]) => void;
+
+/**
+ * Talks to several relays at once. Every event received is signature-checked
+ * and re-matched against the filter, so a relay can withhold events but cannot
+ * forge or inject them.
+ */
+export class RelayPool {
+  readonly status = new Map<string, RelayStatus>();
+  private sockets = new Map<string, Promise<WebSocket>>();
+  private listeners = new Map<string, Map<string, Listener>>();
+  private counter = 0;
+
+  constructor(
+    public urls: string[],
+    private readonly connectTimeoutMs = 3000,
+  ) {}
+
+  private connect(url: string): Promise<WebSocket> {
+    let p = this.sockets.get(url);
+    if (p) return p;
+    this.status.set(url, 'connecting');
+    p = new Promise<WebSocket>((resolve, reject) => {
+      const ws = new WebSocket(url);
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error('connect timeout'));
+      }, this.connectTimeoutMs);
+      ws.onopen = () => {
+        clearTimeout(timer);
+        this.status.set(url, 'open');
+        resolve(ws);
+      };
+      ws.onerror = () => {
+        clearTimeout(timer);
+        reject(new Error('unreachable'));
+      };
+      ws.onclose = () => {
+        this.sockets.delete(url);
+        if (this.status.get(url) === 'open') this.status.delete(url);
+      };
+      ws.onmessage = (m) => {
+        let msg: unknown[];
+        try {
+          msg = JSON.parse(String(m.data)) as unknown[];
+        } catch {
+          return;
+        }
+        const key = typeof msg[1] === 'string' ? msg[1] : '';
+        this.listeners.get(url)?.get(key)?.(msg);
+      };
+    });
+    p.catch(() => {
+      this.status.set(url, 'failed');
+      this.sockets.delete(url);
+    });
+    this.sockets.set(url, p);
+    return p;
+  }
+
+  private listen(url: string, key: string, fn: Listener) {
+    if (!this.listeners.has(url)) this.listeners.set(url, new Map());
+    this.listeners.get(url)!.set(key, fn);
+    return () => this.listeners.get(url)?.delete(key);
+  }
+
+  /** Ask every relay, wait for each one's end-of-stored-events (or a timeout), merge and verify. */
+  async query(filters: Filter[], timeoutMs = 4000): Promise<QueryResult> {
+    const byId = new Map<string, NostrEvent>();
+    const seenOn = new Map<string, string[]>();
+    const errors = new Map<string, string>();
+    await Promise.all(
+      this.urls.map(async (url) => {
+        let ws: WebSocket;
+        try {
+          ws = await this.connect(url);
+        } catch (e) {
+          errors.set(url, (e as Error).message);
+          return;
+        }
+        const sub = `q${++this.counter}`;
+        await new Promise<void>((resolve) => {
+          const finish = (err?: string) => {
+            clearTimeout(timer);
+            off();
+            if (err) errors.set(url, err);
+            try {
+              ws.send(JSON.stringify(['CLOSE', sub]));
+            } catch {}
+            resolve();
+          };
+          const timer = setTimeout(() => finish('timed out'), timeoutMs);
+          const off = this.listen(url, sub, (msg) => {
+            if (msg[0] === 'EOSE') return finish();
+            if (msg[0] === 'CLOSED') return finish(String(msg[2] ?? 'closed by relay'));
+            if (msg[0] !== 'EVENT') return;
+            const ev = msg[2] as NostrEvent;
+            if (!filters.some((f) => matchFilter({ ...f, search: undefined }, ev)) || !verifyEvent(ev)) return;
+            byId.set(ev.id, ev);
+            seenOn.set(ev.id, [...(seenOn.get(ev.id) ?? []), url]);
+          });
+          ws.send(JSON.stringify(['REQ', sub, ...filters]));
+        });
+      }),
+    );
+    // Relays that ignore NIP-50 return everything: apply the search here too.
+    const events = [...byId.values()].filter((ev) => filters.some((f) => matchFilter(f, ev)));
+    return { events: newestVersions(events).sort((a, b) => b.created_at - a.created_at), seenOn, errors };
+  }
+
+  /** Send an event to every relay; returns each relay's OK / refusal message. */
+  async publish(ev: NostrEvent, timeoutMs = 4000): Promise<Map<string, { ok: boolean; message: string }>> {
+    const out = new Map<string, { ok: boolean; message: string }>();
+    await Promise.all(
+      this.urls.map(async (url) => {
+        try {
+          const ws = await this.connect(url);
+          const result = await new Promise<{ ok: boolean; message: string }>((resolve) => {
+            const timer = setTimeout(() => {
+              off();
+              resolve({ ok: false, message: 'timed out' });
+            }, timeoutMs);
+            const off = this.listen(url, ev.id, (msg) => {
+              if (msg[0] !== 'OK') return;
+              clearTimeout(timer);
+              off();
+              resolve({ ok: msg[2] === true, message: String(msg[3] ?? '') });
+            });
+            ws.send(JSON.stringify(['EVENT', ev]));
+          });
+          out.set(url, result);
+        } catch (e) {
+          out.set(url, { ok: false, message: (e as Error).message });
+        }
+      }),
+    );
+    return out;
+  }
+
+  close() {
+    for (const p of this.sockets.values()) p.then((ws) => ws.close()).catch(() => {});
+    this.sockets.clear();
+  }
+}
+
+/** Keep only the newest version of replaceable/addressable events (relays may hold different versions). */
+export function newestVersions(events: NostrEvent[]): NostrEvent[] {
+  const best = new Map<string, NostrEvent>();
+  for (const ev of events) {
+    const key = replaceKey(ev) ?? ev.id;
+    const cur = best.get(key);
+    if (!cur || ev.created_at > cur.created_at || (ev.created_at === cur.created_at && ev.id < cur.id)) best.set(key, ev);
+  }
+  return [...best.values()];
+}
+
+// ---------------------------------------------------------------- videos
+
+/** What a pay-per-key video announcement carries, parsed from a NIP-71 event. */
+export interface VideoInfo {
+  event: NostrEvent;
+  /** NIP-33 address `34235:<pubkey>:<d>`, stable across metadata edits. */
+  address: string;
+  pubkey: string;
+  d: string;
+  title: string;
+  summary: string;
+  publishedAt: number;
+  hashtags: string[];
+  duration: number;
+  /** sha256 of the signed manifest bytes: the event (signed by the creator's Nostr key) pins the manifest. */
+  manifestSha256: string;
+  /** Where the manifest blob can be fetched (url + fallbacks). */
+  manifestUrls: string[];
+  thumbnails: string[];
+  /** Advertised price; the manifest is authoritative and is checked before paying. */
+  price: { amount: number; unit: string; perSeconds: number };
+  keyServer: string;
+  mint: string;
+}
+
+const PPK_MANIFEST_MIME = 'application/vnd.pay-per-key.manifest+json';
+export const PPK_TAG = 'pay-per-key';
+
+export function videoEvent(v: {
+  contentId: string;
+  title: string;
+  summary: string;
+  hashtags: string[];
+  duration: number;
+  manifestSha256: string;
+  manifestUrls: string[];
+  thumbnailUrls: string[];
+  dim: string;
+  price: { amount: number; unit: string; perSeconds: number };
+  keyServer: string;
+  mint: string;
+  publishedAt?: number;
+}): Omit<EventTemplate, 'created_at'> {
+  const [url, ...fallbacks] = v.manifestUrls;
+  return {
+    kind: KIND.video,
+    content: v.summary,
+    tags: [
+      ['d', v.contentId],
+      ['title', v.title],
+      ['published_at', String(v.publishedAt ?? now())],
+      ['alt', `Pay-per-key video: ${v.title}. Encrypted; keys are sold per segment over HTTP 402.`],
+      [
+        'imeta',
+        `url ${url}`,
+        `x ${v.manifestSha256}`,
+        `m ${PPK_MANIFEST_MIME}`,
+        `dim ${v.dim}`,
+        `duration ${v.duration.toFixed(3)}`,
+        ...v.thumbnailUrls.map((u) => `image ${u}`),
+        ...fallbacks.map((u) => `fallback ${u}`),
+        'service blossom',
+      ],
+      ...[PPK_TAG, ...v.hashtags].map((t) => ['t', t.toLowerCase()]),
+      ['ppk-price', String(v.price.amount), v.price.unit, String(v.price.perSeconds)],
+      ['ppk-keyserver', v.keyServer],
+      ['ppk-mint', v.mint],
+    ],
+  };
+}
+
+/** Parse a video announcement; undefined if it is not a (well-formed) pay-per-key video. */
+export function parseVideo(ev: NostrEvent): VideoInfo | undefined {
+  if (ev.kind !== KIND.video) return undefined;
+  const imeta = ev.tags.find((t) => t[0] === 'imeta' && t.includes(`m ${PPK_MANIFEST_MIME}`));
+  const price = ev.tags.find((t) => t[0] === 'ppk-price');
+  const d = tagValue(ev, 'd');
+  if (!imeta || !price || !d) return undefined;
+  const fields = imeta.slice(1).map((f) => [f.slice(0, f.indexOf(' ')), f.slice(f.indexOf(' ') + 1)] as const);
+  const get = (k: string) => fields.filter(([f]) => f === k).map(([, v]) => v);
+  const sha = get('x')[0];
+  if (!sha || !/^[0-9a-f]{64}$/.test(sha)) return undefined;
+  return {
+    event: ev,
+    address: `${KIND.video}:${ev.pubkey}:${d}`,
+    pubkey: ev.pubkey,
+    d,
+    title: tagValue(ev, 'title') ?? '(untitled)',
+    summary: ev.content,
+    publishedAt: Number(tagValue(ev, 'published_at') ?? ev.created_at),
+    hashtags: tagValues(ev, 't').filter((t) => t !== PPK_TAG),
+    duration: Number(get('duration')[0] ?? 0),
+    manifestSha256: sha,
+    manifestUrls: [...get('url'), ...get('fallback')],
+    thumbnails: get('image'),
+    price: { amount: Number(price[1]), unit: price[2] ?? 'sat', perSeconds: Number(price[3] ?? 4) },
+    keyServer: tagValue(ev, 'ppk-keyserver') ?? '',
+    mint: tagValue(ev, 'ppk-mint') ?? '',
+  };
+}
+
+export interface Profile {
+  name: string;
+  about: string;
+  picture?: string;
+}
+
+export function parseProfile(ev: NostrEvent | undefined): Profile | undefined {
+  if (!ev) return undefined;
+  try {
+    const p = JSON.parse(ev.content) as Partial<Profile> & { display_name?: string };
+    return { name: String(p.display_name || p.name || ''), about: String(p.about ?? ''), picture: p.picture };
+  } catch {
+    return undefined;
+  }
+}
+
+/** NIP-22 comment on an addressable event (the video). */
+export function commentEvent(video: VideoInfo, text: string, relayHint = ''): Omit<EventTemplate, 'created_at'> {
+  return {
+    kind: KIND.comment,
+    content: text,
+    tags: [
+      ['A', video.address, relayHint],
+      ['K', String(KIND.video)],
+      ['P', video.pubkey],
+      ['a', video.address, relayHint],
+      ['e', video.event.id, relayHint],
+      ['k', String(KIND.video)],
+      ['p', video.pubkey],
+    ],
+  };
+}
+
+// ---------------------------------------------------------------- blossom
+
+/** BUD-02 upload authorization: a short-lived signed event naming the blob's hash. */
+export function blossomAuth(skHex: string, sha256: string, what: string): string {
+  const ev = sign(
+    {
+      kind: KIND.blossomAuth,
+      content: `Upload ${what}`,
+      tags: [
+        ['t', 'upload'],
+        ['x', sha256],
+        ['expiration', String(now() + 300)],
+      ],
+    },
+    skHex,
+  );
+  const utf8 = new TextEncoder().encode(JSON.stringify(ev));
+  return `Nostr ${btoa(Array.from(utf8, (c) => String.fromCharCode(c)).join(''))}`;
+}
+
+export interface BlobDescriptor {
+  url: string;
+  sha256: string;
+  size: number;
+  type: string;
+  uploaded: number;
+}
+
+/** PUT a blob to a Blossom server (BUD-02). */
+export async function uploadBlob(server: string, bytes: Uint8Array, type: string, sha256: string, skHex: string, what = 'blob'): Promise<BlobDescriptor> {
+  const res = await fetch(`${server.replace(/\/$/, '')}/upload`, {
+    method: 'PUT',
+    headers: { Authorization: blossomAuth(skHex, sha256, what), 'Content-Type': type, 'X-SHA-256': sha256 },
+    body: bytes as BodyInit,
+  });
+  if (!res.ok) throw new Error(`${server}: ${res.status} ${res.headers.get('X-Reason') ?? (await res.text())}`);
+  return (await res.json()) as BlobDescriptor;
+}

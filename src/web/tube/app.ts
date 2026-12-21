@@ -1,0 +1,758 @@
+/**
+ * ppk·tube: a video site with no backend. Everything on screen is assembled in
+ * the browser from servers the viewer chooses:
+ *   - Nostr relays: who published what (signed announcements, profiles, comments)
+ *   - Blossom mirrors: the encrypted video, addressed by hash
+ *   - the creator's key server: per-segment keys, sold for ecash (HTTP 402)
+ *   - a Cashu mint: the viewer's anonymous wallet
+ * Nothing from a relay is trusted as HTML; every check that matters is done here.
+ */
+import Hls from 'hls.js';
+import { generateSecretKey } from 'nostr-tools/pure';
+import { npubEncode } from 'nostr-tools/nip19';
+import { bytesToHex, sha256Hex } from '../../lib/iso.ts';
+import { hlsPlaylist, verifyManifest, type Manifest, type SignedManifest } from '../../lib/manifest.ts';
+import { ViewerWallet } from '../../lib/viewer-wallet.ts';
+import { KeySession, type SessionEvent } from '../session.ts';
+import { payingLoader } from '../paying-loader.ts';
+import {
+  KIND,
+  PPK_TAG,
+  RelayPool,
+  commentEvent,
+  parseProfile,
+  parseVideo,
+  pubkeyOf,
+  sign,
+  tagValues,
+  type NostrEvent,
+  type Profile,
+  type VideoInfo,
+} from '../../tube/nostr.ts';
+
+// ------------------------------------------------------------------ helpers
+
+type Child = Node | string | number | null | undefined | false;
+function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<string, unknown> = {}, ...children: (Child | Child[])[]): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v as EventListener);
+    else if (k === 'class') el.className = String(v);
+    else if (k === 'value' || k === 'checked' || k === 'disabled') (el as unknown as Record<string, unknown>)[k] = v;
+    else el.setAttribute(k, String(v));
+  }
+  for (const c of children.flat()) if (c !== null && c !== undefined && c !== false) el.append(c instanceof Node ? c : String(c));
+  return el;
+}
+const $ = (id: string) => document.getElementById(id)!;
+const safeUrl = (u: string | undefined) => (u && /^https?:\/\//.test(u) ? u : undefined);
+const origin = (u: string) => {
+  try {
+    return new URL(u).origin;
+  } catch {
+    return u;
+  }
+};
+const short = (s: string, n = 8) => (s.length > n ? `${s.slice(0, n)}…` : s);
+const fmtDuration = (s: number) => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}`;
+function ago(unix: number) {
+  const s = Math.max(1, Math.floor(Date.now() / 1000) - unix);
+  for (const [unit, n] of [['year', 31536000], ['month', 2592000], ['day', 86400], ['hour', 3600], ['minute', 60]] as const)
+    if (s >= n) return `${Math.floor(s / n)} ${unit}${Math.floor(s / n) > 1 ? 's' : ''} ago`;
+  return 'just now';
+}
+const perMinute = (v: VideoInfo) => Math.round((v.price.amount * 60) / (v.price.perSeconds || 4));
+const totalPrice = (v: VideoInfo) => Math.ceil(v.duration / (v.price.perSeconds || 4)) * v.price.amount;
+
+// ------------------------------------------------------------------ state
+
+interface ServerInfo {
+  url: string;
+  name: string;
+  note: string;
+}
+interface Config {
+  mint: string;
+  relays: ServerInfo[];
+  mirrors: ServerInfo[];
+}
+const config = (await (await fetch('config.json')).json()) as Config;
+
+const store = {
+  get<T>(k: string, d: T): T {
+    try {
+      const v = localStorage.getItem(`tube:${k}`);
+      return v === null ? d : (JSON.parse(v) as T);
+    } catch {
+      return d;
+    }
+  },
+  set(k: string, v: unknown) {
+    localStorage.setItem(`tube:${k}`, JSON.stringify(v));
+  },
+};
+const settings = {
+  disabledRelays: new Set(store.get<string[]>('disabledRelays', [])),
+  disabledMirrors: new Set(store.get<string[]>('disabledMirrors', [])),
+  subs: new Set(store.get<string[]>('subs', [])),
+  mode: store.get<'online' | 'locked'>('mode', 'online'),
+  budget: store.get<number>('budget', 40),
+};
+function saveSettings() {
+  store.set('disabledRelays', [...settings.disabledRelays]);
+  store.set('disabledMirrors', [...settings.disabledMirrors]);
+  store.set('subs', [...settings.subs]);
+  store.set('mode', settings.mode);
+  store.set('budget', settings.budget);
+}
+
+const relayName = (url: string) => config.relays.find((r) => r.url === url)?.name ?? url;
+const mirrorName = (url: string) => config.mirrors.find((m) => origin(m.url) === origin(url))?.name ?? origin(url);
+const enabledRelays = () => config.relays.map((r) => r.url).filter((u) => !settings.disabledRelays.has(u));
+let pool = new RelayPool(enabledRelays());
+function resetPool() {
+  pool.close();
+  pool = new RelayPool(enabledRelays());
+  videos.clear();
+}
+
+const videos = new Map<string, { v: VideoInfo; seenOn: string[] }>();
+const profiles = new Map<string, Profile>();
+const serverLists = new Map<string, string[]>();
+/** Per mirror: segments served and refused this browsing session, and the last refusal. */
+const mirrorStats = new Map<string, { served: number; refused: number; last?: string }>();
+
+async function loadVideos(extra: { authors?: string[]; search?: string; tag?: string } = {}) {
+  const filter = { kinds: [KIND.video], '#t': [extra.tag ?? PPK_TAG], limit: 200, ...(extra.authors ? { authors: extra.authors } : {}), ...(extra.search ? { search: extra.search } : {}) };
+  const res = await pool.query([filter]);
+  const out: { v: VideoInfo; seenOn: string[] }[] = [];
+  for (const ev of res.events) {
+    const v = parseVideo(ev);
+    if (!v) continue;
+    const entry = { v, seenOn: res.seenOn.get(ev.id) ?? [] };
+    videos.set(v.address, entry);
+    out.push(entry);
+  }
+  await loadProfiles(out.map((e) => e.v.pubkey));
+  renderTopics();
+  return { list: out.sort((a, b) => b.v.publishedAt - a.v.publishedAt), errors: res.errors };
+}
+
+async function loadProfiles(pubkeys: string[]) {
+  const missing = [...new Set(pubkeys)].filter((p) => !profiles.has(p));
+  if (!missing.length) return;
+  const res = await pool.query([{ kinds: [KIND.profile, KIND.blossomServers], authors: missing }]);
+  for (const ev of res.events) {
+    if (ev.kind === KIND.profile) {
+      const p = parseProfile(ev);
+      if (p) profiles.set(ev.pubkey, p);
+    } else serverLists.set(ev.pubkey, tagValues(ev, 'server').filter((u) => safeUrl(u)));
+  }
+}
+
+const nameOf = (pk: string) => profiles.get(pk)?.name || `anon·${pk.slice(0, 4)}`;
+
+function avatar(pk: string, size = 36) {
+  const hue = parseInt(pk.slice(0, 4), 16) % 360;
+  const initials = nameOf(pk)
+    .split(/\s+/)
+    .map((w) => w[0])
+    .join('')
+    .slice(0, 2)
+    .toUpperCase();
+  return h('span', { class: 'avatar', style: `width:${size}px;height:${size}px;background:hsl(${hue} 55% 38%);font-size:${size * 0.38}px` }, initials);
+}
+
+/** An <img> that falls through its candidate URLs (skipping mirrors the viewer switched off). */
+function thumb(v: VideoInfo) {
+  const urls = v.thumbnails.map(safeUrl).filter((u): u is string => !!u && !settings.disabledMirrors.has(origin(u)));
+  const img = h('img', { alt: '', loading: 'lazy' });
+  let i = 0;
+  const next = () => {
+    if (i < urls.length) img.src = urls[i++]!;
+    else img.replaceWith(h('div', { class: 'nothumb' }, 'no preview'));
+  };
+  img.onerror = next;
+  next();
+  return img;
+}
+
+// ------------------------------------------------------------------ wallet
+
+let wallet: ViewerWallet | undefined;
+async function openWallet() {
+  try {
+    wallet = await ViewerWallet.open(config.mint, {
+      store: { load: async () => localStorage.getItem(`tube-wallet:${config.mint}`), save: async (d) => localStorage.setItem(`tube-wallet:${config.mint}`, d) },
+    });
+  } catch {
+    wallet = undefined;
+  }
+  refreshBalance();
+}
+function refreshBalance() {
+  $('balance').textContent = wallet ? String(wallet.balance) : 'mint offline';
+}
+$('topup').addEventListener('click', async (e) => {
+  const btn = e.currentTarget as HTMLButtonElement;
+  if (!wallet) await openWallet();
+  if (!wallet) return;
+  btn.disabled = true;
+  btn.textContent = 'Paying invoice…';
+  try {
+    await wallet.topUp(100);
+  } catch (err) {
+    alertBar(`Top-up failed: ${(err as Error).message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Top up 100';
+    refreshBalance();
+  }
+});
+
+function alertBar(text: string) {
+  const bar = $('alert');
+  bar.textContent = text;
+  bar.hidden = false;
+  setTimeout(() => (bar.hidden = true), 6000);
+}
+
+// ------------------------------------------------------------------ views
+
+const view = $('view');
+const show = (...c: Child[]) => view.replaceChildren(...c.filter((x): x is Node | string | number => x !== null && x !== undefined && x !== false).map((x) => (typeof x === 'number' ? String(x) : x)));
+let cleanup: (() => void) | undefined;
+
+function card(e: { v: VideoInfo; seenOn: string[] }, compact = false) {
+  const { v, seenOn } = e;
+  const relays = enabledRelays().length;
+  return h(
+    'a',
+    { class: compact ? 'card compact' : 'card', href: `#/watch/${v.pubkey}/${encodeURIComponent(v.d)}` },
+    h('div', { class: 'thumb' }, thumb(v), h('span', { class: 'dur' }, fmtDuration(v.duration)), h('span', { class: 'price' }, `${perMinute(v)} ${v.price.unit}/min`)),
+    h(
+      'div',
+      { class: 'meta' },
+      compact ? null : avatar(v.pubkey),
+      h(
+        'div',
+        {},
+        h('div', { class: 'title' }, v.title),
+        h('div', { class: 'by' }, nameOf(v.pubkey)),
+        h('div', { class: 'sub' }, ago(v.publishedAt), ' · ', h('span', { class: seenOn.length < relays ? 'warn' : '' }, `on ${seenOn.length} of ${relays} relays`)),
+      ),
+    ),
+  );
+}
+
+function grid(list: { v: VideoInfo; seenOn: string[] }[], empty: string) {
+  return list.length ? h('div', { class: 'grid' }, list.map((e) => card(e))) : h('p', { class: 'muted' }, empty);
+}
+
+function relayErrors(errors: Map<string, string>) {
+  return errors.size ? h('p', { class: 'warn small' }, [...errors].map(([u, e]) => `${relayName(u)}: ${e}. `)) : null;
+}
+
+async function home(opts: { tag?: string; search?: string } = {}) {
+  show(h('p', { class: 'muted' }, 'Asking relays…'));
+  const { list, errors } = await loadVideos(opts);
+  const heading = opts.search ? `Results for “${opts.search}”` : opts.tag ? `#${opts.tag}` : 'Latest videos';
+  show(
+    h('h1', {}, heading),
+    h(
+      'p',
+      { class: 'muted small' },
+      `Assembled in your browser from ${enabledRelays().length} relay${enabledRelays().length === 1 ? '' : 's'} you chose. No ranking algorithm: newest first. `,
+      h('a', { href: '#/about' }, 'How discovery works'),
+    ),
+    relayErrors(errors),
+    grid(list, opts.search ? 'Nothing matched. (Relays that support NIP-50 search the text; others are filtered here.)' : 'No videos found on the selected relays.'),
+  );
+}
+
+async function subscriptions() {
+  if (!settings.subs.size) {
+    show(h('h1', {}, 'Subscriptions'), h('p', { class: 'muted' }, 'You are not subscribed to anyone yet. Subscriptions are kept only in this browser: no server knows whom you follow.'));
+    return;
+  }
+  show(h('p', { class: 'muted' }, 'Asking relays…'));
+  const { list, errors } = await loadVideos({ authors: [...settings.subs] });
+  show(
+    h('h1', {}, 'Subscriptions'),
+    h('p', { class: 'muted small' }, 'Stored only in this browser. Relays see a request for these creators’ videos, not who is asking.'),
+    relayErrors(errors),
+    grid(list, 'No videos yet from the creators you follow.'),
+  );
+}
+
+function subscribeButton(pk: string) {
+  const btn = h('button', { class: 'subscribe' });
+  const paint = () => {
+    const on = settings.subs.has(pk);
+    btn.textContent = on ? 'Subscribed' : 'Subscribe';
+    btn.classList.toggle('on', on);
+  };
+  btn.onclick = () => {
+    if (settings.subs.has(pk)) settings.subs.delete(pk);
+    else settings.subs.add(pk);
+    saveSettings();
+    paint();
+  };
+  paint();
+  return btn;
+}
+
+async function channel(pk: string) {
+  show(h('p', { class: 'muted' }, 'Asking relays…'));
+  const { list, errors } = await loadVideos({ authors: [pk] });
+  await loadProfiles([pk]);
+  const p = profiles.get(pk);
+  show(
+    h(
+      'div',
+      { class: 'channel-head' },
+      avatar(pk, 72),
+      h('div', {}, h('h1', {}, nameOf(pk)), h('div', { class: 'muted small mono' }, npubEncode(pk)), h('p', {}, p?.about ?? '')),
+      subscribeButton(pk),
+    ),
+    h('p', { class: 'muted small' }, `Hosts video on: ${(serverLists.get(pk) ?? []).map(mirrorName).join(', ') || 'unknown'}. Anyone can mirror it elsewhere.`),
+    relayErrors(errors),
+    grid(list, 'No videos found from this creator on the selected relays.'),
+  );
+}
+
+// ------------------------------------------------------------------ watch
+
+async function fetchManifest(v: VideoInfo, log: (s: string, cls?: string) => void): Promise<{ manifest: Manifest; url: string } | string> {
+  const candidates = [
+    ...v.manifestUrls,
+    ...(serverLists.get(v.pubkey) ?? []).map((s) => `${s.replace(/\/$/, '')}/${v.manifestSha256}.json`),
+  ]
+    .map(safeUrl)
+    .filter((u): u is string => !!u && !settings.disabledMirrors.has(origin(u)));
+  for (const url of [...new Set(candidates)]) {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) {
+        log(`manifest: ${mirrorName(url)} refused (${res.status} ${res.headers.get('X-Reason') ?? ''})`, 'bad');
+        continue;
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (sha256Hex(bytes) !== v.manifestSha256) {
+        log(`manifest: ${mirrorName(url)} served different bytes than the creator announced; skipped`, 'bad');
+        continue;
+      }
+      const check = verifyManifest(JSON.parse(new TextDecoder().decode(bytes)) as SignedManifest);
+      if (!check.ok) return `manifest rejected: ${check.reason}`;
+      log(`manifest from ${mirrorName(url)}: hash matches the signed announcement`, 'ok');
+      return { manifest: check.manifest, url };
+    } catch (e) {
+      log(`manifest: ${mirrorName(url)} unreachable (${(e as Error).message})`, 'bad');
+    }
+  }
+  return 'no mirror could serve the manifest';
+}
+
+async function watch(pk: string, d: string) {
+  const address = `${KIND.video}:${pk}:${d}`;
+  let entry = videos.get(address);
+  show(h('p', { class: 'muted' }, 'Loading…'));
+  if (!entry) {
+    await loadVideos({ authors: [pk] });
+    entry = videos.get(address);
+  }
+  if (!entry) {
+    show(h('p', { class: 'warn' }, 'This video was not found on the selected relays.'));
+    return;
+  }
+  await loadProfiles([pk]);
+  const { v, seenOn } = entry;
+
+  const video = h('video', { controls: '', playsinline: '' });
+  const strip = h('div', { class: 'strip' });
+  const status = h('div', { class: 'status' }, 'Press play: keys are bought a few seconds ahead of what you watch.');
+  const log = h('ol', { class: 'log' });
+  const ledger = h('dl', { class: 'ledger' });
+  const checks = h('ul', { class: 'checks' });
+  const addLog = (text: string, cls = '') => log.prepend(h('li', { class: cls }, `${new Date().toLocaleTimeString()}  ${text}`));
+  const check = (ok: boolean | null, ...text: Child[]) => checks.append(h('li', { class: ok === null ? '' : ok ? 'ok' : 'bad' }, ok === null ? '• ' : ok ? '✓ ' : '✗ ', ...text));
+
+  const missing = enabledRelays().filter((r) => !seenOn.includes(r));
+  check(true, 'Announcement signed by ', h('a', { href: `#/c/${pk}` }, nameOf(pk)), ` (${short(npubEncode(pk), 16)})`);
+  check(
+    missing.length ? null : true,
+    `Found on ${seenOn.map(relayName).join(', ')}`,
+    missing.length ? `; not returned by ${missing.map(relayName).join(', ')}` : '',
+  );
+
+  const commentsBox = h('section', { class: 'comments' });
+  const upNext = h('aside', { class: 'upnext' }, h('h3', {}, 'More videos'));
+  for (const e of [...videos.values()].filter((e) => e.v.address !== address).sort((a, b) => b.v.publishedAt - a.v.publishedAt).slice(0, 8)) upNext.append(card(e, true));
+
+  show(
+    h(
+      'div',
+      { class: 'watch' },
+      h(
+        'div',
+        { class: 'primary' },
+        h('div', { class: 'player' }, video),
+        strip,
+        status,
+        h('h1', { class: 'vtitle' }, v.title),
+        h(
+          'div',
+          { class: 'channel-row' },
+          h('a', { href: `#/c/${pk}`, class: 'who' }, avatar(pk, 40), h('div', {}, h('div', { class: 'name' }, nameOf(pk)), h('div', { class: 'muted small' }, profiles.get(pk)?.about ?? ''))),
+          subscribeButton(pk),
+        ),
+        h(
+          'div',
+          { class: 'desc' },
+          h('div', { class: 'small strong' }, `${ago(v.publishedAt)} · ${fmtDuration(v.duration)} · ${v.price.amount} ${v.price.unit} per ${v.price.perSeconds} s (${perMinute(v)} ${v.price.unit}/min, about ${totalPrice(v)} ${v.price.unit} for all of it)`),
+          h('p', {}, v.summary),
+          h('div', {}, v.hashtags.map((t) => h('a', { class: 'tag', href: `#/t/${encodeURIComponent(t)}` }, `#${t}`))),
+        ),
+        h('div', { class: 'panels' }, h('details', { class: 'panel', open: '' }, h('summary', {}, 'Why you can trust what plays'), checks), h('div', { class: 'panel' }, h('h3', {}, 'This viewing'), ledger, log)),
+        commentsBox,
+      ),
+      upNext,
+    ),
+  );
+  void loadComments(v, commentsBox);
+
+  const refreshLedger = () => {
+    ledger.replaceChildren(
+      ...(
+        [
+          ['Keys bought', String(session?.keys.size ?? 0)],
+          ['Paid to creator', `${session?.spent ?? 0} sat`],
+          ['Total incl. mint fees', `${session?.cost ?? 0} sat`],
+          ['Wallet', wallet ? `${wallet.balance} sat` : '–'],
+        ] as const
+      ).flatMap(([k, val]) => [h('dt', {}, k), h('dd', {}, val)]),
+    );
+    refreshBalance();
+  };
+  let session: KeySession | undefined;
+  refreshLedger();
+
+  const got = await fetchManifest(v, addLog);
+  if (typeof got === 'string') {
+    check(false, got);
+    status.textContent = `Cannot play: ${got}`;
+    status.classList.add('bad');
+    return;
+  }
+  const { manifest: m, url: manifestUrl } = got;
+  check(true, `Manifest matches the hash in the announcement, and its signature is valid`);
+  const maxPrice = Math.max(...m.segments.map((s) => s.price));
+  if (maxPrice > v.price.amount) {
+    check(false, `Manifest asks ${maxPrice} ${m.unit} per segment but the listing said ${v.price.amount}: refusing to play`);
+    return;
+  }
+  check(true, `Price per segment (${maxPrice} ${m.unit}) is what the listing says`);
+  check(null, `Keys come from the creator’s own key server (${m.keyServer}); it is paid in ecash and never learns who you are`);
+  check(null, 'Each encrypted segment is checked against its hash before paying, and each key against the decrypted result before playing');
+
+  if (!wallet) await openWallet();
+  if (!wallet) {
+    status.textContent = 'No wallet: the mint is not reachable.';
+    status.classList.add('bad');
+    return;
+  }
+  if (!m.mints.includes(wallet.mintUrl)) {
+    check(false, `The creator only accepts ecash from ${m.mints.join(', ')}`);
+    return;
+  }
+
+  // Mirror order: the creator's servers and the announced locations, minus
+  // anything switched off; mirrors that refused earlier go to the back.
+  const mirrorBases = [...new Set([...(serverLists.get(pk) ?? []), ...v.manifestUrls.map(origin)].map(origin))].filter((o) => safeUrl(o));
+  const penalty = new Map<string, number>();
+  const sources = (i: number) =>
+    mirrorBases
+      .filter((b) => !settings.disabledMirrors.has(b))
+      .sort((a, b) => (penalty.get(a) ?? 0) - (penalty.get(b) ?? 0))
+      .map((b) => `${b}/${m.segments[i]!.cipherSha256}`);
+
+  for (let i = 0; i < m.segments.length; i++) strip.append(h('i', { class: 'cell pending', title: `segment ${i}: not bought` }));
+  const onEvent = (e: SessionEvent) => {
+    if (e.type === 'segment') {
+      const cell = strip.children[e.index] as HTMLElement | undefined;
+      if (cell) {
+        cell.className = `cell ${e.state}`;
+        cell.title = `segment ${e.index}: ${e.state}${e.detail ? ` (${e.detail})` : ''}`;
+      }
+      if (e.state === 'verified') addLog(`segment ${e.index}: paid ${e.detail}, key verified (${e.ms?.toFixed(0)} ms)`, 'ok');
+      if (e.state === 'failed') addLog(`segment ${e.index}: ${e.detail}`, 'bad');
+    } else if (e.type === 'mirror') {
+      const b = origin(e.url);
+      const s = mirrorStats.get(b) ?? { served: 0, refused: 0 };
+      if (e.ok) s.served++;
+      else {
+        s.refused++;
+        s.last = e.detail;
+        penalty.set(b, (penalty.get(b) ?? 0) + 1);
+        addLog(`segment ${e.index}: ${mirrorName(e.url)} refused (${e.detail}); trying the next mirror`, 'bad');
+      }
+      mirrorStats.set(b, s);
+      if (e.ok) addLog(`segment ${e.index}: encrypted bytes from ${mirrorName(e.url)}, hash ok`);
+    } else if (e.type === 'prepaid') {
+      addLog(`prepaid ${e.count} keys (${e.amount} sat) in one swap, locked to the creator`, 'ok');
+    } else if (e.type === 'stopped') {
+      status.textContent = `Stopped: ${e.reason}`;
+      status.classList.add('bad');
+      hls.stopLoad();
+    }
+    refreshLedger();
+  };
+  session = new KeySession(m, manifestUrl, wallet, { budget: settings.budget, mode: settings.mode, onEvent, sources });
+  const s = session;
+
+  const playlist = URL.createObjectURL(new Blob([hlsPlaylist(m, (seg) => s.segmentUrl(seg.index))], { type: 'application/vnd.apple.mpegurl' }));
+  const hls = new Hls({
+    loader: payingLoader(s) as unknown as typeof Hls.DefaultConfig.loader,
+    autoStartLoad: false,
+    maxBufferLength: 8,
+    maxMaxBufferLength: 12,
+    keyLoadPolicy: { default: { maxTimeToFirstByteMs: 20_000, maxLoadTimeMs: 30_000, timeoutRetry: null, errorRetry: null } },
+  });
+  hls.on(Hls.Events.ERROR, (_e, data) => {
+    if (data.fatal && !s.stopped) {
+      status.textContent = `Playback error: ${data.details}`;
+      status.classList.add('bad');
+    }
+  });
+  hls.loadSource(playlist);
+  hls.attachMedia(video);
+  let started = false;
+  video.onplay = () => {
+    if (!started) {
+      started = true;
+      hls.startLoad();
+    }
+  };
+  video.onplaying = () => {
+    status.textContent = `Playing. Budget ${settings.budget} sat for this video; ${settings.mode === 'locked' ? 'prepaying a locked batch' : 'paying per segment'}.`;
+    status.classList.remove('bad');
+  };
+  video.onended = () => {
+    status.textContent = `Finished: ${s.keys.size} keys, ${s.spent} sat to ${nameOf(pk)}, ${s.cost} sat in total.`;
+  };
+  cleanup = () => {
+    hls.destroy();
+    URL.revokeObjectURL(playlist);
+  };
+}
+
+// ------------------------------------------------------------------ comments
+
+function viewerKey(): string {
+  let sk = localStorage.getItem('tube:viewer-sk');
+  if (!sk) {
+    sk = bytesToHex(generateSecretKey());
+    localStorage.setItem('tube:viewer-sk', sk);
+  }
+  return sk;
+}
+
+async function loadComments(v: VideoInfo, box: HTMLElement) {
+  const list = h('ul', { class: 'comment-list' });
+  const text = h('textarea', { rows: '2', placeholder: 'Add a comment…', maxlength: '2000' });
+  const result = h('div', { class: 'muted small post-result' });
+  const post = h('button', {}, 'Comment');
+  const render = (events: NostrEvent[]) => {
+    const me = localStorage.getItem('tube:viewer-sk');
+    list.replaceChildren(
+      ...events
+        .sort((a, b) => a.created_at - b.created_at)
+        .map((ev) =>
+          h(
+            'li',
+            {},
+            avatar(ev.pubkey, 28),
+            h('div', {}, h('div', { class: 'small' }, h('strong', {}, nameOf(ev.pubkey)), me && pubkeyOf(me) === ev.pubkey ? ' (you)' : '', h('span', { class: 'muted' }, ` · ${ago(ev.created_at)}`)), h('div', { class: 'ctext' }, ev.content)),
+          ),
+        ),
+    );
+    heading.textContent = `${events.length} comment${events.length === 1 ? '' : 's'}`;
+  };
+  const heading = h('h3', {}, 'Comments');
+  post.onclick = async () => {
+    const body = text.value.trim();
+    if (!body) return;
+    post.disabled = true;
+    const ev = sign(commentEvent(v, body), viewerKey());
+    const res = await pool.publish(ev);
+    result.textContent = [...res].map(([u, r]) => `${relayName(u)}: ${r.ok ? 'saved' : `refused (${r.message})`}`).join(' · ');
+    text.value = '';
+    post.disabled = false;
+    await refresh();
+  };
+  const refresh = async () => {
+    const res = await pool.query([{ kinds: [KIND.comment], '#A': [v.address], limit: 200 }]);
+    await loadProfiles(res.events.map((e) => e.pubkey));
+    render(res.events);
+  };
+  box.replaceChildren(
+    heading,
+    h('div', { class: 'comment-form' }, text, post),
+    h('p', { class: 'muted small' }, 'Comments are signed with a pseudonymous key kept in this browser. It is not linked to your wallet or to anything you paid for.'),
+    result,
+    list,
+  );
+  await refresh();
+}
+
+// ------------------------------------------------------------------ network & settings
+
+function network() {
+  const relayRows = config.relays.map((r) =>
+    h(
+      'tr',
+      {},
+      h('td', {}, h('input', { type: 'checkbox', checked: !settings.disabledRelays.has(r.url), onchange: (e: Event) => toggle(settings.disabledRelays, r.url, !(e.target as HTMLInputElement).checked, true) })),
+      h('td', {}, h('strong', {}, r.name), h('div', { class: 'muted small mono' }, r.url)),
+      h('td', { class: 'small' }, r.note),
+      h('td', { class: 'small' }, pool.status.get(r.url) ?? (settings.disabledRelays.has(r.url) ? 'off' : 'idle')),
+    ),
+  );
+  const mirrorRows = config.mirrors.map((m) => {
+    const s = mirrorStats.get(origin(m.url));
+    return h(
+      'tr',
+      {},
+      h('td', {}, h('input', { type: 'checkbox', checked: !settings.disabledMirrors.has(origin(m.url)), onchange: (e: Event) => toggle(settings.disabledMirrors, origin(m.url), !(e.target as HTMLInputElement).checked) })),
+      h('td', {}, h('strong', {}, m.name), h('div', { class: 'muted small mono' }, m.url)),
+      h('td', { class: 'small' }, m.note),
+      h('td', { class: 'small' }, s ? `served ${s.served}, refused ${s.refused}${s.last ? ` (last: ${s.last})` : ''}` : 'not used yet'),
+    );
+  });
+  const mode = (val: 'online' | 'locked', label: string, note: string) =>
+    h(
+      'label',
+      { class: 'radio' },
+      h('input', { type: 'radio', name: 'mode', value: val, checked: settings.mode === val, onchange: () => ((settings.mode = val), saveSettings()) }),
+      ` ${label} `,
+      h('span', { class: 'muted small' }, note),
+    );
+  show(
+    h('h1', {}, 'Network & wallet'),
+    h('p', { class: 'muted' }, 'Untick a server to see what happens without it. In this demo, Relay B and Mirror A have both dropped Rosa Quill: her videos still play, because the same signed data is available elsewhere.'),
+    h('h2', {}, 'Relays (where announcements are found)'),
+    h('table', { class: 'net' }, h('tbody', {}, relayRows)),
+    h('h2', {}, 'Mirrors (where encrypted video is stored)'),
+    h('table', { class: 'net' }, h('tbody', {}, mirrorRows)),
+    h('h2', {}, 'Wallet'),
+    h('p', {}, `Mint: ${config.mint} (test mint; its Lightning invoices settle themselves). Balance: ${wallet?.balance ?? '–'} sat. `, h('button', { class: 'secondary', onclick: async () => (await wallet?.clear(), refreshBalance(), network()) }, 'Empty wallet')),
+    h('h2', {}, 'Paying'),
+    mode('online', 'Per segment', '(a fresh ecash token for each key)'),
+    mode('locked', 'Prepaid batch', '(one swap up front, locked to the creator; fewer fees, but unused keys stay locked for an hour)'),
+    h(
+      'label',
+      { class: 'budget' },
+      'Most to spend on one video: ',
+      h('input', { type: 'number', min: '1', value: String(settings.budget), onchange: (e: Event) => ((settings.budget = Math.max(1, Number((e.target as HTMLInputElement).value) || 1)), saveSettings()) }),
+      ' sat',
+    ),
+  );
+}
+
+function toggle(set: Set<string>, key: string, off: boolean, relays = false) {
+  if (off) set.add(key);
+  else set.delete(key);
+  saveSettings();
+  if (relays) resetPool();
+}
+
+function publishPage() {
+  show(
+    h('h1', {}, 'Publish a video'),
+    h('p', {}, 'Publishing needs no account and no approval. Your identity is a key pair generated on your machine. Run:'),
+    h('pre', {}, 'npm run tube:publish -- --name "Your Name" --input my-video.mp4 \\\n  --title "My first video" --summary "What it is about" --tags music,live --price 1'),
+    h('ol', {}, [
+      h('li', {}, 'The video is cut into 4-second segments, each encrypted with its own key. The keys stay on your machine.'),
+      h('li', {}, 'The encrypted segments, a signed manifest and a preview frame are uploaded to your mirrors (Blossom servers). They are addressed by hash, so anyone can re-host them and viewers can check every byte.'),
+      h('li', {}, 'A signed announcement (a Nostr video event) is sent to every relay. It names the manifest by hash, the price and your key server.'),
+      h('li', {}, 'Your key server sells each segment key for ecash. The money goes straight to you; nobody takes a cut except the small mint fee.'),
+    ]),
+    h('p', { class: 'muted' }, 'This is a command rather than a web form because the encrypting is done with ffmpeg, and because the key server is yours to run: it has to stay online for people to watch.'),
+  );
+}
+
+function about() {
+  const row = (layer: string, what: string, who: string) => h('tr', {}, h('td', {}, h('strong', {}, layer)), h('td', {}, what), h('td', { class: 'small' }, who));
+  show(
+    h('h1', {}, 'How this site works'),
+    h('p', {}, 'This page has no server of its own. It is a set of static files that asks several independent services for signed or hash-checked data, and assembles the site in your browser.'),
+    h(
+      'table',
+      { class: 'net' },
+      h('tbody', {}, [
+        row('Identity', 'A creator is a key pair. Their name and bio are a signed profile.', 'Nobody issues it; nobody can revoke it.'),
+        row('Announce', 'Each video is a signed Nostr event (NIP-71) sent to many relays.', 'Any relay can drop it; the others still carry it.'),
+        row('Store', 'Encrypted segments and the manifest live on Blossom mirrors, addressed by sha256.', 'A mirror can refuse, but cannot alter a byte without being caught.'),
+        row('Pay', 'Each 4-second key is bought from the creator’s key server with Cashu ecash (HTTP 402).', 'The key server learns which segment was bought, not by whom.'),
+        row('Find', 'Newest first, by topic, by search, or from creators you follow.', 'Ranking happens in your browser; follows never leave it.'),
+      ]),
+    ),
+    h('p', { class: 'muted' }, 'What is still centralised: the mint holds the ecash (pick one you trust, or several), and each creator’s key server has to be reachable. See docs/TUBE.md for the full list of limitations.'),
+  );
+}
+
+// ------------------------------------------------------------------ topics & routing
+
+function renderTopics() {
+  const counts = new Map<string, number>();
+  for (const { v } of videos.values()) for (const t of v.hashtags) counts.set(t, (counts.get(t) ?? 0) + 1);
+  $('topics').replaceChildren(
+    ...[...counts]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 12)
+      .map(([t]) => h('a', { class: 'tag', href: `#/t/${encodeURIComponent(t)}` }, `#${t}`)),
+  );
+}
+
+$('search').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const q = ($('q') as HTMLInputElement).value.trim();
+  location.hash = q ? `#/search/${encodeURIComponent(q)}` : '#/';
+});
+
+async function route() {
+  cleanup?.();
+  cleanup = undefined;
+  const parts = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
+  for (const a of document.querySelectorAll('nav.side a[data-route]')) a.classList.toggle('active', (a as HTMLElement).dataset.route === (parts[0] || 'home'));
+  window.scrollTo(0, 0);
+  try {
+    switch (parts[0]) {
+      case 'watch':
+        return await watch(parts[1]!, parts[2]!);
+      case 'c':
+        return await channel(parts[1]!);
+      case 't':
+        return await home({ tag: parts[1] });
+      case 'search':
+        return await home({ search: parts[1] });
+      case 'subs':
+        return await subscriptions();
+      case 'network':
+        return network();
+      case 'publish':
+        return publishPage();
+      case 'about':
+        return about();
+      default:
+        return await home();
+    }
+  } catch (e) {
+    show(h('p', { class: 'warn' }, `Something went wrong: ${(e as Error).message}`));
+  }
+}
+
+window.addEventListener('hashchange', () => void route());
+await openWallet();
+await route();
