@@ -29,7 +29,9 @@ import { creatorDir, loadOrCreateCreator, publishProfile, publishVideo } from '.
 import { startRelay } from '../src/tube/relay.ts';
 import { startSeeder } from '../src/tube/seeder.ts';
 
-const { values: a } = parseArgs({ options: { mint: { type: 'string', default: 'http://127.0.0.1:3338' }, peak: { type: 'string', default: '3' }, seconds: { type: 'string', default: '40' } } });
+const { values: a } = parseArgs({ options: { mint: { type: 'string', default: 'http://127.0.0.1:3338' }, peak: { type: 'string', default: '3' }, seconds: { type: 'string', default: '40' }, 'price-ceiling': { type: 'string', default: '0' } } });
+/** Seeders' price follows demand up to this many times their floor (0: fixed prices). */
+const CEILING = Number(a['price-ceiling']);
 const MINT = a.mint!;
 const PEAK = Number(a.peak);
 const WAVE = Number(a.seconds);
@@ -69,6 +71,7 @@ const seeders = await Promise.all(
       wallet: await ViewerWallet.open(MINT).then(async (w) => (await w.topUp(20), w)), // working capital
       name: s.name, dir: join(root, s.name), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, price: s.price,
       relays: new RelayPool([relay.url]), perSecond: 6, wantThreshold: s.threshold, wantWindowSec: 10, idleSec: 6, checkMs: 1000,
+      ...(CEILING ? { priceCeiling: s.price * CEILING } : {}),
       log: (msg) => console.log(`  [${((Date.now() - t0) / 1000).toFixed(0).padStart(3)} s] ${msg}`),
     }),
   ),

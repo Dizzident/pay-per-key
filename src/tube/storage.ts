@@ -5,13 +5,21 @@ import { createHash } from 'node:crypto';
 import { readBody, readBytes, type Send } from '../lib/channel-receiver.ts';
 import { CHUNK, merkleRoot, prove, type ChunkProof } from '../lib/merkle.ts';
 import { periodPrice } from '../lib/backup-math.ts';
+import { curvePrice, type SupplyCurve } from '../lib/market.ts';
 
 export interface StorageOptions {
   dir: string;
   unit: string;
   mintUrl: string;
-  /** Price per GB per month; every period costs at least one whole unit. */
+  /** Price per GB per month when empty (the host's cost); every period costs at least one whole unit. */
   pricePerGBMonth: number;
+  /**
+   * Price when full; between the two the price follows a supply curve of how
+   * full the host is (lib/market.ts). Default: the same as the floor (a flat price).
+   */
+  ceilingPerGBMonth?: number;
+  /** Total space for pieces. Default: 16 of the largest piece. */
+  capacityBytes?: number;
   /** One paid period: the owner proves-then-pays once per period. */
   periodSec: number;
   /** Unpaid this long past a period, a piece is deleted. Default: one period. */
@@ -27,7 +35,10 @@ interface Contract {
   sha256: string;
   size: number;
   root: string;
+  /** Per period, as agreed at upload (at least one whole unit). */
   price: number;
+  /** The rate it was agreed at. */
+  perGBMonth?: number;
   created: number;
   /** Last payment (or creation): unpaid for a period plus grace, the piece is dropped. */
   lastPaid: number;
@@ -64,6 +75,12 @@ export async function startStorage(o: StorageOptions) {
   const grace = (o.graceSec ?? o.periodSec) * 1000;
   const maxBytes = o.maxBytes ?? 512 * 1024 * 1024;
   const save = () => writeFile(stateFile, JSON.stringify([...contracts.values()]));
+  const capacity = o.capacityBytes ?? 16 * maxBytes;
+  const curve: SupplyCurve = { floor: o.pricePerGBMonth, ceiling: Math.max(o.pricePerGBMonth, o.ceilingPerGBMonth ?? o.pricePerGBMonth) };
+  /** List price now, or as it would be with `extra` more bytes stored (what a new piece pays). Rounded to 0.1. */
+  const listPrice = (extra = 0) => Math.round(curvePrice(curve, (stats.bytes + extra) / capacity) * 10) / 10;
+  /** Quotes this host has made (by bid event id): honoured for one piece each until they expire. */
+  const bids = new Map<string, { price: number; maxBytes: number; validUntil: number }>();
   const refresh = () => {
     stats.pieces = contracts.size;
     stats.bytes = [...contracts.values()].reduce((t, c) => t + c.size, 0);
@@ -82,7 +99,7 @@ export async function startStorage(o: StorageOptions) {
 
   async function route(req: IncomingMessage, path: string, send: Send): Promise<boolean> {
     if (path === '/storage/info' && req.method === 'GET') {
-      send(200, JSON.stringify({ pricePerGBMonth: o.pricePerGBMonth, unit: o.unit, mint: o.mintUrl, periodSec: o.periodSec, graceSec: grace / 1000, maxBytes, chunkSize: CHUNK, minimumPerPeriod: 1, channels: '/channel/info' }), json);
+      send(200, JSON.stringify({ pricePerGBMonth: listPrice(), floor: curve.floor, ceiling: curve.ceiling, utilisation: stats.bytes / capacity, capacityBytes: capacity, unit: o.unit, mint: o.mintUrl, periodSec: o.periodSec, graceSec: grace / 1000, maxBytes, chunkSize: CHUNK, minimumPerPeriod: 1, channels: '/channel/info' }), json);
       return true;
     }
     const m = /^\/storage\/([0-9a-f]{64})(\/challenge|\/pay|\/status)?$/.exec(path);
@@ -104,15 +121,32 @@ export async function startStorage(o: StorageOptions) {
         return true;
       }
       if (!c) {
+        if (stats.bytes + bytes.length > capacity) {
+          send(507, 'storage full');
+          return true;
+        }
+        // The price is agreed now and holds for the contract: a quote this
+        // host made for this upload, or its list price as it will be with the piece.
+        const bidId = String(req.headers['x-ppk-bid'] ?? '');
+        let perGBMonth = listPrice(bytes.length);
+        if (bidId) {
+          const b = bids.get(bidId);
+          if (!b || b.validUntil < Date.now() / 1000 || bytes.length > b.maxBytes) {
+            send(409, 'unknown, used or expired bid');
+            return true;
+          }
+          bids.delete(bidId);
+          perGBMonth = b.price;
+        }
         await writeFile(join(dir, sha), bytes);
         const now = Date.now();
-        contracts.set(sha, { sha256: sha, size: bytes.length, root: merkleRoot(bytes), price: periodPrice(bytes.length, o.pricePerGBMonth, o.periodSec), created: now, lastPaid: now, periodsPaid: 0, earned: 0, challenges: 0 });
+        contracts.set(sha, { sha256: sha, size: bytes.length, root: merkleRoot(bytes), price: periodPrice(bytes.length, perGBMonth, o.periodSec), perGBMonth, created: now, lastPaid: now, periodsPaid: 0, earned: 0, challenges: 0 });
         refresh();
         await save();
         o.log(`storing piece ${sha.slice(0, 8)} (${(bytes.length / 1024).toFixed(0)} KiB) at ${contracts.get(sha)!.price} ${o.unit} per ${o.periodSec} s period, paid after each check`);
       }
       const k = contracts.get(sha)!;
-      send(200, JSON.stringify({ sha256: sha, size: k.size, root: k.root, chunkSize: CHUNK, price: k.price, periodSec: o.periodSec }), json);
+      send(200, JSON.stringify({ sha256: sha, size: k.size, root: k.root, chunkSize: CHUNK, price: k.price, pricePerGBMonth: k.perGBMonth, periodSec: o.periodSec }), json);
       return true;
     }
     if (!c) {
@@ -180,6 +214,21 @@ export async function startStorage(o: StorageOptions) {
     return false;
   }
 
+  /**
+   * A quote for one piece of `pieceBytes`: the list price as it would be with
+   * the piece stored, or nothing if it would not fit or the buyer's limit is
+   * lower. The caller signs and publishes it, then registers its id.
+   */
+  function quote(pieceBytes: number, maxPrice?: number): number | undefined {
+    if (pieceBytes > maxBytes || stats.bytes + pieceBytes > capacity) return undefined;
+    const price = listPrice(pieceBytes);
+    return maxPrice !== undefined && price > maxPrice ? undefined : price;
+  }
+  function registerBid(id: string, price: number, pieceBytes: number, validUntil: number) {
+    for (const [k, b] of bids) if (b.validUntil < Date.now() / 1000) bids.delete(k);
+    bids.set(id, { price, maxBytes: pieceBytes, validUntil });
+  }
+
   /** Delete pieces nobody paid for within a period plus the grace time. */
   async function tick() {
     for (const c of [...contracts.values()]) {
@@ -194,6 +243,10 @@ export async function startStorage(o: StorageOptions) {
     route,
     tick,
     stats,
+    listPrice,
+    capacity,
+    quote,
+    registerBid,
     pieces: () => [...contracts.values()].map((c) => ({ sha256: c.sha256, size: c.size, periodsPaid: c.periodsPaid, earned: c.earned })),
     /** Test and simulation hook: silently zero a fraction of a piece's bytes, as a cheating or failing host would. */
     corrupt: async (sha: string, fraction: number) => {

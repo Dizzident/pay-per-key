@@ -33,7 +33,8 @@ Read [docs/CONCEPT.md](docs/CONCEPT.md) for the idea, [docs/FINDINGS.md](docs/FI
   - failed pieces are rebuilt onto new hosts, and anyone can restore the video from the creator's signed record;
   - a calculator prices it against what the video is worth: about 30¢ a year for an hour of video at 1-in-1,000 risk.
 
-  See [docs/BACKUPS.md](docs/BACKUPS.md). Every known gap is listed in [docs/GAPS.md](docs/GAPS.md).
+  See [docs/BACKUPS.md](docs/BACKUPS.md).
+- **Prices set themselves:** hosts price by how full they are, seeders by demand, buyers ask for binding quotes and weigh price against shared records of hosts' checks. See [docs/MARKET.md](docs/MARKET.md). Every known gap is listed in [docs/GAPS.md](docs/GAPS.md).
 
 Details and numbers are in [docs/FINDINGS.md](docs/FINDINGS.md).
 
@@ -147,6 +148,7 @@ How publishing and discovery work, and the limitations, are in [docs/TUBE.md](do
 | `scripts/measure-channels.ts` | An hour of channel payments on the sat and msat mints, per-payment CPU, state size, projection to a billion viewers |
 | `scripts/seed-smoke.ts` | Browser walk-through of paid seeding: busy mirrors, a wanted note, seeders coming in, paid playback (13 checks) |
 | `scripts/swarm-sim.ts` | A wave of demand against a small free mirror and six seeders |
+| `src/lib/market.ts`, `scripts/market-sim.ts` | Supply curves, demand pricing, reliability scores; a simulated year of the storage market |
 | `scripts/backup-sim.ts`, `backup-smoke.ts` | Backup durability (Monte Carlo, correlated failure, live run); backups against the demo plus the calculator in a browser (13 checks) |
 | `scripts/sites-smoke.ts` | Browser walk-through of the three sites (24 checks) |
 | `scripts/tube-smoke.ts` | Browser walk-through: discovery, search, paid playback past a censoring mirror, comments, subscriptions |

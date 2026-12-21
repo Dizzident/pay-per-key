@@ -45,7 +45,7 @@ const after = await held();
 const newPieces = after.map((h, i) => h.pieces.filter((p) => !before[i]!.pieces.includes(p)));
 const holders = after.filter((_, i) => newPieces[i]!.length > 0);
 expect(holders.length === 6 && newPieces.every((p) => p.length <= 1), 'six pieces, each with a different host');
-expect(/6 checks, 0 failed, 0 repairs, 6 sat paid/.test(out1), 'every host proved it holds its piece and was paid for the period');
+expect(/6 checks, 0 failed, 0 repairs, 0 moves, 6 sat paid/.test(out1), 'every host proved it holds its piece and was paid for the period');
 
 // ---- 2. Damage one, lose another; check and repair
 const [bad, gone] = holders;

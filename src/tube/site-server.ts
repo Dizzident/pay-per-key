@@ -115,7 +115,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
 
   // The site's wallet pays for sponsored viewing and receives commission.
   const wallet = await ViewerWallet.open(o.mint, { store: fileStore(join(o.dir, 'wallet.json')) });
-  const money = { sponsoredSpent: 0, sponsoredKeys: 0, sponsoredByDay: new Map<string, number>(), commissionReceived: 0, commissionOwedMsat: new Map<string, number>() };
+  const money = { sponsoredSpent: 0, sponsoredKeys: 0, sponsoredByChannel: 0, sponsoredByDay: new Map<string, number>(), commissionReceived: 0, commissionOwedMsat: new Map<string, number>() };
   // Sponsored keys go through a payment channel to each creator where the key
   // server offers one: one swap to open, a signature per key, no fee per key.
   const channels = await ChannelPayer.load(wallet, fileStore(join(o.dir, 'channels.json')));
@@ -191,6 +191,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
       res = bought.res;
       if (bought.opened) log(`${p.name}: opened a ${bought.opened.capacity} sat payment channel to ${m.keyServer} for sponsored keys`);
       if (res.status !== 200) return { status: 502, body: { error: `key server refused the site's channel payment (${res.status})` } };
+      money.sponsoredByChannel++;
     } else {
       const paid = await wallet.pay(price);
       res = await fetch(keyUrl, { headers: { 'X-Cashu': paid.token, ...refHeaders } });
@@ -274,7 +275,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
       if (path === '/api/submissions') return json(200, submissions.slice(-100).reverse());
       if (path === '/api/stats') {
         const owed = [...money.commissionOwedMsat.values()].reduce((a, b) => a + b, 0);
-        return json(200, { wallet: wallet.balance, inChannels: channels.lockedRemaining, sponsoredSpent: money.sponsoredSpent, sponsoredKeys: money.sponsoredKeys, commissionReceived: money.commissionReceived, commissionOwedMsat: owed });
+        return json(200, { wallet: wallet.balance, inChannels: channels.lockedRemaining, sponsoredSpent: money.sponsoredSpent, sponsoredKeys: money.sponsoredKeys, sponsoredByChannel: money.sponsoredByChannel, commissionReceived: money.commissionReceived, commissionOwedMsat: owed });
       }
       if (path === '/api/claim' && req.method === 'POST') {
         await claimCommission();

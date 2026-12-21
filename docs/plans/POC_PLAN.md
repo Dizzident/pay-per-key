@@ -104,7 +104,12 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 - ✅ **Persistence (E1):** `src/lib/state-db.ts` (Node's built-in SQLite, WAL, synchronous=FULL). The receiver stores each channel before accepting a payment; the key server stores unredeemed locked proofs, used secrets, its purse and commission owed. Unrecorded closes are recovered from the mint (NUT-09); service wallets use deterministic secrets (NUT-13) with a persistent counter, so unsaved swap results are restored at start-up. Wallet operations are serialised. Seeders get the same. `test/persistence.test.ts` crashes a key server three times, at the worst moments.
 - ⏳ Channels follow the Cashu draft exactly (E5).
 - ⏳ Watchtower and key-release agents (T1, T2).
-- ⏳ A working market: self-adjusting prices, requests for bids, reputation from proofs.
+- ✅ **A working market** (docs/MARKET.md):
+  - supply-curve storage prices, demand-priced seeding, and binding quotes in answer to requests for bids (Nostr kinds 20067/20068);
+  - a host ledger from checks, with an empirical-Bayes prior and trusted attestations (kind 30067);
+  - moving a piece to a clearly cheaper host by expected cost.
+
+  Tests: `test/market.test.ts`. Simulation: `scripts/market-sim.ts`; `scripts/swarm-sim.ts --price-ceiling`.
 - ⏳ Adaptive bitrate (M1) and a wallet outside the page (V5).
 
 ## Later / open

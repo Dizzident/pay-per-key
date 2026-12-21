@@ -180,7 +180,9 @@ for (const [i, name] of hostNames.entries()) {
     await startSeeder({
       name, dir: join(dir, 'blobs'), port: 7301 + i, nostrSk: id.nostrSk, channelSk: id.channelSk, mintUrl: mint, price: 1, wallet,
       relays: new RelayPool([relayA.url, relayB.url]), wantThreshold: 2, idleSec: 600, earningsFile: join(dir, 'earnings.jsonl'),
-      seedOnDemand: i < 2, storage: { pricePerGBMonth: [12, 15, 8, 10, 9, 11, 7, 14][i]!, periodSec: 30, graceSec: 120 },
+      seedOnDemand: i < 2, perSecond: 8, priceCeiling: 3,
+      // Prices rise with how full a host is (to 3× when full); small disks, so it shows.
+      storage: { pricePerGBMonth: [12, 15, 8, 10, 9, 11, 7, 14][i]!, ceilingPerGBMonth: 3 * [12, 15, 8, 10, 9, 11, 7, 14][i]!, capacityBytes: [64, 64, 24, 48, 32, 64, 16, 96][i]! * 1_000_000, periodSec: 30, graceSec: 120 },
       log: (m) => console.log(`[seeder] ${m}`),
     }),
   );

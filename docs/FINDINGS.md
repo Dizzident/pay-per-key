@@ -193,3 +193,15 @@ See [BACKUPS.md](BACKUPS.md).
 - **Spreading pieces across operators matters more than the layout.** With one operator running 30% of hosts, careless placement made losses 40 to over 2,600 times likelier. The agent cannot detect one operator behind many keys.
 - **A backup needs a market, not just a payer.** In a live run where hosts left and others joined, 8 of 12 vanished, 7 repairs kept the video, and the restore was byte-identical. When nobody joined, the video was lost once 10 of 12 had gone.
 - **A host whose piece silently disappeared returned 500, not 404,** and so looked unreachable rather than lost. Honest hosts now report a missing file. The agent treats repeated unreachability as loss either way.
+
+## 13. A market that prices itself (Phase 10)
+
+See [MARKET.md](MARKET.md).
+
+- **Storage hosts price by how full they are, seeders by demand, and buyers ask for binding quotes.** No one sets prices by hand, and a quote can't change between asking and uploading.
+- **In a simulated year, price discovery worked.** New contracts started near the hosts' costs and rose as space filled. New hosts then joined (40 → about 110), which held the price.
+- **Reputation is only useful shared.** One creator checks about six hosts and learns nothing about the rest. Pooled through trusted attestations, it cut repairs by 19%, but cost 3% more: flaky hosts stay empty and cheap.
+- **My first simulation said reputation made things worse.** That was two mistakes: mismatched units, and a prior as pessimistic as a flaky host. The prior is now the buyer's own failure rate across all its hosts.
+- **Supply moves before price.** In waves of up to 203 viewers, no seeder ever had 1.5 times its capacity in sustained demand, so demand pricing never fired. New seeders joined first.
+- **At sat granularity, the minimum per period swamps small pieces** (30× the list price for a 100 MB piece paid daily). A market for small items needs a millisat mint.
+

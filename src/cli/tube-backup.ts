@@ -2,7 +2,7 @@
  * Back up a published video with paid storage hosts, keep it checked and
  * repaired, or restore it. Works against the network of `npm run tube:demo`.
  *
- *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" [--k 4 --n 6] [--watch]
+ *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" [--k 4 --n 6] [--watch] [--trust <pubkey>,…]
  *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" --status
  *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" --restore [--to http://mirror] [--out dir]
  */
@@ -13,9 +13,10 @@ import { createHash } from 'node:crypto';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { ChannelPayer } from '../lib/channel-payer.ts';
 import type { SignedManifest } from '../lib/manifest.ts';
-import { KIND, RelayPool, parseStorageOffer, parseVideo, pubkeyOf, uploadBlob } from '../tube/nostr.ts';
+import { KIND, RelayPool, hostAttestationEvent, parseHostAttestation, parseStorageOffer, parseVideo, pubkeyOf, uploadBlob } from '../tube/nostr.ts';
 import { creatorDir, loadOrCreateCreator } from '../tube/publish.ts';
-import { BackupAgent, backupEvent, parseBackup, restore } from '../tube/backup.ts';
+import { BackupAgent, backupEvent, parseBackup, requestBids, restore, type Candidate } from '../tube/backup.ts';
+import { HostLedger, type HostRecord } from '../lib/market.ts';
 
 const { values: a } = parseArgs({
   options: {
@@ -29,6 +30,8 @@ const { values: a } = parseArgs({
     restore: { type: 'boolean', default: false },
     to: { type: 'string' },
     out: { type: 'string' },
+    /** Attesters (pubkeys, comma-separated) whose records of hosts count alongside ours. Strangers' never do. */
+    trust: { type: 'string', default: '' },
   },
 });
 if (!a.name || !a.title) {
@@ -79,8 +82,33 @@ const wallet = await ViewerWallet.open(network.mint, { store: fileStore(join(dir
 if (wallet.balance < 100) await wallet.topUp(200); // test mint: the invoice pays itself
 const payer = await ChannelPayer.load(wallet, fileStore(join(dir, 'backup-channels.json')));
 const store = fileStore(join(dir, 'backups', `${video.manifestSha256}.json`));
-const offers = async () => (await pool.query([{ kinds: [KIND.storageOffer] }])).events.map(parseStorageOffer).filter((x) => !!x);
-const opts = { payer, store, samples: 16, log: console.log, publish: async (d: Parameters<typeof backupEvent>[0]) => void (await pool.publish(backupEvent(d, creator.nostrSk))) };
+// The market: hosts' standing offers, plus quotes made for this request (a host's quote wins over its list price).
+const market = async (pieceBytes: number, pieces: number): Promise<Candidate[]> => {
+  const [list, bids] = await Promise.all([
+    pool.query([{ kinds: [KIND.storageOffer] }]).then((r) => r.events.map(parseStorageOffer).filter((x) => !!x)),
+    requestBids(pool, { pieces, pieceBytes, mint: network.mint, unit: 'sat' }, 2000),
+  ]);
+  console.log(`market: ${list.length} standing offers, ${bids.length} bids`);
+  return [...bids, ...list];
+};
+// What we know of hosts, kept across all our backups; plus records from attesters we trust.
+const ledgerFile = join(dir, 'hosts.json');
+const ledger = HostLedger.from(await readFile(ledgerFile, 'utf8').catch(() => null));
+const trusted = a.trust!.split(',').map((x) => x.trim()).filter(Boolean);
+const attested = new Map<string, HostRecord[]>();
+if (trusted.length)
+  for (const ev of (await pool.query([{ kinds: [KIND.hostAttestation], authors: trusted }])).events) {
+    const x = parseHostAttestation(ev);
+    if (x) attested.set(x.host, [...(attested.get(x.host) ?? []), x]);
+  }
+const attest = async () => {
+  for (const [host, r] of ledger.entries()) await pool.publish(hostAttestationEvent({ host, ...r }, creator.nostrSk)).catch(() => undefined);
+};
+const opts = {
+  payer, store, samples: 16, log: console.log, attested,
+  ledger: { hosts: ledger, save: () => writeFile(ledgerFile, JSON.stringify(ledger)) },
+  publish: async (d: Parameters<typeof backupEvent>[0]) => void (await pool.publish(backupEvent(d, creator.nostrSk))),
+};
 
 let agent = await BackupAgent.load(opts);
 if (!agent) {
@@ -103,26 +131,36 @@ if (!agent) {
     if (sha(b) !== s.cipherSha256) throw new Error(`segment ${s.index} does not match its hash`);
     blobs.push(b);
   }
-  agent = await BackupAgent.create({ ...opts, blobs, manifestSha256: video.manifestSha256, title: video.title, k: Number(a.k), n: Number(a.n), offers: await offers(), mint: network.mint, unit: 'sat' });
+  const size = blobs.reduce((t, b) => t + b.length, 0);
+  const offers = await market(Math.ceil(size / Number(a.k)), Number(a.n));
+  agent = await BackupAgent.create({ ...opts, blobs, manifestSha256: video.manifestSha256, title: video.title, k: Number(a.k), n: Number(a.n), offers, mint: network.mint, unit: 'sat' });
 }
 
 const show = () => {
   const r = agent!.report;
-  console.log(`"${agent!.descriptor.title}": ${agent!.descriptor.n} pieces (any ${agent!.descriptor.k}); ${r.checks} checks, ${r.failedChecks} failed, ${r.repairs} repairs, ${r.spent} sat paid`);
+  console.log(`"${agent!.descriptor.title}": ${agent!.descriptor.n} pieces (any ${agent!.descriptor.k}); ${r.checks} checks, ${r.failedChecks} failed, ${r.repairs} repairs, ${r.moves} moves, ${r.spent} sat paid`);
   for (const p of r.pieces) console.log(`  piece ${p.index}: ${p.host} ${p.state}${p.why ? ` (${p.why})` : ''}, ${p.periodsPaid} periods paid`);
 };
 if (a.status) {
   show();
 } else if (a.watch) {
-  console.log('checking each host once per period and repairing; Ctrl-C to stop');
+  console.log('checking each host once per period, repairing, and looking for cheaper hosts every few minutes; Ctrl-C to stop');
+  const pieceBytes = agent.descriptor.shardSize;
+  let lastLook = Date.now();
   for (;;) {
     const lost = await agent.check();
-    if (lost) await agent.repair(await offers(), network.mint, 'sat');
+    if (lost) await agent.repair(await market(pieceBytes, lost), network.mint, 'sat');
+    if (Date.now() - lastLook > 300_000) {
+      lastLook = Date.now();
+      await agent.rebalance(await market(pieceBytes, 2), network.mint, 'sat');
+      await attest();
+    }
     await new Promise((r) => setTimeout(r, 5000));
   }
 } else {
-  await agent.check(true);
-  await agent.repair(await offers(), network.mint, 'sat');
+  const lost = await agent.check(true);
+  if (lost) await agent.repair(await market(agent.descriptor.shardSize, lost), network.mint, 'sat');
+  await attest();
   show();
 }
 pool.close();

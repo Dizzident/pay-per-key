@@ -765,7 +765,7 @@ async function storageOffers(): Promise<StorageOffer[]> {
 
 function network() {
   const storageList = h('p', { class: 'muted small' }, 'Looking for storage offers…');
-  void storageOffers().then((offers) =>
+  void storageOffers().then((offers) => {
     storageList.replaceWith(
       offers.length
         ? h(
@@ -782,14 +782,27 @@ function network() {
                     {},
                     h('td', {}, h('strong', {}, o.name ?? short(npubEncode(o.host), 14)), h('div', { class: 'muted small mono' }, o.url)),
                     h('td', { class: 'small' }, `${o.pricePerGBMonth} ${o.unit} per GB-month, paid every ${fmtPeriod(o.periodSec)}`),
-                    h('td', { class: 'small' }, `up to ${(o.maxBytes / 1e9).toFixed(o.maxBytes < 1e10 ? 1 : 0)} GB a piece`),
+                    h('td', { class: 'small', 'data-fill': o.url }, `up to ${(o.maxBytes / 1e9).toFixed(o.maxBytes < 1e10 ? 1 : 0)} GB a piece`),
                   ),
                 ),
             ),
           )
         : h('p', { class: 'muted small' }, 'No storage hosts on these relays.'),
-    ),
-  );
+    );
+    showFill(offers);
+  });
+  // How full each host is, and its price range (its price follows how full it is).
+  function showFill(offers: StorageOffer[]) {
+    offers.forEach((o) =>
+      fetch(`${o.url}/storage/info`)
+        .then((r) => r.json() as Promise<{ utilisation: number; floor: number; ceiling: number; pricePerGBMonth: number }>)
+        .then((i) => {
+          const cell = document.querySelector(`[data-fill="${CSS.escape(o.url)}"]`);
+          if (cell) cell.textContent = `${Math.round(i.utilisation * 100)}% full; price ${i.floor}–${i.ceiling} as it fills (${i.pricePerGBMonth} now)`;
+        })
+        .catch(() => undefined),
+    );
+  }
   const relayRows = config.relays.map((r) =>
     h(
       'tr',

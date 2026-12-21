@@ -42,6 +42,12 @@ export const KIND = {
   storageOffer: 10066,
   /** pay-per-key (non-standard), addressable per manifest: where a video's backup pieces are, so anyone can restore it. */
   backup: 30066,
+  /** pay-per-key (non-standard), ephemeral: "quote me storage for these pieces", from a throwaway key. */
+  storageRequest: 20067,
+  /** pay-per-key (non-standard), ephemeral: a host's signed quote answering a request; the host honours it until it expires. */
+  storageBid: 20068,
+  /** pay-per-key (non-standard), addressable per (attester, host): "I checked this host N times; it failed F". */
+  hostAttestation: 30067,
 } as const;
 
 export const now = () => Math.floor(Date.now() / 1000);
@@ -584,4 +590,128 @@ export function parseStorageOffer(ev: NostrEvent): StorageOffer | undefined {
   };
   if (!/^https?:\/\//.test(o.url) || !(o.pricePerGBMonth >= 0) || !(o.periodSec > 0) || !(o.maxBytes > 0)) return undefined;
   return o;
+}
+
+// ------------------------------------------------------------------ the storage market
+
+export interface StorageRequest {
+  id: string;
+  /** Throwaway key: bids are addressed to it. */
+  requester: string;
+  pieces: number;
+  pieceBytes: number;
+  mint: string;
+  unit: string;
+  /** Most the buyer will pay; hosts above it need not answer. */
+  maxPricePerGBMonth?: number;
+  /** Bids after this (unix seconds) are ignored. */
+  respondBy: number;
+}
+
+export function storageRequestEvent(r: Omit<StorageRequest, 'id' | 'requester'>, sk: string): NostrEvent {
+  return sign(
+    {
+      kind: KIND.storageRequest,
+      content: '',
+      tags: [
+        ['pieces', String(r.pieces), String(r.pieceBytes)],
+        ['mint', r.mint],
+        ['unit', r.unit],
+        ...(r.maxPricePerGBMonth !== undefined ? [['max_price', String(r.maxPricePerGBMonth)]] : []),
+        ['respond_by', String(r.respondBy)],
+        ['expiration', String(r.respondBy + 60)],
+      ],
+    },
+    sk,
+  );
+}
+
+export function parseStorageRequest(ev: NostrEvent): StorageRequest | undefined {
+  if (ev.kind !== KIND.storageRequest) return undefined;
+  const pieces = ev.tags.find((t) => t[0] === 'pieces');
+  const max = tagValue(ev, 'max_price');
+  const r: StorageRequest = {
+    id: ev.id,
+    requester: ev.pubkey,
+    pieces: Number(pieces?.[1]),
+    pieceBytes: Number(pieces?.[2]),
+    mint: tagValue(ev, 'mint') ?? '',
+    unit: tagValue(ev, 'unit') ?? '',
+    maxPricePerGBMonth: max === undefined ? undefined : Number(max),
+    respondBy: Number(tagValue(ev, 'respond_by')),
+  };
+  if (!(r.pieces >= 1 && r.pieces <= 256) || !(r.pieceBytes > 0) || !r.mint || !r.unit || !(r.respondBy > 0)) return undefined;
+  return r;
+}
+
+/** A host's quote: valid for one piece of up to `maxBytes`, until `validUntil`, uploaded with header X-PPK-Bid: <id>. */
+export interface StorageBid extends StorageOffer {
+  id: string;
+  request: string;
+  validUntil: number;
+}
+
+export function storageBidEvent(b: Omit<StorageBid, 'id' | 'host'>, requester: string, sk: string): NostrEvent {
+  return sign(
+    {
+      kind: KIND.storageBid,
+      content: '',
+      tags: [
+        ['e', b.request],
+        ['p', requester],
+        ['url', b.url],
+        ['price', String(b.pricePerGBMonth), b.unit, 'GB-month'],
+        ['mint', b.mint],
+        ['period', String(b.periodSec)],
+        ['max', String(b.maxBytes)],
+        ['valid_until', String(b.validUntil)],
+        ...(b.name ? [['name', b.name]] : []),
+        ['expiration', String(b.validUntil)],
+      ],
+    },
+    sk,
+  );
+}
+
+export function parseStorageBid(ev: NostrEvent): StorageBid | undefined {
+  if (ev.kind !== KIND.storageBid) return undefined;
+  const offer = parseStorageOffer({ ...ev, kind: KIND.storageOffer });
+  const request = tagValue(ev, 'e');
+  const validUntil = Number(tagValue(ev, 'valid_until'));
+  if (!offer || !request || !(validUntil > 0)) return undefined;
+  return { ...offer, id: ev.id, request, validUntil };
+}
+
+export interface HostAttestation {
+  attester: string;
+  host: string;
+  checks: number;
+  failures: number;
+  firstSeen: number;
+  lastSeen: number;
+}
+
+export function hostAttestationEvent(a: Omit<HostAttestation, 'attester'>, sk: string): NostrEvent {
+  return sign(
+    {
+      kind: KIND.hostAttestation,
+      content: '',
+      tags: [
+        ['d', a.host],
+        ['p', a.host],
+        ['checks', String(a.checks), String(a.failures)],
+        ['seen', String(a.firstSeen), String(a.lastSeen)],
+      ],
+    },
+    sk,
+  );
+}
+
+export function parseHostAttestation(ev: NostrEvent): HostAttestation | undefined {
+  if (ev.kind !== KIND.hostAttestation) return undefined;
+  const c = ev.tags.find((t) => t[0] === 'checks');
+  const s = ev.tags.find((t) => t[0] === 'seen');
+  const a: HostAttestation = { attester: ev.pubkey, host: tagValue(ev, 'd') ?? '', checks: Number(c?.[1]), failures: Number(c?.[2]), firstSeen: Number(s?.[1]), lastSeen: Number(s?.[2]) };
+  if (!/^[0-9a-f]{64}$/.test(a.host) || !(a.checks >= 0) || !(a.failures >= 0 && a.failures <= a.checks)) return undefined;
+  return a;
 }

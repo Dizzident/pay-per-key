@@ -7,7 +7,8 @@ import { startChannelReceiver, type ChannelStats } from '../lib/channel-receiver
 import { ChannelPayer } from '../lib/channel-payer.ts';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { verifyManifest, type SignedManifest } from '../lib/manifest.ts';
-import { KIND, now, parseSeedOffer, pubkeyOf, seedOfferEvent, storageOfferEvent, tagValue, tagValues, type NostrEvent, type RelayPool } from './nostr.ts';
+import { KIND, now, parseSeedOffer, parseStorageRequest, pubkeyOf, seedOfferEvent, storageBidEvent, storageOfferEvent, tagValue, tagValues, type NostrEvent, type RelayPool } from './nostr.ts';
+import { loadPrice } from '../lib/market.ts';
 import { startStorage } from './storage.ts';
 import { StateDb, deterministicWallet } from '../lib/state-db.ts';
 import { Wallet } from '@cashu/cashu-ts';
@@ -36,6 +37,14 @@ export interface SeederOptions {
   offerTtlSec?: number;
   /** Upload capacity: segments served per second, past which it answers 503 busy (before any payment). */
   perSecond?: number;
+  /**
+   * Most it charges per segment. Between `price` (its floor) and this, the
+   * price follows demand: requests per second over capacity, over the last
+   * 30 s (needs perSecond). For two minutes after a change the previous
+   * price is still accepted, so buyers who have not yet seen the new offer
+   * are not refused.
+   */
+  priceCeiling?: number;
   /** Most videos held at once (the least recently useful one is dropped). */
   maxVideos?: number;
   checkMs?: number;
@@ -57,7 +66,7 @@ export interface SeederOptions {
    * Also sell storage: anyone may pay to have pieces kept here (backups),
    * checked and paid once per period. Offers are announced on the relays.
    */
-  storage?: { pricePerGBMonth: number; periodSec: number; graceSec?: number; maxBytes?: number };
+  storage?: { pricePerGBMonth: number; ceilingPerGBMonth?: number; capacityBytes?: number; periodSec: number; graceSec?: number; maxBytes?: number };
   log?: (msg: string) => void;
 }
 
@@ -178,12 +187,34 @@ export async function startSeeder(o: SeederOptions) {
   let base = '';
   let windowStart = 0;
   let inWindow = 0;
+  /** Paid requests per second over the last 30 s (served and turned away): demand. */
+  const demand = new Map<number, number>();
   const overCapacity = () => {
     if (!o.perSecond) return false;
     const t = Math.floor(Date.now() / 1000);
+    demand.set(t, (demand.get(t) ?? 0) + 1);
     if (t !== windowStart) [windowStart, inWindow] = [t, 0];
     return ++inWindow > o.perSecond;
   };
+  /** Price per segment now; it moves with demand (see priceCeiling). */
+  let price = o.price;
+  /** The price before the last change, accepted until `until` (ms). */
+  let previous = { price: o.price, until: 0 };
+  function repriceForDemand() {
+    if (!o.perSecond || !o.priceCeiling || o.priceCeiling <= o.price) return false;
+    const t = Math.floor(Date.now() / 1000);
+    let n = 0;
+    for (const [s, c] of demand) {
+      if (t - s >= 30) demand.delete(s);
+      else n += c;
+    }
+    const next = loadPrice(o.price, o.priceCeiling, n / (o.perSecond * 30));
+    if (next === price) return false;
+    log(`${o.name}: demand is ${(n / (o.perSecond * 30)).toFixed(2)}× capacity: price ${price} → ${next} ${unit} per segment`);
+    previous = { price, until: Date.now() + 120_000 };
+    price = next;
+    return true;
+  }
 
   const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 
@@ -237,7 +268,7 @@ export async function startSeeder(o: SeederOptions) {
 
   async function publishOffer(v: Seeded, until: number) {
     v.offeredUntil = until;
-    await o.relays.publish(seedOfferEvent({ name: o.name, manifestSha256: v.manifestSha256, url: base, price: o.price, unit, mint: o.mintUrl, expires: until }, o.nostrSk));
+    await o.relays.publish(seedOfferEvent({ name: o.name, manifestSha256: v.manifestSha256, url: base, price, unit, mint: o.mintUrl, expires: until }, o.nostrSk));
   }
 
   async function seed(manifestSha: string, sources: string[]) {
@@ -331,16 +362,35 @@ export async function startSeeder(o: SeederOptions) {
     ? await startStorage({ ...o.storage, dir: join(o.dir, 'storage'), unit, mintUrl: o.mintUrl, pay: (h, p, item, price) => receiver.pay(h, p, item, price), log: (m) => log(`${o.name}: ${m}`) })
     : undefined;
   let lastStorageOffer = 0;
+  let announcedPrice = 0;
+  /** Re-announced every 10 minutes, or as soon as the list price moves by a tenth. */
   const announceStorage = async () => {
-    if (!o.storage || Date.now() - lastStorageOffer < 600_000) return;
+    if (!o.storage || !storage) return;
+    const p = storage.listPrice();
+    if (Date.now() - lastStorageOffer < 600_000 && Math.abs(p - announcedPrice) < announcedPrice * 0.1) return;
     lastStorageOffer = Date.now();
+    announcedPrice = p;
     const maxBytes = o.storage.maxBytes ?? 512 * 1024 * 1024;
-    await o.relays.publish(storageOfferEvent({ name: o.name, url: base, pricePerGBMonth: o.storage.pricePerGBMonth, unit, mint: o.mintUrl, periodSec: o.storage.periodSec, maxBytes }, o.nostrSk)).catch(() => undefined);
+    await o.relays.publish(storageOfferEvent({ name: o.name, url: base, pricePerGBMonth: p, unit, mint: o.mintUrl, periodSec: o.storage.periodSec, maxBytes }, o.nostrSk)).catch(() => undefined);
   };
+  // Requests for bids: quote for one piece, as the price would be with it stored.
+  const stopBids = storage
+    ? o.relays.subscribe([{ kinds: [KIND.storageRequest], since: now() - 5 }], (ev) => {
+        const r = parseStorageRequest(ev);
+        if (!r || r.mint !== o.mintUrl || r.unit !== unit || r.respondBy < now()) return;
+        const quote = storage.quote(r.pieceBytes, r.maxPricePerGBMonth);
+        if (quote === undefined) return;
+        const validUntil = now() + 600;
+        const bid = storageBidEvent({ name: o.name, url: base, pricePerGBMonth: quote, unit, mint: o.mintUrl, periodSec: o.storage!.periodSec, maxBytes: r.pieceBytes, request: r.id, validUntil }, r.requester, o.nostrSk);
+        storage.registerBid(bid.id, quote, r.pieceBytes, validUntil);
+        void o.relays.publish(bid).catch(() => undefined);
+      })
+    : () => undefined;
 
   async function tick() {
     await storage?.tick();
     void announceStorage();
+    if (repriceForDemand()) for (const v of seeded.values()) await publishOffer(v, now() + ttl).catch(() => undefined);
     for (const v of [...seeded.values()]) {
       if (Date.now() - v.lastUseful > idleMs) await drop(v, `no sales or wants for ${Math.round(idleMs / 1000)} s`);
       else if (v.offeredUntil - now() < ttl / 2) await publishOffer(v, now() + ttl).catch(() => undefined);
@@ -356,7 +406,7 @@ export async function startSeeder(o: SeederOptions) {
   const server: Server = createServer(async (req, res) => {
     const headers: Record<string, string> = {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Headers': 'X-PPK-Channel, Content-Type',
+      'Access-Control-Allow-Headers': 'X-PPK-Channel, X-PPK-Bid, Content-Type',
       'Access-Control-Allow-Methods': 'GET, PUT, POST, OPTIONS',
       'Access-Control-Expose-Headers': 'X-Reason, X-PPK-Channels, X-PPK-Price',
     };
@@ -371,7 +421,7 @@ export async function startSeeder(o: SeederOptions) {
       if (path.startsWith('/storage/') && storage && (await storage.route(req, path, send))) return;
       if (path === '/stats') {
         const videos = [...seeded.values()].map((v) => ({ manifestSha256: v.manifestSha256, title: v.title, sales: v.sales, earned: v.earned, bytes: v.bytes }));
-        return send(200, JSON.stringify({ name: o.name, pubkey: myPubkey, price: o.price, unit, ...stats, held: vw.balance, videos, storage: storage?.stats }), { 'Content-Type': 'application/json' });
+        return send(200, JSON.stringify({ name: o.name, pubkey: myPubkey, price, unit, ...stats, held: vw.balance, videos, storage: storage && { ...storage.stats, listPrice: storage.listPrice(), capacityBytes: storage.capacity } }), { 'Content-Type': 'application/json' });
       }
       const m = /^\/([0-9a-f]{64})(\.[a-z0-9]+)?$/.exec(path);
       if (req.method === 'GET' && m) {
@@ -390,18 +440,23 @@ export async function startSeeder(o: SeederOptions) {
         }
         if (typeof header !== 'string') {
           stats.unpaid++;
-          return send(402, `payment required: ${o.price} ${unit} per segment, by payment channel`, { 'X-PPK-Channels': '/channel/info', 'X-PPK-Price': `${o.price} ${unit}` });
+          return send(402, `payment required: ${price} ${unit} per segment, by payment channel`, { 'X-PPK-Channels': '/channel/info', 'X-PPK-Price': `${price} ${unit}` });
         }
-        const err = receiver.pay(header, path, sha, o.price);
+        let charge = price;
+        let err = receiver.pay(header, path, sha, charge);
+        if (err?.startsWith('balance must cover') && Date.now() < previous.until && previous.price < price) {
+          charge = previous.price; // paid at the price it last saw advertised
+          err = receiver.pay(header, path, sha, charge);
+        }
         if (err) return send(400, err);
         stats.segmentsSold++;
         stats.bytesServed += bytes.length;
         v.sales++;
-        v.earned += o.price;
+        v.earned += charge;
         v.lastUseful = Date.now();
         return send(200, bytes, { 'Content-Type': 'video/mp2t', 'Content-Length': String(bytes.length) });
       }
-      if (path === '/') return send(200, `${o.name}: paid seeder (${o.price} ${unit} per segment)\n`, { 'Content-Type': 'text/plain' });
+      if (path === '/') return send(200, `${o.name}: paid seeder (${price} ${unit} per segment)\n`, { 'Content-Type': 'text/plain' });
       return send(404, 'not found');
     } catch (e) {
       return send(500, (e as Error).message);
@@ -434,6 +489,7 @@ export async function startSeeder(o: SeederOptions) {
     },
     close: async () => {
       unsubscribe();
+      stopBids();
       clearInterval(timer);
       receiver.stop();
       await new Promise<void>((r) => server.close(() => r()));

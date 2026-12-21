@@ -134,7 +134,7 @@ async function watch(page: Page, title: string) {
 // ---- 2. A site sponsors through a channel
 {
   const page = await newPage();
-  const stats = () => page.evaluate(() => fetch('/api/stats').then((r) => r.json() as Promise<{ wallet: number; inChannels: number; sponsoredSpent: number }>));
+  const stats = () => page.evaluate(() => fetch('/api/stats').then((r) => r.json() as Promise<{ wallet: number; inChannels: number; sponsoredSpent: number; sponsoredKeys: number; sponsoredByChannel: number }>));
   await page.goto(GAMEHUB);
   await page.evaluate(() => localStorage.clear());
   await page.reload();
@@ -145,10 +145,10 @@ async function watch(page: Page, title: string) {
   const after = await stats();
   const spent = after.sponsoredSpent - before.sponsoredSpent;
   expect(status.startsWith('Finished') && /0 sat paid by you/.test(status), `free for the viewer: ${status}`);
-  // Same channel as before; or a new 200-sat one to Pete, on its own (if he had closed the old one to collect
-  // his earnings) or next to GameHub's channels to other creators (opened by earlier runs and smokes).
-  const viaChannel = [before.inChannels - spent, 200 - spent, before.inChannels + 200 - spent].includes(after.inChannels);
-  expect(spent > 0 && viaChannel, `GameHub paid ${spent} sat out of its channel to Pete (${after.inChannels} sat left in it)`);
+  // Counted by the site as it pays: a sum over all its channels would also move when
+  // channels to other creators close or expire (they persist across demo restarts).
+  const byChannel = after.sponsoredByChannel - before.sponsoredByChannel;
+  expect(spent > 0 && byChannel === after.sponsoredKeys - before.sponsoredKeys, `GameHub paid ${spent} sat for ${byChannel} keys, every one by channel signature to Pete (${after.inChannels} sat left in its channels)`);
   await page.goto(`${GAMEHUB}#/site`);
   await page.waitForSelector('dl.ledger.wide');
   const site = await page.locator('dl.ledger.wide').innerText();
