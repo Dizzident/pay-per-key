@@ -23,6 +23,7 @@ import {
   commentEvent,
   parseProfile,
   parseVideo,
+  parseKeyRelease,
   parseSeedOffer,
   parseStorageOffer,
   pubkeyOf,
@@ -573,8 +574,10 @@ async function watch(pk: string, d: string) {
       status.textContent = `${site.name} stopped paying: ${e.reason}. Your wallet pays from here.`;
     } else if (e.type === 'channel') {
       addLog(`opened a payment channel to ${nameOf(pk)}: up to ${e.capacity} sat, one mint swap; from here each key costs a signature, no mint call`, 'ok');
+    } else if (e.type === 'release') {
+      addLog(`buying keys as shares from release agents (${e.reason}): any ${e.threshold} of ${e.agents}; each share is useless alone, and a wrong one is caught by the manifest hash`, 'ok');
     } else if (e.type === 'prepaid') {
-      addLog(`prepaid ${e.count} keys (${e.amount} sat) in one swap, locked to the creator`, 'ok');
+      addLog(`prepaid ${e.count} ${session?.opts.release && (session.opts.release.prefer || !session.keys.size) ? 'shares' : 'keys'} (${e.amount} sat) in one swap, locked so only the payee can redeem them (refundable to you after an hour)`, 'ok');
     } else if (e.type === 'stopped') {
       status.textContent = `Stopped: ${e.reason}`;
       status.classList.add('bad');
@@ -611,7 +614,16 @@ async function watch(pk: string, d: string) {
     addLog('free mirrors are busy: told seeders this video is in demand (anonymous note)', 'bad');
   };
 
+  // Release agents holding shares of the keys, if the creator entrusted them: the
+  // fallback when the creator's key server is down or blocked. Terms count only
+  // from the video's own author.
+  const releaseEv = (await pool.query([{ kinds: [KIND.keyRelease], authors: [pk], '#d': [m.contentId] }]).catch(() => ({ events: [] as NostrEvent[] }))).events.sort((a, b) => b.created_at - a.created_at)[0];
+  const release = releaseEv ? parseKeyRelease(releaseEv) : undefined;
+  const preferAgents = localStorage.getItem('ppkPreferAgents') === '1';
+  if (release)
+    addLog(`keys are also held by ${release.agents.length} release agents (any ${release.threshold} can release one${preferAgents ? '; you chose to buy from them' : ', used if the key server is unreachable'})`);
   session = new KeySession(m, manifestUrl, wallet, {
+    release: release && release.author === pk ? { terms: release, author: pk, prefer: preferAgents } : undefined,
     budget: settings.budget,
     mode: settings.mode,
     channels,

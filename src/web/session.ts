@@ -4,6 +4,7 @@ import { prepayLocked, spendFromPurse, type PrepaidPurse } from '../lib/locked.t
 import type { Manifest } from '../lib/manifest.ts';
 import type { ViewerWallet } from '../lib/viewer-wallet.ts';
 import type { ChannelPayer } from '../lib/channel-payer.ts';
+import { buyKeyFromAgents, prepayAgent, releaseKeyPrice, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../lib/release.ts';
 
 /** Every source was busy (none refused or tampered): worth waiting and trying again. */
 class BusyError extends Error {}
@@ -22,6 +23,8 @@ export type SessionEvent =
   | { type: 'ledger' }
   /** The sponsoring site declined (budget, policy); the viewer pays from here on. */
   | { type: 'sponsor-declined'; reason: string }
+  /** Keys are being bought as shares from release agents (the creator's key server is unreachable, or the viewer prefers agents). */
+  | { type: 'release'; reason: string; threshold: number; agents: number }
   | { type: 'stopped'; reason: string };
 
 export interface SessionOptions {
@@ -56,6 +59,12 @@ export interface SessionOptions {
   sponsor?: (index: number) => Promise<{ key: ArrayBuffer; paid: number; credited: number } | { refused: string }>;
   /** The site that referred this viewing, credited a commission by the creator's key server where the creator allows it. */
   referral?: { pubkey: string; percent: number };
+  /**
+   * Release agents holding shares of this video's keys (lib/release.ts), from
+   * terms signed by the video's author: used when the creator's key server is
+   * unreachable, or always with `prefer`.
+   */
+  release?: { terms: ReleaseTerms; author: string; prefer?: boolean };
 }
 
 /**
@@ -89,6 +98,7 @@ export class KeySession {
   private cipherInflight = new Map<number, Promise<ArrayBuffer>>();
   private readonly urlIndex = new Map<string, number>();
   private queue: Promise<unknown> = Promise.resolve();
+  private releaseBuyer?: ReleaseBuyer;
 
   constructor(
     readonly manifest: Manifest,
@@ -315,8 +325,12 @@ export class KeySession {
       }
     }
 
-    // 2b. HTTP 402 challenge.
-    const challenge = await fetch(this.keyUrl(index));
+    // 2b. HTTP 402 challenge, or release agents if the key server is unreachable (or preferred).
+    const rel = this.opts.release;
+    const challenge = rel?.prefer ? undefined : await fetch(this.keyUrl(index)).catch(() => undefined);
+    if (rel && (!challenge || challenge.status >= 500))
+      return this.viaAgents(index, cipher, t0, rel.prefer ? 'preferred' : challenge ? `the key server answered ${challenge.status}` : 'the key server is unreachable').catch((e: Error) => fail(e.message));
+    if (!challenge) return fail('the key server is unreachable');
     if (challenge.status !== 402) return fail(`expected 402, got ${challenge.status}`);
     const pr = decodePaymentRequest(challenge.headers.get('X-Cashu') ?? '');
     const price = pr.amount?.toNumber() ?? NaN;
@@ -373,6 +387,43 @@ export class KeySession {
     }
     this.spent += price;
     return this.accept(index, res, price, cipher, t0);
+  }
+
+  /** Buy a key as shares from release agents, each share checked only as part of the whole (the manifest hash). */
+  private async viaAgents(index: number, cipher: ArrayBuffer, t0: number, reason: string): Promise<ArrayBuffer> {
+    const rel = this.opts.release!;
+    const seg = this.manifest.segments[index]!;
+    const t = rel.terms;
+    if (t.contentId !== this.manifest.contentId || t.unit !== this.manifest.unit || t.mint.replace(/\/$/, '') !== this.wallet.mintUrl.replace(/\/$/, '')) throw new Error('release terms for another video, unit or mint');
+    const price = releaseKeyPrice(t);
+    if (this.spent + price > this.opts.budget) throw new Error(`budget of ${this.opts.budget} ${this.manifest.unit} reached`);
+    if (!this.releaseBuyer) {
+      const purses = new Map<string, AgentPurse>();
+      this.releaseBuyer = {
+        terms: t,
+        author: rel.author,
+        bad: new Set(),
+        purseFor: async (agent) => {
+          let p = purses.get(agent.pubkey);
+          if (!p || !p.creatorPart.length) {
+            const remaining = this.manifest.segments.length - index;
+            const affordable = Math.floor((this.opts.budget - this.spent) / Math.max(1, price));
+            const count = Math.max(1, Math.min(remaining, affordable, 20));
+            purses.set(agent.pubkey, (p = await prepayAgent(this.wallet, t, agent, count)));
+            this.opts.onEvent({ type: 'prepaid', count, amount: count * (t.sharePrice + agent.fee) });
+          }
+          return p;
+        },
+      };
+      this.opts.onEvent({ type: 'release', reason, threshold: t.threshold, agents: t.agents.length });
+    }
+    const got = await buyKeyFromAgents(this.releaseBuyer, index, (k) => this.keyMatches(k.slice().buffer, seg.iv, seg.plainSha256, cipher));
+    this.spent += got.paid;
+    const key = got.key.slice().buffer;
+    this.keys.set(index, key);
+    this.opts.onEvent({ type: 'ledger' });
+    this.opts.onEvent({ type: 'segment', index, state: 'verified', detail: `${got.paid} ${this.manifest.unit} as ${got.shares} shares from release agents`, ms: performance.now() - t0 });
+    return key;
   }
 
   /** 4. Check a bought key before hls.js uses it. */

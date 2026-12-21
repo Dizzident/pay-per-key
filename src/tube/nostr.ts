@@ -12,6 +12,7 @@
  */
 import { finalizeEvent, getPublicKey, verifyEvent, type Event as NostrEvent, type EventTemplate } from 'nostr-tools/pure';
 import { hexToBytes } from '../lib/iso.ts';
+import { checkTerms, type ReleaseTerms } from '../lib/release.ts';
 
 export type { NostrEvent };
 
@@ -48,6 +49,8 @@ export const KIND = {
   storageBid: 20068,
   /** pay-per-key (non-standard), addressable per (attester, host): "I checked this host N times; it failed F". */
   hostAttestation: 30067,
+  /** pay-per-key (non-standard), addressable per video (d = contentId): which release agents hold shares of its keys, and the prices. */
+  keyRelease: 30068,
 } as const;
 
 export const now = () => Math.floor(Date.now() / 1000);
@@ -715,3 +718,22 @@ export function parseHostAttestation(ev: NostrEvent): HostAttestation | undefine
   if (!/^[0-9a-f]{64}$/.test(a.host) || !(a.checks >= 0) || !(a.failures >= 0 && a.failures <= a.checks)) return undefined;
   return a;
 }
+
+// ---- threshold key release (lib/release.ts)
+
+/** The creator's signed release terms for a video. Trust them only from the author of the video event. */
+export function keyReleaseEvent(t: ReleaseTerms, sk: string): NostrEvent {
+  return sign({ kind: KIND.keyRelease, content: JSON.stringify(t), tags: [['d', t.contentId], ...t.agents.map((a) => ['r', a.url])] }, sk);
+}
+
+export function parseKeyRelease(ev: NostrEvent): (ReleaseTerms & { author: string }) | undefined {
+  if (ev.kind !== KIND.keyRelease) return undefined;
+  try {
+    const t = JSON.parse(ev.content) as ReleaseTerms;
+    if (t.contentId !== tagValue(ev, 'd') || checkTerms(t)) return undefined;
+    return { ...t, author: ev.pubkey };
+  } catch {
+    return undefined;
+  }
+}
+

@@ -4,9 +4,10 @@ import { join } from 'node:path';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex } from '../lib/iso.ts';
 import { generateCreatorKeys, sha256Hex, type CreatorKeys } from '../lib/crypto.ts';
-import { newSecpKey } from '../lib/locked.ts';
+import { newSecpKey, secpPublicKey } from '../lib/locked.ts';
+import { splitKeys, type ReleaseTerms } from '../lib/release.ts';
 import { packageContent } from '../lib/packager.ts';
-import { KIND, RelayPool, pubkeyOf, sign, uploadBlob, videoEvent } from './nostr.ts';
+import { KIND, RelayPool, keyReleaseEvent, pubkeyOf, sign, uploadBlob, videoEvent } from './nostr.ts';
 
 /**
  * A creator's identity and secrets. The Nostr key is who they are to viewers
@@ -190,4 +191,36 @@ export async function publishVideo(c: Creator, o: PublishVideoOptions): Promise<
   const relays = await o.relays.publish(ev);
   reportPublish(log, `"${o.title}"`, relays);
   return { contentId: m.contentId, address: `${KIND.video}:${pubkeyOf(c.nostrSk)}:${m.contentId}`, manifestSha256, uploads, relays };
+}
+
+/**
+ * Entrust a video's keys to release agents (lib/release.ts): split each key so
+ * any `threshold` agents can release it, hand each agent its shares, and
+ * announce the terms. After this, viewers can buy keys while the creator's own
+ * key server is down or blocked; the creator's key server collects what the
+ * agents took for it (its `releaseAgents` option).
+ */
+export async function entrustKeys(
+  c: Creator,
+  o: { root: string; contentId: string; agents: { url: string }[]; threshold: number; sharePrice: number; mint: string; unit?: string; relays: RelayPool; log?: Log },
+): Promise<ReleaseTerms> {
+  const log = o.log ?? (() => {});
+  const { keys } = JSON.parse(await readFile(join(creatorDir(o.root, c.slug), 'private', o.contentId, 'keys.json'), 'utf8')) as { keys: string[] };
+  const agents = await Promise.all(
+    o.agents.map(async (a) => {
+      const info = (await (await fetch(`${a.url}/release/info`)).json()) as { pubkey: string; fee: number };
+      return { url: a.url, pubkey: info.pubkey, fee: info.fee };
+    }),
+  );
+  const terms: ReleaseTerms = { contentId: o.contentId, threshold: o.threshold, agents, sharePrice: o.sharePrice, creatorPubkey: secpPublicKey(c.lockSk), mint: o.mint, unit: o.unit ?? 'sat' };
+  const ev = keyReleaseEvent(terms, c.nostrSk);
+  const shares = await splitKeys(keys, agents.length, o.threshold);
+  const author = pubkeyOf(c.nostrSk);
+  for (const [i, a] of agents.entries()) {
+    const r = await fetch(`${a.url}/release/${author}/${o.contentId}`, { method: 'PUT', body: JSON.stringify({ terms: ev, shares: shares[i] }) });
+    if (!r.ok) throw new Error(`release agent ${a.url} refused the shares: ${await r.text()}`);
+  }
+  await o.relays.publish(ev);
+  log(`${c.name}: keys of ${o.contentId.slice(0, 8)}… split among ${agents.length} release agents (any ${o.threshold} release a key)`);
+  return terms;
 }

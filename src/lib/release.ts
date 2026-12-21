@@ -1,0 +1,251 @@
+/**
+ * Threshold key release (T1): no single server holds a creator's keys.
+ *
+ * The creator splits each segment key into n shares with Shamir's scheme (the
+ * audited `shamir-secret-sharing` library), any `threshold` of which rebuild
+ * it, and gives share i of every segment to release agent i. A viewer buys a
+ * share from `threshold` agents and combines them; the key is checked against
+ * the signed manifest's plaintext hash as always. With n > threshold, any
+ * n − threshold agents may be down, blocked or lying.
+ *
+ * Paying an agent without trusting it with the creator's money: the creator's
+ * part of each share is ecash locked (NUT-11) to BOTH the creator's key and the
+ * agent's (n_sigs 2). The agent checks the lock offline, adds its own
+ * signature and keeps the proof for the creator, who adds the second signature
+ * and redeems it. The agent cannot spend it alone, and since its key is in the
+ * lock, the viewer cannot show the same proof to another agent. The agent's own
+ * fee is a separate proof locked to the agent alone. Both carry a refund
+ * locktime, so a viewer whose agent vanished gets unspent proofs back.
+ *
+ * Isomorphic: used by the agent (Node) and the player (browser).
+ */
+import { split, combine } from 'shamir-secret-sharing';
+import { P2PKBuilder, getEncodedToken, parseP2PKSecret, verifyMintSignatures, type Proof, type Wallet } from '@cashu/cashu-ts';
+import { bytesToHex, hexToBytes } from './iso.ts';
+import { newSecpKey, type LockingWallet } from './locked.ts';
+
+export interface ReleaseAgentRef {
+  /** Base URL of the agent's HTTP service. */
+  url: string;
+  /** The agent's secp256k1 key (compressed hex): co-signer of the creator's part, owner of its fee. */
+  pubkey: string;
+  /** Its fee per share, in `unit`. */
+  fee: number;
+}
+
+/** What a creator publishes (signed) for one video: who holds the shares and what each costs. */
+export interface ReleaseTerms {
+  contentId: string;
+  threshold: number;
+  /** Agent i holds share i of every segment key. */
+  agents: ReleaseAgentRef[];
+  /** The creator's part of each share, in `unit` (a key costs threshold × this, plus agents' fees). */
+  sharePrice: number;
+  /** The creator's secp256k1 key that, with the agent's, unlocks the creator's part. */
+  creatorPubkey: string;
+  mint: string;
+  unit: string;
+}
+
+/** Split hex keys among `n` agents, any `threshold` of whom can rebuild each. Returns shares[agent][segment] (hex). */
+export async function splitKeys(keys: string[], n: number, threshold: number): Promise<string[][]> {
+  if (!(threshold >= 2 && threshold <= n && n <= 255)) throw new Error(`need 2 ≤ threshold ≤ n ≤ 255 (got ${threshold} of ${n})`);
+  const out: string[][] = Array.from({ length: n }, () => []);
+  for (const k of keys) (await split(hexToBytes(k), n, threshold)).forEach((s, i) => out[i]!.push(bytesToHex(s)));
+  return out;
+}
+
+/** Rebuild a key from `threshold` (or more) shares. A wrong share gives a wrong key, caught by the manifest's hash. */
+export async function combineShares(shares: string[]): Promise<Uint8Array> {
+  return combine(shares.map((s) => hexToBytes(s)));
+}
+
+/** Check terms for sense before relying on them (the signature is checked by whoever fetched them). */
+export function checkTerms(t: ReleaseTerms): string | undefined {
+  if (!/^[0-9a-f]{32}$/.test(t.contentId)) return 'bad contentId';
+  if (!Number.isInteger(t.threshold) || t.threshold < 2 || t.threshold > t.agents.length) return 'bad threshold';
+  if (!Number.isInteger(t.sharePrice) || t.sharePrice < 1) return 'bad share price';
+  if (!/^0[23][0-9a-f]{64}$/.test(t.creatorPubkey)) return 'bad creator key';
+  if (new Set(t.agents.map((a) => a.pubkey)).size !== t.agents.length) return 'an agent is listed twice';
+  for (const a of t.agents) if (!/^0[23][0-9a-f]{64}$/.test(a.pubkey) || !Number.isInteger(a.fee) || a.fee < 0) return 'bad agent entry';
+  return undefined;
+}
+
+/** What one key costs through agents: the creator's part plus the `threshold` cheapest fees. */
+export const releaseKeyPrice = (t: ReleaseTerms) =>
+  t.threshold * t.sharePrice + [...t.agents].map((a) => a.fee).sort((a, b) => a - b).slice(0, t.threshold).reduce((s, f) => s + f, 0);
+
+// ---- payment
+
+/** Split an amount into power-of-two denominations (what mints issue). */
+export const denominations = (amount: number) => {
+  const out: number[] = [];
+  for (let bit = 1; bit <= amount; bit *= 2) if (amount & bit) out.push(bit);
+  return out.reverse();
+};
+
+/** Lock for the creator's part at one agent: both keys must sign; the viewer's refund key alone after `refundAfter`. */
+export const creatorPartLock = (t: ReleaseTerms, agent: ReleaseAgentRef, refundPk: string, refundAfter: number) =>
+  new P2PKBuilder().addLockPubkey([t.creatorPubkey, agent.pubkey]).requireLockSignatures(2).lockUntil(refundAfter).addRefundPubkey(refundPk).toOptions();
+
+export const agentFeeLock = (agent: ReleaseAgentRef, refundPk: string, refundAfter: number) =>
+  new P2PKBuilder().addLockPubkey(agent.pubkey).lockUntil(refundAfter).addRefundPubkey(refundPk).toOptions();
+
+/** Proofs a viewer has locked for one agent, ready to hand over one share's worth at a time. */
+export interface AgentPurse {
+  agent: ReleaseAgentRef;
+  creatorPart: Proof[];
+  fee: Proof[];
+  refundSk: string;
+  refundAfter: number;
+}
+
+/** Lock `count` shares' worth for an agent: two swaps (creator part, fee), then no mint call per share. */
+export async function prepayAgent(wallet: LockingWallet, t: ReleaseTerms, agent: ReleaseAgentRef, count: number, lockSeconds = 3600): Promise<AgentPurse> {
+  const refund = newSecpKey();
+  const refundAfter = Math.floor(Date.now() / 1000) + lockSeconds;
+  const each = denominations(t.sharePrice);
+  const creatorPart = await wallet.lockOut(count * t.sharePrice, creatorPartLock(t, agent, refund.pk, refundAfter), Array.from({ length: count }, () => each).flat());
+  const fee = agent.fee > 0
+    ? await wallet.lockOut(count * agent.fee, agentFeeLock(agent, refund.pk, refundAfter), Array.from({ length: count }, () => denominations(agent.fee)).flat())
+    : [];
+  return { agent, creatorPart, fee, refundSk: refund.sk, refundAfter };
+}
+
+/** Take exactly `amount` from proofs (they were minted as whole copies of `denominations(amount)`). */
+function take(proofs: Proof[], amount: number): Proof[] | undefined {
+  const out: Proof[] = [];
+  for (const d of denominations(amount)) {
+    const i = proofs.findIndex((p) => p.amount.toNumber() === d);
+    if (i < 0) {
+      proofs.push(...out);
+      return undefined;
+    }
+    out.push(...proofs.splice(i, 1));
+  }
+  return out;
+}
+
+/** One share's payment as a cashuB token, or undefined if the purse is empty. */
+export function payShare(purse: AgentPurse, t: ReleaseTerms): string | undefined {
+  const part = take(purse.creatorPart, t.sharePrice);
+  if (!part) return undefined;
+  const fee = purse.agent.fee > 0 ? take(purse.fee, purse.agent.fee) : [];
+  if (!fee) {
+    purse.creatorPart.push(...part);
+    return undefined;
+  }
+  return getEncodedToken({ mint: t.mint, unit: t.unit, proofs: [...part, ...fee] });
+}
+
+/** Shares left in a purse. */
+export const sharesLeft = (purse: AgentPurse, t: ReleaseTerms) =>
+  Math.min(Math.floor(purse.creatorPart.reduce((s, p) => s + p.amount.toNumber(), 0) / t.sharePrice), purse.agent.fee > 0 ? Math.floor(purse.fee.reduce((s, p) => s + p.amount.toNumber(), 0) / purse.agent.fee) : Infinity);
+
+export type ShareCheck = { ok: true; creatorPart: Proof[]; fee: Proof[] } | { ok: false; reason: string };
+
+/**
+ * The agent's offline check of one share's payment: proofs the mint really
+ * signed (DLEQ), never seen before, the creator's part locked to exactly the
+ * creator and this agent (2 of 2), the fee locked to this agent alone, each
+ * with a refund locktime far enough ahead. Records accepted secrets in `seen`.
+ */
+export async function checkSharePayment(
+  wallet: Wallet,
+  proofs: Proof[],
+  o: { terms: ReleaseTerms; agentPubkey: string; fee: number; minLockSeconds: number; seen: { has(s: string): boolean; add(s: string): unknown } },
+): Promise<ShareCheck> {
+  const now = Math.floor(Date.now() / 1000);
+  const creatorPart: Proof[] = [];
+  const fee: Proof[] = [];
+  for (const p of proofs) {
+    if (o.seen.has(p.secret)) return { ok: false, reason: 'proof already presented' };
+    let kind: string, data: { data: string; tags?: string[][] };
+    try {
+      [kind, data] = parseP2PKSecret(p.secret) as [string, { data: string; tags?: string[][] }];
+    } catch {
+      return { ok: false, reason: 'not a P2PK proof' };
+    }
+    if (kind !== 'P2PK') return { ok: false, reason: 'not a P2PK proof' };
+    const tag = (name: string) => data.tags?.find((x) => x[0] === name)?.slice(1);
+    const locktime = Number(tag('locktime')?.[0] ?? NaN);
+    if (!(locktime >= now + o.minLockSeconds)) return { ok: false, reason: 'refund locktime missing or too soon' };
+    const others = tag('pubkeys') ?? [];
+    const nSigs = Number(tag('n_sigs')?.[0] ?? 1);
+    if (data.data === o.terms.creatorPubkey && others.length === 1 && others[0] === o.agentPubkey && nSigs === 2) creatorPart.push(p);
+    else if (data.data === o.agentPubkey && others.length === 0 && nSigs === 1) fee.push(p);
+    else return { ok: false, reason: 'locked to the wrong keys' };
+  }
+  const sum = (ps: Proof[]) => ps.reduce((s, p) => s + p.amount.toNumber(), 0);
+  if (sum(creatorPart) < o.terms.sharePrice) return { ok: false, reason: `the creator's part must be ${o.terms.sharePrice} ${o.terms.unit}, locked to the creator and this agent` };
+  if (sum(fee) < o.fee) return { ok: false, reason: `this agent's fee is ${o.fee} ${o.terms.unit}` };
+  const { invalid } = await verifyMintSignatures(proofs, (id) => wallet.getKeyset(id), { require: true });
+  if (invalid.length) return { ok: false, reason: 'missing or invalid DLEQ (not signed by the mint)' };
+  for (const p of proofs) o.seen.add(p.secret);
+  return { ok: true, creatorPart, fee };
+}
+
+// ---- the viewer's side
+
+/** All ways to choose k of the items (small n only). */
+function* subsets<T>(xs: T[], k: number, start = 0, acc: T[] = []): Generator<T[]> {
+  if (acc.length === k) return yield acc.slice();
+  for (let i = start; i < xs.length; i++) {
+    acc.push(xs[i]!);
+    yield* subsets(xs, k, i + 1, acc);
+    acc.pop();
+  }
+}
+
+export interface ReleaseBuyer {
+  terms: ReleaseTerms;
+  /** The creator's Nostr pubkey (the author of the video and of the terms). */
+  author: string;
+  /** A purse for an agent with room for at least one more share (prepaying a batch when empty). */
+  purseFor: (agent: ReleaseAgentRef) => Promise<AgentPurse>;
+  /** Agents that failed (down, refused, or sent a share that did not fit), skipped from then on. */
+  bad: Set<string>;
+  fetch?: typeof fetch;
+}
+
+/**
+ * Buy one segment key through release agents: shares from `threshold` agents,
+ * combined and checked with `verify` (the manifest's plaintext hash). If the
+ * key is wrong, buy one more share and try every `threshold`-subset, so one
+ * lying agent costs one extra share, not the key. Returns the key and what
+ * was paid, or throws when too few honest agents answer.
+ */
+export async function buyKeyFromAgents(b: ReleaseBuyer, index: number, verify: (key: Uint8Array) => Promise<boolean>): Promise<{ key: Uint8Array; paid: number; shares: number }> {
+  const f = b.fetch ?? fetch;
+  const t = b.terms;
+  const order = t.agents.filter((a) => !b.bad.has(a.pubkey)).sort((x, y) => x.fee - y.fee || Math.random() - 0.5);
+  const got: { agent: ReleaseAgentRef; share: string }[] = [];
+  let paid = 0;
+  for (const agent of order) {
+    const purse = await b.purseFor(agent);
+    const token = payShare(purse, t);
+    if (!token) throw new Error('could not prepay an agent');
+    let share: string | undefined;
+    try {
+      const res = await f(`${agent.url}/release/${b.author}/${t.contentId}/share/${index}`, { headers: { 'X-Cashu': token } });
+      if (res.ok) share = (await res.text()).trim();
+      else b.bad.add(agent.pubkey);
+    } catch {
+      b.bad.add(agent.pubkey);
+    }
+    // A refused or unanswered payment can still be taken back after the locktime (the refund key is in the purse).
+    if (!share) continue;
+    paid += t.sharePrice + agent.fee;
+    got.push({ agent, share });
+    if (got.length < t.threshold) continue;
+    for (const s of subsets(got, t.threshold)) {
+      const key = await combineShares(s.map((x) => x.share)).catch(() => undefined);
+      if (key && (await verify(key))) {
+        // Shares outside a working subset (if any) came from an agent that lied.
+        for (const x of got) if (!s.includes(x)) b.bad.add(x.agent.pubkey);
+        return { key, paid, shares: got.length };
+      }
+    }
+  }
+  throw new Error(`fewer than ${t.threshold} release agents gave a share that fits (${got.length} answered)`);
+}

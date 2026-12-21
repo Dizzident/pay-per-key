@@ -29,7 +29,7 @@ Status as of 2026-12-21. Phase 7 fixed **P1**, along with P2 to P5, which share 
 
 | # | Gap | At a billion viewers | Status |
 |---|---|---|---|
-| T1 | **The key server is the creator's single point of failure.** If it is down nobody can watch, and its address is the one thing a censor can block. | **costly:** a popular creator needs a large, always-on service. | Partly helped: channel checks are stateless per channel, so key servers shard by channel (CHANNELS.md). Still open: Tor, resellers holding keys, threshold release. |
+| T1 | **The key server is the creator's single point of failure.** If it is down nobody can watch, and its address is the one thing a censor can block. | **costly:** a popular creator needs a large, always-on service. | **Fixed (threshold release, KEY_RELEASE.md):** a creator splits each key among release agents, any `threshold` of which release it. Agents are paid with ecash only the creator can redeem (2-of-2 lock with the agent), and viewers fall back to them when the key server is unreachable (shown in the browser with the key server blocked). Still open: colluding agents, Tor. |
 | T2 | **The key server must close channels before they expire,** or the viewer can take the money back. It must also keep channel state through restarts. | **costly:** creators need an always-on process and durable storage. | New with channels. A watchtower-style service could close on a creator's behalf, since closing needs only the latest signature plus the creator's. Persistence is not built yet (E1). |
 | T3 | **A site's curation is only as honest as the site.** Its relay can claim one policy and apply another. | **inherent** | Published rules and a public submissions log make it visible, not impossible. |
 

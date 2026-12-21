@@ -48,6 +48,12 @@ export interface KeyServerOptions {
    * Default `<outDir>/private/state.db`; ':memory:' keeps nothing.
    */
   stateFile?: string;
+  /**
+   * Release agents holding shares of this creator's keys (lib/release.ts): what
+   * they took for us (locked to our `locked` key and theirs, with their
+   * signature) is collected and redeemed this often.
+   */
+  releaseAgents?: { urls: () => string[]; everyMs?: number };
   /** TEST ONLY: fail right after the mint answers a redemption, before saving (a crash at the worst moment). */
   crashAfterMintOnce?: boolean;
   /** TEST ONLY: serve a wrong key for segments >= this index, to exercise the viewer's defences. */
@@ -56,6 +62,8 @@ export interface KeyServerOptions {
 }
 
 export interface KeyServerStats {
+  /** Collected from release agents (after mint fees). */
+  releaseCollected: number;
   keysSold: number;
   /** Net amount actually redeemed at the mint (after mint fees). */
   earned: number;
@@ -128,7 +136,7 @@ function httpAuth(header: string | undefined, method: string, path: string): Nos
  * receives a bearer ecash token in the `X-Cashu` header (NUT-24), redeems it at
  * the mint (which makes double-spends fail), and returns a 16-byte AES key.
  */
-export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: Server; url: string; stats: KeyServerStats; purse: () => number; flush: () => Promise<void>; closeExpiringChannels: () => Promise<void>; close: () => Promise<void> }> {
+export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: Server; url: string; stats: KeyServerStats; purse: () => number; flush: () => Promise<void>; collectRelease: () => Promise<void>; closeExpiringChannels: () => Promise<void>; close: () => Promise<void> }> {
   const unit = opts.unit ?? 'sat';
   const log = opts.log ?? (() => {});
   const stateFile = opts.stateFile ?? join(opts.outDir, 'private', 'state.db');
@@ -147,7 +155,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     return p;
   };
   let crashOnce = opts.crashAfterMintOnce ?? false;
-  const stats: KeyServerStats = { keysSold: 0, earned: 0, rejected: 0, mintRedemptions: 0, pendingLocked: 0, commissionCreditedMsat: 0, commissionPaid: 0, channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0 };
+  const stats: KeyServerStats = { releaseCollected: 0, keysSold: 0, earned: 0, rejected: 0, mintRedemptions: 0, pendingLocked: 0, commissionCreditedMsat: 0, commissionPaid: 0, channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0 };
   const purseT = db.table<string>('purse');
   const queueT = db.table<string>('locked-queue');
   const seenT = db.table<1>('locked-seen');
@@ -221,6 +229,27 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
   }
   const flushTimer = opts.locked ? setInterval(() => void flush(), opts.locked.flushMs ?? 30_000) : undefined;
   flushTimer?.unref();
+
+  // ---- what release agents sold for us
+  const collectedT = db.table<1>('release-collected');
+  async function collectRelease() {
+    if (!opts.releaseAgents || !opts.locked || !lockedPubkey) return;
+    for (const url of opts.releaseAgents.urls()) {
+      try {
+        const r = (await (await fetch(`${url}/release/owed/${lockedPubkey}`, { signal: AbortSignal.timeout(5000) })).json()) as { proofs: string[] };
+        const proofs = deserializeProofs(r.proofs).filter((p) => !collectedT.has(p.secret));
+        if (!proofs.length) continue;
+        const amount = await redeem(proofs, opts.locked.privkey);
+        db.atomic(() => proofs.forEach((p) => collectedT.put(p.secret, 1, lockExpiry(p.secret) + 86_400)));
+        stats.releaseCollected += amount;
+        log(`collected ${proofs.length} payments for key shares from release agent ${url}: +${amount} ${unit}`);
+      } catch (e) {
+        log(`error: collecting from release agent ${url}: ${(e as Error).message}`);
+      }
+    }
+  }
+  const releaseTimer = opts.releaseAgents ? setInterval(() => void collectRelease(), opts.releaseAgents.everyMs ?? 60_000) : undefined;
+  releaseTimer?.unref();
 
   // ---- payment channels (shared with any service that sells per request)
   const channelSk = opts.channels ? (opts.channels.privkey ?? opts.locked?.privkey) : undefined;
@@ -431,9 +460,11 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     /** Ecash the key server holds (redeemed earnings not yet paid out), in its unit. */
     purse: () => purse.reduce((t, p) => t + p.amount.toNumber(), 0),
     flush,
+    collectRelease,
     closeExpiringChannels: async () => receiver?.closeExpiring(),
     close: async () => {
       if (flushTimer) clearInterval(flushTimer);
+      if (releaseTimer) clearInterval(releaseTimer);
       receiver?.stop();
       await flush();
       await new Promise<void>((r) => server.close(() => r()));

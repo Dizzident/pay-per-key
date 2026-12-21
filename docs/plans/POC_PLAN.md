@@ -103,7 +103,14 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 ## Phase 10: Hardening, and the roles that keep creators online ⏳ IN PROGRESS (2026-12-21)
 - ✅ **Persistence (E1):** `src/lib/state-db.ts` (Node's built-in SQLite, WAL, synchronous=FULL). The receiver stores each channel before accepting a payment; the key server stores unredeemed locked proofs, used secrets, its purse and commission owed. Unrecorded closes are recovered from the mint (NUT-09); service wallets use deterministic secrets (NUT-13) with a persistent counter, so unsaved swap results are restored at start-up. Wallet operations are serialised. Seeders get the same. `test/persistence.test.ts` crashes a key server three times, at the worst moments.
 - ⏳ Channels follow the Cashu draft exactly (E5).
-- ⏳ Watchtower and key-release agents (T1, T2).
+- ✅ **Key-release agents (T1)** (docs/KEY_RELEASE.md):
+  - Shamir shares from an audited library;
+  - 2-of-2 locked payments the agent cannot spend;
+  - the viewer falls back when the key server is unreachable;
+  - the creator collects from the agents.
+
+  Tests: `test/release.test.ts`, `scripts/release-smoke.ts`.
+- ⏳ Watchtower (T2): waits for the exact channel draft (E5), since it closes those channels.
 - ✅ **A working market** (docs/MARKET.md):
   - supply-curve storage prices, demand-priced seeding, and binding quotes in answer to requests for bids (Nostr kinds 20067/20068);
   - a host ledger from checks, with an empirical-Bayes prior and trusted attestations (kind 30067);

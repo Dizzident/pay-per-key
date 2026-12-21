@@ -1,0 +1,241 @@
+/**
+ * A key-release agent (T1, lib/release.ts): holds one share of each segment
+ * key for the videos creators entrust to it, and sells a share for a payment
+ * it can check offline. It never holds a whole key (unless it colludes with
+ * threshold − 1 others), and never holds the creator's money in a form it can
+ * spend: the creator's part is locked to the creator and the agent together;
+ * the agent co-signs it and keeps it until the creator collects.
+ *
+ *   GET  /release/info                                  its key, fee, mint
+ *   PUT  /release/<author>/<contentId>                  a creator hands over shares: { terms (signed Nostr event), shares }
+ *   GET  /release/<author>/<contentId>/share/<i>        402 with the price; with X-Cashu: the share (hex)
+ *   GET  /release/owed/<creatorPubkey>                  the creator's co-signed proofs, until they are spent or expire
+ */
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Wallet, deserializeProofs, getDecodedToken, serializeProofs, signP2PKProof, type Proof } from '@cashu/cashu-ts';
+import { verifyEvent, type Event as NostrEvent } from 'nostr-tools/pure';
+import { StateDb, deterministicWallet } from '../lib/state-db.ts';
+import { secpPublicKey } from '../lib/locked.ts';
+import { checkSharePayment, type ReleaseTerms } from '../lib/release.ts';
+import { parseKeyRelease } from './nostr.ts';
+
+export interface ReleaseAgentOptions {
+  name: string;
+  dir: string;
+  mintUrl: string;
+  unit?: string;
+  /** secp256k1 secret key (hex): co-signs creators' parts, owns the fees. */
+  sk: string;
+  /** Fee per share, in `unit`. */
+  fee: number;
+  port?: number;
+  host?: string;
+  /** Refuse payments whose refund locktime is sooner than this (the creator needs time to collect). Default 600 s. */
+  minLockSeconds?: number;
+  /** Redeem fees and drop spent or expired owed proofs this often. Default 30 s. */
+  flushMs?: number;
+  /** TEST ONLY: hand out a wrong share. */
+  cheat?: boolean;
+  log?: (msg: string) => void;
+}
+
+const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-Cashu, Content-Type', 'Access-Control-Expose-Headers': 'X-PPK-Release' };
+
+const lockExpiry = (secret: string) => {
+  try {
+    const tags = (JSON.parse(secret) as [string, { tags?: string[][] }])[1].tags ?? [];
+    return Number(tags.find((t) => t[0] === 'locktime')?.[1] ?? 0);
+  } catch {
+    return 0;
+  }
+};
+
+export async function startReleaseAgent(o: ReleaseAgentOptions) {
+  const unit = o.unit ?? 'sat';
+  const log = o.log ?? (() => {});
+  const pubkey = secpPublicKey(o.sk);
+  await mkdir(o.dir, { recursive: true, mode: 0o700 });
+  const db = new StateDb(join(o.dir, 'state.db'));
+  db.prune();
+  const dw = deterministicWallet(db);
+  const wallet = new Wallet(o.mintUrl, { unit, ...dw.options });
+  await wallet.loadMint();
+  const held = db.table<{ terms: ReleaseTerms; index: number; shares: string[] }>('held');
+  const seenT = db.table<1>('seen');
+  const seen = { has: (s: string) => seenT.has(s), add: (s: string) => seenT.put(s, 1, lockExpiry(s) + 86_400) };
+  /** Co-signed creator parts, by secret; kept until spent or past their locktime (then only the viewer can use them). */
+  const owed = db.table<{ creator: string; proof: string }>('owed');
+  const feeQueue = db.table<string>('fee-queue');
+  const purseT = db.table<string>('purse');
+  const stats = { sharesSold: 0, rejected: 0, feesEarned: 0, owedNow: 0 };
+  let chain: Promise<unknown> = Promise.resolve();
+  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
+    const p = chain.then(fn);
+    chain = p.catch(() => undefined);
+    return p;
+  };
+  const recovered = await dw.recover(wallet, new Set(purseT.all().map(([k]) => k))).catch(() => []);
+  if (recovered.length) db.atomic(() => (serializeProofs(recovered).forEach((v, i) => purseT.put(recovered[i]!.secret, v)), dw.markSaved()));
+
+  /** Redeem queued fees in one swap; forget owed proofs the creator has collected (spent) or that expired. */
+  const flush = () =>
+    serial(async () => {
+      const fees = deserializeProofs(feeQueue.all().map(([, v]) => v));
+      if (fees.length) {
+        try {
+          const got = await wallet.receive({ mint: o.mintUrl, unit, proofs: fees }, { privkey: o.sk });
+          db.atomic(() => {
+            fees.forEach((p) => feeQueue.delete(p.secret));
+            serializeProofs(got).forEach((v, i) => purseT.put(got[i]!.secret, v));
+            dw.markSaved();
+          });
+          stats.feesEarned += got.reduce((t, p) => t + p.amount.toNumber(), 0);
+          log(`redeemed ${fees.length} fee proofs in one swap`);
+        } catch (e) {
+          const states = await wallet.checkProofsStates(fees).catch(() => []);
+          db.atomic(() => fees.forEach((p, i) => states[i]?.state === 'SPENT' && feeQueue.delete(p.secret)));
+          log(`error: redeeming fees: ${(e as Error).message}`);
+        }
+      }
+      const rows = owed.all();
+      if (rows.length) {
+        const proofs = deserializeProofs(rows.map(([, v]) => v.proof));
+        const states = await wallet.checkProofsStates(proofs).catch(() => []);
+        const now = Math.floor(Date.now() / 1000);
+        db.atomic(() => proofs.forEach((p, i) => (states[i]?.state === 'SPENT' || lockExpiry(p.secret) < now) && owed.delete(p.secret)));
+      }
+      stats.owedNow = owed.size();
+    });
+  const timer = setInterval(() => void flush(), o.flushMs ?? 30_000);
+  timer.unref();
+
+  const body = (req: IncomingMessage) =>
+    new Promise<string>((resolve, reject) => {
+      let s = '';
+      req.on('data', (c: Buffer) => {
+        s += c.toString();
+        if (s.length > 4_000_000) reject(new Error('too large'));
+      });
+      req.on('end', () => resolve(s));
+      req.on('error', reject);
+    });
+
+  async function handle(req: IncomingMessage, res: ServerResponse) {
+    const send = (status: number, b: string, headers: Record<string, string> = {}) => {
+      res.writeHead(status, { ...CORS, ...headers });
+      res.end(b);
+    };
+    const json = (status: number, v: unknown, headers: Record<string, string> = {}) => send(status, JSON.stringify(v), { 'Content-Type': 'application/json', ...headers });
+    if (req.method === 'OPTIONS') return send(204, '');
+    const path = new URL(req.url ?? '/', 'http://x').pathname;
+    if (path === '/release/info') return json(200, { name: o.name, pubkey, fee: o.fee, mint: o.mintUrl, unit, ...stats, videos: held.size() });
+
+    const up = /^\/release\/([0-9a-f]{64})\/([0-9a-f]{32})$/.exec(path);
+    if (up && req.method === 'PUT') {
+      let x: { terms: NostrEvent; shares: string[] };
+      try {
+        x = JSON.parse(await body(req));
+      } catch {
+        return send(400, 'bad body');
+      }
+      const t = verifyEvent(x.terms) ? parseKeyRelease(x.terms) : undefined;
+      if (!t || t.author !== up[1] || t.contentId !== up[2]) return send(400, 'terms must be a valid release event by this author for this video');
+      if (t.mint.replace(/\/$/, '') !== o.mintUrl.replace(/\/$/, '') || t.unit !== unit) return send(400, `this agent takes ${unit} from ${o.mintUrl}`);
+      const index = t.agents.findIndex((a) => a.pubkey === pubkey);
+      if (index < 0) return send(400, 'these terms do not name this agent');
+      if (t.agents[index]!.fee < o.fee) return send(400, `this agent's fee is ${o.fee} ${unit} a share`);
+      if (!Array.isArray(x.shares) || !x.shares.every((s) => /^[0-9a-f]{2,128}$/.test(s))) return send(400, 'bad shares');
+      const { author: _, ...terms } = t;
+      held.put(`${up[1]}/${up[2]}`, { terms, index, shares: x.shares });
+      log(`holding share ${index + 1} of ${t.agents.length} for ${x.shares.length} keys of ${up[2].slice(0, 8)}… (any ${t.threshold} release a key)`);
+      return json(200, { index, shares: x.shares.length });
+    }
+
+    const owedM = /^\/release\/owed\/(0[23][0-9a-f]{64})$/.exec(path);
+    if (owedM && req.method === 'GET') {
+      const proofs = owed.all().filter(([, v]) => v.creator === owedM[1]).map(([, v]) => v.proof);
+      return json(200, { proofs });
+    }
+
+    const m = /^\/release\/([0-9a-f]{64})\/([0-9a-f]{32})\/share\/(\d+)$/.exec(path);
+    if (!m || req.method !== 'GET') return send(404, 'not found');
+    const h = held.get(`${m[1]}/${m[2]}`);
+    const share = h?.shares[Number(m[3])];
+    if (!h || !share) return send(404, 'unknown video or segment');
+    const price = { sharePrice: h.terms.sharePrice, fee: o.fee, creatorPubkey: h.terms.creatorPubkey, agentPubkey: pubkey, mint: o.mintUrl, unit, index: h.index };
+    const token = req.headers['x-cashu'];
+    if (typeof token !== 'string') return json(402, { error: 'payment required', ...price }, { 'X-PPK-Release': JSON.stringify(price) });
+    let proofs: Proof[];
+    try {
+      const d = getDecodedToken(token, (await wallet.keyChain.getKeysets()).map((k) => k.id));
+      if (d.mint.replace(/\/$/, '') !== o.mintUrl.replace(/\/$/, '') || (d.unit ?? 'sat') !== unit) return send(400, 'token from another mint or unit');
+      proofs = d.proofs;
+    } catch {
+      stats.rejected++;
+      return send(400, 'malformed token');
+    }
+    const check = await checkSharePayment(wallet, proofs, { terms: h.terms, agentPubkey: pubkey, fee: o.fee, minLockSeconds: o.minLockSeconds ?? 600, seen });
+    if (!check.ok) {
+      stats.rejected++;
+      return send(400, check.reason);
+    }
+    // Our half of the creator's signatures, now: the creator can then redeem without us.
+    const cosigned = check.creatorPart.map((p) => signP2PKProof(p, o.sk));
+    db.atomic(() => {
+      serializeProofs(cosigned).forEach((v, i) => owed.put(cosigned[i]!.secret, { creator: h.terms.creatorPubkey, proof: v }, lockExpiry(cosigned[i]!.secret) + 86_400));
+      serializeProofs(check.fee).forEach((v, i) => feeQueue.put(check.fee[i]!.secret, v));
+    });
+    stats.sharesSold++;
+    stats.owedNow = owed.size();
+    log(`sold share ${h.index + 1} of key ${m[2]!.slice(0, 8)}…/${m[3]}: ${h.terms.sharePrice} ${unit} kept for the creator, ${o.fee} ${unit} fee`);
+    return send(200, o.cheat ? share.replace(/^../, (x) => ((parseInt(x, 16) ^ 1) & 0xff).toString(16).padStart(2, '0')) : share, { 'Content-Type': 'text/plain' });
+  }
+
+  const server = createServer((req, res) =>
+    void handle(req, res).catch((e) => {
+      log(`error: ${(e as Error).message}`);
+      if (!res.headersSent) res.writeHead(500, CORS);
+      res.end('internal error');
+    }),
+  );
+  await new Promise<void>((r) => server.listen(o.port ?? 0, o.host ?? '127.0.0.1', r));
+  const addr = server.address() as { port: number };
+  const url = `http://${o.host ?? '127.0.0.1'}:${addr.port}`;
+  log(`release agent ${o.name} at ${url}, ${o.fee} ${unit} a share`);
+  return {
+    url,
+    pubkey,
+    stats,
+    flush,
+    purse: () => purseT.all().reduce((t, [, v]) => t + deserializeProofs([v])[0]!.amount.toNumber(), 0),
+    close: async () => {
+      clearInterval(timer);
+      await flush().catch(() => undefined);
+      server.closeAllConnections();
+      await new Promise<void>((r) => server.close(() => r()));
+      db.close();
+    },
+  };
+}
+
+/**
+ * The creator's side: collect what agents hold for us and redeem it, adding our
+ * signature to theirs. Proofs from an agent that lies (unsigned, or not ours)
+ * simply fail at the mint; we take what we can.
+ */
+export async function collectFromAgents(wallet: Wallet, terms: ReleaseTerms, creatorSk: string): Promise<{ amount: number; proofs: Proof[] }> {
+  const out: Proof[] = [];
+  for (const a of terms.agents) {
+    try {
+      const r = (await (await fetch(`${a.url}/release/owed/${terms.creatorPubkey}`)).json()) as { proofs: string[] };
+      const proofs = deserializeProofs(r.proofs);
+      if (!proofs.length) continue;
+      out.push(...(await wallet.receive({ mint: terms.mint, unit: terms.unit, proofs }, { privkey: creatorSk })));
+    } catch {
+      /* this agent is down or lied: try again later */
+    }
+  }
+  return { amount: out.reduce((t, p) => t + p.amount.toNumber(), 0), proofs: out };
+}

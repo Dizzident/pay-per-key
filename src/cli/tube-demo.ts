@@ -8,7 +8,7 @@
  *     and Calm Corner (invite-only).
  * Publishes the demo videos the first time. Needs the test mint running.
  */
-import { rm, mkdir, writeFile, readFile } from 'node:fs/promises';
+import { rm, mkdir, writeFile, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { startKeyServer } from '../lib/keyserver.ts';
@@ -21,7 +21,9 @@ import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex } from '../lib/iso.ts';
 import { DEMO, SITES, type SiteId } from '../tube/demo-content.ts';
 import { RelayPool, pubkeyOf } from '../tube/nostr.ts';
-import { creatorDir, listCreators, loadOrCreateCreator, publishProfile, publishVideo } from '../tube/publish.ts';
+import { creatorDir, entrustKeys, listCreators, loadOrCreateCreator, publishProfile, publishVideo } from '../tube/publish.ts';
+import { startReleaseAgent } from '../tube/release-agent.ts';
+import type { SignedManifest } from '../lib/manifest.ts';
 import { startRelay } from '../tube/relay.ts';
 import { loadSiteIdentity, startSite } from '../tube/site-server.ts';
 import type { SitePolicy } from '../tube/site.ts';
@@ -68,6 +70,19 @@ const mirrors = [
   { url: mirrorB.url, name: 'Mirror B', note: 'serves everything' },
 ];
 
+// Three independent release agents: each holds one share of every entrusted
+// key; any two release a key (lib/release.ts). Viewers fall back to them when a
+// creator's key server is unreachable.
+const releaseAgents: Awaited<ReturnType<typeof startReleaseAgent>>[] = [];
+for (const [i, name] of ['Agent Ash', 'Agent Birch', 'Agent Cedar'].entries()) {
+  const dir = join(root, 'release-agents', `agent-${i + 1}`);
+  await mkdir(dir, { recursive: true });
+  const idFile = join(dir, 'identity.json');
+  const id = (await readFile(idFile, 'utf8').then((t) => JSON.parse(t) as { sk: string }, () => undefined)) ?? { sk: newSecpKey().sk };
+  await writeFile(idFile, JSON.stringify(id), { mode: 0o600 });
+  releaseAgents.push(await startReleaseAgent({ name, dir, mintUrl: mint, sk: id.sk, fee: [1, 1, 2][i]!, port: 7401 + i, flushMs: 20_000, log: (m) => console.log(`[${name}] ${m}`) }));
+}
+
 // One key server per creator: each creator runs (or rents) their own.
 const running = new Map<string, Awaited<ReturnType<typeof startKeyServer>>>();
 async function startKeyServers() {
@@ -81,6 +96,7 @@ async function startKeyServers() {
         earningsFile: join(creatorDir(root, c.slug), 'earnings.jsonl'),
         locked: { privkey: c.lockSk, flushMs: 15_000 },
         channels: { maxLifetime: 86_400 },
+        releaseAgents: { urls: () => releaseAgents.map((x) => x.url), everyMs: 20_000 },
         log: (m) => console.log(`[${c.name}'s key server] ${m}`),
       });
       running.set(c.slug, ks);
@@ -150,6 +166,27 @@ if (!(await readFile(marker).then(() => true, () => false))) {
   await writeFile(marker, JSON.stringify({ at: new Date().toISOString(), addresses: Object.fromEntries(addresses) }, null, 2));
 }
 
+// Entrust every video's keys to the release agents (once per video).
+{
+  const doneFile = join(root, 'release-entrusted.json');
+  const done = new Set<string>(await readFile(doneFile, 'utf8').then((t) => JSON.parse(t) as string[], () => []));
+  const pool = new RelayPool(allRelays.map((r) => r.url));
+  for (const c of await listCreators(root)) {
+    const ids = await readdir(join(creatorDir(root, c.slug), 'private')).catch(() => [] as string[]);
+    for (const contentId of ids.filter((x) => /^[0-9a-f]{32}$/.test(x) && !done.has(x))) {
+      try {
+        const m = JSON.parse(await readFile(join(creatorDir(root, c.slug), 'public', contentId, 'manifest.json'), 'utf8')) as SignedManifest;
+        await entrustKeys(c, { root, contentId, agents: releaseAgents, threshold: 2, sharePrice: Math.max(1, Math.ceil(m.manifest.segments[0]!.price / 2)), mint, relays: pool, log: say });
+        done.add(contentId);
+      } catch (e) {
+        console.error(`could not entrust ${contentId}: ${(e as Error).message}`);
+      }
+    }
+  }
+  pool.close();
+  await writeFile(doneFile, JSON.stringify([...done]));
+}
+
 console.log(`
 Network up:
   general relays ${generalRelays.map((r) => `${r.url} (${r.name}: ${r.note})`).join('\n                 ')}
@@ -189,8 +226,10 @@ for (const [i, name] of hostNames.entries()) {
 }
 
 console.log(`Paid seeders (watching the relays for videos in demand): ${seeders.slice(0, 2).map((x) => x.url).join(', ')}\nStorage hosts (backups, npm run tube:backup): ${seeders.map((x) => x.url).join(', ')}${a['mirror-capacity'] ? `\nMirrors serve at most ${a['mirror-capacity']} segments a second, then say "busy"` : ''}`);
+console.log(`Release agents (any 2 of 3 release a key): ${releaseAgents.map((x) => x.url).join(', ')}`);
 const shutdown = async () => {
   for (const x of seeders) await x.close();
+  for (const x of releaseAgents) await x.close();
   for (const ks of running.values()) await ks.close();
   await Promise.all([relayA.close(), relayB.close(), mirrorA.close(), mirrorB.close(), ...sites.map((s) => s.close())]);
   process.exit(0);
