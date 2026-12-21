@@ -88,9 +88,18 @@ expect(l['Paid by you to the creator'] === '0 sat' && l['Your wallet'] === '0 sa
 expect(l['Commission to GameHub'] === '1.2 sat (10%)', `commission credited to GameHub by Pete's key server: ${l['Commission to GameHub']}`);
 await page.screenshot({ path: `${shots}/gamehub-watch.png`, fullPage: true });
 
-await page.evaluate(() => fetch('/api/claim', { method: 'POST' }));
-const stats = (await page.evaluate(() => fetch('/api/stats').then((r) => r.json()))) as { commissionReceived: number; commissionOwedMsat: number; sponsoredSpent: number };
-expect(stats.commissionReceived === 1 && stats.commissionOwedMsat === 200, `GameHub collected 1 sat commission, 200 msat still owed (${JSON.stringify(stats)})`);
+// GameHub pays Pete through a payment channel, so Pete's earnings are only
+// cash once a channel closes: his key server closes an idle one to pay the
+// commission. Until then the commission stays owed, and the site asks again.
+type Stats = { commissionReceived: number; commissionOwedMsat: number; sponsoredSpent: number };
+let stats = {} as Stats;
+for (let i = 0; i < 12; i++) {
+  await page.evaluate(() => fetch('/api/claim', { method: 'POST' }));
+  stats = (await page.evaluate(() => fetch('/api/stats').then((r) => r.json()))) as Stats;
+  if (stats.commissionReceived >= 1) break;
+  await page.waitForTimeout(5000);
+}
+expect(stats.commissionReceived >= 1 && stats.commissionOwedMsat < 1000, `GameHub collected its commission in whole sats, the rest still owed (${JSON.stringify(stats)})`);
 
 await watch(GAMEHUB, 'A tour of retro colour palettes');
 checks = await checksText();

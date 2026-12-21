@@ -3,12 +3,15 @@ import { hexToBytes, sha256Hex } from '../lib/iso.ts';
 import { prepayLocked, spendFromPurse, type PrepaidPurse } from '../lib/locked.ts';
 import type { Manifest } from '../lib/manifest.ts';
 import type { ViewerWallet } from '../lib/viewer-wallet.ts';
+import type { ChannelPayer } from '../lib/channel-payer.ts';
 
 export type SegmentState = 'pending' | 'fetching' | 'paying' | 'verified' | 'failed';
 
 export type SessionEvent =
   | { type: 'segment'; index: number; state: SegmentState; detail?: string; ms?: number }
   | { type: 'prepaid'; count: number; amount: number }
+  /** A payment channel to the creator was opened (one mint swap); keys are now paid by signature. */
+  | { type: 'channel'; capacity: number }
   /** One attempt to fetch an encrypted segment from a mirror (ok: it matched the manifest hash). */
   | { type: 'mirror'; index: number; url: string; ok: boolean; detail?: string }
   | { type: 'ledger' }
@@ -18,7 +21,9 @@ export type SessionEvent =
 
 export interface SessionOptions {
   budget: number;
-  mode: 'online' | 'locked';
+  mode: 'online' | 'locked' | 'channel';
+  /** Channel state (mode 'channel'); falls back to per-segment tokens if the key server offers no channels. */
+  channels?: ChannelPayer;
   onEvent: (e: SessionEvent) => void;
   /**
    * Where the encrypted bytes of a segment can be fetched, in order of
@@ -57,6 +62,7 @@ export class KeySession {
   stopped?: string;
   purse?: PrepaidPurse;
   readonly startBalance: number;
+  private readonly startLocked: number;
   private inflight = new Map<number, Promise<ArrayBuffer>>();
   private cipherInflight = new Map<number, Promise<ArrayBuffer>>();
   private readonly urlIndex = new Map<string, number>();
@@ -69,11 +75,18 @@ export class KeySession {
     readonly opts: SessionOptions,
   ) {
     this.startBalance = wallet.balance;
+    this.startLocked = opts.channels?.lockedRemaining ?? 0;
     manifest.segments.forEach((_, i) => this.urlIndex.set(this.segmentUrl(i), i));
   }
 
+  /** What this viewing has cost so far, fees included. Money still unspent in a channel is not counted: it comes back on close. */
   get cost() {
-    return this.startBalance - this.wallet.balance;
+    return this.startBalance + this.startLocked - this.wallet.balance - (this.opts.channels?.lockedRemaining ?? 0);
+  }
+
+  /** Unspent money waiting in channels (returned when they close). */
+  get inChannels() {
+    return this.opts.channels?.lockedRemaining ?? 0;
   }
 
   /** The URL the HLS playlist uses for a segment (requests for it are answered by fetchCipher). */
@@ -220,7 +233,27 @@ export class KeySession {
     if (pr.unit !== this.manifest.unit || (pr.mints && !pr.mints.includes(this.wallet.mintUrl))) return fail('payment request for another mint or unit');
     if (this.spent + price > this.opts.budget) return fail(`budget of ${this.opts.budget} ${this.manifest.unit} reached`);
 
-    // 3. Pay: a prepaid locked proof if the creator accepts them, else a fresh bearer token.
+    const ref = this.opts.referral;
+    const refHeaders: Record<string, string> = ref && ref.percent > 0 ? { 'X-PPK-Referrer': ref.pubkey, 'X-PPK-Commission': String(ref.percent) } : {};
+
+    // 3a. A payment channel: one signature, no mint call (one swap the first time, to open it).
+    if (this.opts.mode === 'channel' && this.opts.channels && challenge.headers.get('X-PPK-Channels')) {
+      const remaining = this.manifest.segments.length - index;
+      const capacity = Math.max(price, Math.min(remaining * price, this.opts.budget - this.spent));
+      let res: Response;
+      try {
+        const r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600 }, refHeaders);
+        res = r.res;
+        if (r.opened) this.opts.onEvent({ type: 'channel', capacity: r.opened.capacity });
+      } catch (e) {
+        return fail(`could not pay through a channel: ${(e as Error).message}`);
+      }
+      this.spent += price; // signed over: the key server can claim it whatever happens next
+      if (res.status !== 200) return fail(`key server refused the channel payment (${res.status}: ${await res.text()})`);
+      return this.accept(index, res, price, cipher, t0, 'by channel signature');
+    }
+
+    // 3b. Pay: a prepaid locked proof if the creator accepts them, else a fresh bearer token.
     let token: string | undefined;
     if (this.opts.mode === 'locked' && pr.nut10?.kind === 'P2PK') {
       if (!this.purse || this.purse.creatorPubkey !== pr.nut10.data || this.purse.proofs.length === 0) {
@@ -239,25 +272,30 @@ export class KeySession {
       token = paid.token;
       reclaim = paid.refund;
     }
-    const ref = this.opts.referral;
-    const res = await fetch(this.keyUrl(index), {
-      headers: { 'X-Cashu': token, ...(ref && ref.percent > 0 ? { 'X-PPK-Referrer': ref.pubkey, 'X-PPK-Commission': String(ref.percent) } : {}) },
-    });
+    const res = await fetch(this.keyUrl(index), { headers: { 'X-Cashu': token, ...refHeaders } });
     if (res.status !== 200) {
       const back = await reclaim!();
       if (!back) this.spent += price;
       return fail(`key server refused payment (${res.status}: ${await res.text()})`);
     }
     this.spent += price;
+    return this.accept(index, res, price, cipher, t0);
+  }
+
+  /** 4. Check a bought key before hls.js uses it. */
+  private async accept(index: number, res: Response, price: number, cipher: ArrayBuffer, t0: number, how?: string): Promise<ArrayBuffer> {
+    const seg = this.manifest.segments[index]!;
     this.commissionMsat += Number(res.headers.get('X-PPK-Commission-Credited') ?? 0);
     this.opts.onEvent({ type: 'ledger' });
     const key = await res.arrayBuffer();
-
-    // 4. Check the key before hls.js uses it.
-    if (!(await this.keyMatches(key, seg.iv, seg.plainSha256, cipher))) return fail(`sold a wrong key; stopped after losing ${price} ${this.manifest.unit}`);
-
+    if (!(await this.keyMatches(key, seg.iv, seg.plainSha256, cipher))) {
+      const reason = `sold a wrong key; stopped after losing ${price} ${this.manifest.unit}`;
+      this.opts.onEvent({ type: 'segment', index, state: 'failed', detail: reason });
+      this.stop(`segment ${index}: ${reason}`);
+      throw new Error(reason);
+    }
     this.keys.set(index, key);
-    emit('verified', `${price} ${this.manifest.unit}`, performance.now() - t0);
+    this.opts.onEvent({ type: 'segment', index, state: 'verified', detail: `${price} ${this.manifest.unit}${how ? ` ${how}` : ''}`, ms: performance.now() - t0 });
     return key;
   }
 }

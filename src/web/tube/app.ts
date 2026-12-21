@@ -13,6 +13,7 @@ import { npubEncode } from 'nostr-tools/nip19';
 import { bytesToHex, sha256Hex } from '../../lib/iso.ts';
 import { hlsPlaylist, verifyManifest, type Manifest, type SignedManifest } from '../../lib/manifest.ts';
 import { ViewerWallet } from '../../lib/viewer-wallet.ts';
+import { ChannelPayer } from '../../lib/channel-payer.ts';
 import { KeySession, type SessionEvent } from '../session.ts';
 import { payingLoader } from '../paying-loader.ts';
 import {
@@ -107,7 +108,7 @@ const settings = {
   disabledRelays: new Set(store.get<string[]>('disabledRelays', [])),
   disabledMirrors: new Set(store.get<string[]>('disabledMirrors', [])),
   subs: new Set(store.get<string[]>('subs', [])),
-  mode: store.get<'online' | 'locked'>('mode', 'online'),
+  mode: store.get<'online' | 'locked' | 'channel'>('mode', 'online'),
   budget: store.get<number>('budget', 40),
 };
 function saveSettings() {
@@ -194,18 +195,35 @@ function thumb(v: VideoInfo) {
 // ------------------------------------------------------------------ wallet
 
 let wallet: ViewerWallet | undefined;
+/** Open payment channels (their keys are money, so they are kept next to the wallet). */
+let channels: ChannelPayer | undefined;
 async function openWallet() {
   try {
     wallet = await ViewerWallet.open(config.mint, {
       store: { load: async () => localStorage.getItem(`tube-wallet:${config.mint}`), save: async (d) => localStorage.setItem(`tube-wallet:${config.mint}`, d) },
     });
+    channels = await ChannelPayer.load(wallet, {
+      load: async () => localStorage.getItem(`tube-channels:${config.mint}`),
+      save: async (d) => localStorage.setItem(`tube-channels:${config.mint}`, d),
+    });
+    // Collect change from channels the key servers closed while we were away, and refunds of expired ones.
+    const ch = channels;
+    void ch.refresh().then(() => ch.settle(undefined, { dueWithin: 0 })).then(refreshBalance, () => undefined);
   } catch {
     wallet = undefined;
   }
   refreshBalance();
 }
 function refreshBalance() {
-  $('balance').textContent = wallet ? String(wallet.balance) : 'mint offline';
+  const held = channels?.lockedRemaining ?? 0;
+  $('balance').textContent = wallet ? `${wallet.balance}${held ? ` (+${held} in channels)` : ''}` : 'mint offline';
+}
+/** Close a channel and take the change back; logs what came back. */
+async function settleChannel(keyServer: string, say?: (msg: string) => void) {
+  if (!channels) return;
+  const r = await channels.settle(keyServer).catch(() => ({ closed: 0, returned: 0 }));
+  if (r.closed) say?.(`closed the payment channel: ${r.returned} sat change back in your wallet (one mint swap)`);
+  refreshBalance();
 }
 $('topup').addEventListener('click', async (e) => {
   const btn = e.currentTarget as HTMLButtonElement;
@@ -456,6 +474,7 @@ async function watch(pk: string, d: string) {
           ...(sponsored ? [[`Paid by ${site.name}`, `${session?.sponsored ?? 0} sat`] as const] : []),
           ['Paid by you to the creator', `${session?.spent ?? 0} sat`],
           ['Your total incl. mint fees', `${session?.cost ?? 0} sat`],
+          ...(session?.inChannels ? [['Waiting in a channel (comes back)', `${session.inChannels} sat`] as const] : []),
           [`Commission to ${site.name}`, terms.percent > 0 ? `${fmtMsat(session?.commissionMsat ?? 0)} (${terms.percent}%)` : 'none'],
           ['Your wallet', wallet ? `${wallet.balance} sat` : '–'],
         ] as const
@@ -532,6 +551,8 @@ async function watch(pk: string, d: string) {
     } else if (e.type === 'sponsor-declined') {
       addLog(`${site.name} stopped paying (${e.reason}); you pay from here`, 'bad');
       status.textContent = `${site.name} stopped paying: ${e.reason}. Your wallet pays from here.`;
+    } else if (e.type === 'channel') {
+      addLog(`opened a payment channel to ${nameOf(pk)}: up to ${e.capacity} sat, one mint swap; from here each key costs a signature, no mint call`, 'ok');
     } else if (e.type === 'prepaid') {
       addLog(`prepaid ${e.count} keys (${e.amount} sat) in one swap, locked to the creator`, 'ok');
     } else if (e.type === 'stopped') {
@@ -544,6 +565,7 @@ async function watch(pk: string, d: string) {
   session = new KeySession(m, manifestUrl, wallet, {
     budget: settings.budget,
     mode: settings.mode,
+    channels,
     onEvent,
     sources,
     referral: terms.percent > 0 ? { pubkey: site.pubkey, percent: terms.percent } : undefined,
@@ -598,7 +620,7 @@ async function watch(pk: string, d: string) {
     }, 1000);
   };
   video.onplaying = () => {
-    status.textContent = sponsored && !s.stopped && s.spent === 0 ? `Playing free: ${site.name} pays ${nameOf(pk)} for this video.` : `Playing. Budget ${settings.budget} sat for this video; ${settings.mode === 'locked' ? 'prepaying a locked batch' : 'paying per segment'}.`;
+    status.textContent = sponsored && !s.stopped && s.spent === 0 ? `Playing free: ${site.name} pays ${nameOf(pk)} for this video.` : `Playing. Budget ${settings.budget} sat for this video; ${settings.mode === 'locked' ? 'prepaying a locked batch' : settings.mode === 'channel' ? 'paying through a channel' : 'paying per segment'}.`;
     status.classList.remove('bad');
   };
   video.onended = () => {
@@ -607,8 +629,10 @@ async function watch(pk: string, d: string) {
     parts.push(`${s.spent} sat paid by you to ${nameOf(pk)}`, `${s.cost} sat from your wallet in total`);
     if (s.commissionMsat) parts.push(`${fmtMsat(s.commissionMsat)} commission credited to ${site.name}`);
     status.textContent = `Finished: ${parts.join(', ')}.`;
+    if (settings.mode === 'channel') void settleChannel(m.keyServer, (msg) => addLog(msg, 'ok')).then(refreshLedger);
   };
   cleanup = () => {
+    if (settings.mode === 'channel' && !video.ended) void settleChannel(m.keyServer);
     clearInterval(adTimer);
     hls.destroy();
     URL.revokeObjectURL(playlist);
@@ -698,7 +722,7 @@ function network() {
       h('td', { class: 'small' }, s ? `served ${s.served}, refused ${s.refused}${s.last ? ` (last: ${s.last})` : ''}` : 'not used yet'),
     );
   });
-  const mode = (val: 'online' | 'locked', label: string, note: string) =>
+  const mode = (val: 'online' | 'locked' | 'channel', label: string, note: string) =>
     h(
       'label',
       { class: 'radio' },
@@ -718,6 +742,24 @@ function network() {
     h('h2', {}, 'Paying'),
     mode('online', 'Per segment', '(a fresh ecash token for each key)'),
     mode('locked', 'Prepaid batch', '(one swap up front, locked to the creator; fewer fees, but unused keys stay locked for an hour)'),
+    mode('channel', 'Payment channel', '(one swap to open, then a signature per key and no mint call; the change comes back when you leave the video)'),
+    ...(channels?.list().length
+      ? [
+          h('h3', {}, 'Payment channels'),
+          h(
+            'table',
+            { class: 'net' },
+            h(
+              'tbody',
+              {},
+              channels.list().map((c) =>
+                h('tr', {}, h('td', { class: 'small mono' }, c.keyServer), h('td', { class: 'small' }, `${c.state}: paid ${c.balance} of ${c.capacity} ${c.unit}`), h('td', { class: 'small' }, `expires ${new Date(c.expiry * 1000).toLocaleTimeString()}`)),
+              ),
+            ),
+          ),
+          h('button', { class: 'secondary', onclick: async () => (await channels?.settle(), refreshBalance(), network()) }, 'Close all and take the change back'),
+        ]
+      : []),
     h(
       'label',
       { class: 'budget' },
@@ -753,7 +795,7 @@ function publishPage() {
 
 async function sitePage() {
   const [stats, subs] = await Promise.all([
-    fetch('/api/stats').then((r) => r.json() as Promise<{ wallet: number; sponsoredSpent: number; sponsoredKeys: number; commissionReceived: number; commissionOwedMsat: number }>, () => undefined),
+    fetch('/api/stats').then((r) => r.json() as Promise<{ wallet: number; inChannels?: number; sponsoredSpent: number; sponsoredKeys: number; commissionReceived: number; commissionOwedMsat: number }>, () => undefined),
     fetch('/api/submissions').then((r) => r.json() as Promise<{ at: number; title: string; author: string; accepted: boolean; reason: string }[]>, () => []),
   ]);
   await loadProfiles(subs.map((s) => s.author));
@@ -771,7 +813,7 @@ async function sitePage() {
               ['Paid to creators for viewers', `${stats.sponsoredSpent} sat (${stats.sponsoredKeys} keys)`],
               ['Commission received', `${stats.commissionReceived} sat`],
               ['Commission credited, not yet paid out', fmtMsat(stats.commissionOwedMsat)],
-              ['Site wallet', `${stats.wallet} sat`],
+              ['Site wallet', `${stats.wallet} sat${stats.inChannels ? ` (+${stats.inChannels} sat waiting in payment channels to creators)` : ''}`],
             ] as const
           ).flatMap(([k, val]) => [h('dt', {}, k), h('dd', {}, val)]),
         )

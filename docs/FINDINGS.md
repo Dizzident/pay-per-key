@@ -143,3 +143,19 @@ See [TUBE.md](TUBE.md#sites-curation-sponsorship-and-commission).
   - In per-segment mode GameHub's wallet went down by about 24 sat to pay 12 sat, because of mint fees.
   - A 10% cut of 2-sat segments is 0.2 sat each, so commission has to accumulate before it can be paid.
   - Nothing stops a sponsoring site from reusing keys across viewers.
+
+## 10. Payment channels remove the mint from the per-key path (Phase 7)
+
+See [CHANNELS.md](CHANNELS.md) for the design and [GAPS.md](GAPS.md) for the other known gaps.
+
+- **Mint operations per hour of viewing fell from 1,800 to 3.** The viewer locks funds once and signs a higher balance for each key. The key server checks the signature without asking the mint. Closing is one swap, plus a sweep by each side.
+- **Microcent prices work.** On a Nutshell mint with a millisat keyset, 900 keys at 10 msat (about $0.00001 each) cost the viewer 9,003 msat, and the creator netted 9,000. Locked batches can't charge 10 msat at all, because ecash denominations are powers of two.
+- **The fee is per channel, not per key.** It was 3 units for an hour of viewing, on a mint charging 100 ppk per proof. In the browser, GameHub's sponsored viewing stopped costing it double.
+- **Each key is faster:** 5 ms p50 locally, against 72 ms paying with a token and 8 ms with a locked batch.
+- **The creator is never needed to get change back.** The viewer recovered its change from the mint (NUT-09) after the creator closed and vanished. It took everything back after expiry when the creator never closed. Tests cover both.
+- **At a billion viewers:** about 1 million mint swaps per second at peak instead of 62 million. Signature checks need about 900 cores worldwide with a native secp256k1 library (29 µs each, measured), or about 25,000 in JavaScript (0.79 ms).
+- **New costs:**
+  - one channel's purchases are linkable to each other;
+  - the creator must close before expiry;
+  - its income is only cash after a close, which delays commission payouts;
+  - channel state must be persisted (not yet done).

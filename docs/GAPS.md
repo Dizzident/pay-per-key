@@ -1,0 +1,74 @@
+# Known gaps
+
+Every known weakness of the proof of concept, in one place. Each entry says what goes wrong, what happens to it at the scale of a mainstream video platform (taken here as **a billion viewers, about an hour a day each**), and where it stands.
+
+The "At a billion viewers" column uses four verdicts:
+- **breaks:** the design stops working.
+- **costly:** it works, but someone pays heavily.
+- **inherent:** no protocol change fixes it; it is a property of the model.
+- **fine:** scale doesn't make it worse.
+
+Status as of 2026-12-21. The gap chosen for a fix in this round is **P1**, along with P2 to P5, which share a cause. See [CHANNELS.md](CHANNELS.md).
+
+## Payments
+
+| # | Gap | At a billion viewers | Status |
+|---|---|---|---|
+| P1 | **Every payment is a mint operation.** Paying per segment means two mint swaps per 4-second segment: about 1,800 per viewer per hour. Nutshell's default rate limit (20 per minute per IP) lets a creator serve about one viewer. | **breaks:** about 21 million swaps per second on average and 60 million at peak. Each swap is a write to the mint's double-spend database. | **Fixed by payment channels** (Phase 7): about 3 swaps per channel, however many segments. Locked batches (Phase 2) already cut swaps, at a cost (P4, P3). |
+| P2 | **Fees dominate tiny prices.** Mints round the fee up to a whole unit on every swap, so a 1-sat key cost 2.67 sat. | **costly:** at a billion viewers that is most of the money moved. | **Fixed by channels:** the fee is paid per channel, not per key. One hour of viewing paid 3 units in fees for 900 keys. |
+| P3 | **No prices below 1 sat.** The original vision is "microcents"; 1 sat is about a tenth of a US cent. | **breaks the vision:** prices are 100× too coarse. | **Fixed by a millisat mint plus channels:** 10 msat per segment, measured. Locked batches can't do this: they hand over one proof per segment, so the price must be a power of two. |
+| P4 | **Prepaid money sits locked.** Batch proofs a viewer doesn't use stay locked to the creator for an hour. | **costly:** viewers' money is idle. | **Fixed by channels:** unspent money comes back on close (at the end of the video in the demo). |
+| P5 | **Sponsored viewing costs a site double.** GameHub paid 12 sat for a viewing and spent about 24, because each key cost a whole-sat fee. | **costly** | **Fixed by channels:** the site keeps one channel per creator. |
+| P6 | **The mint holds the money.** It can't see what anyone buys, but it can lose, steal or freeze balances, or be shut down. | **inherent** to ecash. | Open. Spread money across mints; let creators accept several; federated mints (Fedimint-style) split the trust. |
+| P7 | **You pay before you get the key.** A dishonest key server can take one segment's price and send a bad key. | **fine:** the loss is bounded to one segment. | Open. Phase 3 showed a hash-locked exchange the mint enforces. Proving the key correct *before* paying needs a zero-knowledge contingent payment (a SNARK). |
+| P8 | **Commission is an IOU.** The creator's key server credits the site and pays it later; nothing forces it to. With channels it can only pay once it has closed some. | **costly** for sites, in trust. | Open. A site can watch what is owed and stop sending viewers. A trustless version needs the payment split at the mint. |
+| P9 | **Commission comes in fractions of a sat.** A 10% cut of 2 sat is 0.2 sat; payouts wait until enough builds up. | **fine** | A millisat mint makes it exact. |
+| P10 | **Self-referral.** If a creator allows commission for any site, a viewer can name themselves and get a rebate. | **fine** (a discount) | Mitigated: creators can list the sites they allow. |
+
+## Trust and availability
+
+| # | Gap | At a billion viewers | Status |
+|---|---|---|---|
+| T1 | **The key server is the creator's single point of failure.** If it is down nobody can watch, and its address is the one thing a censor can block. | **costly:** a popular creator needs a large, always-on service. | Partly helped: channel checks are stateless per channel, so key servers shard by channel (CHANNELS.md). Still open: Tor, resellers holding keys, threshold release. |
+| T2 | **The key server must close channels before they expire,** or the viewer can take the money back. It must also keep channel state through restarts. | **costly:** creators need an always-on process and durable storage. | New with channels. A watchtower-style service could close on a creator's behalf, since closing needs only the latest signature plus the creator's. Persistence is not built yet (E1). |
+| T3 | **A site's curation is only as honest as the site.** Its relay can claim one policy and apply another. | **inherent** | Published rules and a public submissions log make it visible, not impossible. |
+
+## Content protection
+
+| # | Gap | At a billion viewers | Status |
+|---|---|---|---|
+| C1 | **Paying doesn't stop sharing.** Keys and decrypted video can be republished. This is not DRM, and per-viewer watermarks would break anonymity. | **inherent** | The model relies on prices too low to be worth evading. |
+| C2 | **A sponsoring site could buy each key once and reuse it for every viewer.** | **inherent** (C1 at site scale) | Channels don't change it. The key server no longer *helps*: it serves a key free only on an exact retry. Possible answers are a higher price for sites, or creators accepting sponsorship only from sites they trust. |
+
+## Privacy
+
+| # | Gap | At a billion viewers | Status |
+|---|---|---|---|
+| V1 | **Network metadata.** Key servers and mirrors see IP addresses and timing: what is watched, though not by whom. | **fine** | Tor or Oblivious HTTP. |
+| V2 | **A channel links purchases.** Every key bought on one channel is visibly the same (pseudonymous) payer. Per-segment tokens linked only one viewing, by timing. | **fine,** but a trade-off. | New with channels. Keep channels short (one per video, as in the demo) for privacy, or long (one per creator per day) for fewer mint operations. |
+| V3 | **The mint can link a channel's close to its open.** Channel locks use plain public keys, so the mint sees the same keys at both ends. | **fine** | The draft standard's blinded keys (NUT-28) fix this; not built yet. |
+| V4 | **Comments from one browser are linkable** to each other (one pseudonymous key). | **fine** | Use a key per comment or per thread. |
+| V5 | **The browser wallet is in localStorage,** and channel keys are money too. Clearing site data loses them; a cross-site-scripting bug could steal them. | **costly:** at scale many people lose money. | Open. Use a separate wallet app or extension (NIP-60/61-style), with backup. |
+
+## Discovery and hosting
+
+| # | Gap | At a billion viewers | Status |
+|---|---|---|---|
+| D1 | **Nobody pays the mirrors.** Unpopular videos disappear once nobody hosts them for free. | **breaks:** hosting costs real money. | Open. The same 402 mechanism, and the same channels, could pay mirrors per byte (Blossom BUD-07). |
+| D2 | **Spam** on open relays and in comments. | **costly** | Open. Proof of work (NIP-13), paid comments, web-of-trust filtering. |
+| D3 | **Search and recommendations are weak.** There is no global index or view count; NIP-50 search is optional per relay. | **costly:** discovery is what platforms are for. | Open. Curators and sites that viewers choose (Phase 6 is a start); NIP-51 lists. |
+| D4 | **Mirrors hold encrypted blobs they can't inspect.** Their legal position is unclear. | **costly** | Open. Takedowns work per mirror (451), and the key server remains reportable. |
+| D5 | **Identity is a key with no recovery.** The demo also uses two keys per creator. | **costly** | Open. NIP-05 names, key rotation, a single key per creator. |
+| D6 | **Titles, descriptions and thumbnails are public;** only the media is paid for. | **fine** | By design; free first segments would be easy. |
+| D7 | **The demo servers are minimal,** and other Nostr video clients can't play these videos. | **fine** | Use production relays and Blossom servers; publish the manifest format. |
+
+## Media and engineering
+
+| # | Gap | At a billion viewers | Status |
+|---|---|---|---|
+| M1 | **One quality level,** no adaptive bitrate, no live streaming, 4-second price steps. | **breaks** on real networks. | Open. Per-rendition keys priced the same; live streams with keys published as they are made. |
+| E1 | **Key-server state lives in memory:** the used-secrets list for batches and the channel states. A restart before a flush or close loses money or allows replays. | **breaks** | Open. Persist one row per channel, overwritten in place (about 6 KB each, measured). |
+| E2 | **Signature checks cost about 0.8 ms in JavaScript.** | **costly:** about 25,000 cores at the projected peak. | A native secp256k1 library measured 29 µs, about 900 cores worldwide. Use one in production key servers. |
+| E3 | **Sponsorship abuse limits are per IP address,** which is easy to evade. | **costly** for ad-funded sites. | Open. |
+| E4 | **Site policy is a JSON file;** there is no admin interface. | **fine** | Open. |
+| E5 | **Channels follow a draft standard loosely.** The design matches cashubtc/nuts PR #296 in structure, but leaves out its blinded keys, deterministic amount table and cooperative MuSig2 close. | **fine** for a proof of concept. | Implement the draft exactly once it settles, so wallets and key servers interoperate. |

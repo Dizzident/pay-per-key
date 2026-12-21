@@ -16,6 +16,12 @@ Read [docs/CONCEPT.md](docs/CONCEPT.md) for the idea, [docs/FINDINGS.md](docs/FI
 - **Mint fees and rate limits are the real obstacles to micropayments, not cryptography.** Paying online for each segment cost 2.67 sat per 1-sat key, and a creator on default mint settings could serve about one viewer.
 - **Prepaid locked proofs fix both:** 1.07 sat per key, 2 mint operations per clip instead of 30, and about 8 ms per segment.
 - **The key can be released atomically by the payment itself** (hash-locks): the viewer gets the key from the mint even if the creator goes silent.
+- **Payment channels take the mint off the per-key path:**
+  - 3 mint operations for an hour of viewing instead of 1,800;
+  - 10 msat (about $0.00001) per segment on a millisat mint, with 3 msat in fees for the hour;
+  - about 1 million mint operations per second at a billion viewers instead of 62 million.
+
+  See [docs/CHANNELS.md](docs/CHANNELS.md). Every known gap is listed in [docs/GAPS.md](docs/GAPS.md).
 
 Details and numbers are in [docs/FINDINGS.md](docs/FINDINGS.md).
 
@@ -34,7 +40,7 @@ Requires Node 22+, ffmpeg and Docker.
 npm install
 npm run mint:start                 # local Nutshell test mint (fake Lightning) on :3338
 npm run package -- --generate 60 --title "Test pattern"   # or: --input my-video.mp4 --title "My video"
-npm run keyserver -- --locked &    # :8082 (--locked also accepts prepaid batches)
+npm run keyserver -- --locked --channels &   # :8082 (also accepts prepaid batches and payment channels)
 npm run seeder &                   # :8081, also builds and serves the web player
 ```
 
@@ -55,6 +61,16 @@ Tests (the end-to-end suite needs the test mint running):
 npm run check                      # typecheck + tests
 npx tsx scripts/measure.ts http://127.0.0.1:3338   # cost and latency measurements
 ```
+
+Payment channels and prices below 1 sat (docs/CHANNELS.md):
+
+```bash
+npm run mint:start:msat            # second test mint on :3340 with a millisatoshi keyset
+npx tsx scripts/measure.ts http://127.0.0.1:3338 http://127.0.0.1:3340@msat:10
+npx tsx scripts/measure-channels.ts               # an hour of viewing, and the projection to a billion viewers
+```
+
+The channel tests run against the msat mint too, and skip it if it isn't running. In ppk·tube, choose **Network & wallet → Payment channel**.
 
 ## The video site (ppk·tube)
 
@@ -87,6 +103,7 @@ How publishing and discovery work, and the limitations, are in [docs/TUBE.md](do
 | `src/lib/seeder.ts` | Untrusted static mirror |
 | `src/lib/viewer-wallet.ts` | Minimal Cashu wallet (top up, pay, reclaim) |
 | `src/lib/player.ts` | Viewer: verify, pay, decrypt, check, with a budget |
+| `src/lib/channel.ts`, `channel-payer.ts` | Payment channels: 2-of-2 funding, signed commitments checked offline, close/recover/refund; the viewer's channel manager |
 | `src/lib/locked.ts` | Fee-amortised mode: prepaid proofs locked to the creator, accepted offline, redeemed in batches |
 | `src/web/` | Browser player: `session.ts` (buy, check and cache keys), `paying-loader.ts` (hls.js loader that pays on 402), `main.ts` (UI) |
 | `player/` | Player page and styles (`app.js` is built by `npm run build:web` / the seeder) |
@@ -97,10 +114,12 @@ How publishing and discovery work, and the limitations, are in [docs/TUBE.md](do
 | `src/tube/publish.ts` | Creator identities; encrypt → upload to mirrors → announce on relays |
 | `src/web/tube/`, `tube/` | The ppk·tube site (static, no backend) |
 | `src/cli/tube-demo.ts`, `tube-publish.ts` | Run the demo network; publish a video to it |
+| `scripts/channel-smoke.ts` | Browser walk-through of channel payments: a viewer, and a site sponsoring through its channel (11 checks) |
+| `scripts/measure-channels.ts` | An hour of channel payments on the sat and msat mints, per-payment CPU, state size, projection to a billion viewers |
 | `scripts/sites-smoke.ts` | Browser walk-through of the three sites (24 checks) |
 | `scripts/tube-smoke.ts` | Browser walk-through: discovery, search, paid playback past a censoring mirror, comments, subscriptions |
 | `src/experiments/htlc-fair-exchange.ts` | Atomic key-for-payment swap enforced by the mint (NUT-14 hash-locks) |
-| `scripts/measure.ts` | Cost / mint-load / latency measurements, online vs locked |
+| `scripts/measure.ts` | Cost / mint-load / latency measurements: token per key, locked batch, channel |
 | `test/` | Offline unit tests + end-to-end tests against a local mint |
 
 ## License

@@ -72,6 +72,7 @@ async function startKeyServers() {
         port: c.keyServerPort,
         earningsFile: join(creatorDir(root, c.slug), 'earnings.jsonl'),
         locked: { privkey: c.lockSk, flushMs: 15_000 },
+        channels: { maxLifetime: 86_400 },
         log: (m) => console.log(`[${c.name}'s key server] ${m}`),
       });
       running.set(c.slug, ks);

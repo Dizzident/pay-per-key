@@ -17,6 +17,7 @@ import { fileStore } from '../lib/file-store.ts';
 import { newSecpKey, secpPublicKey } from '../lib/locked.ts';
 import { verifyManifest, type Manifest, type SignedManifest } from '../lib/manifest.ts';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
+import { ChannelPayer } from '../lib/channel-payer.ts';
 import { KIND, parseVideo, pubkeyOf, sign, tagValue, type VideoInfo } from './nostr.ts';
 import { startRelay } from './relay.ts';
 import { commissionTerms, judgeVideo, relayWritePolicy, sponsors, type SitePolicy } from './site.ts';
@@ -115,8 +116,14 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
   // The site's wallet pays for sponsored viewing and receives commission.
   const wallet = await ViewerWallet.open(o.mint, { store: fileStore(join(o.dir, 'wallet.json')) });
   const money = { sponsoredSpent: 0, sponsoredKeys: 0, sponsoredByDay: new Map<string, number>(), commissionReceived: 0, commissionOwedMsat: new Map<string, number>() };
+  // Sponsored keys go through a payment channel to each creator where the key
+  // server offers one: one swap to open, a signature per key, no fee per key.
+  const channels = await ChannelPayer.load(wallet, fileStore(join(o.dir, 'channels.json')));
+  const SPONSOR_CHANNEL = { capacity: 200, lifetime: 6 * 3600 };
+  const channelTimer = setInterval(() => void channels.refresh().then(() => channels.settle(undefined, { dueWithin: 600 })).catch(() => undefined), 30_000);
+  channelTimer.unref();
   const ensureFloat = async () => {
-    if ((await policyNow()).sponsor?.enabled && wallet.balance < 100) {
+    if ((await policyNow()).sponsor?.enabled && wallet.balance < SPONSOR_CHANNEL.capacity + 50) {
       await wallet.topUp(500); // test mint: the invoice settles itself
       log(`${policy.name}: topped up its sponsorship wallet to ${wallet.balance} sat`);
     }
@@ -176,14 +183,21 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     const price = pr.amount?.toNumber() ?? NaN;
     if (challenge.status !== 402 || !(price <= seg.price)) return { status: 502, body: { error: 'unexpected answer from the key server' } };
     await ensureFloat();
-    const paid = await wallet.pay(price);
     const terms = commissionTerms(p, v);
-    const res = await fetch(keyUrl, {
-      headers: { 'X-Cashu': paid.token, ...(terms.percent > 0 ? { 'X-PPK-Referrer': pubkey, 'X-PPK-Commission': String(terms.percent) } : {}) },
-    });
-    if (res.status !== 200) {
-      await paid.refund();
-      return { status: 502, body: { error: `key server refused the site's payment (${res.status})` } };
+    const refHeaders: Record<string, string> = terms.percent > 0 ? { 'X-PPK-Referrer': pubkey, 'X-PPK-Commission': String(terms.percent) } : {};
+    let res: Response;
+    if (challenge.headers.get('X-PPK-Channels')) {
+      const bought = await channels.buy(m.keyServer, keyUrl, price, SPONSOR_CHANNEL, refHeaders);
+      res = bought.res;
+      if (bought.opened) log(`${p.name}: opened a ${bought.opened.capacity} sat payment channel to ${m.keyServer} for sponsored keys`);
+      if (res.status !== 200) return { status: 502, body: { error: `key server refused the site's channel payment (${res.status})` } };
+    } else {
+      const paid = await wallet.pay(price);
+      res = await fetch(keyUrl, { headers: { 'X-Cashu': paid.token, ...refHeaders } });
+      if (res.status !== 200) {
+        await paid.refund();
+        return { status: 502, body: { error: `key server refused the site's payment (${res.status})` } };
+      }
     }
     window.spent += price;
     perViewer.set(viewerKey, window);
@@ -260,7 +274,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
       if (path === '/api/submissions') return json(200, submissions.slice(-100).reverse());
       if (path === '/api/stats') {
         const owed = [...money.commissionOwedMsat.values()].reduce((a, b) => a + b, 0);
-        return json(200, { wallet: wallet.balance, sponsoredSpent: money.sponsoredSpent, sponsoredKeys: money.sponsoredKeys, commissionReceived: money.commissionReceived, commissionOwedMsat: owed });
+        return json(200, { wallet: wallet.balance, inChannels: channels.lockedRemaining, sponsoredSpent: money.sponsoredSpent, sponsoredKeys: money.sponsoredKeys, commissionReceived: money.commissionReceived, commissionOwedMsat: owed });
       }
       if (path === '/api/claim' && req.method === 'POST') {
         await claimCommission();
@@ -288,6 +302,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     policyFile,
     close: async () => {
       clearInterval(claimTimer);
+      clearInterval(channelTimer);
       await relay?.close();
       await new Promise<void>((r) => server.close(() => r()));
     },

@@ -151,8 +151,10 @@ The demo, checked in a browser by `scripts/sites-smoke.ts` (24 checks, all passi
    - viewers report how many views they made (which costs privacy).
 2. **Self-referral.** If a creator allows commission for any site, a viewer can name their own key as the referrer and get a rebate. Creators who don't want that list the sites they allow.
 3. **Commission is credited by the creator's key server, not escrowed.** The creator, or a cheating key server, can simply not pay what is owed. A site can see the running total (`GET /referrals/<site pubkey>`) and stop sending viewers. A trustless split would need the payment itself divided at the mint, which Cashu doesn't do in one step.
+
+   With payment channels, the creator's income is only cash once a channel closes. When a site claims, the key server closes idle channels to raise it; otherwise the commission stays owed until the next close.
 4. **Sub-sat amounts accumulate.** A 10% cut of a 2-sat segment is 0.2 sat, so payouts happen in whole sats once enough has built up.
-5. **Fees double the cost of per-segment sponsorship.** GameHub paid Pete 12 sat for one viewing, and its wallet went down by about 24 sat, because each payment costs a whole-sat mint fee. A real site would prepay locked batches as viewers can (about 1.07×).
+5. **~~Fees double the cost of per-segment sponsorship.~~ Fixed in Phase 7.** Per-key tokens cost GameHub about 24 sat to pay Pete 12. GameHub now keeps a payment channel to each creator it sponsors and pays by signature: 12 sat out of the channel, with about 3 sat of fees per 200-sat channel ([CHANNELS.md](CHANNELS.md)).
 6. **Abuse limits are basic.** Sponsorship is capped per IP address and video per hour, and by a daily budget. A real ad-supported site would need stronger defences against people farming free keys.
 7. **Curation is only as honest as the site.** A site's relay can claim to apply one policy and apply another. The published rules and the submissions log make that visible, but they cannot prevent it.
 
@@ -166,7 +168,7 @@ The demo, checked in a browser by `scripts/sites-smoke.ts` (24 checks, all passi
    - It is the one censorable piece: its domain or IP can be blocked.
 
    Possible fixes: run it as a Tor onion service, give the keys to several resellers, or move to threshold key release, where several independent parties hold shares of each key.
-3. **Fees dominate at tiny prices.** In per-segment mode, the demo paid 5 sat to the creator and 14 sat in total, because the mint rounds its fee up to a whole sat on every swap. Prepaid batches bring this down to about 1.07× (FINDINGS §4). Prices below 1 sat need a mint that works in millisatoshis.
+3. **Fees dominate at tiny prices, unless you use a channel.** In per-segment mode, the demo paid 5 sat to the creator and 14 sat in total, because the mint rounds its fee up to a whole sat on every swap. Prepaid batches bring this down to about 1.07× (FINDINGS §4). Payment channels (Network & wallet → Payment channel) cost about 3 units of fees per video, however long it is. With a millisatoshi mint they make prices like 10 msat per segment possible ([CHANNELS.md](CHANNELS.md)).
 
    For scale, at a bitcoin price of $100,000 one sat is a tenth of a US cent. That makes "microcents" about 100× smaller than anything sold here.
 4. **The mint is trusted with the money.**
@@ -175,7 +177,7 @@ The demo, checked in a browser by `scripts/sites-smoke.ts` (24 checks, all passi
 
    Spread money over several mints, and let creators accept several.
 5. **You pay before you get the key.** If a key server takes the money and sends a bad key, the viewer loses one segment's price and stops. The HTLC experiment (Phase 3) shows a fully trustless exchange is possible, but the demo doesn't use it.
-6. **Prepaid batches lock money.** Keys you don't use stay locked to the creator for an hour before you can reclaim them.
+6. **Prepaid batches lock money.** Keys you don't use stay locked to the creator for an hour before you can reclaim them. A channel returns the unspent part when you leave the video.
 7. **Metadata still leaks.**
    - Key servers and mirrors see IP addresses, timing, and which segments were fetched. They learn what is watched, though not by whom.
    - Use Tor or Oblivious HTTP to hide the IP address.

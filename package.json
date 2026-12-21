@@ -17,6 +17,8 @@
     "experiment:htlc": "tsx src/experiments/htlc-fair-exchange.ts",
     "mint:start": "docker run -d --name ppk-mint -p 127.0.0.1:3338:3338 -e MINT_BACKEND_BOLT11_SAT=FakeWallet -e MINT_LISTEN_HOST=0.0.0.0 -e MINT_LISTEN_PORT=3338 -e MINT_RATE_LIMIT=FALSE -e MINT_PRIVATE_KEY=pay-per-key-local-test-only cashubtc/nutshell:0.22.1 poetry run mint",
     "mint:stop": "docker rm -f ppk-mint",
+    "mint:start:msat": "docker run -d --name ppk-mint-msat -p 127.0.0.1:3340:3340 -e MINT_BACKEND_BOLT11_SAT=FakeWallet -e MINT_BACKEND_BOLT11_MSAT=FakeWallet -e \"MINT_DERIVATION_PATH_LIST=[\\\"m/0'/0'/0'\\\",\\\"m/0'/1'/0'\\\"]\" -e MINT_INPUT_FEE_PPK=100 -e MINT_LISTEN_HOST=0.0.0.0 -e MINT_LISTEN_PORT=3340 -e MINT_RATE_LIMIT=FALSE -e MINT_PRIVATE_KEY=pay-per-key-local-test-only-msat cashubtc/nutshell:0.22.1 poetry run mint",
+    "mint:stop:msat": "docker rm -f ppk-mint-msat",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test --test-concurrency=1 test/*.test.ts",
     "check": "npm run typecheck && npm test",

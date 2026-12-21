@@ -4,6 +4,7 @@ import { decryptSegment, sha256Hex } from './crypto.ts';
 import { verifyManifest, type SignedManifest } from './manifest.ts';
 import type { ViewerWallet } from './viewer-wallet.ts';
 import { spendFromPurse, type PrepaidPurse } from './locked.ts';
+import type { ChannelPayer } from './channel-payer.ts';
 
 export interface PlayOptions {
   manifestUrl: string;
@@ -18,6 +19,8 @@ export interface PlayOptions {
   outFile?: string;
   /** Proofs prepaid (locked) to this creator; used when the key server advertises the lock. */
   prepaid?: PrepaidPurse;
+  /** Pay through a payment channel when the key server offers them (one signature per key, no mint call). */
+  channels?: { payer: ChannelPayer; capacity: number; lifetime: number };
   log?: (msg: string) => void;
 }
 
@@ -93,20 +96,30 @@ export async function play(opts: PlayOptions): Promise<PlayReport> {
       break;
     }
 
-    // 3. Pay and retry. If the key server accepts proofs locked to the creator
-    //    and we prepaid some, hand one over (no mint call); otherwise split a
-    //    fresh, unlinkable bearer token from the wallet.
-    const purse = opts.prepaid;
-    const lockedToken =
-      purse && pr.nut10?.kind === 'P2PK' && pr.nut10.data === purse.creatorPubkey ? spendFromPurse(purse, price) : undefined;
-    const { token, refund } = lockedToken
-      ? { token: lockedToken, refund: async () => false }
-      : await opts.wallet.pay(price);
-    const t2 = performance.now();
-    const res = await fetch(keyUrl, { headers: { 'X-Cashu': token } });
+    // 3. Pay and retry. A channel (if the key server offers one) costs a
+    //    signature and no mint call. Otherwise: a prepaid proof locked to the
+    //    creator if we have one (no mint call), else a fresh bearer token.
+    let res: Response;
+    let refund = async () => false;
+    let how = '';
+    let t2: number;
+    if (opts.channels && challenge.headers.get('X-PPK-Channels')) {
+      t2 = performance.now();
+      ({ res } = await opts.channels.payer.buy(m.keyServer, keyUrl, price, { capacity: opts.channels.capacity, lifetime: opts.channels.lifetime }));
+      how = ' by channel signature';
+    } else {
+      const purse = opts.prepaid;
+      const lockedToken =
+        purse && pr.nut10?.kind === 'P2PK' && pr.nut10.data === purse.creatorPubkey ? spendFromPurse(purse, price) : undefined;
+      const paid = lockedToken ? { token: lockedToken, refund } : await opts.wallet.pay(price);
+      refund = paid.refund;
+      t2 = performance.now();
+      res = await fetch(keyUrl, { headers: { 'X-Cashu': paid.token } });
+    }
     if (res.status !== 200) {
+      // A signed channel balance cannot be taken back; a bearer token can if unspent.
       const reclaimed = await refund();
-      report.stopped = `segment ${seg.index}: key server refused payment (${res.status}); token ${reclaimed ? 'reclaimed' : 'LOST'}`;
+      report.stopped = `segment ${seg.index}: key server refused payment (${res.status})${how ? '' : `; token ${reclaimed ? 'reclaimed' : 'LOST'}`}`;
       if (!reclaimed) report.spent += price;
       break;
     }
@@ -129,7 +142,7 @@ export async function play(opts: PlayOptions): Promise<PlayReport> {
     report.played++;
     const t4 = performance.now();
     report.timings.push({ index: seg.index, fetchMs: t1 - t0, payMs: t2 - t1, keyMs: t3 - t2, totalMs: t4 - t0 });
-    log(`segment ${seg.index}: paid ${price} ${m.unit}, ${(t4 - t0).toFixed(0)} ms`);
+    log(`segment ${seg.index}: paid ${price} ${m.unit}${how}, ${(t4 - t0).toFixed(0)} ms`);
   }
   report.cost = startBalance - opts.wallet.balance;
   return report;

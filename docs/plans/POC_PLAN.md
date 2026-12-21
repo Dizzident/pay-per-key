@@ -57,8 +57,26 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 - ✅ Tests: Node tests for the policy, the site relay, and key-server commission with a locked payout (4); a browser walk-through of the sites (24 checks); GameHub played by hand in Chrome.
 - **Deviation:** commission is credited by the creator's key server and paid out later, not split atomically at payment time. Cashu has no one-step split to two payees, and sub-sat cuts must accumulate anyway.
 
+## Phase 7: Known gaps, and payment channels for scale ✅ COMPLETED (2026-12-21)
+- ✅ `docs/GAPS.md`: every known gap, with what it means at a billion viewers and its status.
+- ✅ Chosen: per-key mint load and fees (P1–P5). Options compared in `docs/CHANNELS.md`.
+- ✅ One-way payment channels on Cashu, after the NUT-XX "Offline Spilman channel" draft (cashubtc/nuts #296):
+  - 2-of-2 `SIG_ALL` funding with a refund key after expiry;
+  - deterministic commitment outputs from an ECDH secret;
+  - offline checks at open and for each payment;
+  - close plus sweeps at the mint;
+  - NUT-09 recovery of the viewer's change, and a refund after expiry.
+- ✅ Key server: `/channel/info`, `/channel/open`, `X-PPK-Channel` payments, a signed cooperative close, closing before expiry, and closing idle channels to fund commission payouts.
+- ✅ Viewer side (`ChannelPayer`): opens on first use, pays by signature, recovers if the key server closed a channel, settles. The CLI player, browser session, ppk·tube (a "Payment channel" option) and GameHub's sponsorship all use it.
+- ✅ A millisat test mint (`npm run mint:start:msat`) for prices below 1 sat.
+- ✅ Tests: 13 channel tests on the sat and msat mints (arithmetic, attacks, cooperative close, recovery without the creator, refund after expiry, creator closing mid-use); `scripts/channel-smoke.ts` (11 browser checks); measurements in `scripts/measure.ts` and `scripts/measure-channels.ts`.
+- **Deviation:** plain keys instead of the draft's blinded keys, binary amount splits, and no MuSig2 cooperative close. Interoperability needs the exact draft.
+
 ## Later / open
-- Sponsored playback via prepaid locked batches (fees currently double a site's cost).
+- Persist key-server state: channel states, used funding, used batch secrets.
+- Implement the channel draft exactly (blinded keys, test vectors).
+- Pay mirrors per byte through channels.
+- Watchtower: close expiring channels for offline creators.
 - Commission escrow or atomic splits, so a site need not trust the creator's key server to pay what it owes.
 - Curators (NIP-51 lists) as chosen recommendation sources; paying mirrors per byte with the same 402 flow; pay-to-comment against spam.
 - One creator key instead of separate Nostr and Ed25519 keys.

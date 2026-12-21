@@ -86,6 +86,12 @@ export class ViewerWallet {
     return send;
   }
 
+  /** Add proofs this wallet already owns outright (e.g. a channel refund). */
+  async add(proofs: Proof[]) {
+    this.proofs.push(...proofs);
+    await this.save();
+  }
+
   /** Take in a token (e.g. a commission payout), unlocking it with `privkey` if it is P2PK-locked to us. */
   async receive(token: string, privkey?: string): Promise<number> {
     const got = await this.wallet.receive(token, privkey ? { privkey } : undefined);

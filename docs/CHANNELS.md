@@ -1,0 +1,175 @@
+# Paying at scale: payment channels on ecash
+
+Paying per 4-second segment with ecash works, but every payment is a mint operation, and that is the first thing to break at scale (gap P1 in [GAPS.md](GAPS.md)). This document explains:
+- why that happens;
+- which fixes were considered;
+- the one built: **one-way payment channels on Cashu**;
+- what it measured, and what it costs.
+
+Code: `src/lib/channel.ts` (protocol), `src/lib/channel-payer.ts` (viewer side), `src/lib/keyserver.ts` (creator side). Tests: `test/channel.test.ts`. Measurements: `scripts/measure.ts` and `scripts/measure-channels.ts`. Browser walk-through: `scripts/channel-smoke.ts`.
+
+## The problem
+
+A mint is a double-spend database. Every swap writes the spent proofs' secrets and blind-signs new ones. Paying per segment costs two swaps per key: the viewer splits off a payment, and the creator redeems it.
+
+Assume a billion viewers watching an hour a day each:
+
+| | Per day | Per second, average | Per second, peak (3×) |
+|---|---|---|---|
+| Keys bought (4-second segments) | 900 billion | 10.4 million | 31 million |
+| Mint swaps, paying with a token per key | 1.8 trillion | **21 million** | **62 million** |
+
+It is also expensive and coarse:
+- each swap's fee is rounded up to a whole unit, so a 1-sat key cost 2.67 sat;
+- 1 sat (about a tenth of a US cent) is 100× too coarse for "microcents".
+
+## Options considered
+
+| Option | Mint swaps per hour of viewing | Smallest price | Weakness |
+|---|---|---|---|
+| A token per key (Phase 1) | 1,800 | 1 unit, plus at least 1 unit of fees per swap | The mint load above |
+| Fee-free or bigger mints | 1,800 | 1 unit | Removes the fee, not the load: still a database write per payment |
+| Prepaid locked batches (Phase 2) | about 2 per video | one proof per key, so prices must be powers of two (10 msat is impossible) | Unused money stays locked until a timeout. The creator must remember every proof secret ever seen. |
+| Lightning payment per key | none at the mint, but one routed payment per key | about 1 msat | Every payment is routed across nodes, the payer needs a node or custodian, and it is not anonymous the way ecash is |
+| Probabilistic payments ("lottery tickets") | about 1/N of the keys | fractions of a unit | Creators' income becomes random, and someone has to provide fair randomness |
+| **One-way payment channel on ecash** | **about 3 per channel** | **1 msat on a millisat mint** | Links one channel's purchases together (V2). The creator must close before expiry (T2). |
+
+Channels keep what batches got right (no mint call per key, checked offline) and remove their constraints:
+- any price;
+- change comes back immediately;
+- the creator stores one number and one signature per channel.
+
+The design is not new. It follows the Cashu draft [NUT-XX "Offline Spilman (unidirectional) channel", cashubtc/nuts PR #296](https://github.com/cashubtc/nuts/pull/296). That draft has a reference implementation, and Rust crate docs describe the same construction ([cdk-spilman](https://docs.rs/cdk-spilman/latest/)). It needs nothing new from the mint: the `SIG_ALL` multi-signature locks it uses already work in Nutshell 0.22.1 and cashu-ts 4.15, which this repository uses.
+
+## How it works
+
+```
+viewer                                creator's key server                     mint
+  |  lock F to (viewer AND creator),       |                                     |
+  |  SIG_ALL, viewer alone after expiry  ------------- one swap -------------->  |
+  |  POST /channel/open {params, funding} ->|  check offline: DLEQ, exact lock,  |
+  |                                         |  expiry, capacity, not reused      |
+  |  GET key/0  X-PPK-Channel: id.2.sig    ->|  verify 1 Schnorr signature;       |
+  |  <------------------------------- key --|  store balance=2                   |
+  |  GET key/1  X-PPK-Channel: id.4.sig    ->|  ... no mint call per key ...      |
+  |      ...                                |                                     |
+  |  POST /channel/id/close (signed)       ->|  co-sign latest commitment  -- swap -->
+  |  <---- blind signatures for our change -|  sweep own outputs         -- swap -->
+  |  sweep change                    ------------------ swap ----------------->  |
+```
+
+1. **Open.** The viewer locks the funding amount *F* in ecash. Each funding proof's lock requires both the viewer's and the creator's signatures, over the whole transaction (`SIG_ALL`). After the expiry time, the viewer's separate refund key alone is enough. This is one mint swap.
+
+   The key server checks the funding without asking the mint:
+   - the mint's signatures (DLEQ proofs);
+   - that the lock is exactly the channel lock, with no extra keys;
+   - the amounts, the expiry and the capacity;
+   - that these proofs have not funded another channel.
+
+   No state check is needed: until expiry nobody can spend the funding without the creator.
+2. **Pay.** For each key, the viewer signs a *commitment*: a complete mint swap that spends the funding into outputs worth the new balance to the creator and the rest back to the viewer.
+
+   Every output is derived from a secret only the two parties share (ECDH). The creator can therefore rebuild the exact transaction and check the signature, and it caches the outputs. Each payment costs one hash and one signature check, and the creator stores one balance and signature per channel.
+3. **Close.** The creator adds its signature to the latest commitment and swaps it at the mint, whatever the number of payments. The outputs are locked to their owners, so each side then sweeps its own.
+
+   The viewer gets its change in one of three ways:
+   - from the close reply;
+   - from the mint's restore endpoint (NUT-09), even if the creator vanishes;
+   - all of it back after expiry, if the creator never closes.
+
+Fees are fixed at open. The funding covers the close fee and the creator's sweep fee, so the creator nets exactly the balance. The viewer pays every fee: open, close and sweeps.
+
+### Who can do what
+
+| | Can | Cannot |
+|---|---|---|
+| **Viewer** | Stop paying at any time; close early and get the change at once; recover the change from the mint if the creator vanishes; reclaim everything after expiry if the creator never closed | Spend the funding alone before expiry; take back a balance it has signed; fund two channels with the same proofs |
+| **Creator** | Close at any time at the highest balance it holds | Take more than the viewer signed; spend the viewer's change (locked to the viewer); learn who the viewer is (it sees one pseudonymous key per channel) |
+| **Mint** | See one swap at open and one at close; see that it is a two-party lock | See individual payments, or link the funding to the viewer's top-up (blind signatures) |
+| **Someone who copies a payment header** | Nothing | Replay it (balances only go up) or spend it (it needs the creator's signature too) |
+
+Retries are safe. If a key response is lost, re-sending the same balance within two minutes returns the same key free of charge. Any higher balance is charged, so a sponsoring site can't use retries to pay once for many viewers.
+
+## Measured
+
+All runs were local, on 2026-12-21, against three Nutshell 0.22.1 test mints:
+- **3338:** sat, fee 100 ppk;
+- **3339:** sat, no fee;
+- **3340:** sat and **msat** keysets, fee 100 ppk.
+
+**A 60-second clip, 15 keys, over HTTP** (`scripts/measure.ts`):
+
+| Mint, price | Mode | Viewer cost per key | Creator gets | Mint swaps | p50 per key |
+|---|---|---|---|---|---|
+| sat, 1 sat, fee 100 ppk | token per key | 2.67 sat | 15 | 30 | 72 ms |
+| sat, 1 sat, fee 100 ppk | locked batch | 1.07 sat | 13 | 2 | 8 ms |
+| sat, 1 sat, fee 100 ppk | **channel** | 1.20 sat | **15** | 3 | **5 ms** |
+| sat, 1 sat, no fee | token / batch / **channel** | 1.00 sat | 15 | 30 / 2 / 3 | 52 / 8 / **4 ms** |
+| msat, 10 msat, fee 100 ppk | token per key | 12 msat | 150 | 30 | 85 ms |
+| msat, 10 msat, fee 100 ppk | locked batch | impossible: 10 is not a power of two | – | – | – |
+| msat, 10 msat, fee 100 ppk | **channel** | **10.2 msat** | **150** | 3 | **5 ms** |
+
+**An hour of viewing, 900 keys** (`scripts/measure-channels.ts`):
+
+| Price | Viewer paid | Creator netted | Fees | Mint swaps | Instead of |
+|---|---|---|---|---|---|
+| 1 sat | 903 sat | 900 sat | 3 sat (0.3%) | 3 | 1,800 |
+| **10 msat** (about $0.00001) | 9,003 msat | 9,000 msat | **3 msat** | 3 | 1,800 |
+
+**Cost per payment:**
+- signing (viewer): 1.3 ms in JavaScript;
+- checking (key server): 0.79 ms in JavaScript (noble-curves), and **29 µs** with a native secp256k1 library on the same machine (measured in the mint's container, including hashing a 1.5 kB message);
+- state per open channel: about 6 KB (parameters, funding proofs, latest balance and signature).
+
+**In the browser** (`scripts/channel-smoke.ts`, 11 checks, against the running demo):
+- **A viewer on Commons** watched Kit Fox's 32-second video: 8 keys at 2 sat, all paid by signature. That was one channel open, then a close when the video ended. Total 19 sat for 16 sat of keys.
+- **GameHub** paid for Pete's video from a 200-sat channel it keeps with Pete: 12 sat out of the channel, no fee per key. Before channels, the same viewing cost GameHub about 24 sat.
+
+## At a billion viewers
+
+Same assumptions, plus a channel per creator watched per day (10 per viewer):
+
+| | Per second, average | Peak |
+|---|---|---|
+| Mint swaps with a token per key | 21 million | 62 million |
+| **Mint swaps with channels** (open, close, sweep) | **347 thousand** | **1.0 million** |
+| Signature checks at key servers | 10.4 million | 31 million: about 900 cores worldwide with a native library (25,000 in JavaScript) |
+| Channel state | about 60 TB a day, spread over every creator's key servers, overwritten in place and dropped at expiry | |
+
+That is **60× fewer mint operations**, and the number now scales with viewer–creator relationships, not with seconds watched. Longer channels cut it further: one per creator per week is about 10× fewer again, at a privacy cost (see below).
+
+The remaining load is spread across many mints. A viewer's mint and a creator's mint need only accept each other's ecash.
+
+Key servers scale out too:
+- **Shards by channel.** Each check needs only that channel's state, so key servers can shard by channel id.
+- **Edge nodes hold no money.** A node checking payments needs the per-channel shared secret, not the creator's private key: closing needs the creator's signature, which stays in a back office. Edge nodes can therefore be run by third parties, like a CDN.
+
+## What this costs, and what is left
+
+- **Purchases on one channel are linkable (V2).** The creator sees one pseudonym buy a series of keys. With a token per key, only a single viewing was linkable, by timing.
+
+  The demo opens a channel per video watched and closes it at the end. That links nothing beyond what streaming already reveals, and costs about 3 swaps per video. Longer channels save mint load and link more.
+- **The creator must close in time (T2).** After expiry the viewer can take back everything, including what it paid. The key server closes channels 5 minutes before expiry, and the test "takes everything back after expiry" shows what happens if it doesn't. A watchtower could do this for creators.
+- **Earnings arrive at close.** Money in open channels isn't spendable yet, so commission payouts to sites (Phase 6) wait for a close. The key server closes idle channels when a site claims. If a viewer's or site's channel is closed under them, their next purchase opens a new one and the old change is collected (tested).
+- **State must survive restarts (E1).** Channel state lives in memory here. Losing the latest signature loses the creator's money; losing the record of used funding lets one funding back two channels.
+- **Money waits in channels.** A viewer's capacity is locked until close: at the end of the video in the demo, or at expiry at the latest. A site keeps 200 sat per creator it sponsors.
+- **This follows the draft only loosely (E5).** What is built:
+  - the same 2-of-2 `SIG_ALL` funding with a refund path;
+  - deterministic outputs from an ECDH secret;
+  - offline checking, NUT-09 recovery and the viewer paying all fees.
+
+  What isn't:
+  - the draft's blinded keys (NUT-28), so the mint can link a close to its open (V3);
+  - its exact amount and nonce derivation;
+  - the cooperative MuSig2 close.
+
+  Interoperating with other wallets means implementing the draft exactly.
+- **Checking is CPU-bound in JavaScript (E2).** Use a native library in production.
+
+## Next steps
+
+1. Persist channel state (one row per channel) and the used-funding list until expiry.
+2. Follow the draft exactly (blinded keys, deterministic amounts and nonces, its test vectors), so any Cashu wallet can pay any key server.
+3. Pay mirrors per byte through the same channels (gap D1). Hosting then becomes a business, with the same mint load.
+4. A watchtower service that closes expiring channels for creators who are offline.
+5. Make channel length a viewer setting: per video for privacy, per creator and day for fewer mint operations.
