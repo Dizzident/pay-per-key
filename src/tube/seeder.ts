@@ -141,7 +141,7 @@ export async function startSeeder(o: SeederOptions) {
     dropped: 0,
   };
 
-  const db = new StateDb(join(o.dir, 'state.db'));
+  const db = new StateDb(join(o.dir, 'state.db'), { groupCommitMs: 2 });
   // Channel earnings come in through a wallet with deterministic secrets, so
   // a crash between the mint's answer and saving them loses nothing.
   const dw = deterministicWallet(db);
@@ -413,7 +413,9 @@ export async function startSeeder(o: SeederOptions) {
       'Access-Control-Allow-Methods': 'GET, PUT, POST, OPTIONS',
       'Access-Control-Expose-Headers': 'X-Reason, X-PPK-Channels, X-PPK-Price',
     };
-    const send = (status: number, body: string | Uint8Array, h: Record<string, string> = {}) => {
+    // Nothing leaves before the state it depends on is on disk (group commit, src/lib/state-db.ts).
+    const send = async (status: number, body: string | Uint8Array, h: Record<string, string> = {}) => {
+      await db.durable();
       res.writeHead(status, { ...headers, ...(status >= 400 && typeof body === 'string' ? { 'X-Reason': body.slice(0, 200) } : {}), ...h });
       res.end(body);
     };

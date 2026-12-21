@@ -58,6 +58,8 @@ export interface KeyServerOptions {
    * Default `<outDir>/private/state.db`; ':memory:' keeps nothing.
    */
   stateFile?: string;
+  /** Commit state every this many ms, one disk flush for all payments in between (responses wait for it). Default 2. */
+  groupCommitMs?: number;
   /**
    * Release agents holding shares of this creator's keys (lib/release.ts): what
    * they took for us (locked to our `locked` key and theirs, with their
@@ -152,7 +154,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
   const log = opts.log ?? (() => {});
   const stateFile = opts.stateFile ?? join(opts.outDir, 'private', 'state.db');
   if (stateFile !== ':memory:') await mkdir(dirname(stateFile), { recursive: true, mode: 0o700 });
-  const db = new StateDb(stateFile);
+  const db = new StateDb(stateFile, { groupCommitMs: opts.groupCommitMs ?? 2 });
   db.prune();
   // Deterministic secrets: outputs of a swap we never got to save can be fetched again from the mint.
   const dw = deterministicWallet(db);
@@ -300,7 +302,9 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
-    const send = (status: number, body: string | Buffer, headers: Record<string, string> = {}) => {
+    // Nothing leaves before the state it depends on is on disk (group commit: one flush per few ms, not per key).
+    const send = async (status: number, body: string | Buffer, headers: Record<string, string> = {}) => {
+      await db.durable();
       res.writeHead(status, { ...CORS, ...headers });
       res.end(body);
     };

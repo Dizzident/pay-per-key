@@ -21,6 +21,7 @@ import {
 } from './channel-wire.ts';
 import type { StateDb } from './state-db.ts';
 import { signTowerUpload, towerAccount } from '../tube/watchtower.ts';
+import { useLibsecp256k1 } from './native-secp.ts';
 
 /** How long an exact retry of a channel payment is served the same item free. */
 const RETRY_MS = 120_000;
@@ -142,6 +143,8 @@ interface Row {
  * channels before they expire.
  */
 export function startChannelReceiver(o: ChannelReceiverOptions) {
+  // Check payment signatures with libsecp256k1 once it has loaded (pure JS until then).
+  void useLibsecp256k1();
   const usage = new Map<string, Usage>();
   const newUsage = (): Usage => ({ consumed: 0, bought: new Map(), sales: 0, lastPaid: Date.now() });
   const closeMargin = o.closeMarginSec ?? 300;

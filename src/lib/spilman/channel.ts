@@ -12,7 +12,6 @@ import {
   hashToCurve,
   pointFromHex,
   schnorrSignDigest,
-  schnorrVerifyDigest,
   signP2PKProof,
   verifyDLEQProof_reblind,
   type HasKeysetKeys,
@@ -25,6 +24,7 @@ import {
 } from '@cashu/cashu-ts';
 import { hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import { AmountRules, keysetAmounts } from './amounts.ts';
+import { verifyDigest } from './verify.ts';
 import {
   outputBlindingFactor,
   outputNonce,
@@ -336,7 +336,7 @@ export class SpilmanChannel {
 
   verifySenderSignature(orderedFunding: Pick<Proof, 'secret' | 'C'>[], balance: number, signature: string): boolean {
     if (!/^[0-9a-f]{128}$/i.test(signature)) return false;
-    return schnorrVerifyDigest(signature, this.commitmentDigest(orderedFunding, balance), this.stage1.sender);
+    return verifyDigest(signature, this.commitmentDigest(orderedFunding, balance), this.stage1.sender);
   }
 
   // ------------------------------------------------------------ stage 2

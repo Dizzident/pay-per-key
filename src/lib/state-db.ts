@@ -7,8 +7,16 @@
  *
  * Writes are synchronous on purpose. A payment check can then stay a plain
  * function call, with no window where the item has gone out but the payment
- * has not been recorded. Measured: about 5 µs per 3 KB write in memory-backed
- * storage, 28 µs on an NVMe disk with a full flush.
+ * has not been recorded.
+ *
+ * Group commit (`groupCommitMs`): instead of one disk flush per write, writes
+ * join an open transaction that commits every few milliseconds, one flush for
+ * all of them. Readers see the writes at once; `durable()` resolves once
+ * everything written so far is on disk. A server that uses it must await
+ * durable() before anything that depends on its writes leaves the process
+ * (the key server and seeder do it in their one `send`). Measured under load
+ * (scripts/bench-keyserver.ts, docs/PERFORMANCE.md): a flush per key cost
+ * 0.85 ms; grouped, the flush stops mattering.
  */
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
@@ -25,11 +33,19 @@ export interface Table<T> {
 }
 
 export class StateDb {
+  /** Process-wide counters (scripts/bench-keyserver.ts): commits that reached the disk, and time spent writing. */
+  static readonly counters = { commits: 0, writeMs: 0 };
   private readonly db: DatabaseSync;
   private readonly st: Record<'get' | 'put' | 'del' | 'all' | 'count' | 'prune', StatementSync>;
 
+  private readonly groupMs: number | undefined;
+  private group = false;
+  private groupTimer: ReturnType<typeof setTimeout> | undefined;
+  private waiters: { resolve: () => void; reject: (e: Error) => void }[] = [];
+
   /** `path` ':memory:' keeps nothing across restarts (tests, throwaway services). */
-  constructor(readonly path: string) {
+  constructor(readonly path: string, opts: { groupCommitMs?: number } = {}) {
+    this.groupMs = opts.groupCommitMs;
     this.db = new DatabaseSync(path);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
@@ -58,11 +74,62 @@ export class StateDb {
         return row ? (JSON.parse(row.v) as T) : undefined;
       },
       has: (k) => st.get.get(ns, k) !== undefined,
-      put: (k, v, expires) => void st.put.run(ns, k, JSON.stringify(v), expires ?? null),
-      delete: (k) => void st.del.run(ns, k),
+      put: (k, v, expires) => this.timed(() => st.put.run(ns, k, JSON.stringify(v), expires ?? null)),
+      delete: (k) => this.timed(() => st.del.run(ns, k)),
       all: () => (st.all.all(ns) as { k: string; v: string }[]).map((r) => [r.k, JSON.parse(r.v) as T]),
       size: () => (st.count.get(ns) as { n: number }).n,
     };
+  }
+
+  private timed(fn: () => unknown): void {
+    if (this.groupMs !== undefined && this.depth === 0) this.begin();
+    const t = performance.now();
+    fn();
+    StateDb.counters.writeMs += performance.now() - t;
+    if (this.depth === 0 && !this.group) StateDb.counters.commits++;
+  }
+
+  /** Group commit: open the shared transaction if none is open, and schedule its commit. */
+  private begin() {
+    if (this.group) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    this.group = true;
+    this.groupTimer = setTimeout(() => this.commitGroup(), this.groupMs);
+  }
+
+  /** Commit the shared transaction (one flush) and wake everyone waiting on durable(). */
+  commitGroup() {
+    if (this.groupTimer) clearTimeout(this.groupTimer);
+    this.groupTimer = undefined;
+    const waiters = this.waiters;
+    this.waiters = [];
+    if (!this.group) {
+      waiters.forEach((w) => w.resolve());
+      return;
+    }
+    this.group = false;
+    const t = performance.now();
+    try {
+      this.db.exec('COMMIT');
+    } catch (e) {
+      // The writes are lost: nothing that waited on them may go out.
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        /* already rolled back */
+      }
+      waiters.forEach((w) => w.reject(e as Error));
+      return;
+    }
+    StateDb.counters.writeMs += performance.now() - t;
+    StateDb.counters.commits++;
+    waiters.forEach((w) => w.resolve());
+  }
+
+  /** Resolves once every write made so far is on disk (at once without group commit). */
+  durable(): Promise<void> {
+    if (!this.group) return Promise.resolve();
+    return new Promise((resolve, reject) => this.waiters.push({ resolve, reject }));
   }
 
   private depth = 0;
@@ -85,10 +152,27 @@ export class StateDb {
   }
 
   private run<R>(fn: () => R): R {
+    if (this.groupMs !== undefined) {
+      // Inside the shared transaction: a savepoint keeps all-or-nothing; the group commit flushes it.
+      this.begin();
+      this.db.exec('SAVEPOINT atomic');
+      try {
+        const r = fn();
+        this.db.exec('RELEASE atomic');
+        return r;
+      } catch (e) {
+        this.db.exec('ROLLBACK TO atomic');
+        this.db.exec('RELEASE atomic');
+        throw e;
+      }
+    }
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const r = fn();
+      const t = performance.now();
       this.db.exec('COMMIT');
+      StateDb.counters.writeMs += performance.now() - t;
+      StateDb.counters.commits++;
       return r;
     } catch (e) {
       this.db.exec('ROLLBACK');
@@ -102,6 +186,7 @@ export class StateDb {
   }
 
   close() {
+    if (this.db.isOpen && this.group) this.commitGroup();
     if (this.db.isOpen) this.db.close();
   }
 }
@@ -124,25 +209,36 @@ export function deterministicWallet(db: StateDb) {
   const next = db.table<number>('counter-next');
   const saved = db.table<number>('counter-saved');
   const counterSource: CounterSource = {
-    reserve: async (keysetId: string, n: number): Promise<CounterRange> =>
-      db.atomic(() => {
+    // Each reservation is on disk before the wallet sends the outputs to the mint.
+    reserve: async (keysetId: string, n: number): Promise<CounterRange> => {
+      const r = db.atomic(() => {
         const start = next.get(keysetId) ?? 0;
         if (n > 0) next.put(keysetId, start + n);
         return { start, count: n };
-      }),
-    reserveAt: async (keysetId: string, start: number, count: number): Promise<CounterRange> =>
+      });
+      await db.durable();
+      return r;
+    },
+    reserveAt: async (keysetId: string, start: number, count: number): Promise<CounterRange> => {
       db.atomic(() => {
         const cur = next.get(keysetId) ?? 0;
         if (start < cur) throw new Error(`counter ${start} already issued for keyset ${keysetId}`);
         next.put(keysetId, start + count);
-        return { start, count };
-      }),
-    advanceToAtLeast: async (keysetId: string, minNext: number) =>
+      });
+      await db.durable();
+      return { start, count };
+    },
+    advanceToAtLeast: async (keysetId: string, minNext: number) => {
       db.atomic(() => {
         if ((next.get(keysetId) ?? 0) < minNext) next.put(keysetId, minNext);
-      }),
+      });
+      await db.durable();
+    },
     snapshot: async () => Object.fromEntries(next.all()),
-    setNext: async (keysetId: string, n: number) => next.put(keysetId, n),
+    setNext: async (keysetId: string, n: number) => {
+      next.put(keysetId, n);
+      await db.durable();
+    },
   };
   return {
     options: { bip39seed: Uint8Array.from(Buffer.from(seedHex, 'hex')), counterSource, secretsPolicy: 'deterministic' as const },
