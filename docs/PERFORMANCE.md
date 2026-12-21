@@ -38,23 +38,20 @@ What is left: about 0.37 ms of CPU per key. Of that, 0.14 ms is the signature ch
 
 The same script also counts the key server's requests to the mint.
 
-| per channel | swaps | restores (NUT-09, read-only) |
-|---|---|---|
-| open (the viewer's funding swap) | 1 (viewer) | |
-| first key: blocked-close check | | 1 |
-| each further key | | |
-| each minute the channel is paid: periodic blocked-close check | | 1 |
-| close: check, close swap, creator's sweep | 2 | 1 |
-| viewer's change sweep | 1 (viewer) | |
+Per channel, ordinary mode, measured with `--viewers 50 --keys 60 --conc 32`:
 
-A channel therefore costs 4 swaps (the old projection counted 3). A channel paid for 6 minutes, the average if a viewer watches 10 creators in an hour, also costs about 8 restores.
+| per channel | swaps | restores (NUT-09, read-only): one per channel | batched (now) |
+|---|---|---|---|
+| open (the viewer's funding swap) | 1 (viewer) | | |
+| first key: blocked-close check | | 1 | 0.10 |
+| each further key | | | |
+| each minute the channel is paid: periodic blocked-close check | | 1 | 0.02 |
+| close: check, close swap, creator's sweep | 2 | 1 | 0.02 |
+| viewer's change sweep | 1 (viewer) | | |
 
-The blocked-close checks, added because of a flaw in the draft's ordinary mode (see CHANNELS.md), are now the largest number of mint requests, although each is cheaper than a swap.
+A channel therefore costs 4 swaps (the old projection counted 3). A channel paid for 6 minutes, the average if a viewer watches 10 creators in an hour, used to cost about 8 restores as well; the blocked-close checks, added because of a flaw in the draft's ordinary mode (see CHANNELS.md), were the largest number of mint requests.
 
-Planned:
-- send all due channels' outputs in one restore of up to 1,000 outputs;
-- don't hold up the first key for its check;
-- skip the checks entirely in rerandomized mode.
+They are now batched. The periodic check sends the commitment outputs of every due channel together, up to the mint's array limit (`maxProofs`, 990 outputs) per restore, and maps the answers back by `B_`; NUT-07 is asked only about channels with a signed output. Closes at expiry are pre-checked the same way, together. A channel's first key no longer waits for its check: the check runs right after the key goes out, batched with other new channels' (10 ms window), and the channel's later payments wait for it, so a channel blocked from the start gets one key (`test/channel-checks.test.ts`). With 50 channels, that is 5 restores for the first checks and 1 for each periodic check or batch of closes: about ceil(outputs / 990) a minute per key server, instead of one per channel. Rerandomized channels are never checked.
 
 The app's default payment mode is still `online`: a mint swap for every key, about 1,800 mint operations per hour of viewing against about 4 for a channel. Channels are the scalable choice, but they link one viewer's purchases from one creator (GAPS V2). Changing the default is a product decision.
 

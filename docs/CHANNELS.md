@@ -109,9 +109,9 @@ Ordinary mode has no fix: the outputs must be fixed in advance so the creator ca
 
 Which mode a channel uses: the payer picks rerandomized when the mint advertises it (`nuts["3"].rerandomize` in its info) and the key server's offer accepts it (`commitment_modes`), ordinary otherwise (`ChannelPayer` option `commitmentMode: 'auto'`, the default). A receiver accepts a rerandomized channel only on a mint that advertises it, and `requireRerandomized` refuses ordinary channels altogether (then no channel can be opened on a mint without the extension). Our three Nutshell 0.22.1 mints (3338 to 3340) do not have it, so the demo still runs ordinary channels. The test mint with it is built from the PR's pinned commit by `npm run mint:build:rr` (`scripts/build-rr-mint.sh`, `docker/nutshell-rr.Dockerfile`: upstream's Dockerfile, except that one dependency pin, breez-sdk-spark 0.17.2, has vanished from PyPI and is moved to 0.25.0; FakeWallet never uses it) and started with `npm run mint:start:rr` (`ppk-mint-rr`, 127.0.0.1:3341, `input_fee_ppk` 100); its tests skip when it is down.
 
-For **ordinary channels**, what the receiver does (`SpilmanReceiver` with `policy.outputCheck`, on by default in `channel-receiver.ts`) is **detect** the block. It asks the mint, read-only (one NUT-09 restore call), whether any output of a commitment is already signed:
-- before a channel's first payment is accepted;
-- before every close, so no doomed swap is sent;
+For **ordinary channels**, what the receiver does (`SpilmanReceiver` with `policy.outputCheck`, on by default in `channel-receiver.ts`) is **detect** the block. It asks the mint, read-only (NUT-09 restore), whether any output of a commitment is already signed. Checks of many channels share requests (`checkCommitments`: up to the mint's array limit of outputs per restore; NUT-07 only for channels with a signed output). It checks:
+- right after a channel's first payment: the item goes out first, and the channel's later payments wait for the result, so a channel blocked from the start gets one item (first checks of channels opened together are batched);
+- before every close, so no doomed swap is sent (closes at expiry are checked together);
 - every `checkOutputsMs` (default 60 s), for open channels paid since their last check;
 - before accepting a payment that would take the balance more than `maxUnverifiedIncrease` beyond the last clean check (default: unlimited; 0 checks every new balance, at one mint call per signature).
 
