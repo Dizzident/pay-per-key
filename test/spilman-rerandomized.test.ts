@@ -307,10 +307,10 @@ describe('key server and watchtower on a NUT-03 #463 mint', { skip }, () => {
     const tower = await startWatchtower({ name: 'tower', dir: towerDir, mintUrl: MINT, fee: 1, checkMs: 300, log: log('tower') });
     const stateFile = join(out, 'tower-ks-rr.db');
     const accountSk = newSecpKey().sk;
-    const start = () =>
+    const start = (closeMarginSec = 2) =>
       startKeyServer({
         outDir: out, mintUrl: MINT, stateFile, log: log('ks'),
-        channels: { privkey: creator.sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000, closeMarginSec: 2, watchtower: { url: tower.url, accountSk, everyMs: 3_600_000, leadSec: 22 } },
+        channels: { privkey: creator.sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000, closeMarginSec, watchtower: { url: tower.url, accountSk, everyMs: 3_600_000, leadSec: 22 } },
       });
     let ks = await start();
     ksUrl = ks.url;
@@ -342,10 +342,15 @@ describe('key server and watchtower on a NUT-03 #463 mint', { skip }, () => {
     }
     assert.ok(now() < ch!.expiry, 'before expiry');
 
-    ks = await start();
+    // It comes back with the channel inside its close margin. (No periodic
+    // output check runs for rerandomized channels: the key server finds the
+    // tower's close when it closes the channel itself.)
+    ks = await start(60);
     ksUrl = ks.url;
     const before = ks.purse();
     await ks.checkChannelOutputs();
+    assert.equal(ks.purse(), before, 'the periodic check skips rerandomized channels');
+    await ks.closeExpiringChannels();
     const st = (await (await fetch(`${ks.url}/channel/${ch!.channelId}`)).json()) as { closed: { balance: number; executed: boolean } | null };
     assert.equal(st.closed?.balance, 2, 'recorded as closed at the balance the tower held');
     assert.ok(ks.purse() - before >= 1, `recovered via NUT-07 R + NUT-09 (+${ks.purse() - before})`);

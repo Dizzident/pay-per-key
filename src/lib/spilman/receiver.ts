@@ -29,12 +29,12 @@
  */
 import { Keyset, OutputData, type Proof, type Wallet } from '@cashu/cashu-ts';
 import { AmountRules, DEFAULT_MAX_PROOFS, keysetAmounts } from './amounts.ts';
-import { SpilmanChannel, blindSigToJSON, checkFundingSpend, checkFundingState, expectSignatures, proofFromJSON, proofToJSON, type ProofJSON } from './channel.ts';
+import { SpilmanChannel, blindSigToJSON, checkFundingSpend, checkFundingState, expectSignatures, proofFromJSON, proofToJSON, proofY, type ProofJSON } from './channel.ts';
 import { pubkeyOf } from './derive.ts';
 import { SpilmanError, deriveChannelSecret, normalizeMint, parseChannelParams, type ChannelParams } from './params.ts';
 import { parseRandomness } from './rerandomize.ts';
 import type { ChannelOpen, CloseNotice, PaymentUpdate } from './sender.ts';
-import { countSignedOutputs, discoverOutputs, restoreOwnOutputs, sweepCommitmentProofs, sweepOutputsFor, type TrustedKeyset } from './settle.ts';
+import { discoverOutputs, restoreOwnOutputs, signedOutputPoints, sweepCommitmentProofs, sweepOutputsFor, type TrustedKeyset } from './settle.ts';
 
 export interface ReceiverPolicy {
   /** Mint keysets Charlie trusts (public keys included): the only ones a channel may be funded from. */
@@ -70,6 +70,13 @@ export interface ReceiverPolicy {
   outputCheck?: {
     /** Balance that may be accepted beyond the last clean check before a payment needs a new one (default: unlimited). */
     maxUnverifiedIncrease?: number;
+    /**
+     * Do not require a check before a channel's first payment: count from 0
+     * instead (so only `maxUnverifiedIncrease` can require one). The caller
+     * checks the channel right after accepting it (checkCommitments), so a
+     * channel blocked from the start loses about one payment's worth.
+     */
+    deferFirst?: boolean;
   };
 }
 
@@ -308,9 +315,10 @@ export class SpilmanReceiver {
     if (!oc) return false;
     const rec = this.record(channelId);
     if (rec.params.commitment_mode === 'rerandomized') return false;
-    if (rec.checked === undefined) return true;
-    if (rec.checked >= balance) return false;
-    return balance - rec.checked > (oc.maxUnverifiedIncrease ?? Infinity);
+    const base = rec.checked ?? (oc.deferFirst ? 0 : undefined);
+    if (base === undefined) return true;
+    if (base >= balance) return false;
+    return balance - base > (oc.maxUnverifiedIncrease ?? Infinity);
   }
 
   /**
@@ -325,27 +333,53 @@ export class SpilmanReceiver {
    * `clean`).
    */
   async checkCommitment(channelId: string, wallet: Wallet, balance?: number): Promise<CommitmentCheck> {
-    const rec = this.record(channelId);
-    const b = balance ?? rec.balance;
-    const ch = this.channelFor(channelId);
-    if (ch.rerandomized) {
-      if ((await checkFundingState(wallet.mint, rec.funding)) === 'spent') return 'spent';
-      if (rec.status === 'open' && (rec.checked === undefined || b > rec.checked)) this.update(rec, () => (rec.checked = b));
-      return 'clean';
+    return (await this.checkCommitments(wallet, [{ channelId, balance }])).get(channelId)!;
+  }
+
+  /**
+   * checkCommitment for many channels in as few mint requests as possible:
+   * the commitment outputs of all of them in NUT-09 restore requests of at
+   * most `maxPerRequest` outputs (default `policy.maxProofs`), mapped back by
+   * `B_`; then NUT-07 for the funding of only those with a signed output (and
+   * of rerandomized channels, which have nothing to restore), batched the
+   * same way. Same result and record updates per channel as checkCommitment.
+   */
+  async checkCommitments(wallet: Wallet, items: { channelId: string; balance?: number }[], maxPerRequest = this.policy.maxProofs ?? DEFAULT_MAX_PROOFS): Promise<Map<string, CommitmentCheck>> {
+    const todo = items.map(({ channelId, balance }) => {
+      const rec = this.record(channelId);
+      const ch = this.channelFor(channelId);
+      const b = balance ?? rec.balance;
+      return { rec, ch, b, points: ch.rerandomized ? [] : ch.commitmentOutputs(b).map((o) => ch.blindedMessage(o)) };
+    });
+    const signed = await signedOutputPoints(wallet, todo.flatMap((t) => t.points), Math.max(1, maxPerRequest));
+    const counted = todo.map((t) => ({ ...t, signed: t.points.filter((o) => signed.has(o.B_)).length }));
+    // NUT-07 on the funding, only where it decides the answer.
+    const ask = counted.filter((t) => t.signed > 0 || t.ch.rerandomized);
+    const Ys = ask.flatMap((t) => t.rec.funding.map((f) => proofY(f.secret)));
+    const state = new Map<string, string>();
+    for (let i = 0; i < Ys.length; i += Math.max(1, maxPerRequest)) {
+      for (const s of (await wallet.mint.check({ Ys: Ys.slice(i, i + Math.max(1, maxPerRequest)) })).states) state.set(s.Y, s.state);
     }
-    const outs = ch.commitmentOutputs(b).map((o) => ch.blindedMessage(o));
-    const signed = await countSignedOutputs(wallet, outs);
-    if (signed === 0) {
-      if (rec.status === 'open' && (rec.checked === undefined || b > rec.checked)) this.update(rec, () => (rec.checked = b));
-      return 'clean';
+    const spent = (t: (typeof counted)[number]) => t.rec.funding.every((f) => state.get(proofY(f.secret)) === 'SPENT');
+    const out = new Map<string, CommitmentCheck>();
+    for (const t of counted) {
+      const { rec, b } = t;
+      let r: CommitmentCheck;
+      if (t.signed === 0 && !(t.ch.rerandomized && spent(t))) {
+        if (rec.status === 'open' && (rec.checked === undefined || b > rec.checked)) this.update(rec, () => (rec.checked = b));
+        r = 'clean';
+      } else if (spent(t)) r = 'spent';
+      else {
+        if (rec.status === 'open')
+          this.update(rec, () => {
+            rec.status = 'blocked';
+            rec.blocked = { at: Math.floor(Date.now() / 1000), balance: b, signed: t.signed };
+          });
+        r = 'blocked';
+      }
+      out.set(rec.channel_id, r);
     }
-    if ((await checkFundingState(wallet.mint, rec.funding)) === 'spent') return 'spent';
-    if (rec.status === 'open')
-      this.update(rec, () => {
-        rec.status = 'blocked';
-        rec.blocked = { at: Math.floor(Date.now() / 1000), balance: b, signed };
-      });
-    return 'blocked';
+    return out;
   }
 
   /** Check a payment (see checkPayment) and record it. With `policy.outputCheck`, throws `check_required` when needsCheck(). */
@@ -450,7 +484,8 @@ export class SpilmanReceiver {
   async close(
     channelId: string,
     wallet: Wallet,
-    opts: { keysetId?: string; cooperative?: PaymentUpdate } = {},
+    /** `checked`: the caller has just checked this commitment (checkCommitments), so skip the pre-check. */
+    opts: { keysetId?: string; cooperative?: PaymentUpdate; checked?: boolean } = {},
   ): Promise<{ proofs: Proof[]; notice: CloseNotice }> {
     const rec = this.record(channelId);
     if (rec.status === 'closed') throw new SpilmanError('channel_closed', 'channel already closed');
@@ -466,7 +501,7 @@ export class SpilmanReceiver {
       plan = { balance, signature, keyset_id: opts.keysetId ?? rec.params.keyset_id };
     }
     const ch = this.channelFor(channelId);
-    if (rec.status === 'open' && this.policy.outputCheck && !ch.rerandomized) {
+    if (rec.status === 'open' && this.policy.outputCheck && !ch.rerandomized && !opts.checked) {
       const r = await this.checkCommitment(channelId, wallet, plan.balance);
       if (r === 'blocked') throw new SpilmanError('channel_blocked', 'channel blocked: the mint already signed an output of its close');
       if (r === 'spent') throw new SpilmanError('funding_spent', 'the funding is already spent: someone closed the channel (recoverClose)');

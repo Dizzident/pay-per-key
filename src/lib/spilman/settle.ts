@@ -113,6 +113,16 @@ export async function restoreOwnOutputs(wallet: Wallet, serialized: SerializedOu
 }
 
 /**
+ * Which of these blinded messages the mint has already signed (NUT-09,
+ * read-only): their `B_`, in requests of at most `batch` outputs.
+ */
+export async function signedOutputPoints(wallet: Wallet, outputs: SerializedBlindedMessage[], batch = 100): Promise<Set<string>> {
+  const signed = new Set<string>();
+  for (let i = 0; i < outputs.length; i += batch) for (const o of (await wallet.mint.restore({ outputs: outputs.slice(i, i + batch) })).outputs) signed.add(o.B_);
+  return signed;
+}
+
+/**
  * How many of these blinded messages the mint has already signed (NUT-09,
  * read-only), in requests of at most `batch` outputs.
  */

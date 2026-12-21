@@ -26,6 +26,8 @@ import { useLibsecp256k1 } from './native-secp.ts';
 
 /** How long an exact retry of a channel payment is served the same item free. */
 const RETRY_MS = 120_000;
+/** First-payment checks of channels opened within this window go to the mint in one request. */
+const FIRST_CHECK_GATHER_MS = 10;
 
 export async function readBody(req: IncomingMessage, limit = 1 << 20): Promise<string> {
   return (await readBytes(req, limit)).toString('utf8');
@@ -83,12 +85,16 @@ export interface ChannelReceiverOptions {
   db?: StateDb;
   log: (msg: string) => void;
   /**
-   * Detecting a payer who blocks the close (docs/CHANNELS.md, "A payer can
-   * block the close"): the commitment is checked at the mint (one read-only
-   * NUT-09 call) before a channel's first payment, before each close, every
-   * `checkOutputsMs` (default 60 s) for channels paid since their last
-   * check, and before accepting a payment that takes the balance more than
-   * `maxUnverifiedIncrease` beyond the last check (default: unlimited).
+   * Detecting a payer who blocks the close of an ordinary channel
+   * (docs/CHANNELS.md, "A payer can block the close"): the commitment is
+   * checked at the mint (read-only NUT-09 restore) right after a channel's
+   * first payment (its item goes out first; later payments wait for the
+   * result), before closing, every `checkOutputsMs` (default 60 s) for
+   * channels paid since their last check, and before accepting a payment
+   * that takes the balance more than `maxUnverifiedIncrease` beyond the last
+   * check (default: unlimited; 0 checks every new balance first, the first
+   * included). Checks of many channels share requests: up to `maxProofs`
+   * outputs per restore. Rerandomized channels are never checked.
    */
   maxUnverifiedIncrease?: number;
   checkOutputsMs?: number;
@@ -206,7 +212,8 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       closeMarginSec: Math.min(closeMargin, 30),
       maxCapacity: o.maxCapacity ?? 1_000_000,
       maxProofs: o.maxProofs ?? Math.min(o.wallet.getMintInfo().maxArrayLength, 1000) - 10,
-      outputCheck: { maxUnverifiedIncrease: o.maxUnverifiedIncrease },
+      // The first payment is checked after its item goes out (see pay()).
+      outputCheck: { maxUnverifiedIncrease: o.maxUnverifiedIncrease, deferFirst: true },
       requireRerandomized: o.requireRerandomized,
     },
     { channels: restored },
@@ -250,9 +257,9 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
    * refunded after expiry), ask the mint which of our outputs it signed
    * (NUT-09) instead.
    */
-  async function execute(id: string, cooperative?: PaymentUpdate): Promise<{ proofs: Proof[]; reply: CloseReply }> {
+  async function execute(id: string, cooperative?: PaymentUpdate, checked?: boolean): Promise<{ proofs: Proof[]; reply: CloseReply }> {
     try {
-      const { proofs, notice } = await rcv.close(id, o.wallet, { cooperative });
+      const { proofs, notice } = await rcv.close(id, o.wallet, { cooperative, checked });
       return { proofs, reply: { ...notice, executed: true } };
     } catch (e) {
       // (bad_randomness: a rerandomized close answered without its R; NUT-07 has it.)
@@ -274,10 +281,11 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
 
   /** One close at a time per channel (the expiry timer and a payer's request can coincide). */
   const closing = new Map<string, Promise<CloseReply | undefined>>();
-  function closeChannel(id: string, why: string, final?: PaymentUpdate) {
+  /** `checked`: the commitment was just checked at the mint (checkCommitments), so the close skips its own pre-check. */
+  function closeChannel(id: string, why: string, final?: PaymentUpdate, checked?: boolean) {
     const running = closing.get(id);
     if (running) return running;
-    const p = doClose(id, why, final).finally(() => closing.delete(id));
+    const p = doClose(id, why, final, checked).finally(() => closing.delete(id));
     closing.set(id, p);
     return p;
   }
@@ -291,7 +299,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
   }
 
   /** Execute the latest commitment at the mint (one swap) and sweep our outputs (one more). */
-  async function doClose(id: string, why: string, final?: PaymentUpdate): Promise<CloseReply | undefined> {
+  async function doClose(id: string, why: string, final?: PaymentUpdate, checked?: boolean): Promise<CloseReply | undefined> {
     const rec = record(id);
     const u = usage.get(id);
     if (!rec || !u || u.closed) return u?.closed;
@@ -323,7 +331,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     o.stats.mintRedemptions++;
     let out;
     try {
-      out = await execute(id, cooperative);
+      out = await execute(id, cooperative, checked && !cooperative);
     } catch (e) {
       if (e instanceof SpilmanError && e.code === 'channel_blocked') noteBlocked(id);
       throw e;
@@ -344,9 +352,23 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
 
   async function closeExpiring() {
     const now = Math.floor(Date.now() / 1000);
-    for (const rec of unclosed()) {
-      if (rec.params.expiry_timestamp - now <= closeMargin)
-        await closeChannel(rec.channel_id, 'expiring').catch((e) => o.log(`error: closing ${rec.channel_id.slice(0, 8)}: ${(e as Error).message}`));
+    const due = unclosed().filter((rec) => rec.params.expiry_timestamp - now <= closeMargin);
+    // The pre-close checks of all due channels in one go (instead of one mint request per close).
+    const checked = new Set<string>();
+    const toCheck = due.filter((r) => r.status === 'open' && r.signature && !isRerandomized(r)).map((r) => r.channel_id);
+    if (toCheck.length) {
+      const res = await rcv.checkCommitments(o.wallet, toCheck.map((channelId) => ({ channelId }))).catch((e: Error) => {
+        o.log(`error: checking ${toCheck.length} expiring channels at the mint: ${e.message}`);
+        return new Map<string, string>();
+      });
+      for (const [id, r] of res) {
+        if (r === 'blocked') noteBlocked(id);
+        else checked.add(id); // clean, or spent (the close then recovers)
+      }
+    }
+    for (const rec of due) {
+      if (rec.status === 'blocked') continue;
+      await closeChannel(rec.channel_id, 'expiring', undefined, checked.has(rec.channel_id)).catch((e) => o.log(`error: closing ${rec.channel_id.slice(0, 8)}: ${(e as Error).message}`));
     }
     for (const id of rcv.prune()) {
       usage.delete(id);
@@ -356,24 +378,65 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
   const timer = setInterval(() => void closeExpiring(), o.checkMs ?? 30_000);
   timer.unref();
 
+  const isRerandomized = (r: ReceiverChannelRecord) => r.params.commitment_mode === 'rerandomized';
+
   /**
-   * Check, at the mint, the commitment of every open channel paid since its
-   * last check: a payer may have blocked its close since (see
-   * docs/CHANNELS.md). A channel the mint has closed already (a watchtower)
-   * is recovered.
+   * Check these ordinary channels' latest commitments at the mint, all in as
+   * few requests as possible (checkCommitments: up to `maxProofs` outputs per
+   * NUT-09 request), and act on the results: a blocked channel is flagged and
+   * takes no more payments; one the mint has closed already (a watchtower) is
+   * recovered. Never throws.
+   */
+  async function runChecks(ids: string[], what: string) {
+    const due = ids.filter((id) => record(id)?.status === 'open');
+    if (!due.length) return;
+    let res: Map<string, string>;
+    try {
+      res = await rcv.checkCommitments(o.wallet, due.map((channelId) => ({ channelId })));
+    } catch (e) {
+      o.log(`error: ${what} of ${due.length} channel(s) at the mint: ${(e as Error).message} (retried by the periodic check)`);
+      return;
+    }
+    for (const [id, r] of res) {
+      if (r === 'blocked') noteBlocked(id);
+      if (r === 'spent') await closeChannel(id, 'closed at the mint already').catch((e) => o.log(`error: closing ${id.slice(0, 8)}: ${(e as Error).message}`));
+    }
+  }
+
+  /**
+   * Check, at the mint, the commitment of every open ordinary channel paid
+   * since its last check: a payer may have blocked its close since (see
+   * docs/CHANNELS.md). All of them in as few restore requests as the mint
+   * allows. Rerandomized channels need no check: their close cannot be
+   * blocked this way.
    */
   async function checkOutputs() {
-    for (const rec of Object.values(rcv.state.channels)) {
-      if (rec.status !== 'open' || !rec.signature || (rec.checked ?? -1) >= rec.balance) continue;
-      const id = rec.channel_id;
-      try {
-        const r = await rcv.checkCommitment(id, o.wallet);
-        if (r === 'blocked') noteBlocked(id);
-        if (r === 'spent') await closeChannel(id, 'closed at the mint already');
-      } catch (e) {
-        o.log(`error: checking channel ${id.slice(0, 8)} at the mint: ${(e as Error).message}`);
-      }
+    const due = Object.values(rcv.state.channels).filter((r) => r.status === 'open' && r.signature && !isRerandomized(r) && (r.checked ?? -1) < r.balance);
+    await runChecks(
+      due.map((r) => r.channel_id),
+      'checking',
+    );
+  }
+
+  // ---- the first-payment check, run after the first item goes out (batched across channels)
+  const firstPending = new Map<string, Promise<void>>();
+  let firstBatch: { ids: string[]; done: Promise<void> } | undefined;
+  function scheduleFirstCheck(id: string) {
+    if (firstPending.has(id)) return;
+    if (!firstBatch) {
+      const batch: { ids: string[]; done: Promise<void> } = { ids: [], done: Promise.resolve() };
+      batch.done = new Promise<void>((r) => setTimeout(r, FIRST_CHECK_GATHER_MS))
+        .then(() => {
+          firstBatch = undefined;
+          return runChecks(batch.ids, 'first check');
+        })
+        .finally(() => {
+          for (const i of batch.ids) firstPending.delete(i);
+        });
+      firstBatch = batch;
     }
+    firstBatch.ids.push(id);
+    firstPending.set(id, firstBatch.done);
   }
   const checkTimer = setInterval(() => void checkOutputs(), o.checkOutputsMs ?? 60_000);
   checkTimer.unref();
@@ -487,12 +550,19 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
 
   /**
    * Pay for one item (a key, a segment) from a channel. Resolves to an error
-   * message, or undefined if paid (and recorded). Offline, except when the
-   * channel's commitment must be checked at the mint first (its first
-   * payment, or past `maxUnverifiedIncrease`): one read-only restore call.
+   * message, or undefined if paid (and recorded). Offline, except when a
+   * payment would take the balance past `maxUnverifiedIncrease` beyond the
+   * last check (opt-in): then one read-only restore call first.
+   *
+   * An ordinary channel's first payment is checked at the mint AFTER its item
+   * goes out, batched with other new channels' (no mint round trip on a
+   * viewer's first frame). Until that check is back, further payments on the
+   * channel wait for it, so a channel blocked from the start gets one item.
    */
   async function pay(header: string, path: string, item: string, price: number): Promise<string | undefined> {
     const p = parsePaymentHeader(header);
+    const pending = p && firstPending.get(p.channel_id);
+    if (pending) await pending;
     const rec = p && record(p.channel_id);
     if (p && rec?.status === 'open' && p.balance > rec.balance && rcv.needsCheck(p.channel_id, p.balance)) {
       let signed = false;
@@ -521,6 +591,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     }
     const err = payNow(header, path, item, price);
     const paid = p && record(p.channel_id);
+    if (!err && paid && paid.status === 'open' && paid.checked === undefined && !isRerandomized(paid)) scheduleFirstCheck(paid.channel_id);
     if (!err && p && paid && o.closeAbove !== undefined && paid.balance >= o.closeAbove && (o.capRerandomized || paid.params.commitment_mode !== 'rerandomized'))
       void closeChannel(p.channel_id, `balance reached ${o.closeAbove} ${o.unit}`).catch((e) => o.log(`error: closing ${p.channel_id.slice(0, 8)}: ${(e as Error).message}`));
     return err;
