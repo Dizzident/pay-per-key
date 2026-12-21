@@ -12,6 +12,20 @@ export interface TrustedKeyset extends KeysetInfo {
   final_expiry?: number;
 }
 
+/**
+ * Does the wallet's mint advertise NUT-03 PR #463 mint-rerandomized swaps
+ * (`nuts["3"].rerandomize === true` in NUT-06 info)? False if absent, or if
+ * the mint info is not loaded.
+ */
+export function mintSupportsRerandomize(wallet: Wallet): boolean {
+  try {
+    const nut3 = (wallet.getMintInfo().nuts as Record<string, unknown>)['3'] as { rerandomize?: unknown } | undefined;
+    return nut3?.rerandomize === true;
+  } catch {
+    return false;
+  }
+}
+
 /** Read a keyset's public data from a loaded cashu-ts wallet (for a caller that trusts this mint). */
 export function keysetInfoFromWallet(wallet: Wallet, id?: string): TrustedKeyset {
   const k = wallet.getKeyset(id);
@@ -24,6 +38,7 @@ export function keysetInfoFromWallet(wallet: Wallet, id?: string): TrustedKeyset
     keys,
     active: k.isActive,
     ...(k.expiry !== undefined && { final_expiry: k.expiry }),
+    ...(mintSupportsRerandomize(wallet) && { rerandomize: true }),
   };
 }
 
@@ -111,21 +126,25 @@ export async function countSignedOutputs(wallet: Wallet, outputs: SerializedBlin
  * NUT-09: ask the mint for its signatures on these deterministic outputs.
  * Returns, per output, the unblinded proof (signature and DLEQ checked against
  * the keyset that actually signed it) or undefined if the mint has none.
+ * Commitment outputs of a rerandomized channel are queried at the points the
+ * close issued, `B + t(R)G`, which needs that close's `randomness` (NUT-07,
+ * checkFundingSpend).
  */
-export async function restoreOutputs(wallet: Wallet, channel: SpilmanChannel, outputs: DeterministicOutput[]): Promise<(Proof | undefined)[]> {
+export async function restoreOutputs(wallet: Wallet, channel: SpilmanChannel, outputs: DeterministicOutput[], randomness?: string): Promise<(Proof | undefined)[]> {
   if (!outputs.length) return [];
-  const res = await wallet.mint.restore({ outputs: outputs.map((o) => channel.blindedMessage(o)) });
+  const points = outputs.map((o) => channel.issuedPoint(o, randomness));
+  const res = await wallet.mint.restore({ outputs: outputs.map((o, i) => ({ ...channel.blindedMessage(o), B_: points[i]! })) });
   const byB = new Map(res.outputs.map((o, i) => [o.B_, { out: o, sig: res.signatures[i]! }]));
   const result: (Proof | undefined)[] = [];
-  for (const o of outputs) {
-    const hit = byB.get(o.B_);
+  for (const [i, o] of outputs.entries()) {
+    const hit = byB.get(points[i]!);
     if (!hit) {
       result.push(undefined);
       continue;
     }
     if (Amount.from(hit.out.amount).toNumber() !== o.amount) throw new SpilmanError('bad_restore', 'mint restored an output with another amount');
     await wallet.ensureOperableKeysets([hit.sig.id]).catch(() => undefined);
-    result.push(channel.unblind(o, hit.sig, wallet.getKeyset(hit.sig.id)));
+    result.push(channel.unblind(o, hit.sig, wallet.getKeyset(hit.sig.id), randomness));
   }
   return result;
 }
@@ -134,8 +153,9 @@ export async function restoreOutputs(wallet: Wallet, channel: SpilmanChannel, ou
  * The draft's discovery loop: for each denomination (within the per-output
  * maximum and the most this role could hold), restore indices 0, 1, 2, ...
  * until the mint reports one absent. Queries in batches of `batch` indices.
+ * A rerandomized channel needs the close's `randomness` (see restoreOutputs).
  */
-export async function discoverOutputs(wallet: Wallet, channel: SpilmanChannel, role: Role, batch = 16): Promise<Proof[]> {
+export async function discoverOutputs(wallet: Wallet, channel: SpilmanChannel, role: Role, randomness?: string, batch = 16): Promise<Proof[]> {
   const most = channel.rules.valueAfterFees(channel.params.funding_token_amount);
   const found: Proof[] = [];
   for (const amount of channel.rules.available.filter((a) => a <= most)) {
@@ -143,7 +163,7 @@ export async function discoverOutputs(wallet: Wallet, channel: SpilmanChannel, r
     let absent = false;
     for (let start = 0; start < maxIndex && !absent; start += batch) {
       const outs = Array.from({ length: Math.min(batch, maxIndex - start) }, (_, k) => channel.output(role, amount, start + k));
-      for (const p of await restoreOutputs(wallet, channel, outs)) {
+      for (const p of await restoreOutputs(wallet, channel, outs, randomness)) {
         if (!p) {
           absent = true;
           break;

@@ -37,6 +37,7 @@ import {
   type OutputContext,
 } from './derive.ts';
 import { SpilmanError, computeChannelId, deriveChannelSecret, normalizeMint, type ChannelParams } from './params.ts';
+import { effectiveBlinding, outputTweak, parseRandomness, rerandomizePoint, rerandomizedSigAllDigest } from './rerandomize.ts';
 
 /** Public keyset data the parties need: the funding keyset's id, unit, fee and amount→pubkey map. */
 export interface KeysetInfo {
@@ -47,6 +48,8 @@ export interface KeysetInfo {
   active?: boolean;
   /** NUT-02 V2 `final_expiry`: after this the keyset's proofs can no longer be spent. */
   final_expiry?: number;
+  /** The keyset's mint advertises NUT-03 PR #463 mint-rerandomized swaps (`nuts["3"].rerandomize`). */
+  rerandomize?: boolean;
 }
 
 /** A proof in plain JSON form (amount as a number), as sent between the parties or persisted. */
@@ -152,6 +155,11 @@ export class SpilmanChannel {
 
   get mint() {
     return normalizeMint(this.params.mint);
+  }
+
+  /** Rerandomized commitment mode: the close swap is a NUT-03 PR #463 `rerandomize: true` swap. */
+  get rerandomized(): boolean {
+    return this.params.commitment_mode === 'rerandomized';
   }
 
   // ------------------------------------------------------------ amounts
@@ -304,24 +312,61 @@ export class SpilmanChannel {
     return outs.map((o, i) => this.unblind(o, sigs[i]!, keyset));
   }
 
-  /** Unblind one mint signature on a deterministic output; a DLEQ proof is required and checked. */
-  unblind(o: DeterministicOutput, sig: SerializedBlindedSignature | BlindSignatureJSON, keyset: HasKeysetKeys): Proof {
+  /**
+   * Unblind one mint signature on a deterministic output; a DLEQ proof is
+   * required and checked. A commitment output of a rerandomized channel needs
+   * the close's `rerandomization_r` (from the swap response or NUT-07): the
+   * mint signed `B + t(R)G`, so the DLEQ is checked against that point and
+   * the proof unblinded with `r + t(R)` (its DLEQ then carries that `r`).
+   */
+  unblind(o: DeterministicOutput, sig: SerializedBlindedSignature | BlindSignatureJSON, keyset: HasKeysetKeys, randomness?: string): Proof {
     const s: SerializedBlindedSignature = { ...sig, amount: Amount.from(sig.amount) } as SerializedBlindedSignature;
     if (s.amount.toNumber() !== o.amount) throw new SpilmanError('bad_signatures', 'signature amount does not match the output');
     if (!s.dleq) throw new SpilmanError('bad_signatures', 'mint signature has no DLEQ proof');
     if (keyset.id !== s.id) throw new SpilmanError('bad_signatures', 'signature is from a different keyset than given');
+    const issued = this.rerandomizedCommitment(o) ? this.issuedOutput(o, randomness, s.id) : this.outputData(o, s.id);
     try {
-      return this.outputData(o, s.id).toProof(s, keyset);
+      return issued.toProof(s, keyset);
     } catch (e) {
       throw new SpilmanError('bad_signatures', `mint signature does not verify: ${(e as Error).message}`);
     }
   }
 
+  /** Is `o` issued by a rerandomized close (a commitment output of a rerandomized channel)? Funding is always ordinary. */
+  rerandomizedCommitment(o: DeterministicOutput): boolean {
+    return this.rerandomized && o.context !== 'funding';
+  }
+
+  /**
+   * The output as the mint issued it in a rerandomized close with randomness
+   * `R`: point `B + t(R)G`, effective blinding factor `r + t(R)`, same secret.
+   * Missing or malformed randomness, infinity and a zero effective scalar are
+   * rejected, as the draft requires.
+   */
+  issuedOutput(o: DeterministicOutput, randomness: string | undefined, keysetId = this.params.keyset_id): OutputData {
+    if (randomness === undefined) throw new SpilmanError('bad_randomness', 'a rerandomized close needs its rerandomization_r');
+    parseRandomness(randomness);
+    const t = outputTweak(randomness);
+    const B_ = rerandomizePoint(o.B_, t);
+    return new OutputData({ amount: Amount.from(o.amount), id: keysetId, B_ }, effectiveBlinding(o.blindingFactor, t), utf8ToBytes(o.secret), o.p2pk_e);
+  }
+
+  /** The point to query (NUT-09) for an output: as issued, i.e. `B + t(R)G` for a rerandomized commitment output. */
+  issuedPoint(o: DeterministicOutput, randomness?: string): string {
+    return this.rerandomizedCommitment(o) ? this.issuedOutput(o, randomness).blindedMessage.B_ : o.B_;
+  }
+
   // ------------------------------------------------------------ SIG_ALL
 
-  /** The NUT-11 SIG_ALL digest (hex) of the commitment swap at `balance`, funding proofs in canonical order. */
+  /**
+   * The digest (hex) both parties sign for the commitment swap at `balance`,
+   * funding proofs in canonical order: the NUT-11 SIG_ALL digest in ordinary
+   * mode, the NUT-03 PR #463 tagged digest (over the original outputs) in
+   * rerandomized mode. Neither depends on the output keyset ids.
+   */
   commitmentDigest(orderedFunding: Pick<Proof, 'secret' | 'C'>[], balance: number): string {
     const outs = this.commitmentOutputs(balance).map((o) => this.blindedMessage(o));
+    if (this.rerandomized) return rerandomizedSigAllDigest(orderedFunding, outs);
     return SigAll.computeDigests(orderedFunding, outs).v0;
   }
 
@@ -408,6 +453,35 @@ export function expectSignatures<T>(signatures: T[], n: number): T[] {
 export const proofY = (secret: string) => hashToCurve(utf8ToBytes(secret)).toHex(true);
 
 export type FundingState = 'unspent' | 'spent' | 'pending' | 'mixed';
+
+/**
+ * NUT-07 on the funding, with the randomness a rerandomized close committed:
+ * `randomness` is set when every funding proof is spent and reports the same
+ * `rerandomization_r`; `inconsistent` when they are spent but report different
+ * ones, or only some report one (recovery is then unresolved, as the draft
+ * says). A spend without randomness is an ordinary swap: a refund, or an
+ * ordinary-mode close. Randomness alone does not prove a two-party close
+ * (Alice may refund with `rerandomize: true`).
+ */
+export async function checkFundingSpend(mint: Mint, funding: Pick<Proof, 'secret'>[]): Promise<{ state: FundingState; randomness?: string; inconsistent?: boolean }> {
+  const Ys = funding.map((p) => proofY(p.secret));
+  const { states } = await mint.check({ Ys });
+  const byY = new Map(states.map((s) => [s.Y, s as { state: string; rerandomization_r?: unknown }]));
+  const got = Ys.map((y) => byY.get(y));
+  if (got.some((s) => s === undefined)) return { state: 'mixed' };
+  if (got.every((s) => s!.state === 'UNSPENT')) return { state: 'unspent' };
+  if (!got.every((s) => s!.state === 'SPENT')) return { state: got.some((s) => s!.state === 'PENDING') ? 'pending' : 'mixed' };
+  const rs = new Set(got.map((s) => s!.rerandomization_r ?? null));
+  if (rs.size !== 1) return { state: 'spent', inconsistent: true };
+  const r = [...rs][0];
+  if (r === null) return { state: 'spent' };
+  try {
+    parseRandomness(r);
+  } catch {
+    return { state: 'spent', inconsistent: true };
+  }
+  return { state: 'spent', randomness: r as string };
+}
 
 /** NUT-07: are all the funding proofs unspent, all spent, or something in between? */
 export async function checkFundingState(mint: Mint, funding: Pick<Proof, 'secret'>[]): Promise<FundingState> {

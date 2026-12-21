@@ -8,7 +8,8 @@
  * (SIG_ALL). Its outputs are deterministic and blinded to the parties, so
  * submitting it can only pay them; the receiver gets its proofs later from
  * the mint (NUT-09 restore), with or without the tower's help. The tower
- * never holds a key or a proof it could spend.
+ * never holds a key or a proof it could spend. Ordinary and rerandomized
+ * closes are the same to the tower (see SwapRequest).
  *
  * Who may write: a creator registers an account key once (paying the tower's
  * fee). Every later upload is signed by that key and lands in that account's
@@ -29,10 +30,16 @@ import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import { Wallet, getTokenMetadata } from '@cashu/cashu-ts';
 import { StateDb } from '../lib/state-db.ts';
 
-/** A mint swap request, as POSTed to /v1/swap. */
+/**
+ * A mint swap request, as POSTed to /v1/swap. The close of a rerandomized
+ * channel carries `rerandomize: true` (NUT-03 PR #463): the mint then signs
+ * fresh points derived from its own randomness R, which the receiver later
+ * reads from NUT-07 to restore its outputs. The tower posts it as is.
+ */
 export interface SwapRequest {
   inputs: unknown[];
   outputs: unknown[];
+  rerandomize?: boolean;
 }
 
 export interface TowerUpload {
