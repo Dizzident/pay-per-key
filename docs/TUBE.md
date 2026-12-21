@@ -47,7 +47,7 @@ The viewer's browser is given a list of relays (the demo's `tube/config.json`; a
 | Search | Same, with a NIP-50 `search` string | Filter again locally, because relays that don't support search return everything |
 | Channel | Same, with `authors` = creator | Fetch profile and mirror list |
 | Subscriptions | Same, with `authors` = the followed creators | The follow list never leaves the browser |
-| Comments | Comment events (NIP-22) referencing the video's address | |
+| Comments | Comment events (NIP-22) referencing the video's address, with NIP-13 proof of work against spam | Hide those without work, unless from people the viewer or the site trusts |
 
 Every event is signature-checked and re-matched against the filter in the browser. A relay can therefore withhold events, but it cannot forge or alter them. The site shows which relays returned each video ("on 1 of 2 relays").
 
@@ -287,6 +287,74 @@ site's invitations and per-video decisions all name the creator's key.
    would keep an independent lock key and announce it in `kind:10019`, which
    NIP-61 allows.
 
+## Spam and fake demand
+
+Anything anyone can post free gets spammed: comments (kind 1111) and the anonymous "wanted" notes that bring paid seeders in (kind 20065, [SEEDING.md](SEEDING.md)). Both now carry **NIP-13 proof of work**: the event id must start with a number of zero bits, found by trying nonces, and a `["nonce", n, target]` tag commits to the target.
+
+### Who checks what
+
+| Where | What | Code |
+|---|---|---|
+| Relays | A minimum per kind (`minPow`): below it, or with a committed target below it, or with an id that doesn't meet its own target, the event is refused with NIP-01's `pow:` prefix. Checked on publish only, so raising a minimum doesn't hide what is already stored. Advertised in NIP-11 as `limitation.min_pow_by_kind` (NIP-11's `min_pow_difficulty` is one number for all kinds). | `src/tube/relay.ts`, `src/lib/pow.ts` (`checkPow`) |
+| The demo's open relays | Comments 20 bits, wanted notes 18. | `src/cli/tube-demo.ts`, `POW` in `src/tube/nostr.ts` |
+| Sites | `spam.pow.comment` / `spam.pow.want` in the site's policy (read live). A site that sets `want` carries wanted notes on its relay; otherwise it refuses them as before. Exempt from work: pubkeys in `spam.trusted` (the site's follows), and a creator the site carries commenting on their own video. GameHub asks 20 bits, Calm Corner 21. | `src/tube/site.ts` (`sitePow`, `powExempt`), `src/tube/site-server.ts` |
+| The app | Mines every comment and wanted note before publishing, at the app's default or what the enabled relays ask in NIP-11, whichever is more (capped at 24 bits, so a hostile relay can't make it mine for minutes). Shows comments with at least the site's comment minimum, or from people the viewer follows, the site trusts, the video's creator, or the viewer; the rest are hidden behind "Show them". | `src/web/tube/pow-client.ts`, `src/web/tube/pow-worker.ts` |
+| Seeders | Count only wanted notes with at least 18 bits, and let only sales keep a copy ([SEEDING.md](SEEDING.md#fake-demand)). | `src/tube/demand.ts` |
+
+**Mining in the browser** runs in up to four Web Workers (split by nonce: worker k of n tries k, k + n, …) built to `tube/pow-worker.js` beside `tube/app.js`. If workers can't start, it falls back to the main thread in ~12 ms slices. The comment box shows progress. The miner is nostr-tools' `minePow` loop with the SHA-256 state of the event up to the nonce computed once and cloned per try, so a try hashes only the nonce and what follows: 3.5× faster than `minePow` in Node. Its output is checked by nostr-tools' `getPow` and `verifyEvent` in the tests.
+
+### Measurements: choosing the difficulty
+
+`npx tsx scripts/pow-bench.ts --browser /usr/bin/brave` on an AMD Ryzen 7 9800X3D (16 threads; other work was running), Brave headless, against a static test page:
+
+| where | event | hashes/s |
+|---|---|---|
+| Node, nostr-tools `minePow` | comment | 296,000 |
+| Node, `src/lib/pow.ts`, 1 thread | comment | 1,044,000 |
+| browser, 1 thread | comment | 1,137,000 |
+| browser, 4 workers | comment | 3,595,000 |
+| browser, 1 thread | wanted note | 1,571,000 |
+| browser, 4 workers | wanted note | 4,111,000 |
+
+At one browser thread (a comment):
+
+| bits | one event | a million events, one thread |
+|---|---|---|
+| 16 | 58 ms | 16 h |
+| 18 | 230 ms | 3 days |
+| **20** | **0.92 s** | **11 days** |
+| 21 | 1.8 s | 21 days |
+| 22 | 3.7 s | 43 days |
+| 24 | 14.8 s | 171 days |
+
+The app's own client, mining 20 comments at 20 bits (the time per comment is random: the number of tries is geometric):
+
+| how | median | 90th percentile | longest stall of the page while mining |
+|---|---|---|---|
+| 4 Web Workers | 0.43 s | 1.42 s | 6 ms |
+| main thread, sliced (fallback) | 0.70 s | 2.68 s | 42 ms |
+
+**Chosen:** 20 bits for comments (about a second of one browser thread; a phone, perhaps 3–5× slower, takes a few seconds), 18 for wanted notes (a quarter of a second, mined in the background while the video buffers, at most once every 10 seconds).
+
+### What it costs a spammer, honestly
+
+A million comments at 20 bits is about 10¹² hashes:
+
+- in JavaScript, 11 thread-days: a few dollars of rented CPU;
+- in native code with SHA extensions (perhaps 10⁷ tries a second per core; not measured), a few hours on one desktop;
+- on a gaming GPU (SHA-256 at 10¹⁰ a second and more; not measured), a few minutes.
+
+So proof of work **prices out bulk spam from scripts and botnets of browsers, not a determined attacker with GPUs.** It also costs honest people on slow phones the most. That is why the app hides comments by trust as well as by work, why sites can exempt people they follow, and why seeders trust their own sales over notes.
+
+**Not built:**
+- **Paid comments.** The standard that fits is NIP-61 nutzaps: a kind 9321 event carrying Cashu proofs P2PK-locked to a key the creator publishes (kind 10019), with the comment as content. A relay or client can check the proofs offline (DLEQ) and show paid comments first. It needs the creator to publish a nutzap key and a way to check the proofs are unspent.
+- **Follows of follows** (a web of trust beyond the viewer's own subscriptions and the site's list).
+- **Rate limits** per IP address on relays, and NIP-42 authentication.
+
+### Tests
+
+`test/antispam.test.ts`: the miner's output is standard NIP-13 (nostr-tools verifies it); `checkPow` refuses no nonce, no committed target, a lucky event committed to a low target, and an id short of its own target; a relay refuses below its minimum and accepts mined events, and advertises its minimums in NIP-11; a site's live policy, its trusted list and the creator exemption; the app's comment filter; the seeders' weighting.
+
 ## Limitations
 
 ### Of the pay-per-key model itself
@@ -318,10 +386,7 @@ site's invitations and per-video decisions all name the creator's key.
 1. **Nobody pays the mirrors.** Hosting is free in the demo. In reality, unpopular videos vanish once nobody pays for storage.
    - Blossom has paid uploads (BUD-07).
    - The same 402 mechanism could pay mirrors per byte, which would make hosting a business rather than a favour.
-2. **Spam.** Open relays and pseudonymous comments invite it. Options:
-   - proof of work on events (NIP-13);
-   - charging a sat to comment, using the same ecash;
-   - showing only comments from accounts your follows follow.
+2. **Spam.** Open relays and pseudonymous comments invite it. **Mitigated** (see [Spam and fake demand](#spam-and-fake-demand)): comments and wanted notes carry NIP-13 proof of work, relays refuse them without it, and the app hides comments without work from people you don't follow. Not built: paid comments (NIP-61 nutzaps) and follows-of-follows.
 3. **Search and recommendations are weak.**
    - Search is per relay, and NIP-50 is optional.
    - There is no global index and no "trending", because nobody sees total views. Each creator's key server knows only its own sales.

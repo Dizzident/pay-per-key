@@ -151,7 +151,8 @@ How publishing and discovery work, and the limitations, are in [docs/TUBE.md](do
 | `scripts/channel-smoke.ts` | Browser walk-through of channel payments: a viewer, and prepaying and leaving early, a site sponsoring through its channel (15 checks) |
 | `scripts/measure-channels.ts` | An hour of channel payments on the sat and msat mints, per-payment CPU, state size, projection to a billion viewers |
 | `scripts/seed-smoke.ts` | Browser walk-through of paid seeding: busy mirrors, a wanted note, seeders coming in, paid playback (13 checks) |
-| `scripts/swarm-sim.ts` | A wave of demand against a small free mirror and six seeders |
+| `scripts/swarm-sim.ts` | A wave of demand against a small free mirror and six seeders (`--fake`: a flood of fake demand) |
+| `src/lib/pow.ts`, `src/tube/demand.ts`, `src/web/tube/pow-client.ts`, `scripts/pow-bench.ts` | Against spam and fake demand: NIP-13 checks and mining; how seeders weigh wanted notes; mining in Web Workers and filtering comments in the app; mining speed in Node and a browser |
 | `src/lib/release.ts`, `src/tube/release-agent.ts` | Threshold key release: agents each hold a share of every key; viewers fall back to them when the key server is unreachable |
 | `src/lib/market.ts`, `scripts/market-sim.ts` | Supply curves, demand pricing, reliability scores; a simulated year of the storage market |
 | `scripts/backup-sim.ts`, `backup-smoke.ts` | Backup durability (Monte Carlo, correlated failure, live run); backups against the demo plus the calculator in a browser (13 checks) |

@@ -20,7 +20,7 @@ import { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { ChannelPayer } from '../lib/channel-payer.ts';
 import { KIND, parseVideo, pubkeyOf, sign, tagValue, type VideoInfo } from './nostr.ts';
 import { startRelay } from './relay.ts';
-import { commissionTerms, judgeVideo, relayWritePolicy, sponsors, type SitePolicy } from './site.ts';
+import { commissionTerms, judgeVideo, powExempt, relayWritePolicy, sitePow, sponsors, type SitePolicy } from './site.ts';
 
 export interface ServerInfo {
   url: string;
@@ -106,6 +106,8 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
         port: o.relayPort,
         dataFile: join(o.dir, 'relay.jsonl'),
         accept: (ev, ctx) => relayWritePolicy(policy, ctx.hasAddress, ctx.eventsOfKinds)(ev),
+        minPow: () => sitePow(policy),
+        powExempt: (ev) => powExempt(policy, ev),
         onSubmission: (ev, accepted, reason) => {
           if (ev.kind !== KIND.video) return;
           const s: Submission = { at: ev.created_at, title: tagValue(ev, 'title') ?? '', author: ev.pubkey, address: `${KIND.video}:${ev.pubkey}:${tagValue(ev, 'd') ?? ''}`, accepted, reason };

@@ -39,27 +39,28 @@ Neither is built yet. Both reuse what exists: channels, `X-PPK-Channel` payments
 
 ```
 viewer ──GET segment──▶ free mirror: 503 busy
-viewer ──"wanted" note (kind 20065, throwaway key, sources)──▶ relays ──▶ seeders count distinct notes
+viewer ──"wanted" note (kind 20065, throwaway key, sources, 18 bits of proof of work)──▶ relays ──▶ seeders weigh notes by their work
 seeder (threshold reached) ──copies manifest + segments──▶ from the mirror's replication lane, or bought from another seeder
 seeder ──offer (kind 30065: url, price per segment, expires)──▶ relays ──▶ viewers
 viewer ──GET segment + X-PPK-Channel (price)──▶ seeder ──▶ bytes, checked against the signed manifest
-no sales and no wants for a while ──▶ seeder deletes the copy; its offer is replaced by one that has already lapsed
+no sales for a while ──▶ seeder deletes the copy; its offer is replaced by one that has already lapsed
+a copy made on notes that sold nothing ──▶ that video needs 4× the notes next time
 ```
 
 ### Demand
 
-- **A "wanted" note** is an ephemeral Nostr event: relays pass it on without storing it. It is signed by a key used only once, so it says that a video is wanted but not who wants it. A viewer sends one when every free mirror answers 503 busy, at most once every 10 seconds.
-- **A seeder** counts distinct notes per video over a short window. When the count passes its own threshold, it copies the video. Seeders with different thresholds join at different levels of demand.
+- **A "wanted" note** is an ephemeral Nostr event: relays pass it on without storing it. It is signed by a key used only once, so it says that a video is wanted but not who wants it. A viewer sends one when every free mirror answers 503 busy, at most once every 10 seconds. It carries 18 bits of NIP-13 proof of work, mined in a Web Worker (about a quarter of a second of one browser thread).
+- **A seeder** weighs notes per video over a short window: a note counts only with at least `wantPow` bits of committed work (18 by default), weighs 1 at that level and twice as much per extra bit, up to 4. When the weight passes its own threshold, it copies the video. Seeders with different thresholds join at different levels of demand. See [Fake demand](#fake-demand).
 
 ### Supply
 
-- **An offer** is an addressable Nostr event, one per video per seeder. It carries the seeder's URL, its price per segment and its mint. A NIP-40 expiry makes it lapse unless refreshed, which the seeder does while the video sells or is wanted.
+- **An offer** is an addressable Nostr event, one per video per seeder. It carries the seeder's URL, its price per segment and its mint. A NIP-40 expiry makes it lapse unless refreshed, which the seeder does while it holds the video.
 - **Payment** uses the same payment channels as keys (`src/lib/channel-receiver.ts`, shared with the key server). Each segment is paid with a signature and no mint call. A segment with no payment gets 402; the manifest is free.
 - **Upload capacity.** Past it, a seeder answers 503 busy *before* looking at the payment, and the viewer takes its payment back.
 - **Pieces.** As with torrent pieces, a seeder sells each segment as soon as it has it. A request for one it doesn't have yet gets a 404, and the viewer tries another source.
 - **Seeders buy from seeders.** When the free mirror is busy, a seeder buys the copy from another seeder that already has it, paying per segment like a viewer. Its earnings go into the same wallet, so selling funds buying. The first seeder of a video becomes the paid source for the next.
 - **A replication lane on mirrors.** A mirror can keep a little capacity for requests marked `X-PPK-Replicate`, so the first copy gets out while viewers keep it busy. Anyone can send the header, but abusing it only competes with seeders, inside that small quota.
-- **Dropping.** With no sales and no wants for a while (10 minutes in the demo), the seeder deletes the copy and publishes an offer that has already expired.
+- **Dropping.** With no sales for a while (10 minutes in the demo), the seeder deletes the copy and publishes an offer that has already expired. Notes keep a copy only while it is selling.
 
 ### The viewer's rules
 
@@ -123,11 +124,41 @@ These are recorded because they are the real lessons:
 5. **Viewers ran out of money.** Channels to busy seeders locked funds. A channel opened but never used could only be refunded after expiry, an hour later.
    - **Fixes:** a free check before opening, at most two seeder channels, a cooperative close at zero for unused channels, and closing other channels when short.
 
+### Fake demand
+
+Wanted notes are anonymous, so counting them, or counting the keys that signed them, counts nothing an attacker can't make for free (GAPS D8). Two things now make the count mean something (`src/tube/demand.ts`):
+
+1. **Work.** A note counts only with at least `wantPow` bits of committed NIP-13 proof of work (18 by default; the demo's open relays also refuse notes below 18). A flood of notes without work weighs nothing, however many keys sign it.
+2. **The seeder's own evidence: sales.** Notes can bring a copy, but only sales keep it:
+   - after the copy completes, the seeder has `idleSec` to sell a segment; notes don't extend that;
+   - a copy made on notes that sold nothing in that time is dropped, and counts as a strike against the video: its threshold is multiplied by 4 per strike, for an hour;
+   - a seeder holds at most `maxUnproven` (2) copies made on notes and not yet sold from; further notes wait.
+
+   So faked demand costs a seeder at most one copy per video per strike, and each repeat needs 4× the work. Requests the seeder sees without payment (402) don't count: they are free too.
+
+**Fail first.** `test/fake-demand.test.ts` against the seeder before this change:
+- 200 notes without work, from 200 fresh keys, made in 734 ms, made a seeder with a threshold of 2 copy a video nobody watches (`2 !== 0`);
+- notes with work brought a copy that sold nothing, and a steady trickle of notes kept it held (`1 !== 0`).
+
+Both pass now: the free flood is ignored, the unsold copy is dropped, twice the original demand doesn't bring it back, and four times the work does (a price, not a ban).
+
+**In the swarm simulation** (`scripts/swarm-sim.ts --fake 100`): the same wave of 76 viewers as above, plus an attacker posting 100 notes a second from fresh keys for a second video nobody watches, for 20 seconds. The simulation asks 10 bits of seeders and viewers (not 18), so one process can mine every viewer's notes in real time.
+
+| run | attacker's notes | seeders that copied the decoy | viewers' waits while every source was busy |
+|---|---|---|---|
+| `--want-pow 0` (seeders count notes without work, as before) | 2,000 without work | **6 of 6** (all at once) | 0.64 per viewer |
+| default (10 bits) | 2,000 without work | **0 of 6** (11,900 of 12,710 notes seen were ignored) | 0.13 per viewer |
+| `--fake-bits 10` (the attacker pays the work) | 2,000 with 10 bits | 6 of 6; 8 copies dropped unsold | 0.91 per viewer |
+
+The last row is the limit: an attacker who pays the work still gets copies made. What changes is that the damage is bounded (one copy per video per strike, at most two unproven copies per seeder at a time) and that each repeat costs 4× more. At the real 18 bits, 100 notes a second is about 20 browser threads' worth of work, or a small part of one GPU.
+
 ### Tests
 
+- **`test/fake-demand.test.ts`** (needs the mint): the flood above is ignored; mined notes bring one copy, which is dropped unsold and not brought back by the same demand; 4× the work does.
+- **`test/antispam.test.ts`:** the weighting itself (no work weighs nothing, lucky low-target notes count nothing, weight doubles per bit up to 4, one key counts once, strikes raise the bar 4× and expire).
 - **`test/seeder.test.ts`:**
   - a capped mirror answers busy past capacity;
-  - one wanted note is not enough demand, and a source serving wrong bytes is ignored;
+  - one wanted note (with 8 bits of work, the test's minimum) is not enough demand, and a source serving wrong bytes is ignored;
   - a second note brings a seeder in, which copies, checks, offers, and refuses unpaid requests (the manifest stays free);
   - a viewer whose mirror is unreachable watches the whole video through the seeder, with no mint call on the seeder's side;
   - an unused channel closes at once with only fees lost;
@@ -140,8 +171,8 @@ These are recorded because they are the real lessons:
 
 ## Limits
 
-- **Demand can be faked.** Wanted notes are free and anonymous, so someone can make seeders copy a video nobody watches. Only the seeders who act on it lose money (the copy, and capital that sits idle).
-  - **Mitigations:** proof of work on notes (NIP-13), seeders trusting their own 503 and sales counts over notes, and relays rate-limiting ephemeral events.
+- **Demand can still be faked, at a price.** Wanted notes need proof of work and only sales keep a copy ([Fake demand](#fake-demand)), so a flood without work moves nothing. Someone who pays the work (cheap on a GPU) can still make each seeder copy a video once per strike period, and seeders still lose that copy's bandwidth (or the upstream price, if they bought it from another seeder). An attacker who also runs a seeder could sell those copies to honest seeders; the strike and the `maxUnproven` cap bound it, not prevent it.
+  - **Not built:** relays rate-limiting ephemeral events; seeders checking for themselves that the free mirrors named in a note really answer busy.
 - **Seeders see which addresses fetch which ciphertext,** like any mirror. A seeder's channel links one viewer's purchases from it. Spreading over seeders and networks like Tor help, but this is inherent to serving bytes.
 - **Long-tail videos still need a host.** Seeding follows demand, so a video nobody watches falls back to the creator's own mirror. A creator can pay a seeder to hold a video in advance: `seed()` exists, but there is no payment flow for it yet.
 - **Fees are per channel.** At these tiny volumes on a whole-sat-fee mint, opening and closing a seeder channel costs more than the bandwidth. Millisat mints and longer viewing fix most of that.

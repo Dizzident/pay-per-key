@@ -41,7 +41,7 @@ test('paid seeding: demand brings a seeder in, viewers pay it per segment, and i
   const seederKey = newSecpKey();
   const seeder = await startSeeder({
     name: 'Seeder A', dir: join(root, 'seeder'), nostrSk: newSk(), channelSk: seederKey.sk, mintUrl: MINT,
-    price: 1, relays: new RelayPool([relay.url]), wantThreshold: 2, idleSec: 2, checkMs: 3_600_000,
+    price: 1, relays: new RelayPool([relay.url]), wantThreshold: 2, wantPow: 8, idleSec: 2, checkMs: 3_600_000,
   });
   t.after(async () => {
     await seeder.close();
@@ -68,13 +68,14 @@ test('paid seeding: demand brings a seeder in, viewers pay it per segment, and i
   const burst = await Promise.all([0, 1, 2, 0, 1, 2].map((i) => fetch(`${mirror.url}/${m.segments[i]!.cipherSha256}`).then((r) => r.status)));
   assert.ok(burst.filter((s) => s === 503).length >= 3, `busy past capacity: ${burst}`);
 
-  // One "wanted" note is not enough demand; a source serving wrong bytes is ignored.
-  await pool.publish(wantEvent(pub.manifestSha256, [garbageUrl], newSk()));
+  // One "wanted" note (with the 8 bits of proof of work this seeder asks) is
+  // not enough demand; a source serving wrong bytes is ignored.
+  await pool.publish(wantEvent(pub.manifestSha256, [garbageUrl], newSk(), 8));
   await new Promise((r) => setTimeout(r, 500));
   assert.equal(seeder.seeding().length, 0, 'below the threshold: not seeding');
   // A second viewer's note crosses the threshold; the seeder fetches from the
   // real mirror (retrying while it is busy) and checks every byte.
-  await pool.publish(wantEvent(pub.manifestSha256, [mirror.url], newSk()));
+  await pool.publish(wantEvent(pub.manifestSha256, [mirror.url], newSk(), 8));
   await until(() => seeder.stats.fetched === 1); // the whole copy (it sells segments as they arrive)
   const offers = (await pool.query([{ kinds: [KIND.seedOffer], '#d': [pub.manifestSha256] }])).events.map((e) => parseSeedOffer(e)).filter(Boolean);
   assert.equal(offers.length, 1, 'the seeder announced an offer');

@@ -11,6 +11,8 @@ export async function buildWeb() {
   await Promise.all([
     build({ ...common, entryPoints: [`${root}src/web/main.ts`], outfile: `${root}player/app.js` }),
     build({ ...common, entryPoints: [`${root}src/web/tube/app.ts`], outfile: `${root}tube/app.js` }),
+    // Proof-of-work miner for comments and wanted notes, loaded by tube/app.js as a Web Worker.
+    build({ ...common, entryPoints: [`${root}src/web/tube/pow-worker.ts`], outfile: `${root}tube/pow-worker.js` }),
     build({ ...common, entryPoints: [`${root}src/web/vault/vault.ts`], outfile: `${root}vault/app.js` }),
   ]);
   return { player: `${root}player`, tube: `${root}tube`, vault: `${root}vault` };
