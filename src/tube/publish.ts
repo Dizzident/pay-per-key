@@ -87,6 +87,8 @@ export interface PublishVideoOptions {
   summary: string;
   hashtags: string[];
   pricePerSegment: number;
+  /** Lower-quality renditions for adaptive bitrate (same keys), e.g. [{ height: 240, videoKbps: 300 }]. */
+  renditions?: { height: number; videoKbps: number }[];
   /**
    * Referral terms for this video: the most a site that sends viewers may take
    * (percent of each payment), optionally only for the listed site pubkeys.
@@ -128,6 +130,7 @@ export async function publishVideo(c: Creator, o: PublishVideoOptions): Promise<
     generateTone: o.generate?.tone,
     thumbnail: true,
     title: o.title,
+    renditions: o.renditions,
     segmentSeconds,
     pricePerSegment: o.pricePerSegment,
     unit,
@@ -152,6 +155,11 @@ export async function publishVideo(c: Creator, o: PublishVideoOptions): Promise<
     { bytes: thumbBytes, type: 'image/jpeg', sha: thumbSha, what: 'thumbnail' },
     ...(await Promise.all(
       m.segments.map(async (s) => ({ bytes: await readFile(join(pkg.publicDir, s.uri)), type: 'video/mp2t', sha: s.cipherSha256, what: `segment ${s.index}` })),
+    )),
+    ...(await Promise.all(
+      (m.renditions ?? []).flatMap((r) =>
+        r.segments.map(async (s, i) => ({ bytes: await readFile(join(pkg.publicDir, s.uri)), type: 'video/mp2t', sha: s.cipherSha256, what: `${r.height}p segment ${i}` })),
+      ),
     )),
   ];
   const uploads = new Map<string, string>();

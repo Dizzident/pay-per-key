@@ -205,3 +205,10 @@ See [MARKET.md](MARKET.md).
 - **Supply moves before price.** In waves of up to 203 viewers, no seeder ever had 1.5 times its capacity in sustained demand, so demand pricing never fired. New seeders joined first.
 - **At sat granularity, the minimum per period swamps small pieces** (30× the list price for a 100 MB piece paid daily). A market for small items needs a millisat mint.
 
+## 14. Adaptive bitrate and key release (Phase 10)
+
+- **One key per stretch of time, not per quality.** Lower renditions are encrypted with the same per-segment keys (fresh IVs), so switching quality mid-video never buys a key twice. The browser smoke switched from 360p to 144p after two keys and paid 6 sat for 6 segments. The viewer pays for time watched; the creator cannot charge more for HD (a choice: per-rendition keys would allow it, at the cost of paying again on every switch).
+- **Old players still work.** The main rendition stays in `segments`, and renditions are an optional field, covered by the manifest signature.
+- **Costs:** about 1.8× the storage and upload for 360p + 240p + 144p in the demo (852 + 388 + 272 kbit/s). Seeders copy every level, so a seeded copy is that much bigger. Backups keep the main level only, since the creator can re-encode the rest from it.
+- **Key release** (KEY_RELEASE.md) removes the key server as the one thing to block. A video played to the end with every request to the key server blocked, and the creator was still paid. The cost: a key through agents is about twice the key server's price in the demo, and the mint's 0.1-sat input fee takes 20% of a 1-sat share.
+

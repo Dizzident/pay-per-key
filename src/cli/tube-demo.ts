@@ -146,6 +146,7 @@ if (!(await readFile(marker).then(() => true, () => false))) {
         summary: v.summary,
         hashtags: v.hashtags,
         pricePerSegment: demo.price,
+        renditions: [{ height: 240, videoKbps: 300 }, { height: 144, videoKbps: 120 }],
         commission: v.commission ? { max: v.commission.max, sites: v.commission.onlyFor?.map((id) => sitePk.get(id)!) } : undefined,
         mint,
         blossoms,

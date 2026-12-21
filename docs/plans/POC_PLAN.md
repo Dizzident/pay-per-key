@@ -117,7 +117,10 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
   - moving a piece to a clearly cheaper host by expected cost.
 
   Tests: `test/market.test.ts`. Simulation: `scripts/market-sim.ts`; `scripts/swarm-sim.ts --price-ceiling`.
-- ⏳ Adaptive bitrate (M1) and a wallet outside the page (V5).
+- ✅ **Adaptive bitrate (M1):**
+  - renditions with shared keys, a master playlist, quality selection, and seeders that copy every level;
+  - `test/renditions.test.ts`, `scripts/abr-smoke.ts`.
+- ⏳ A wallet outside the page (V5).
 
 ## Later / open
 - Implement the channel draft exactly (blinded keys, test vectors).

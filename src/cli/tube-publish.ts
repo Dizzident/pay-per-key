@@ -16,6 +16,8 @@ const { values: a } = parseArgs({
     summary: { type: 'string', default: '' },
     tags: { type: 'string', default: '' },
     price: { type: 'string', default: '1' },
+    /** Lower-quality renditions for adaptive bitrate, as heights: e.g. 240,144 (same keys: quality changes never cost twice). */
+    renditions: { type: 'string', default: '' },
     /** Most a referring site may take, in percent of each payment (0: none). */
     commission: { type: 'string', default: '0' },
     /** Only these sites (comma-separated pubkeys, or demo site ids) may take it. */
@@ -48,6 +50,7 @@ const r = await publishVideo(creator, {
   summary: a.summary!,
   hashtags: a.tags!.split(',').map((t) => t.trim()).filter(Boolean),
   pricePerSegment: Number(a.price),
+  renditions: a.renditions!.split(',').filter(Boolean).map((h) => ({ height: Number(h), videoKbps: Math.max(60, Math.round(Number(h) * 1.2)) })),
   commission: Number(a.commission) > 0 ? { max: Number(a.commission), sites: commissionSites } : undefined,
   mint: network.mint,
   blossoms,

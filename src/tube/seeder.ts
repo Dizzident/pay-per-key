@@ -6,7 +6,7 @@ import { serializeProofs } from '@cashu/cashu-ts';
 import { startChannelReceiver, type ChannelStats } from '../lib/channel-receiver.ts';
 import { ChannelPayer } from '../lib/channel-payer.ts';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
-import { verifyManifest, type SignedManifest } from '../lib/manifest.ts';
+import { levelCount, segmentAt, verifyManifest, type SignedManifest } from '../lib/manifest.ts';
 import { KIND, now, parseSeedOffer, parseStorageRequest, pubkeyOf, seedOfferEvent, storageBidEvent, storageOfferEvent, tagValue, tagValues, type NostrEvent, type RelayPool } from './nostr.ts';
 import { loadPrice } from '../lib/market.ts';
 import { startStorage } from './storage.ts';
@@ -300,9 +300,11 @@ export async function startSeeder(o: SeederOptions) {
       // ask for a segment we lack get a 404 and try the next source).
       seeded.set(manifestSha, v);
       blobOwner.set(manifestSha, manifestSha);
-      const price = m.segments.reduce((t) => t + o.price, 0);
-      const ctx = { deadline, budget: { left: o.maxUpstreamPerVideo ?? 2 * price }, manifestSha, segments: m.segments.length };
-      for (const s of m.segments) {
+      // Every quality level (a viewer may be on any), the main one first.
+      const all = Array.from({ length: levelCount(m) }, (_, l) => m.segments.map((_, i) => segmentAt(m, l, i)!)).flat();
+      const price = all.length * o.price;
+      const ctx = { deadline, budget: { left: o.maxUpstreamPerVideo ?? 2 * price }, manifestSha, segments: all.length };
+      for (const s of all) {
         const bytes = await fetchBlob(s.cipherSha256, sources, ctx);
         if (!seeded.has(manifestSha)) return; // dropped meanwhile
         await writeFile(join(o.dir, s.cipherSha256), bytes);

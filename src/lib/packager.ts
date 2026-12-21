@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { encryptSegment, newIv, newSegmentKey, sha256Hex, signManifest, type CreatorKeys } from './crypto.ts';
-import { computeContentId, hlsPlaylist, type Manifest, type SegmentEntry, type SignedManifest } from './manifest.ts';
+import { computeContentId, hlsPlaylist, type Manifest, type Rendition, type RenditionSegment, type SegmentEntry, type SignedManifest } from './manifest.ts';
 
 const run = promisify(execFile);
 
@@ -19,6 +19,12 @@ export interface PackageOptions {
   /** Also write an unencrypted preview frame (`thumb.jpg`) to the public directory. */
   thumbnail?: boolean;
   title: string;
+  /**
+   * Lower-quality renditions to add, by picture height (e.g. [240, 144]), for
+   * adaptive bitrate. They are cut at the same keyframes and encrypted with the
+   * same keys as the main rendition.
+   */
+  renditions?: { height: number; videoKbps: number }[];
   segmentSeconds: number;
   pricePerSegment: number;
   unit: string;
@@ -39,7 +45,7 @@ export interface PackageResult {
 }
 
 /** Split media into HLS segments with ffmpeg (unencrypted, in a temp dir). */
-async function segment(opts: PackageOptions, workDir: string): Promise<{ file: string; duration: number }[]> {
+async function segment(opts: PackageOptions, workDir: string, scale?: { height: number; videoKbps: number }, prefix = ''): Promise<{ file: string; duration: number }[]> {
   const S = opts.segmentSeconds;
   const inputArgs = opts.input
     ? ['-i', opts.input]
@@ -52,13 +58,14 @@ async function segment(opts: PackageOptions, workDir: string): Promise<{ file: s
     '-hide_banner', '-loglevel', 'error', '-y',
     ...inputArgs,
     '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
+    ...(scale ? ['-vf', `scale=-2:${scale.height}`, '-b:v', `${scale.videoKbps}k`, '-maxrate', `${scale.videoKbps * 1.5}k`, '-bufsize', `${scale.videoKbps * 2}k`] : []),
     '-force_key_frames', `expr:gte(t,n_forced*${S})`,
-    '-c:a', 'aac', '-b:a', '96k',
+    '-c:a', 'aac', '-b:a', scale ? '64k' : '96k',
     '-f', 'hls', '-hls_time', String(S), '-hls_playlist_type', 'vod',
-    '-hls_segment_filename', join(workDir, 'seg%03d.ts'),
-    join(workDir, 'source.m3u8'),
+    '-hls_segment_filename', join(workDir, `${prefix}seg%03d.ts`),
+    join(workDir, `${prefix}source.m3u8`),
   ]);
-  const playlist = await readFile(join(workDir, 'source.m3u8'), 'utf8');
+  const playlist = await readFile(join(workDir, `${prefix}source.m3u8`), 'utf8');
   const out: { file: string; duration: number }[] = [];
   let pending: number | undefined;
   for (const line of playlist.split('\n').map((l) => l.trim())) {
@@ -73,6 +80,13 @@ async function segment(opts: PackageOptions, workDir: string): Promise<{ file: s
 }
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
+
+/** Width and height of the video in a segment file. */
+async function dimensions(file: string): Promise<{ width: number; height: number }> {
+  const { stdout } = await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', file]);
+  const [width, height] = stdout.trim().split(',').map(Number);
+  return { width: width!, height: height! };
+}
 
 /**
  * Package media for pay-per-key distribution:
@@ -117,6 +131,32 @@ export async function packageContent(opts: PackageOptions): Promise<PackageResul
       createdAt,
       segments: entries,
     };
+    // Lower renditions: same cuts (checked), same keys, fresh IVs.
+    const extra: { rendition: Rendition; ciphers: Buffer[] }[] = [];
+    for (const [r, spec] of (opts.renditions ?? []).entries()) {
+      const prefix = `r${r + 1}-`;
+      const rs = await segment(opts, work, spec, prefix);
+      if (rs.length !== segs.length || rs.some((x, i) => Math.abs(x.duration - segs[i]!.duration) > 0.05))
+        throw new Error(`rendition ${spec.height}p is cut differently from the main one (${rs.length} vs ${segs.length} segments)`);
+      const rc: Buffer[] = [];
+      const rsegs: RenditionSegment[] = [];
+      let bytes = 0;
+      for (const [i, x] of rs.entries()) {
+        const plain = await readFile(join(work, x.file));
+        const iv = newIv();
+        const cipher = encryptSegment(plain, Buffer.from(keys[i]!, 'hex'), iv);
+        bytes += cipher.length;
+        rc.push(cipher);
+        rsegs.push({ uri: `r${r + 1}/seg${String(i).padStart(3, '0')}.ts`, iv: hex(iv), cipherSha256: sha256Hex(cipher), plainSha256: sha256Hex(plain) });
+      }
+      const dur = rs.reduce((t, x) => t + x.duration, 0);
+      extra.push({ rendition: { ...(await dimensions(join(work, rs[0]!.file))), bandwidth: Math.round((bytes * 8) / dur), segments: rsegs }, ciphers: rc });
+    }
+    if (extra.length) {
+      const dur = segs.reduce((t, x) => t + x.duration, 0);
+      base.video = { ...(await dimensions(join(work, segs[0]!.file))), bandwidth: Math.round((ciphers.reduce((t, c) => t + c.length, 0) * 8) / dur) };
+      base.renditions = extra.map((x) => x.rendition);
+    }
     const manifest: Manifest = { ...base, contentId: computeContentId(base) };
     const signed = signManifest(manifest, opts.creator.privateKeyPem);
 
@@ -126,6 +166,10 @@ export async function packageContent(opts: PackageOptions): Promise<PackageResul
     await mkdir(privateDir, { recursive: true });
 
     for (const [i, e] of entries.entries()) await writeFile(join(publicDir, e.uri), ciphers[i]!);
+    for (const [r, x] of extra.entries()) {
+      await mkdir(join(publicDir, `r${r + 1}`), { recursive: true });
+      for (const [i, seg] of x.rendition.segments.entries()) await writeFile(join(publicDir, seg.uri), x.ciphers[i]!);
+    }
     await writeFile(join(publicDir, 'manifest.json'), JSON.stringify(signed, null, 2));
     await writeFile(join(publicDir, 'index.m3u8'), hlsPlaylist(manifest));
     let thumbnail: string | undefined;

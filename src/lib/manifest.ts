@@ -20,6 +20,32 @@ export interface SegmentEntry {
   price: number;
 }
 
+/** One segment of a lower-quality rendition: same time span and same key as the main segment at its index, its own IV and hashes. */
+export interface RenditionSegment {
+  uri: string;
+  iv: string;
+  cipherSha256: string;
+  plainSha256: string;
+}
+
+/** Picture size and average bitrate of a rendition (for the HLS master playlist). */
+export interface VideoFormat {
+  width: number;
+  height: number;
+  /** Average bits per second, audio included. */
+  bandwidth: number;
+}
+
+/**
+ * A lower-quality copy of the video, cut at the same keyframes as the main
+ * segments. Its segments are encrypted with the SAME per-segment keys, so a
+ * viewer pays per stretch of time watched, not per quality: switching quality
+ * mid-video never buys a key twice.
+ */
+export interface Rendition extends VideoFormat {
+  segments: RenditionSegment[];
+}
+
 export interface Manifest {
   version: 1;
   contentId: string;
@@ -32,7 +58,23 @@ export interface Manifest {
   /** Mints whose ecash the key server accepts. */
   mints: string[];
   createdAt: string;
+  /** The main (highest-quality) rendition. */
   segments: SegmentEntry[];
+  /** Format of the main rendition (optional; present when there are `renditions`). */
+  video?: VideoFormat;
+  /** Lower-quality renditions for adaptive bitrate (optional), best first. */
+  renditions?: Rendition[];
+}
+
+/** Level 0 is the main rendition, level l ≥ 1 is `renditions[l − 1]`. */
+export const levelCount = (m: Manifest) => 1 + (m.renditions?.length ?? 0);
+
+/** Segment `index` at a quality level: the main entry with the rendition's uri, IV and hashes swapped in. */
+export function segmentAt(m: Manifest, level: number, index: number): SegmentEntry | undefined {
+  const main = m.segments[index];
+  if (!main || level === 0) return main;
+  const r = m.renditions?.[level - 1]?.segments[index];
+  return r && { ...main, ...r };
 }
 
 export interface SignedManifest {
@@ -60,6 +102,8 @@ export function verifyManifest(signed: SignedManifest, expectedCreator?: string)
   if (computeContentId(rest) !== contentId) return { ok: false, reason: 'contentId mismatch' };
   if (!m.segments.every((s, i) => s.index === i && s.price >= 0 && Number.isInteger(s.price)))
     return { ok: false, reason: 'malformed segments' };
+  if (m.renditions && !m.renditions.every((r) => r.segments.length === m.segments.length && r.segments.every((x) => /^[0-9a-f]{32}$/.test(x.iv) && /^[0-9a-f]{64}$/.test(x.cipherSha256))))
+    return { ok: false, reason: 'malformed renditions' };
   return { ok: true, manifest: m };
 }
 
@@ -68,13 +112,23 @@ export function verifyManifest(signed: SignedManifest, expectedCreator?: string)
  * key server. `segmentUri` lets a client point segments somewhere other than
  * the relative paths in the manifest (e.g. hash-addressed mirrors).
  */
-export function hlsPlaylist(m: Manifest, segmentUri: (s: SegmentEntry) => string = (s) => s.uri): string {
+export function hlsPlaylist(m: Manifest, segmentUri: (s: SegmentEntry) => string = (s) => s.uri, level = 0): string {
   const target = Math.ceil(Math.max(...m.segments.map((s) => s.duration)));
   const lines = ['#EXTM3U', '#EXT-X-VERSION:3', `#EXT-X-TARGETDURATION:${target}`, '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-PLAYLIST-TYPE:VOD'];
-  for (const s of m.segments) {
+  for (const s of m.segments.map((_, i) => segmentAt(m, level, i)!)) {
     lines.push(`#EXT-X-KEY:METHOD=AES-128,URI="${m.keyServer}/content/${m.contentId}/key/${s.index}",IV=0x${s.iv}`);
     lines.push(`#EXTINF:${s.duration.toFixed(6)},`, segmentUri(s));
   }
   lines.push('#EXT-X-ENDLIST', '');
   return lines.join('\n');
+}
+
+/** HLS master playlist over every quality level; `variantUri(level)` is where that level's playlist (hlsPlaylist(m, …, level)) is. */
+export function hlsMaster(m: Manifest, variantUri: (level: number) => string): string {
+  const formats = [m.video, ...(m.renditions ?? [])];
+  const lines = ['#EXTM3U', '#EXT-X-VERSION:3'];
+  formats.forEach((f, level) => {
+    lines.push(f ? `#EXT-X-STREAM-INF:BANDWIDTH=${f.bandwidth},RESOLUTION=${f.width}x${f.height}` : '#EXT-X-STREAM-INF:BANDWIDTH=1000000', variantUri(level));
+  });
+  return lines.join('\n') + '\n';
 }

@@ -53,7 +53,7 @@ export function payingLoader(session: KeySession): LoaderCtor {
         // which would detach (empty) the copy we keep for re-use.
         callbacks.onSuccess({ url: context.url, data: data.slice(0) }, stats, context, null);
       };
-      const work = keyIndex !== undefined ? session.buyKey(keyIndex) : session.fetchCipher(segIndex!);
+      const work = keyIndex !== undefined ? session.buyKey(keyIndex) : session.fetchCipher(segIndex!.index, segIndex!.level);
       // Answer asynchronously even when cached, like a real network load would.
       work.then(
         (data) => setTimeout(() => done(data), 0),

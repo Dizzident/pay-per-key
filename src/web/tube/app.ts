@@ -11,7 +11,7 @@ import Hls from 'hls.js';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { npubEncode } from 'nostr-tools/nip19';
 import { bytesToHex, sha256Hex } from '../../lib/iso.ts';
-import { hlsPlaylist, verifyManifest, type Manifest, type SignedManifest } from '../../lib/manifest.ts';
+import { hlsMaster, hlsPlaylist, levelCount, segmentAt, verifyManifest, type Manifest, type SignedManifest } from '../../lib/manifest.ts';
 import { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import { ChannelPayer } from '../../lib/channel-payer.ts';
 import { KeySession, type SessionEvent } from '../session.ts';
@@ -422,6 +422,8 @@ async function watch(pk: string, d: string) {
   const video = h('video', { controls: '', playsinline: '' });
   const strip = h('div', { class: 'strip' });
   const status = h('div', { class: 'status' }, 'Press play: keys are bought a few seconds ahead of what you watch.');
+  /** Quality: automatic (hls.js picks by measured bandwidth) or fixed. Filled in once the manifest is known. */
+  const quality = h('select', { class: 'quality', title: 'Quality. Every quality uses the same keys: switching never buys a key twice.', hidden: true }) as HTMLSelectElement;
   const log = h('ol', { class: 'log' });
   const ledger = h('dl', { class: 'ledger' });
   const checks = h('ul', { class: 'checks' });
@@ -453,6 +455,7 @@ async function watch(pk: string, d: string) {
         { class: 'primary' },
         h('div', { class: 'player' }, video, ad),
         strip,
+        quality,
         status,
         h('h1', { class: 'vtitle' }, v.title),
         h(
@@ -538,11 +541,11 @@ async function watch(pk: string, d: string) {
   // anything switched off; mirrors that refused earlier go to the back.
   const mirrorBases = [...new Set([...(serverLists.get(pk) ?? []), ...v.manifestUrls.map(origin)].map(origin))].filter((o) => safeUrl(o));
   const penalty = new Map<string, number>();
-  const sources = (i: number) =>
+  const sources = (i: number, level: number) =>
     mirrorBases
       .filter((b) => !settings.disabledMirrors.has(b))
       .sort((a, b) => (penalty.get(a) ?? 0) - (penalty.get(b) ?? 0))
-      .map((b) => `${b}/${m.segments[i]!.cipherSha256}`);
+      .map((b) => `${b}/${segmentAt(m, level, i)!.cipherSha256}`);
 
   for (let i = 0; i < m.segments.length; i++) strip.append(h('i', { class: 'cell pending', title: `segment ${i}: not bought` }));
   const onEvent = (e: SessionEvent) => {
@@ -644,7 +647,10 @@ async function watch(pk: string, d: string) {
   });
   const s = session;
 
-  const playlist = URL.createObjectURL(new Blob([hlsPlaylist(m, (seg) => s.segmentUrl(seg.index))], { type: 'application/vnd.apple.mpegurl' }));
+  // One playlist per quality level (all with the same key URIs), under a master playlist when there is more than one.
+  const blobUrl = (text: string) => URL.createObjectURL(new Blob([text], { type: 'application/vnd.apple.mpegurl' }));
+  const variants = Array.from({ length: levelCount(m) }, (_, l) => blobUrl(hlsPlaylist(m, (seg) => s.segmentUrl(seg.index, l), l)));
+  const playlist = variants.length > 1 ? blobUrl(hlsMaster(m, (l) => variants[l]!)) : variants[0]!;
   const hls = new Hls({
     loader: payingLoader(s) as unknown as typeof Hls.DefaultConfig.loader,
     autoStartLoad: false,
@@ -660,6 +666,26 @@ async function watch(pk: string, d: string) {
   });
   hls.loadSource(playlist);
   hls.attachMedia(video);
+  if (variants.length > 1) {
+    const formats = [m.video, ...(m.renditions ?? [])];
+    quality.replaceChildren(h('option', { value: '-1' }, 'Auto quality'), ...formats.map((f, l) => h('option', { value: String(l) }, f ? `${f.height}p (${Math.round(f.bandwidth / 1000)} kbit/s)` : `level ${l}`)));
+    quality.hidden = false;
+    quality.onchange = () => {
+      const ours = Number(quality.value);
+      hls.currentLevel = ours < 0 ? -1 : hls.levels.findIndex((x) => x.uri === variants[ours]); // -1: automatic
+      addLog(Number(quality.value) < 0 ? 'quality: automatic' : `quality: ${quality.selectedOptions[0]!.textContent}; keys already bought still work`);
+    };
+    addLog(`${formats.length} qualities (${formats.map((f) => (f ? `${f.height}p` : '?')).join(', ')}), all with the same keys: changing quality never buys a key twice`);
+  }
+  // hls.js sorts levels by bitrate: map its level back to ours by playlist URL.
+  const ourLevel = (hlsLevel: number) => Math.max(0, variants.indexOf(hls.levels[hlsLevel]?.uri ?? ''));
+  hls.on(Hls.Events.LEVEL_SWITCHING, (_e, data) => {
+    s.level = ourLevel(data.level);
+  });
+  hls.on(Hls.Events.LEVEL_SWITCHED, (_e, data) => {
+    const f = [m.video, ...(m.renditions ?? [])][ourLevel(data.level)];
+    if (variants.length > 1 && f) addLog(`now playing ${f.height}p`);
+  });
   let started = false;
   let adTimer: ReturnType<typeof setInterval> | undefined;
   video.onplay = () => {

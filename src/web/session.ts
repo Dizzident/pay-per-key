@@ -1,10 +1,13 @@
 import { decodePaymentRequest } from '@cashu/cashu-ts';
 import { hexToBytes, sha256Hex } from '../lib/iso.ts';
 import { prepayLocked, spendFromPurse, type PrepaidPurse } from '../lib/locked.ts';
-import type { Manifest } from '../lib/manifest.ts';
+import { levelCount, segmentAt, type Manifest } from '../lib/manifest.ts';
 import type { ViewerWallet } from '../lib/viewer-wallet.ts';
 import type { ChannelPayer } from '../lib/channel-payer.ts';
 import { buyKeyFromAgents, prepayAgent, releaseKeyPrice, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../lib/release.ts';
+
+/** Verified encrypted bytes of one segment at one quality level. */
+type Cipher = { index: number; level: number; bytes: ArrayBuffer };
 
 /** Every source was busy (none refused or tampered): worth waiting and trying again. */
 class BusyError extends Error {}
@@ -41,7 +44,7 @@ export interface SessionOptions {
    * against its hash in the signed manifest. Default: the segment's path
    * relative to the manifest URL.
    */
-  sources?: (index: number) => string[];
+  sources?: (index: number, level: number) => string[];
   /**
    * Paid seeders holding this video (cheapest first): tried when no free
    * source could serve a segment. Their bytes are checked like any mirror's;
@@ -78,7 +81,13 @@ export interface SessionOptions {
 export class KeySession {
   readonly keys = new Map<number, ArrayBuffer>();
   /** Verified encrypted segments, by index. */
-  readonly ciphers = new Map<number, ArrayBuffer>();
+  /** Verified encrypted segments, by `${level}:${index}`. */
+  readonly ciphers = new Map<string, ArrayBuffer>();
+  /**
+   * The quality level being played (0: main rendition; see manifest.segmentAt).
+   * All levels share each segment's key, so a key is bought once whatever the level.
+   */
+  level = 0;
   spent = 0;
   /** Paid to seeders for encrypted bytes (included in `spent`). */
   bandwidth = 0;
@@ -95,8 +104,8 @@ export class KeySession {
   readonly startBalance: number;
   private readonly startLocked: number;
   private inflight = new Map<number, Promise<ArrayBuffer>>();
-  private cipherInflight = new Map<number, Promise<ArrayBuffer>>();
-  private readonly urlIndex = new Map<string, number>();
+  private cipherInflight = new Map<string, Promise<ArrayBuffer>>();
+  private readonly urlIndex = new Map<string, { index: number; level: number }>();
   private queue: Promise<unknown> = Promise.resolve();
   private releaseBuyer?: ReleaseBuyer;
 
@@ -108,7 +117,7 @@ export class KeySession {
   ) {
     this.startBalance = wallet.balance;
     this.startLocked = opts.channels?.lockedRemaining ?? 0;
-    manifest.segments.forEach((_, i) => this.urlIndex.set(this.segmentUrl(i), i));
+    for (let l = 0; l < levelCount(manifest); l++) manifest.segments.forEach((_, i) => this.urlIndex.set(this.segmentUrl(i, l), { index: i, level: l }));
   }
 
   /** What this viewing has cost so far, fees included. Money still unspent in a channel is not counted: it comes back on close. */
@@ -122,11 +131,11 @@ export class KeySession {
   }
 
   /** The URL the HLS playlist uses for a segment (requests for it are answered by fetchCipher). */
-  segmentUrl(index: number) {
-    return new URL(this.manifest.segments[index]!.uri, this.manifestUrl).href;
+  segmentUrl(index: number, level = 0) {
+    return new URL(segmentAt(this.manifest, level, index)!.uri, this.manifestUrl).href;
   }
 
-  indexForSegmentUrl(url: string): number | undefined {
+  indexForSegmentUrl(url: string): { index: number; level: number } | undefined {
     return this.urlIndex.get(url);
   }
 
@@ -135,24 +144,34 @@ export class KeySession {
    * the manifest hash. A mirror that is down, refuses, or serves altered data
    * is skipped; nothing is ever paid for unverified bytes.
    */
-  fetchCipher(index: number): Promise<ArrayBuffer> {
-    const done = this.ciphers.get(index);
+  fetchCipher(index: number, level = this.level): Promise<ArrayBuffer> {
+    const k = `${level}:${index}`;
+    const done = this.ciphers.get(k);
     if (done) return Promise.resolve(done);
-    let p = this.cipherInflight.get(index);
+    let p = this.cipherInflight.get(k);
     if (!p) {
-      p = this.fetchPatiently(index);
-      this.cipherInflight.set(index, p);
-      p.finally(() => this.cipherInflight.delete(index)).catch(() => {});
+      p = this.fetchPatiently(index, level);
+      this.cipherInflight.set(k, p);
+      p.finally(() => this.cipherInflight.delete(k)).catch(() => {});
     }
     return p;
   }
 
+  /** A segment already fetched at any level (to check a key without fetching more). */
+  private anyCipher(index: number): { level: number; bytes: ArrayBuffer } | undefined {
+    for (let l = 0; l < levelCount(this.manifest); l++) {
+      const b = this.ciphers.get(`${l}:${index}`);
+      if (b) return { level: l, bytes: b };
+    }
+    return undefined;
+  }
+
   /** Busy everywhere is not a failure: buffer, retry with backoff (seeders may be on their way). */
-  private async fetchPatiently(index: number): Promise<ArrayBuffer> {
+  private async fetchPatiently(index: number, level: number): Promise<ArrayBuffer> {
     const until = Date.now() + (this.opts.patienceMs ?? 45_000);
     for (let tries = 0; ; tries++) {
       try {
-        return await this.fetchFromMirrors(index);
+        return await this.fetchFromMirrors(index, level);
       } catch (e) {
         if (!(e instanceof BusyError) || this.stopped || Date.now() > until) throw e;
         this.opts.onEvent({ type: 'segment', index, state: 'fetching', detail: 'every source is busy: buffering' });
@@ -161,10 +180,10 @@ export class KeySession {
     }
   }
 
-  private async fetchFromMirrors(index: number): Promise<ArrayBuffer> {
-    const seg = this.manifest.segments[index];
+  private async fetchFromMirrors(index: number, level: number): Promise<ArrayBuffer> {
+    const seg = segmentAt(this.manifest, level, index);
     if (!seg) throw new Error(`no segment ${index}`);
-    const sources = this.opts.sources?.(index) ?? [this.segmentUrl(index)];
+    const sources = this.opts.sources?.(index, level) ?? [this.segmentUrl(index, level)];
     let tampered = false;
     let busy = false;
     for (const url of sources) {
@@ -183,7 +202,7 @@ export class KeySession {
           continue;
         }
         attempt(true);
-        this.ciphers.set(index, bytes);
+        this.ciphers.set(`${level}:${index}`, bytes);
         return bytes;
       } catch (e) {
         attempt(false, `unreachable (${(e as Error).message})`);
@@ -234,7 +253,7 @@ export class KeySession {
         }
         this.lastSeeder = sd.url;
         this.opts.onEvent({ type: 'mirror', index, url, ok: true, paid: sd.price });
-        this.ciphers.set(index, bytes);
+        this.ciphers.set(`${level}:${index}`, bytes);
         return bytes;
       } catch (e) {
         this.opts.onEvent({ type: 'mirror', index, url, ok: false, detail: `could not pay: ${(e as Error).message}` });
@@ -275,10 +294,11 @@ export class KeySession {
   }
 
   /** Does this key decrypt the segment to the plaintext hash in the signed manifest? */
-  private async keyMatches(key: ArrayBuffer, iv: string, plainSha256: string, cipher: ArrayBuffer): Promise<boolean> {
+  private async keyMatches(key: ArrayBuffer, cipher: Cipher): Promise<boolean> {
+    const { iv, plainSha256 } = segmentAt(this.manifest, cipher.level, cipher.index)!;
     try {
       const k = await crypto.subtle.importKey('raw', key, 'AES-CBC', false, ['decrypt']);
-      const plain = await crypto.subtle.decrypt({ name: 'AES-CBC', iv: hexToBytes(iv) }, k, cipher);
+      const plain = await crypto.subtle.decrypt({ name: 'AES-CBC', iv: hexToBytes(iv) }, k, cipher.bytes);
       return sha256Hex(new Uint8Array(plain)) === plainSha256;
     } catch {
       return false;
@@ -299,9 +319,12 @@ export class KeySession {
 
     // 1. Encrypted bytes from any mirror, checked before paying.
     emit('fetching');
-    let cipher: ArrayBuffer;
+    // Any quality level checks the key (they share it): use one already fetched, else the current one.
+    let cipher: Cipher;
     try {
-      cipher = await this.fetchCipher(index);
+      const have = this.anyCipher(index);
+      const level = have?.level ?? this.level;
+      cipher = { index, level, bytes: have?.bytes ?? (await this.fetchCipher(index, level)) };
     } catch (e) {
       return fail((e as Error).message);
     }
@@ -315,7 +338,7 @@ export class KeySession {
         this.sponsorDeclined = true;
         this.opts.onEvent({ type: 'sponsor-declined', reason: s.refused });
       } else {
-        if (!(await this.keyMatches(s.key, seg.iv, seg.plainSha256, cipher))) return fail('the sponsoring site sent a wrong key');
+        if (!(await this.keyMatches(s.key, cipher))) return fail('the sponsoring site sent a wrong key');
         this.sponsored += s.paid;
         this.commissionMsat += s.credited;
         this.keys.set(index, s.key);
@@ -390,9 +413,8 @@ export class KeySession {
   }
 
   /** Buy a key as shares from release agents, each share checked only as part of the whole (the manifest hash). */
-  private async viaAgents(index: number, cipher: ArrayBuffer, t0: number, reason: string): Promise<ArrayBuffer> {
+  private async viaAgents(index: number, cipher: Cipher, t0: number, reason: string): Promise<ArrayBuffer> {
     const rel = this.opts.release!;
-    const seg = this.manifest.segments[index]!;
     const t = rel.terms;
     if (t.contentId !== this.manifest.contentId || t.unit !== this.manifest.unit || t.mint.replace(/\/$/, '') !== this.wallet.mintUrl.replace(/\/$/, '')) throw new Error('release terms for another video, unit or mint');
     const price = releaseKeyPrice(t);
@@ -417,7 +439,7 @@ export class KeySession {
       };
       this.opts.onEvent({ type: 'release', reason, threshold: t.threshold, agents: t.agents.length });
     }
-    const got = await buyKeyFromAgents(this.releaseBuyer, index, (k) => this.keyMatches(k.slice().buffer, seg.iv, seg.plainSha256, cipher));
+    const got = await buyKeyFromAgents(this.releaseBuyer, index, (k) => this.keyMatches(k.slice().buffer, cipher));
     this.spent += got.paid;
     const key = got.key.slice().buffer;
     this.keys.set(index, key);
@@ -427,12 +449,11 @@ export class KeySession {
   }
 
   /** 4. Check a bought key before hls.js uses it. */
-  private async accept(index: number, res: Response, price: number, cipher: ArrayBuffer, t0: number, how?: string): Promise<ArrayBuffer> {
-    const seg = this.manifest.segments[index]!;
+  private async accept(index: number, res: Response, price: number, cipher: Cipher, t0: number, how?: string): Promise<ArrayBuffer> {
     this.commissionMsat += Number(res.headers.get('X-PPK-Commission-Credited') ?? 0);
     this.opts.onEvent({ type: 'ledger' });
     const key = await res.arrayBuffer();
-    if (!(await this.keyMatches(key, seg.iv, seg.plainSha256, cipher))) {
+    if (!(await this.keyMatches(key, cipher))) {
       const reason = `sold a wrong key; stopped after losing ${price} ${this.manifest.unit}`;
       this.opts.onEvent({ type: 'segment', index, state: 'failed', detail: reason });
       this.stop(`segment ${index}: ${reason}`);
