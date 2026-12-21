@@ -53,7 +53,7 @@ A channel therefore costs 4 swaps (the old projection counted 3). A channel paid
 
 They are now batched. The periodic check sends the commitment outputs of every due channel together, up to the mint's array limit (`maxProofs`, 990 outputs) per restore, and maps the answers back by `B_`; NUT-07 is asked only about channels with a signed output. Closes at expiry are pre-checked the same way, together. A channel's first key no longer waits for its check: the check runs right after the key goes out, batched with other new channels' (10 ms window), and the channel's later payments wait for it, so a channel blocked from the start gets one key (`test/channel-checks.test.ts`). With 50 channels, that is 5 restores for the first checks and 1 for each periodic check or batch of closes: about ceil(outputs / 990) a minute per key server, instead of one per channel. Rerandomized channels are never checked.
 
-The app's default payment mode is still `online`: a mint swap for every key, about 1,800 mint operations per hour of viewing against about 4 for a channel. Channels are the scalable choice, but they link one viewer's purchases from one creator (GAPS V2). Changing the default is a product decision.
+The app's default payment mode is still `online`: a mint swap for every key, about 1,800 mint operations per hour of viewing against about 4 for a channel. Channels are the scalable choice, but they link one viewer's purchases from one creator (GAPS V2). **Decision (2026-12-21): privacy comes first, so the default stays `online`.** Channels remain opt-in. Any change to the default must first show it links nothing more than `online` does.
 
 ## Player (browser)
 
