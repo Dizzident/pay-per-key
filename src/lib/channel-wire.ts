@@ -20,7 +20,22 @@ export interface ChannelOffer {
   receiver_pubkey: string;
   mint: string;
   unit: string;
+  /** The receiver's own keyset; `input_fee_ppk` is its fee. */
   keyset_id: string;
+  /**
+   * Every keyset the receiver accepts a channel in (all the mint's active
+   * ones in its unit). A payer uses its own wallet's keyset and refuses an
+   * offer without it: a channel in a keyset few wallets use would mark its
+   * change when spent. Absent: `keyset_id` only (an older receiver).
+   */
+  keyset_ids?: string[];
+  /**
+   * The receiver's clock (Unix seconds) when it made the offer. The payer
+   * takes it as the channel's `setup_timestamp` (and counts the expiry from
+   * it), so its own clock, which may be off by a telling amount, is never
+   * shown. Absent: an older receiver; the payer refuses to open a channel.
+   */
+  now?: number;
   input_fee_ppk: number;
   maximum_amount_for_one_output: number;
   /** Shortest and longest channel lifetime accepted, in seconds. */

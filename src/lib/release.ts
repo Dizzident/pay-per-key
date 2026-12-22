@@ -22,7 +22,7 @@
 import { split, combine } from 'shamir-secret-sharing';
 import { P2PKBuilder, getEncodedToken, parseP2PKSecret, verifyMintSignatures, type Proof, type Wallet } from '@cashu/cashu-ts';
 import { bytesToHex, hexToBytes } from './iso.ts';
-import { newSecpKey, type LockingWallet } from './locked.ts';
+import { lockUntil, newSecpKey, type LockingWallet } from './locked.ts';
 
 export interface ReleaseAgentRef {
   /** Base URL of the agent's HTTP service. */
@@ -103,7 +103,7 @@ export interface AgentPurse {
 /** Lock `count` shares' worth for an agent: two swaps (creator part, fee), then no mint call per share. */
 export async function prepayAgent(wallet: LockingWallet, t: ReleaseTerms, agent: ReleaseAgentRef, count: number, lockSeconds = 3600): Promise<AgentPurse> {
   const refund = newSecpKey();
-  const refundAfter = Math.floor(Date.now() / 1000) + lockSeconds;
+  const refundAfter = lockUntil(lockSeconds);
   const each = denominations(t.sharePrice);
   const creatorPart = await wallet.lockOut(count * t.sharePrice, creatorPartLock(t, agent, refund.pk, refundAfter), Array.from({ length: count }, () => each).flat());
   const fee = agent.fee > 0
@@ -126,7 +126,13 @@ function take(proofs: Proof[], amount: number): Proof[] | undefined {
   return out;
 }
 
-/** One share's payment as a cashuB token, or undefined if the purse is empty. */
+/**
+ * One share's payment as a cashuB token, or undefined if the purse is
+ * empty. DLEQ proofs are kept: the agent accepts them offline only because
+ * of them (checkSharePayment). They tie the token to the swap that prepaid
+ * the purse, which is this viewing's own (one purse per KeySession): no link
+ * across viewings (test/linkability-paths.test.ts, "release agents").
+ */
 export function payShare(purse: AgentPurse, t: ReleaseTerms): string | undefined {
   const part = take(purse.creatorPart, t.sharePrice);
   if (!part) return undefined;

@@ -84,6 +84,15 @@ export function chooseCommitmentMode(want: 'auto' | CommitmentMode, mintRerandom
 
 const sum = (ps: Proof[]) => ps.reduce((t, p) => t + p.amount.toNumber(), 0);
 
+/** Most a receiver's clock may differ from ours (its time sets the channel's expiry). */
+const MAX_CLOCK_GAP = 3600;
+
+/**
+ * A channel the payer will not open, for its viewer's privacy (an offer in
+ * another keyset, no receiver time). Nothing was spent: pay per key instead.
+ */
+export class ChannelRefused extends Error {}
+
 /**
  * The viewer's side of payment channels (NUT-XX Spilman channels, see
  * src/lib/spilman): at most one open channel per receiver, opened on first
@@ -184,10 +193,18 @@ export class ChannelPayer {
     if (!offer?.receiver_pubkey) throw new Error('this key server does not take channel payments');
     const w = this.wallet;
     if (normalizeMint(offer.mint) !== normalizeMint(w.mintUrl) || offer.unit !== w.unit) throw new Error('the key server takes another mint or unit');
-    const keyset = keysetInfoFromWallet(w.wallet, offer.keyset_id);
-    if (keyset.input_fee_ppk !== offer.input_fee_ppk) throw new Error('the key server quotes a different fee than the mint');
+    // The keyset this wallet pays tokens in, never one the receiver picks: a channel in a
+    // keyset few wallets use would mark its change wherever it is spent.
+    const own = w.wallet.keysetId;
+    if (offer.keyset_id !== own && !offer.keyset_ids?.includes(own)) throw new ChannelRefused(`the key server does not take channels in this wallet's keyset (${own.slice(0, 10)}…)`);
+    const keyset = keysetInfoFromWallet(w.wallet, own);
+    if (offer.keyset_id === own && keyset.input_fee_ppk !== offer.input_fee_ppk) throw new Error('the key server quotes a different fee than the mint');
     const commitmentMode = chooseCommitmentMode(this.opts.commitmentMode ?? 'auto', keyset.rerandomize === true, offer);
-    const now = Math.floor(Date.now() / 1000);
+    // The receiver's clock, not ours: a clock off by a few seconds tags every channel it sets up.
+    const local = Math.floor(Date.now() / 1000);
+    if (typeof offer.now !== 'number') throw new ChannelRefused('the key server does not say its time (an older version)');
+    if (Math.abs(offer.now - local) > MAX_CLOCK_GAP) throw new ChannelRefused(`the key server's clock is ${Math.round((offer.now - local) / 60)} min away from this device's`);
+    const now = offer.now;
     const create = (capacity: number) =>
       SpilmanSender.create(
         {

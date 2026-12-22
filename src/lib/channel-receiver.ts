@@ -238,13 +238,25 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     o.log(`warning: rerandomized channels are required but ${o.mintUrl} does not advertise them (NUT-03 nuts["3"].rerandomize): no channel can be opened`);
   const offer = (): ChannelOffer => {
     const ks = o.wallet.getKeyset();
-    if (!keysets.some((k) => k.id === ks.id)) rcv.trustKeyset(keysetInfoFromWallet(o.wallet, ks.id));
+    // Every active keyset of our unit is accepted: a payer funds in its own wallet's
+    // keyset, never one we pick (a rare one would mark its change; GAPS V2).
+    const accepted = [ks.id];
+    for (const k of o.wallet.keyChain.getKeysets()) if (k.unit === o.unit && k.isActive && k.hasHexId && k.hasKeys && k.id !== ks.id) accepted.push(k.id);
+    for (const id of accepted)
+      if (!keysets.some((k) => k.id === id))
+        try {
+          rcv.trustKeyset(keysetInfoFromWallet(o.wallet, id));
+        } catch {
+          accepted.splice(accepted.indexOf(id), 1);
+        }
     const rr = mintSupportsRerandomize(o.wallet);
     return {
       receiver_pubkey: rcv.pubkey,
       mint: normalizeMint(o.mintUrl),
       unit: o.unit,
       keyset_id: ks.id,
+      keyset_ids: accepted,
+      now: Math.floor(Date.now() / 1000),
       input_fee_ppk: ks.fee,
       maximum_amount_for_one_output: 0,
       min_lifetime: o.minLifetime ?? 600,
@@ -505,7 +517,8 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
   async function route(req: IncomingMessage, path: string, send: (s: number, b: string, h?: Record<string, string>) => void): Promise<boolean> {
     const json = { 'Content-Type': 'application/json' };
     if (path === '/channel/info' && req.method === 'GET') {
-      return send(200, JSON.stringify(offer()), json), true;
+      // (Never cached: its `now` is the payer's setup time.)
+      return send(200, JSON.stringify(offer()), { ...json, 'Cache-Control': 'no-store' }), true;
     }
     if (path === '/channel/open' && req.method === 'POST') {
       let body: ChannelOpen;
