@@ -12,6 +12,16 @@ import { buyKeyFromAgents, prepayAgent, releaseKeyPrice, type AgentPurse, type R
 /** Verified encrypted bytes of one segment at one quality level. */
 type Cipher = { index: number; level: number; bytes: ArrayBuffer };
 
+/**
+ * A channel's capacity: the rest of the video, at most CHANNEL_SEGMENTS
+ * items. It depends on the video alone, never on the viewer's budget or
+ * balance, so it tells the receiver and the mint nothing about the viewer
+ * (the budget is enforced key by key instead; what is not used comes back
+ * at the close). ChannelPayer halves it if the wallet cannot cover it.
+ */
+const CHANNEL_SEGMENTS = 64;
+const channelCapacity = (remaining: number, price: number) => Math.max(1, Math.min(remaining, CHANNEL_SEGMENTS)) * price;
+
 /** Every source was busy (none refused or tampered): worth waiting and trying again. */
 class BusyError extends Error {}
 
@@ -40,6 +50,11 @@ export interface SessionOptions {
   channels?: ChannelPayer;
   /** Keys to prepay with each channel signature (1: sign every key; 0: the whole rest of the video at once). */
   aheadSegments?: number;
+  /**
+   * Channels used by this session pay for nothing else (ChannelWant.scope).
+   * Default: a fresh scope per session, i.e. per viewing (GAPS V2).
+   */
+  channelScope?: string;
   onEvent: (e: SessionEvent) => void;
   /**
    * Where the encrypted bytes of a segment can be fetched, in order of
@@ -117,6 +132,8 @@ export class KeySession {
    * the requests, one round trip less per key. A refusal clears it.
    */
   private terms?: { price: number; channels: boolean };
+  /** This viewing's channels (to the key server and to seeders): opened for it, settled at its end. */
+  readonly scope: string;
 
   constructor(
     readonly manifest: Manifest,
@@ -124,6 +141,7 @@ export class KeySession {
     readonly wallet: ViewerWallet,
     readonly opts: SessionOptions,
   ) {
+    this.scope = opts.channelScope ?? crypto.randomUUID();
     this.startBalance = wallet.balance;
     this.startLocked = opts.channels?.lockedRemaining ?? 0;
     for (let l = 0; l < levelCount(manifest); l++) manifest.segments.forEach((_, i) => this.urlIndex.set(this.segmentUrl(i, l), { index: i, level: l }));
@@ -229,8 +247,8 @@ export class KeySession {
       if (this.spent + sd.price > this.opts.budget) break;
       const url = `${sd.url}/${seg.cipherSha256}`;
       try {
-        if (!payer!.hasRoom(sd.url, sd.price) && this.seederChannels.size >= 2 && !this.seederChannels.has(sd.url)) continue; // wait for ours instead
-        if (!payer!.hasRoom(sd.url, sd.price)) {
+        if (!payer!.hasRoom(sd.url, sd.price, this.scope) && this.seederChannels.size >= 2 && !this.seederChannels.has(sd.url)) continue; // wait for ours instead
+        if (!payer!.hasRoom(sd.url, sd.price, this.scope)) {
           // Ask before opening a channel (a mint swap, money locked until it closes): free, and a busy seeder says so.
           const probe = await fetch(url);
           void probe.body?.cancel();
@@ -243,8 +261,8 @@ export class KeySession {
         // Lock only what the rest of the video needs: a viewer may move between
         // seeders, and each channel's unused money is tied up until it closes.
         const remaining = this.manifest.segments.length - index;
-        const capacity = Math.max(sd.price, Math.min(remaining * sd.price, this.opts.budget - this.spent));
-        const { res, opened } = await payer!.buy(sd.url, url, sd.price, { capacity, lifetime: 3600 });
+        const capacity = channelCapacity(remaining, sd.price);
+        const { res, opened } = await payer!.buy(sd.url, url, sd.price, { capacity, lifetime: 3600, scope: this.scope });
         if (opened) this.seederChannels.add(sd.url);
         if (!res.ok) {
           if (res.status === 503 || res.status === 404) busy = true;
@@ -366,12 +384,12 @@ export class KeySession {
       const refHeaders: Record<string, string> = ref && ref.percent > 0 ? { 'X-PPK-Referrer': ref.pubkey, 'X-PPK-Commission': String(ref.percent) } : {};
       const price = known.price;
       const remaining = this.manifest.segments.length - index;
-      const capacity = Math.max(price, Math.min(remaining * price, this.opts.budget - this.spent));
+      const capacity = channelCapacity(remaining, price);
       const n = this.opts.aheadSegments ?? 1;
-      const ahead = n === 0 ? capacity : Math.min(capacity, n * price);
+      const ahead = Math.max(price, Math.min(n === 0 ? capacity : n * price, capacity, this.opts.budget - this.spent)); // never signed past the budget
       let r: Awaited<ReturnType<NonNullable<SessionOptions['channels']>['buy']>> | undefined;
       try {
-        r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead }, refHeaders);
+        r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead, scope: this.scope }, refHeaders);
       } catch (e) {
         // Key server down: with release agents, take the full path below (it routes around it); else stop, as before.
         if (!rel) return fail(`could not pay through a channel: ${(e as Error).message}`);
@@ -404,12 +422,12 @@ export class KeySession {
     // 3a. A payment channel: one signature, no mint call (one swap the first time, to open it).
     if (this.opts.mode === 'channel' && this.opts.channels && challenge.headers.get('X-PPK-Channels')) {
       const remaining = this.manifest.segments.length - index;
-      const capacity = Math.max(price, Math.min(remaining * price, this.opts.budget - this.spent));
+      const capacity = channelCapacity(remaining, price);
       let res: Response;
       try {
         const n = this.opts.aheadSegments ?? 1;
-        const ahead = n === 0 ? capacity : Math.min(capacity, n * price);
-        const r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead }, refHeaders);
+        const ahead = Math.max(price, Math.min(n === 0 ? capacity : n * price, capacity, this.opts.budget - this.spent)); // never signed past the budget
+        const r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead, scope: this.scope }, refHeaders);
         res = r.res;
         if (r.opened) this.opts.onEvent({ type: 'channel', capacity: r.opened.capacity });
       } catch (e) {

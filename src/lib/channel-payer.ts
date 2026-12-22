@@ -26,6 +26,8 @@ export { closeMessage, verifyCloseRequest, type CloseReply } from './channel-wir
  */
 interface Stored extends SenderState {
   keyServer: string;
+  /** The viewing (or other scope) this channel belongs to: it pays for nothing else (see ChannelWant.scope). */
+  scope?: string;
   /** Value of the items actually bought. `balance` (signed) can be higher when signing ahead. */
   used?: number;
   /** closed-remote: the receiver closed it; our change is still to be collected. */
@@ -38,6 +40,12 @@ export interface ChannelWant {
   lifetime: number;
   /** Don't reuse a channel this close (seconds) to its expiry. */
   margin?: number;
+  /**
+   * Use (and open) only channels of this scope: e.g. one video viewing, so
+   * a channel never links purchases from two viewings (GAPS V2). Without a
+   * scope, any open channel to the receiver is reused.
+   */
+  scope?: string;
   /**
    * Sign for this much at a time instead of one key's price ("signing ahead").
    * Fewer signatures to make and check; the viewer risks losing up to this
@@ -138,6 +146,7 @@ export class ChannelPayer {
       expiry: s.params.expiry_timestamp,
       unit: s.params.unit,
       mode: s.params.commitment_mode ?? ('ordinary' as const),
+      scope: s.scope,
     }));
   }
 
@@ -150,13 +159,13 @@ export class ChannelPayer {
     return this.channels.filter((s) => s.state !== 'closed').reduce((t, s) => t + s.params.capacity - this.used(s), 0);
   }
 
-  private usable(c: Stored, server: string, price: number, margin: number, now = Math.floor(Date.now() / 1000)) {
-    return c.keyServer === server && c.state === 'open' && c.status === 'open' && c.params.capacity - this.used(c) >= price && c.params.expiry_timestamp - now > margin;
+  private usable(c: Stored, server: string, price: number, margin: number, scope: string | undefined, now = Math.floor(Date.now() / 1000)) {
+    return c.keyServer === server && c.scope === scope && c.state === 'open' && c.status === 'open' && c.params.capacity - this.used(c) >= price && c.params.expiry_timestamp - now > margin;
   }
 
-  /** Is there an open channel to `server` with room for `price` more? */
-  hasRoom(server: string, price: number) {
-    return this.channels.some((c) => this.usable(c, server, price, 120));
+  /** Is there an open channel to `server` (in `scope`) with room for `price` more? */
+  hasRoom(server: string, price: number, scope?: string) {
+    return this.channels.some((c) => this.usable(c, server, price, 120, scope));
   }
 
   /**
@@ -179,23 +188,32 @@ export class ChannelPayer {
     if (keyset.input_fee_ppk !== offer.input_fee_ppk) throw new Error('the key server quotes a different fee than the mint');
     const commitmentMode = chooseCommitmentMode(this.opts.commitmentMode ?? 'auto', keyset.rerandomize === true, offer);
     const now = Math.floor(Date.now() / 1000);
-    const sender = await SpilmanSender.create(
-      {
-        receiverPubkey: offer.receiver_pubkey,
-        mint: offer.mint,
-        unit: offer.unit,
-        keyset,
-        capacity: Math.min(Math.max(want.capacity, price), offer.max_capacity),
-        expiry_timestamp: now + Math.min(Math.max(want.lifetime, offer.min_lifetime), offer.max_lifetime),
-        setup_timestamp: now,
-        maximum_amount_for_one_output: offer.maximum_amount_for_one_output,
-        commitmentMode,
-      },
-      { persist: () => this.save() },
-    );
+    const create = (capacity: number) =>
+      SpilmanSender.create(
+        {
+          receiverPubkey: offer.receiver_pubkey,
+          mint: offer.mint,
+          unit: offer.unit,
+          keyset,
+          capacity,
+          expiry_timestamp: now + Math.min(Math.max(want.lifetime, offer.min_lifetime), offer.max_lifetime),
+          setup_timestamp: now,
+          maximum_amount_for_one_output: offer.maximum_amount_for_one_output,
+          commitmentMode,
+        },
+        { persist: () => this.save() },
+      );
+    let capacity = Math.min(Math.max(want.capacity, price), offer.max_capacity);
+    let sender = await create(capacity);
+    // Short of cash: halve the capacity until the wallet covers it (down to one item). Halving, not
+    // "what the wallet holds", so the size shows the receiver and the mint little about the balance.
+    while (!w.canSend(sender.state.params.funding_token_amount) && capacity > price) {
+      capacity = Math.max(price, Math.floor(capacity / 2));
+      sender = await create(capacity);
+    }
     // Kept (with its key) before any money moves: if the funding swap's answer
     // is lost, settle() restores the funding from the mint and refunds it.
-    const s = Object.assign(sender.state, { keyServer, used: 0, state: 'open' as const }) as Stored;
+    const s = Object.assign(sender.state, { keyServer, used: 0, state: 'open' as const, ...(want.scope !== undefined && { scope: want.scope }) }) as Stored;
     this.channels.push(s);
     this.senders.set(s.channel_id, sender);
     await this.save();
@@ -230,7 +248,7 @@ export class ChannelPayer {
   }
 
   private async payNow(keyServer: string, price: number, want: ChannelWant, path?: string) {
-    let s = this.channels.find((c) => this.usable(c, keyServer, price, want.margin ?? 120));
+    let s = this.channels.find((c) => this.usable(c, keyServer, price, want.margin ?? 120, want.scope));
     let opened: { capacity: number } | undefined;
     if (!s) {
       try {
@@ -238,7 +256,8 @@ export class ChannelPayer {
       } catch (e) {
         if (!/insufficient|not enough funds/i.test((e as Error).message)) throw e;
         // Short of cash: close our other channels (their unused money comes back) and try once more.
-        const freed = await this.settleNow(undefined, { except: keyServer });
+        // Only this scope's (or unscoped ones): another viewing's left-over channel stays put, as on load.
+        const freed = await this.settleNow(undefined, { except: keyServer, ...(want.scope !== undefined ? { scope: want.scope } : { includeScoped: false }) });
         if (freed.returned === 0) throw e;
         s = await this.open(keyServer, price, want);
       }
@@ -265,13 +284,13 @@ export class ChannelPayer {
   }
 
   /** Ask each receiver about our open channels, and note any it has closed (their change is collected by `settle`). */
-  refresh(): Promise<number> {
-    return this.serial(() => this.refreshNow());
+  refresh(opts: { includeScoped?: boolean } = {}): Promise<number> {
+    return this.serial(() => this.refreshNow(opts));
   }
 
-  private async refreshNow(): Promise<number> {
+  private async refreshNow(opts: { includeScoped?: boolean } = {}): Promise<number> {
     let found = 0;
-    for (const s of this.channels.filter((c) => c.state === 'open' && c.status === 'open')) {
+    for (const s of this.channels.filter((c) => c.state === 'open' && c.status === 'open' && (opts.includeScoped !== false || c.scope === undefined))) {
       const st = await fetch(`${s.keyServer}/channel/${s.channel_id}`)
         .then((r) => (r.ok ? (r.json() as Promise<ChannelStatus>) : undefined))
         .catch(() => undefined);
@@ -335,28 +354,60 @@ export class ChannelPayer {
    * and sweep our change back into the wallet. If the receiver already
    * closed, or is gone, recover our outputs from the mint (NUT-09) instead.
    * Expired channels nobody closed are refunded.
+   *
+   * `scope`: only that scope's channels (the end of a viewing settles its own
+   * channels, nothing else). `includeScoped: false`: leave every scoped
+   * channel alone (see settleOnLoad).
    */
-  settle(keyServer?: string, opts: { dueWithin?: number } = {}): Promise<{ closed: number; returned: number }> {
+  settle(keyServer?: string, opts: { dueWithin?: number; scope?: string; includeScoped?: boolean } = {}): Promise<{ closed: number; returned: number }> {
     return this.serial(() => this.settleNow(keyServer, opts));
   }
 
-  private async settleNow(keyServer?: string, opts: { dueWithin?: number; except?: string } = {}): Promise<{ closed: number; returned: number }> {
+  /**
+   * On page load: settle the unscoped channels left from an earlier visit,
+   * but not scoped ones (a viewing interrupted by closing the tab). Taking a
+   * viewing's change back later would tell the mint and the receiver, who
+   * know that channel's outputs, that its viewer is back now: a timing link
+   * between that viewing and this visit (test/linkability.test.ts), which
+   * per-segment tokens never make. The receiver closes such a channel
+   * itself before it expires (and is paid then); the viewer's unspent part
+   * waits, in the channel list, until the viewer takes it back (settle()).
+   */
+  settleOnLoad(): Promise<{ closed: number; returned: number }> {
+    return this.serial(async () => {
+      await this.refreshNow({ includeScoped: false });
+      return this.settleNow(undefined, { includeScoped: false });
+    });
+  }
+
+  /** Value waiting in scoped channels left by interrupted viewings (not settled on load). */
+  get leftOver() {
+    return this.channels.filter((s) => s.state !== 'closed' && s.scope !== undefined).reduce((t, s) => t + s.params.capacity - this.used(s), 0);
+  }
+
+  private async settleNow(keyServer?: string, opts: { dueWithin?: number; except?: string; scope?: string; includeScoped?: boolean } = {}): Promise<{ closed: number; returned: number }> {
     let closed = 0;
     let returned = 0;
     const now = Math.floor(Date.now() / 1000);
     const w = this.wallet;
     const due = (c: Stored) => opts.dueWithin === undefined || c.params.expiry_timestamp - now <= opts.dueWithin;
+    const inScope = (c: Stored) => (opts.scope !== undefined ? c.scope === opts.scope : opts.includeScoped !== false || c.scope === undefined);
     const candidates = this.channels.filter(
-      (c) => (c.state === 'closed-remote' || (c.state === 'open' && due(c))) && (!keyServer || c.keyServer === keyServer) && c.keyServer !== opts.except,
+      (c) => (c.state === 'closed-remote' || (c.state === 'open' && due(c))) && (!keyServer || c.keyServer === keyServer) && c.keyServer !== opts.except && inScope(c),
     );
-    /** Add proofs to the wallet, skipping any already spent (or already held); returns the value added. */
-    const take = async (proofs: Proof[]) => {
-      if (!proofs.length) return 0;
-      const states = await w.wallet.checkProofsStates(proofs);
+    /**
+     * Proofs the mint has just made for us (a sweep, a refund): add them as
+     * they are. Never ask the mint about them (NUT-07): that would show it
+     * their Ys, and it would recognise them when we spend them, linking this
+     * channel to whatever they pay for next (test/linkability.test.ts).
+     */
+    const fresh = async (proofs: Proof[]) => {
       const before = w.balance;
-      await w.add(proofs.filter((_, i) => states[i]?.state === 'UNSPENT'));
+      await w.add(proofs);
       return w.balance - before;
     };
+    /** Proofs restored from the mint after a crash (perhaps taken, even spent, already): swapped for fresh ones. */
+    const restored = async (proofs: Proof[]) => (proofs.length ? w.adopt(proofs) : 0);
     for (const s of candidates) {
       try {
         const sender = this.sender(s);
@@ -373,7 +424,11 @@ export class ChannelPayer {
         }
         const expired = now > s.params.expiry_timestamp;
         let proofs: Proof[] = [];
+        /** The receiver's close notice was taken: `proofs` are all our outputs (perhaps none). */
+        let noticed = false;
         let refund: Proof[] | undefined;
+        /** The refund came straight from our own refund swap (not restored from the mint). */
+        let refundFresh = false;
         if (s.status === 'open') {
           // 1. Ask the receiver to close now and hand back our outputs' signatures.
           // Signed ahead but not used (or never used): offer to settle for what we bought.
@@ -389,7 +444,10 @@ export class ChannelPayer {
           }).then((r) => (r.ok ? (r.json() as Promise<CloseReply>) : undefined), () => undefined);
           if (reply?.executed) {
             const mine = sender.channel.commitmentOutputs(reply.balance).filter((o) => o.context === 'sender').length;
-            if (reply.sender_signatures.length === mine) proofs = await sender.acceptCloseNotice(w.wallet, reply as CloseNotice);
+            if (reply.sender_signatures.length === mine) {
+              proofs = await sender.acceptCloseNotice(w.wallet, reply as CloseNotice);
+              noticed = true;
+            }
           }
         }
         if (s.status === 'open') {
@@ -399,23 +457,27 @@ export class ChannelPayer {
           if (r?.status === 'refunded') refund = r.proofs;
         }
         // 3. Never closed and past expiry: take everything back with the refund key.
-        if (s.status === 'open' && expired) refund = await sender.reclaim(w.wallet).catch(() => undefined);
+        if (s.status === 'open' && expired) {
+          refund = await sender.reclaim(w.wallet).catch(() => undefined);
+          refundFresh = !!refund;
+        }
         if (s.status === 'open') {
           // Spent by a close that left us nothing: nothing to wait for. Otherwise still open at the receiver: try later.
           if (!expired || (await sender.fundingState(w.wallet).catch(() => 'unknown')) !== 'spent') continue;
         }
         if (s.status === 'refunded') {
           // The refund proofs: from the swap, or again from the mint if a crash lost them.
-          returned += await take(refund ?? (await sender.refundProofs(w.wallet)));
+          returned += refund && refundFresh ? await fresh(refund) : await restored(refund ?? (await sender.refundProofs(w.wallet)));
         }
         if (s.status === 'closed') {
           // Our change, still locked to our per-proof keys: sweep it into the wallet (or, after a
           // crash, fetch what an earlier sweep gave), unless the fee would eat all of it.
           const swept = await sender.sweptProofs(w.wallet);
-          if (swept) returned += await take(swept);
+          if (swept) returned += await restored(swept);
           else {
-            if (!proofs.length) proofs = (await sender.recover(w.wallet).then((r) => (r.status === 'closed' ? r.proofs : []))) ?? [];
-            if (proofs.length && sum(proofs) - w.wallet.getFeesForProofs(proofs).toNumber() > 0) returned += await take(await sender.sweep(w.wallet, proofs));
+            // (Not after a notice that left us nothing: asking the mint would only cost requests.)
+            if (!proofs.length && !noticed) proofs = (await sender.recover(w.wallet).then((r) => (r.status === 'closed' ? r.proofs : []))) ?? [];
+            if (proofs.length && sum(proofs) - w.wallet.getFeesForProofs(proofs).toNumber() > 0) returned += await fresh(await sender.sweep(w.wallet, proofs));
           }
         }
         s.state = 'closed';

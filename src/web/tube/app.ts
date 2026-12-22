@@ -129,7 +129,8 @@ const settings = {
   disabledRelays: new Set(store.get<string[]>('disabledRelays', [])),
   disabledMirrors: new Set(store.get<string[]>('disabledMirrors', [])),
   subs: new Set(store.get<string[]>('subs', [])),
-  mode: store.get<'online' | 'locked' | 'channel'>('mode', 'online'),
+  // A channel per viewing: links nothing more than per-segment tokens (test/linkability.test.ts) at ~4 mint swaps per video instead of 2 per key.
+  mode: store.get<'online' | 'locked' | 'channel'>('mode', 'channel'),
   budget: store.get<number>('budget', 40),
   /** Channel mode: keys prepaid per signature (1, 8, or 0 for the whole video). */
   ahead: store.get<number>('ahead', 1),
@@ -284,10 +285,10 @@ async function openWallet() {
 function refreshBalance() {
   $('balance').textContent = wallet && tubeMints ? tubeMints.balanceText() : 'mint offline';
 }
-/** Close a channel and take the change back; logs what came back. */
-async function settleChannel(keyServer: string, say?: (msg: string) => void) {
+/** Close a viewing's channels to a server and take the change back; logs what came back. */
+async function settleChannel(keyServer: string, scope: string, say?: (msg: string) => void) {
   if (!channels) return;
-  const r = await channels.settle(keyServer).catch(() => ({ closed: 0, returned: 0 }));
+  const r = await channels.settle(keyServer, { scope }).catch(() => ({ closed: 0, returned: 0 }));
   if (r.closed) say?.(`closed the payment channel: ${r.returned} sat change back in your wallet (one mint swap)`);
   refreshBalance();
 }
@@ -829,13 +830,13 @@ async function watch(pk: string, d: string) {
     parts.push(`${s.cost} sat from your wallet in total`);
     if (s.commissionMsat) parts.push(`${fmtMsat(s.commissionMsat)} commission credited to ${site.name}`);
     status.textContent = `Finished: ${parts.join(', ')}.`;
-    if (settings.mode === 'channel') void settleChannel(m.keyServer, (msg) => addLog(msg, 'ok')).then(refreshLedger);
-    for (const o of offers.values()) void settleChannel(o.url, (msg) => addLog(msg.replace('the payment channel', `the channel to ${mirrorName(o.url)}`), 'ok')).then(refreshLedger);
+    if (settings.mode === 'channel') void settleChannel(m.keyServer, s.scope, (msg) => addLog(msg, 'ok')).then(refreshLedger);
+    for (const o of offers.values()) void settleChannel(o.url, s.scope, (msg) => addLog(msg.replace('the payment channel', `the channel to ${mirrorName(o.url)}`), 'ok')).then(refreshLedger);
   };
   cleanup = () => {
     stopOffers();
-    if (settings.mode === 'channel' && !video.ended) void settleChannel(m.keyServer);
-    if (!video.ended) for (const o of offers.values()) void settleChannel(o.url);
+    if (settings.mode === 'channel' && !video.ended) void settleChannel(m.keyServer, s.scope);
+    if (!video.ended) for (const o of offers.values()) void settleChannel(o.url, s.scope);
     clearInterval(adTimer);
     hls.destroy();
     URL.revokeObjectURL(playlist);
@@ -1037,7 +1038,7 @@ function network() {
     h('h2', {}, 'Paying'),
     mode('online', 'Per segment', '(a fresh ecash token for each key)'),
     mode('locked', 'Prepaid batch', '(one swap up front, locked to the creator; fewer fees, but unused keys stay locked for an hour)'),
-    mode('channel', 'Payment channel', '(one swap to open, then a signature per key and no mint call; the change comes back when you leave the video)'),
+    mode('channel', 'Payment channel', '(a new channel for each video: one swap to open, a signature per key and no mint call, closed when you leave the video; links nothing more than per-segment tokens)'),
     ...(channels?.list().length
       ? [
           h('h3', {}, 'Payment channels'),
@@ -1053,6 +1054,9 @@ function network() {
             ),
           ),
           h('button', { class: 'secondary', onclick: async () => (await channels?.settle(), refreshBalance(), network()) }, 'Close all and take the change back'),
+          channels.leftOver
+            ? h('p', { class: 'muted small' }, `${channels.leftOver} sat wait in channels of videos you left by closing the tab. They are not taken back by themselves: doing so tells the mint and those creators that the viewer of those videos is back now.`)
+            : null,
         ]
       : []),
     h(

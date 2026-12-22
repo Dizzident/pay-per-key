@@ -122,7 +122,16 @@ export interface ChannelReceiverOptions {
    * `closeMarginSec`). `payFee` pays the tower's fee for a new channel
    * (an encoded token), or returns undefined to skip that channel.
    */
-  watchtower?: { url: string; accountSk: string; everyMs?: number; leadSec?: number; payFee?: (amount: number) => Promise<string | undefined> };
+  /**
+   * A watchtower that closes our channels if this service dies (src/tube/watchtower.ts).
+   * It sees what it is given, so it is given little: a channel's close only
+   * once the channel has been idle for `idleSec` (default 60: a per-viewing
+   * channel's final balance, if the viewer left without closing it), or once
+   * its deadline is within `nearSec` (default 600). It never sees a channel's
+   * balance grow payment by payment (the viewer's pace). Channels closed while
+   * active (the usual case) never reach it.
+   */
+  watchtower?: { url: string; accountSk: string; everyMs?: number; leadSec?: number; idleSec?: number; nearSec?: number; payFee?: (amount: number) => Promise<string | undefined> };
 }
 
 export type Send = (status: number, body: string | Uint8Array, headers?: Record<string, string>) => void;
@@ -441,7 +450,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
   const checkTimer = setInterval(() => void checkOutputs(), o.checkOutputsMs ?? 60_000);
   checkTimer.unref();
 
-  // ---- watchtower: hand it the latest close of each channel whose balance went up
+  // ---- watchtower: hand it the close of each idle channel whose balance went up (or near its deadline)
   const tower = o.watchtower;
   const towerAcct = tower && towerAccount(tower.accountSk);
   const towerSkipped = new Set<string>();
@@ -456,6 +465,9 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       if ((u.towerBalance ?? 0) >= rec.balance) continue;
       const closeBy = rec.params.expiry_timestamp - leadSec;
       if (closeBy <= now) continue;
+      // Not while it is being paid (that would show the tower the viewer's pace), unless its deadline is near.
+      const idle = Date.now() - u.lastPaid >= (tower.idleSec ?? 60) * 1000;
+      if (!idle && closeBy - now > (tower.nearSec ?? 600)) continue;
       try {
         const { balance, swap } = rcv.closeSwapRequest(id);
         const body = JSON.stringify(signTowerUpload(tower.accountSk, id, { balance, closeBy, swap }));

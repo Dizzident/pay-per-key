@@ -53,7 +53,8 @@ export class TubeMints {
 
   /** Settle channels left from an earlier visit, at every mint. */
   async settleAll() {
-    for (const p of this.payers.values()) await p.refresh().then(() => p.settle()).catch(() => undefined);
+    // Not channels of viewings cut short (closed tab, reload): see ChannelPayer.settleOnLoad.
+    for (const p of this.payers.values()) await p.settleOnLoad().catch(() => undefined);
   }
 
   get inChannels() {

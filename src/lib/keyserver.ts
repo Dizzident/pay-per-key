@@ -76,7 +76,7 @@ export interface KeyServerOptions {
      * server is down (src/tube/watchtower.ts). Its fee for each channel is
      * paid from the purse; with no float, the channel is not watched.
      */
-    watchtower?: { url: string; accountSk: string; everyMs?: number; leadSec?: number };
+    watchtower?: { url: string; accountSk: string; everyMs?: number; leadSec?: number; /** Upload a channel only once idle this long (default 60 s), or near its deadline: the tower never sees the pace. */ idleSec?: number; nearSec?: number };
   };
   /**
    * Where money-bearing state survives restarts: channels, accepted locked

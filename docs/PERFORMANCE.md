@@ -53,7 +53,16 @@ A channel therefore costs 4 swaps (the old projection counted 3). A channel paid
 
 They are now batched. The periodic check sends the commitment outputs of every due channel together, up to the mint's array limit (`maxProofs`, 990 outputs) per restore, and maps the answers back by `B_`; NUT-07 is asked only about channels with a signed output. Closes at expiry are pre-checked the same way, together. A channel's first key no longer waits for its check: the check runs right after the key goes out, batched with other new channels' (10 ms window), and the channel's later payments wait for it, so a channel blocked from the start gets one key (`test/channel-checks.test.ts`). With 50 channels, that is 5 restores for the first checks and 1 for each periodic check or batch of closes: about ceil(outputs / 990) a minute per key server, instead of one per channel. Rerandomized channels are never checked.
 
-The app's default payment mode is still `online`: a mint swap for every key, about 1,800 mint operations per hour of viewing against about 4 for a channel. Channels are the scalable choice, but they link one viewer's purchases from one creator (GAPS V2). **Decision (2026-12-21): privacy comes first, so the default stays `online`.** Channels remain opt-in. Any change to the default must first show it links nothing more than `online` does.
+**Decision (2026-12-21): privacy comes first.** The default payment mode may change only to one shown to link nothing more than `online`. A channel per viewing is shown to (`test/linkability.test.ts`; CHANNELS.md, "Linkability"), so it is now the default; `online` stays available.
+
+`tsx scripts/measure-viewing.ts --segments 64 --viewings 3` counts every mint request of a viewing, through the app's own purchase code (64 keys of 1 sat, fee 100 ppk):
+
+| per viewing of 64 keys | swaps (viewer + key server) | read-only (restore, checkstate) | an hour of 4-second segments |
+|---|---|---|---|
+| `online`: a token per key | 106.7 (42.7 + 64.0) | 0 | about 1,500 swaps |
+| a channel per viewing | 3.0 (1.0 + 2.0) | 2.0 | about 45 swaps (15 channels of 64 keys) |
+
+A channel per viewing costs the funding swap, the close and the creator's sweep, plus a viewer sweep when there is change (a viewer who leaves early): 3 or 4 swaps, whatever the length up to 64 keys. A channel never holds more than 64 keys, so that its size depends on the video alone (not on the viewer's budget); a longer video opens another after each 64. The two restores are the key server's blocked-close checks, batched across all its channels (above); rerandomized channels need none. Online-mode tokens are sometimes paid without a swap (the wallet holds the exact amount), so the viewer makes fewer than one swap per key.
 
 ## Player (browser)
 
