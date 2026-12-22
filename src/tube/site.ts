@@ -11,6 +11,7 @@
  * (sponsorship) and the browser app (display), so all three agree.
  */
 import { KIND, PPK_TAG, parseVideo, tagValue, type NostrEvent, type VideoInfo } from './nostr.ts';
+import { parseCuration } from './curation.ts';
 import { IDENTITY_KIND, asIdentity, resolveChain, validIn } from './identity.ts';
 
 export interface SitePolicy {
@@ -138,6 +139,11 @@ export function relayWritePolicy(p: SitePolicy, carried: (address: string) => bo
       case KIND.comment: {
         const target = tagValue(ev, 'A');
         return target && carried(target) ? undefined : `blocked: ${p.name} only stores comments on videos it carries`;
+      }
+      case KIND.videoCuration: {
+        // Curators' lists (NIP-51), if they name a video the site carries.
+        const list = parseCuration(ev);
+        return list && list.videos.some(carried) ? undefined : `blocked: ${p.name} only stores lists that name a video it carries`;
       }
       case KIND.want:
         // Anonymous and free to make: carried only if the site prices them in work (sitePow).

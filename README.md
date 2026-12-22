@@ -122,6 +122,13 @@ To publish your own (every site's relay answers accept or refuse):
 npm run tube:publish -- --name "Your Name" --input video.mp4 --title "My video" --tags gaming --price 1 --commission 10
 ```
 
+To curate (a NIP-51 list viewers can follow; viewers who choose to credit curators pay you the commission creators allow):
+
+```bash
+npm run tube:curate -- --name "Your Name" --title "My picks" --videos "Rule 110,Game of Life" --commission 5
+npm run tube:curate -- --name "Your Name" --claim
+```
+
 How publishing and discovery work, and the limitations, are in [docs/TUBE.md](docs/TUBE.md).
 
 ## Layout
@@ -152,6 +159,7 @@ How publishing and discovery work, and the limitations, are in [docs/TUBE.md](do
 | `scripts/measure-channels.ts` | An hour of channel payments on the sat and msat mints, per-payment CPU, state size, projection to a billion viewers |
 | `scripts/seed-smoke.ts` | Browser walk-through of paid seeding: busy mirrors, a wanted note, seeders coming in, paid playback (13 checks) |
 | `scripts/swarm-sim.ts` | A wave of demand against a small free mirror and six seeders (`--fake`: a flood of fake demand) |
+| `src/tube/discovery.ts`, `curation.ts`, `curator.ts`, `search-index.ts`, `src/web/tube/discover-ui.ts`, `local-state.ts`, `src/cli/tube-curate.ts` | Discovery without surveillance: recommendations ranked in the browser from fixed requests, curators' NIP-51 lists (and their commission), search on the device, local-only history; `scripts/discovery-privacy-check.ts` records the app's requests in a browser |
 | `src/lib/pow.ts`, `src/tube/demand.ts`, `src/web/tube/pow-client.ts`, `scripts/pow-bench.ts` | Against spam and fake demand: NIP-13 checks and mining; how seeders weigh wanted notes; mining in Web Workers and filtering comments in the app; mining speed in Node and a browser |
 | `src/lib/release.ts`, `src/tube/release-agent.ts` | Threshold key release: agents each hold a share of every key; viewers fall back to them when the key server is unreachable |
 | `src/lib/market.ts`, `scripts/market-sim.ts` | Supply curves, demand pricing, reliability scores; a simulated year of the storage market |

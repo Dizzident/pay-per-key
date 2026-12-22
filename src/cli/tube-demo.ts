@@ -21,7 +21,8 @@ import { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { newSecpKey } from '../lib/locked.ts';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex } from '../lib/iso.ts';
-import { DEMO, SITES, type SiteId } from '../tube/demo-content.ts';
+import { CURATORS, DEMO, SITES, type SiteId } from '../tube/demo-content.ts';
+import { loadOrCreateCurator, publishList } from '../tube/curator.ts';
 import { POW, RelayPool, pubkeyOf } from '../tube/nostr.ts';
 import { creatorDir, entrustKeys, listCreators, loadOrCreateCreator, publishProfile, publishVideo } from '../tube/publish.ts';
 import { startReleaseAgent } from '../tube/release-agent.ts';
@@ -130,6 +131,8 @@ async function startKeyServers() {
         // blocks the close (a NUT-XX ordinary-mode flaw) can take.
         channels: { maxLifetime: 86_400, closeAbove: 500, watchtower: { url: tower.url, accountSk: await towerAccountSk(creatorDir(root, c.slug)) } },
         releaseAgents: { urls: () => releaseAgents.map((x) => x.url), everyMs: 20_000 },
+        // Commission becomes visible to sites and curators in 20-second steps here (an hour by default), at demo speed.
+        referralEpochSec: 20,
         log: (m) => console.log(`[${c.name}'s key server] ${m}`),
       });
       running.set(c.slug, ks);
@@ -213,6 +216,22 @@ if (!(await readFile(marker).then(() => true, () => false))) {
     await writeFile(s.policyFile, JSON.stringify(s.spec.afterPublish(p, (t) => addresses.get(t)!), null, 2));
   }
   await writeFile(marker, JSON.stringify({ at: new Date().toISOString(), addresses: Object.fromEntries(addresses) }, null, 2));
+}
+
+// Curators publish their lists (NIP-51), once; viewers choose whose lists to follow (GAPS D3).
+{
+  const doneFile = join(root, 'curators-published.json');
+  if (!(await readFile(doneFile).then(() => true, () => false))) {
+    const { addresses } = JSON.parse(await readFile(marker, 'utf8')) as { addresses: Record<string, string> };
+    const pool = new RelayPool(allRelays.map((r) => r.url));
+    for (const c of CURATORS) {
+      const curator = await loadOrCreateCurator(root, c.name);
+      for (const l of c.lists) await publishList(curator, { ...l, about: c.about, videos: l.picks.map((t) => addresses[t]!).filter(Boolean) }, pool);
+      say(`curator ${c.name}: published ${c.lists.length} list(s)`);
+    }
+    pool.close();
+    await writeFile(doneFile, JSON.stringify({ at: new Date().toISOString() }));
+  }
 }
 
 // Entrust every video's keys to the release agents (once per video).

@@ -43,10 +43,12 @@ The viewer's browser is given a list of relays (the demo's `tube/config.json`; a
 | View | Query sent to each relay | Done in the browser |
 |---|---|---|
 | Home | Video events tagged `pay-per-key`, newest 200 | Merge, de-duplicate, verify signatures, sort by date |
-| Topic | Same, with `#t` = topic | |
-| Search | Same, with a NIP-50 `search` string | Filter again locally, because relays that don't support search return everything |
-| Channel | Same, with `authors` = creator | Fetch profile and mirror list |
-| Subscriptions | Same, with `authors` = the followed creators | The follow list never leaves the browser |
+| For you | The same for every viewer: every video, every curator list, every seeding offer (500 each), then the videos those lists name, their creators' key chains and profiles | Rank by the viewer's own signals ([Discovery without surveillance](#discovery-without-surveillance)) |
+| Curators | The same as For you | Which lists the viewer follows stays here |
+| Topic | Same as Home, with `#t` = topic | |
+| Search | Nothing: the query runs on listings cached in the browser. A NIP-50 `search` only if the viewer asks | Rank title over tags over creator over description |
+| Channel | Same as Home, with `authors` = creator | Fetch profile and mirror list |
+| Subscriptions | Same as Home: every video | Keep the followed creators' (the follow list never leaves the browser) |
 | Comments | Comment events (NIP-22) referencing the video's address, with NIP-13 proof of work against spam | Hide those without work, unless from people the viewer or the site trusts |
 
 Every event is signature-checked and re-matched against the filter in the browser. A relay can therefore withhold events, but it cannot forge or alter them. The site shows which relays returned each video ("on 1 of 2 relays").
@@ -355,6 +357,48 @@ So proof of work **prices out bulk spam from scripts and botnets of browsers, no
 
 `test/antispam.test.ts`: the miner's output is standard NIP-13 (nostr-tools verifies it); `checkPow` refuses no nonce, no committed target, a lucky event committed to a low target, and an id short of its own target; a relay refuses below its minimum and accepts mined events, and advertises its minimums in NIP-11; a site's live policy, its trusted list and the creator exemption; the app's comment filter; the seeders' weighting.
 
+## Discovery without surveillance
+
+Platforms recommend by watching everyone. Here nothing is watched: recommendations, curators and search are worked out in the viewer's browser, from signals that never leave it, and relays are asked for the same things whoever is asking (GAPS D3).
+
+### What is built
+
+- **For you** (`#/foryou`): recommendations ranked in the browser (`src/tube/discovery.ts`, `recommend`). Signals, all local:
+  - creators the viewer subscribes to;
+  - curator lists they follow;
+  - what this browser watched, if they keep a history (off by default; see below);
+  - the tags of those three, with watched tags fading over 30 days.
+
+  Popularity comes from public signals only: how many seeders currently sell a video (they pay to host it, so it is costly to fake), and how many curators list it (counting only lists with 18 bits of proof of work, since lists are free to post). Each card says why it is there. Videos watched here are left out. With no signals the page is popularity and freshness: the same for everyone.
+- **Curators** (`#/lists`, `#/list/<address>`): anyone can publish a list of videos as a **NIP-51 video curation set (kind 30005)**, with `title`, `description`, `image` and one `a` tag per video address (NIP-51 lists `e` tags for kind 21 videos; ours are addressable kind 34235, so `a` is the fitting reference, and `e` tags are read too). Viewers follow lists; the app also lets a viewer publish their own list, signed by a key kept for lists only (not the comment key, so lists and comments aren't linked), with proof of work. `npm run tube:curate` does the same from the command line and claims commission. The demo publishes two curators' lists.
+- **Search on the device** (`src/tube/search-index.ts`): titles, tags, descriptions and creator names are public (GAPS D6), so the browser keeps up to 600 listings and searches them. Every word must match a word or the start of one; `#word` matches tags only; accents are ignored. The index is filled by the same broad request as For you, never by the query. Relays (NIP-50) see a query only if the viewer presses "Also ask the relays" or turns on "Send searches to relays".
+- **Curators can earn the commission** creators already allow sites (`X-PPK-Referrer`), when a paid viewing came through their list, if the viewer chooses to credit curators (off by default). A list may ask a percentage (`["commission", "5"]`, a pay-per-key tag); the creator's per-video terms cap it, and may name the only referrers allowed. With crediting off, or where the creator doesn't allow the curator, the site is credited as before.
+- **No view counts or engagement tracking** are collected or sent, by default or otherwise.
+
+### What each part tells whom
+
+| Part | Who learns what | What they can't learn |
+|---|---|---|
+| For you, Curators, a list's page, filling the search index | Relays: that someone opened one of these pages, when, and from which address. The requests are identical for every viewer (tested: `test/discovery.test.ts` compares the requests of viewers with different histories, subscriptions and lists; `scripts/discovery-privacy-check.ts` records the real app's WebSocket frames in a browser). | What the viewer watched, subscribes to, follows or likes. Key chains are resolved afresh and profiles fetched for every candidate creator, because "only the ones not cached yet" would show which ones were looked at. |
+| Subscriptions page | Relays: the same request as the home page. | Whom the viewer follows (before, the page asked relays for the followed creators by pubkey). |
+| Search | Nobody, by default. With relay search on, each relay sees the query (and the address it came from). | |
+| Following a list, the watch history, the choices | Nobody: browser storage only (`src/web/tube/local-state.ts`). The history is off until the viewer turns it on, holds at most 200 entries for at most 90 days, and is wiped by "Forget my history" or by turning it off. | |
+| Crediting a curator (opt-in) | The creator's key server: with each key bought, which curator's list led to this video. It already knows the video and the viewer's address; it now also knows one curator they follow. | |
+| Commission totals | The referrer (a site or a curator): what it is owed, per key server, updated once per **epoch** (an hour by default, `referralEpochSec`; 20 s in the demo). Before, `GET /referrals/<pubkey>` changed the moment a key was bought, so polling it timed each viewing to the second. | Which video, or when within the hour. A referrer with few viewings can still tell that someone watched one of its listed videos by that creator that hour. |
+
+**What a relay can still infer:**
+- that this address opens recommendations, lists or search, and when;
+- from the watch page, which video was opened: it still asks relays for that video's event (if not already loaded), comments, seeding offers and release terms, as the key server and mirrors learn it from serving it (V1, D9). Prefetching on For you avoids the first of these; the rest is not changed here;
+- from a Topic or Channel page, the topic or creator (the viewer asked for it by name).
+
+**Limits.** At scale "every video" is not a request a client can make; the broad request then has to become something coarser that is still the same for many viewers (whole tags, time buckets, a curator's whole list), and a relay learns the coarse interest. Listings beyond the newest 500 (or 200 on Subscriptions) are not seen. Curator inclusions are only as honest as the proof of work makes them. Crediting curators is a choice between paying them and telling the creator's key server one more thing.
+
+### Tests
+
+- `test/discovery.test.ts`: NIP-51 list parsing (addresses only, `e` tags, `name` instead of `title`, newest version wins), curator commission rules, a site's relay storing only lists that name its videos; ranking (no signals: the same page for everyone; subscriptions, followed lists and watched tags; watched videos left out; fading history; seeders lift a video; lists without work don't count); the local index (every word, prefixes, tag-only, accents, creator names, ranking by field, persistence, bounded size, coverage); history off by default, nothing written while off, forgetting; and the request check: three viewers with different signals send identical requests, none naming a watched video, including the second round when the broad request is capped.
+- `test/sites.test.ts`: commission is invisible during the epoch it was earned in and visible from the next.
+- `scripts/discovery-privacy-check.ts` (a static copy of the app and its own relay, not the demo; `npm run build:web` first): the real For you page sends byte-identical requests for a viewer with a history, a subscription and a followed list and for a new viewer, no frame names the watched video or the followed list, the two pages differ, the watched video isn't recommended again; local search finds results and sends no query; with relay search on, the relay gets the NIP-50 query.
+
 ## Limitations
 
 ### Of the pay-per-key model itself
@@ -387,11 +431,7 @@ So proof of work **prices out bulk spam from scripts and botnets of browsers, no
    - Blossom has paid uploads (BUD-07).
    - The same 402 mechanism could pay mirrors per byte, which would make hosting a business rather than a favour.
 2. **Spam.** Open relays and pseudonymous comments invite it. **Mitigated** (see [Spam and fake demand](#spam-and-fake-demand)): comments and wanted notes carry NIP-13 proof of work, relays refuse them without it, and the app hides comments without work from people you don't follow. Not built: paid comments (NIP-61 nutzaps) and follows-of-follows.
-3. **Search and recommendations are weak.**
-   - Search is per relay, and NIP-50 is optional.
-   - There is no global index and no "trending", because nobody sees total views. Each creator's key server knows only its own sales.
-
-   That is good for privacy and bad for discovery. The natural next step is curators: people who publish lists of videos (NIP-51) that viewers choose to follow, so that viewers pick their recommendation source instead of a company picking it.
+3. **Search and recommendations are private, and limited by it.** Recommendations, curators' lists (NIP-51) and search now run in the browser ([Discovery without surveillance](#discovery-without-surveillance)). There is still no global index and no "trending" from views, because nobody sees total views; popularity comes from seeders and curators. At scale, the "ask for everything" requests have to become coarser, and a relay then learns the coarse interest.
 4. **Moderation is distributed, not absent.**
    - Relays and mirrors choose what they carry; clients can apply mute lists and third-party labels (NIP-32).
    - Mirrors store ciphertext they cannot inspect. Their legal position is unclear, and some will refuse unknown encrypted blobs.

@@ -29,6 +29,7 @@
     "tube:demo": "tsx src/cli/tube-demo.ts",
     "tube:publish": "tsx src/cli/tube-publish.ts",
     "tube:backup": "tsx src/cli/tube-backup.ts",
+    "tube:curate": "tsx src/cli/tube-curate.ts",
     "tube:rotate": "tsx src/cli/tube-rotate.ts",
     "tube:auditor": "tsx src/cli/tube-auditor.ts"
   },

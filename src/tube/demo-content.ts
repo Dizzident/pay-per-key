@@ -127,3 +127,33 @@ export const SITES: DemoSite[] = [
     afterPublish: (p, address) => ({ ...p, videos: { reject: [address('Classic test card')] } }),
   },
 ];
+
+/**
+ * Curators: people who publish lists of videos (NIP-51) for viewers to follow
+ * (GAPS D3). One asks a commission, which creators allow on some videos.
+ */
+export interface DemoCurator {
+  name: string;
+  about: string;
+  lists: { d: string; title: string; description: string; commission?: number; picks: string[] }[];
+}
+export const CURATORS: DemoCurator[] = [
+  {
+    name: 'Mo Patterns',
+    about: 'Lists of videos about rules, patterns and the shapes they make.',
+    lists: [
+      {
+        d: 'patterns',
+        title: 'Patterns from simple rules',
+        description: 'Cellular automata and fractals: tiny rules, big pictures.',
+        commission: 5,
+        picks: ['Rule 110, explained badly', "Conway's Game of Life, from a random soup", 'Drifting across a Sierpiński fractal', 'Procedural dungeons from a single rule', "Speedrunning a level that doesn't exist"],
+      },
+    ],
+  },
+  {
+    name: 'Quiet Hours',
+    about: 'Slow videos for the end of the day.',
+    lists: [{ d: 'wind-down', title: 'Wind down', description: 'Nothing happens, slowly.', picks: ['Slow gradients for focus', 'Zone plate, hypnotic', 'A tour of retro colour palettes'] }],
+  },
+];

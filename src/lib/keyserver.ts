@@ -91,6 +91,15 @@ export interface KeyServerOptions {
    * signature) is collected and redeemed this often.
    */
   releaseAgents?: { urls: () => string[]; everyMs?: number };
+  /**
+   * Commission credited to a referrer (a site or a curator) becomes visible,
+   * and claimable, only at the next multiple of this many seconds (default an
+   * hour). Without it, a referrer polling `GET /referrals/<pubkey>` would see
+   * each paid key as it was bought: when someone watched, through it, to the
+   * second. The commission has to reveal how much was earned, not when.
+   * 0 shows credits at once.
+   */
+  referralEpochSec?: number;
   /** TEST ONLY: fail right after the mint answers a redemption, before saving (a crash at the worst moment). */
   crashAfterMintOnce?: boolean;
   /** TEST ONLY: serve a wrong key for segments >= this index, to exercise the viewer's defences. */
@@ -202,7 +211,19 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
   const purseAt = (mint: string) => purses.find((p) => p.url === normalizeMint(mint));
   const seenT = db.table<1>('locked-seen');
   /** Commission owed per referring site (by Nostr pubkey), and the last payout (locked to the site, so safe to show again). */
-  const referrals = db.table<{ owedMsat: number; paid: number; lastPayout?: string }>('referrals');
+  const referrals = db.table<{ owedMsat: number; paid: number; lastPayout?: string; pendingMsat?: number; epoch?: number }>('referrals');
+  const epochSec = opts.referralEpochSec ?? 3600;
+  const epochNow = () => (epochSec > 0 ? Math.floor(Date.now() / 1000 / epochSec) : 0);
+  /** A referrer's record with credits from finished epochs moved into what it can see and claim. */
+  const referralNow = (pubkey: string) => {
+    const r = referrals.get(pubkey) ?? { owedMsat: 0, paid: 0 };
+    if (r.pendingMsat && (r.epoch ?? 0) < epochNow()) {
+      r.owedMsat += r.pendingMsat;
+      r.pendingMsat = 0;
+      referrals.put(pubkey, r);
+    }
+    return r;
+  };
   const lockedPubkey = opts.locked ? secpPublicKey(opts.locked.privkey) : undefined;
   /** Secrets of locked proofs already accepted, kept until their lock expires (after that they are refused anyway). */
   const seen = {
@@ -385,8 +406,9 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     if (path === '/referrals/claim' && req.method === 'POST') return claim(req, send);
     const owed = /^\/referrals\/([0-9a-f]{64})$/.exec(path);
     if (owed && req.method === 'GET') {
-      const r = referrals.get(owed[1]!) ?? { owedMsat: 0, paid: 0 };
-      return send(200, JSON.stringify(r), { 'Content-Type': 'application/json' });
+      // Only what was credited before the current epoch began (referralEpochSec).
+      const { owedMsat, paid, lastPayout } = referralNow(owed[1]!);
+      return send(200, JSON.stringify({ owedMsat, paid, ...(lastPayout ? { lastPayout } : {}) }), { 'Content-Type': 'application/json' });
     }
     const m = /^\/content\/([^/]+)\/key\/(\d+)$/.exec(new URL(req.url ?? '/', 'http://x').pathname);
     if (req.method !== 'GET' || !m) return send(404, 'not found');
@@ -494,8 +516,11 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     if (/^[0-9a-f]{64}$/.test(referrer) && asked > 0 && terms && terms.max > 0 && (!terms.sites?.length || terms.sites.includes(referrer))) {
       const percent = Math.min(asked, terms.max);
       const msat = Math.floor((seg.price * 1000 * percent) / 100);
-      const r = referrals.get(referrer) ?? { owedMsat: 0, paid: 0 };
-      r.owedMsat += msat;
+      const r = referralNow(referrer);
+      if (epochSec > 0) {
+        r.pendingMsat = (r.pendingMsat ?? 0) + msat;
+        r.epoch = epochNow();
+      } else r.owedMsat += msat;
       referrals.put(referrer, r);
       stats.commissionCreditedMsat += msat;
       extra['X-PPK-Commission-Credited'] = String(msat);
@@ -518,7 +543,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     if (typeof auth === 'string') return send(401, JSON.stringify({ error: auth }), json);
     const payout = auth.tags.find((t) => t[0] === 'payout')?.[1] ?? '';
     if (!/^0[23][0-9a-f]{64}$/.test(payout)) return send(400, JSON.stringify({ error: 'payout must be a compressed secp256k1 public key' }), json);
-    const r = referrals.get(auth.pubkey) ?? { owedMsat: 0, paid: 0 };
+    const r = referralNow(auth.pubkey);
     const sats = Math.floor(r.owedMsat / 1000);
     if (sats < 1) return send(200, JSON.stringify({ paid: 0, owedMsat: r.owedMsat }), json);
     await flush();
