@@ -304,9 +304,9 @@ Fixed: with every channel 16 keys at the price, its funding says nothing about t
 |---|---|---|---|---|
 | before | **2** (it spends its one 4,096-sat proof; one other wallet, topped up with 5,000, also holds a 4,096) | 8 to 16 (median 11) | **2** | 8 to 13 (median 10) |
 | 16-key channels only (step 1) | 2 | 3 to 16; **one crowd wallet linked to its top-up** (it paid a channel with its 8 and 16 together: only its top-up's odd amount, 3,000 = … + 32 + 16 + 8, held both) | 2 | 3 to 14 |
-| **now** (standard amounts, one proof per funding) | **17** | 10 to 17 (median 17) | **17** | 7 to 14 (median 9) |
+| **now** (standard amounts, one proof per funding) | **17** | 10 to 17 (median 15 to 17 over three runs) | **17** | 7 to 14 (median 9) |
 
-No link, for any wallet, in either mode (asserted; the device under test must be followed to at least 4). `online` numbers vary a little from run to run (the library picks a token's proofs at random); channel funding is deterministic now. It took two changes to the wallet (`src/lib/viewer-wallet.ts`):
+No link, for any wallet, in either mode (asserted; the device under test must be followed to at least 4). The numbers vary a little from run to run: the 17 viewings run at once, so what each wallet holds when another spends varies, and in `online` the library picks a token's proofs at random (channel funding is deterministic now). It took two changes to the wallet (`src/lib/viewer-wallet.ts`):
 - **Standard amounts.** A top-up (and a token received) is minted as proofs of at most 64 sat (`STANDARD_PROOF_CAP`), the rest in powers of two; never one large proof few wallets hold, so neither it nor its change (2,048, 1,024, ...) can be followed. A top-up that would need more than 500 outputs (over 32,000 sat) raises the cap to the next power of two for that top-up.
 - **One proof per funding.** A channel's funding spends the smallest single proof that covers it with its fee, or else the largest proofs, as few as cover it (`inputsFor`). Several small proofs spent together (the pieces of a top-up's odd amount) can show which top-up they came from; one proof, or several of 64, which every wallet holds, cannot. `online` tokens keep the library's selection (exact amounts where the wallet has them).
 
