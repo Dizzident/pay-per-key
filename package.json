@@ -22,6 +22,8 @@
     "mint:build:rr": "sh scripts/build-rr-mint.sh",
     "mint:start:rr": "docker run -d --name ppk-mint-rr -p 127.0.0.1:3341:3341 -e MINT_BACKEND_BOLT11_SAT=FakeWallet -e MINT_INPUT_FEE_PPK=100 -e MINT_LISTEN_HOST=0.0.0.0 -e MINT_LISTEN_PORT=3341 -e MINT_RATE_LIMIT=FALSE -e MINT_PRIVATE_KEY=pay-per-key-local-test-only-rr ppk-nutshell-rr:b7e5bf0 poetry run mint",
     "mint:stop:rr": "docker rm -f ppk-mint-rr",
+    "mint:start:2ks": "docker run -d --name ppk-mint-2ks -p 127.0.0.1:3342:3342 -e MINT_BACKEND_BOLT11_SAT=FakeWallet -e \"MINT_DERIVATION_PATH_LIST=[\\\"m/0'/0'/0'\\\", \\\"m/0'/0'/1'\\\"]\" -e MINT_INPUT_FEE_PPK=100 -e MINT_LISTEN_HOST=0.0.0.0 -e MINT_LISTEN_PORT=3342 -e MINT_RATE_LIMIT=FALSE -e MINT_PRIVATE_KEY=pay-per-key-local-test-only-2ks cashubtc/nutshell:0.22.1 poetry run mint",
+    "mint:stop:2ks": "docker rm -f ppk-mint-2ks",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test --test-concurrency=1 test/*.test.ts",
     "check": "npm run typecheck && npm test",

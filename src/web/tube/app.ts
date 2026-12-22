@@ -285,11 +285,10 @@ async function openWallet() {
 function refreshBalance() {
   $('balance').textContent = wallet && tubeMints ? tubeMints.balanceText() : 'mint offline';
 }
-/** Close a viewing's channels to a server and take the change back; logs what came back. */
-async function settleChannel(keyServer: string, scope: string, say?: (msg: string) => void) {
-  if (!channels) return;
-  const r = await channels.settle(keyServer, { scope }).catch(() => ({ closed: 0, returned: 0 }));
-  if (r.closed) say?.(`closed the payment channel: ${r.returned} sat change back in your wallet (one mint swap)`);
+/** Close every channel of a viewing (key server and seeders) and take the change back; logs what came back. */
+async function settleViewing(s: KeySession, say?: (msg: string) => void) {
+  const r = await s.settleChannels().catch(() => ({ closed: 0, returned: 0 }));
+  if (r.closed) say?.(`closed ${r.closed === 1 ? 'the payment channel' : `${r.closed} payment channels`}: ${r.returned} sat change back in your wallet`);
   refreshBalance();
 }
 // With an external wallet (config.vault), this page is a pocket: it holds only
@@ -830,13 +829,12 @@ async function watch(pk: string, d: string) {
     parts.push(`${s.cost} sat from your wallet in total`);
     if (s.commissionMsat) parts.push(`${fmtMsat(s.commissionMsat)} commission credited to ${site.name}`);
     status.textContent = `Finished: ${parts.join(', ')}.`;
-    if (settings.mode === 'channel') void settleChannel(m.keyServer, s.scope, (msg) => addLog(msg, 'ok')).then(refreshLedger);
-    for (const o of offers.values()) void settleChannel(o.url, s.scope, (msg) => addLog(msg.replace('the payment channel', `the channel to ${mirrorName(o.url)}`), 'ok')).then(refreshLedger);
+    // Every channel of this viewing, whatever offers are current (one dropped since may still hold a channel).
+    void settleViewing(s, (msg) => addLog(msg, 'ok')).then(refreshLedger);
   };
   cleanup = () => {
     stopOffers();
-    if (settings.mode === 'channel' && !video.ended) void settleChannel(m.keyServer, s.scope);
-    if (!video.ended) for (const o of offers.values()) void settleChannel(o.url, s.scope);
+    if (!video.ended) void settleViewing(s);
     clearInterval(adTimer);
     hls.destroy();
     URL.revokeObjectURL(playlist);
@@ -1074,7 +1072,7 @@ function network() {
           ] as const
         ).map(([val, label]) => h('option', { value: String(val), ...(settings.ahead === val ? { selected: '' } : {}) }, label)),
       ),
-      h('span', { class: 'muted small' }, ' (unused prepaid keys are refunded when you leave the video; if the key server stops serving, you lose what you prepaid)'),
+      h('span', { class: 'muted small' }, ' (unused prepaid keys are refunded when you leave the video; if the key server stops serving, you lose what you prepaid. Prepaying can sign for a few keys past your budget, never past the channel: stopping at exactly your budget would show the key server what it is. Anything but one key sets you apart from viewers who keep the default.)'),
     ),
     h(
       'label',

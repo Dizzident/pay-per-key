@@ -153,7 +153,8 @@ export interface ContentTerms {
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'X-Cashu, X-PPK-Channel, X-PPK-Referrer, X-PPK-Commission, Authorization, Content-Type',
-  'Access-Control-Expose-Headers': 'X-Cashu, X-PPK-Channels, X-PPK-Commission-Credited',
+  // (Date: a viewer's locked proofs count their locktime from it, not from the viewer's clock.)
+  'Access-Control-Expose-Headers': 'X-Cashu, X-PPK-Channels, X-PPK-Commission-Credited, Date',
 };
 
 /** A P2PK secret's locktime (unix seconds), or a week from now if it has none. */

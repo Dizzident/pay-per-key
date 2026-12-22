@@ -48,19 +48,40 @@ export interface PrepaidPurse {
   refundAfter: number;
 }
 
+/**
+ * A refund locktime (Unix seconds) that shows nothing of this device's clock,
+ * which may be off by a telling amount: `lockSeconds` from the server's clock
+ * (`serverNow`, e.g. from its Date header) when it is within an hour of ours;
+ * otherwise our clock rounded up to the hour (it then shows only on the rare
+ * viewing whose time falls within the clock's error before an hour).
+ */
+export function lockUntil(lockSeconds: number, serverNow?: number): number {
+  const local = Math.floor(Date.now() / 1000);
+  if (serverNow !== undefined && Number.isFinite(serverNow) && Math.abs(serverNow - local) <= 3600) return Math.floor(serverNow) + lockSeconds;
+  return Math.ceil((local + lockSeconds) / 3600) * 3600;
+}
+
 export async function prepayLocked(
   viewer: LockingWallet,
-  opts: { creatorPubkey: string; count: number; price: number; lockSeconds: number },
+  opts: { creatorPubkey: string; count: number; price: number; lockSeconds: number; /** The key server's clock (see lockUntil). */ now?: number },
 ): Promise<PrepaidPurse> {
   const refund = newSecpKey();
-  const refundAfter = Math.floor(Date.now() / 1000) + opts.lockSeconds;
+  const refundAfter = lockUntil(opts.lockSeconds, opts.now);
   const lock = new P2PKBuilder().addLockPubkey(opts.creatorPubkey).lockUntil(refundAfter).addRefundPubkey(refund.pk).toOptions();
   const denoms = Array.from({ length: opts.count }, () => opts.price);
   const proofs = await viewer.lockOut(opts.count * opts.price, lock, denoms);
   return { creatorPubkey: opts.creatorPubkey, mintUrl: viewer.mintUrl, unit: viewer.unit, proofs, refundSk: refund.sk, refundAfter };
 }
 
-/** Take one prepaid proof worth at least `price` and encode it as a cashuB token (DLEQ kept). */
+/**
+ * Take one prepaid proof worth at least `price` and encode it as a cashuB
+ * token. Its DLEQ proof is kept: the key server accepts it offline only
+ * because the DLEQ shows the mint signed it (acceptLockedProofs). The DLEQ
+ * also lets the key server and the mint, together, find the swap that made
+ * the proof; that swap is this viewing's own prepay (a purse never outlives
+ * its KeySession), so it links nothing across viewings
+ * (test/linkability.test.ts, "locked").
+ */
 export function spendFromPurse(purse: PrepaidPurse, price: number): string | undefined {
   const i = purse.proofs.findIndex((p) => p.amount.toNumber() >= price);
   if (i < 0) return undefined;

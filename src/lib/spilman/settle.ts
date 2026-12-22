@@ -42,13 +42,14 @@ export function keysetInfoFromWallet(wallet: Wallet, id?: string): TrustedKeyset
   };
 }
 
-/** The keyset for new wallet outputs: the channel's while it is active (as the draft recommends), else the wallet's. */
-export function outputKeysetId(wallet: Wallet, channel: SpilmanChannel): string {
-  try {
-    if (wallet.getKeyset(channel.params.keyset_id).isActive) return channel.params.keyset_id;
-  } catch {
-    /* unknown to this wallet */
-  }
+/**
+ * The keyset for new wallet outputs (sweeps, refunds): always the wallet's
+ * own, the one it pays tokens in. The draft recommends the channel's while it
+ * is active; but a channel's keyset is the other party's choice too, and
+ * change in a keyset few wallets use would be recognised wherever it is
+ * spent (test/linkability.test.ts, "two keysets").
+ */
+export function outputKeysetId(wallet: Wallet, _channel: SpilmanChannel): string {
   return wallet.keysetId;
 }
 

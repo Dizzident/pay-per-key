@@ -6,7 +6,7 @@ const sha256Hex = async (data: ArrayBuffer | Uint8Array): Promise<string> => byt
 import { prepayLocked, spendFromPurse, type PrepaidPurse } from '../lib/locked.ts';
 import { levelCount, segmentAt, type Manifest } from '../lib/manifest.ts';
 import type { ViewerWallet } from '../lib/viewer-wallet.ts';
-import type { ChannelPayer } from '../lib/channel-payer.ts';
+import { ChannelRefused, type ChannelPayer } from '../lib/channel-payer.ts';
 import { buyKeyFromAgents, prepayAgent, releaseKeyPrice, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../lib/release.ts';
 
 /** Verified encrypted bytes of one segment at one quality level. */
@@ -134,6 +134,8 @@ export class KeySession {
   private terms?: { price: number; channels: boolean };
   /** This viewing's channels (to the key server and to seeders): opened for it, settled at its end. */
   readonly scope: string;
+  /** Why the key server's channel was refused (ChannelRefused): this viewing pays per key instead. */
+  channelRefused?: string;
 
   constructor(
     readonly manifest: Manifest,
@@ -291,6 +293,35 @@ export class KeySession {
     throw new Error(tampered ? 'mirror served tampered data (nothing paid)' : `no mirror could serve segment ${index} (nothing paid)`);
   }
 
+  /**
+   * The end of this viewing: close every channel opened for it (its scope),
+   * to the key server and to any seeder, including one whose offer has
+   * since been dropped, and take the change back.
+   */
+  async settleChannels(): Promise<{ closed: number; returned: number }> {
+    const out = { closed: 0, returned: 0 };
+    for (const p of new Set([this.opts.channels, this.opts.seedPayer]))
+      if (p) {
+        const r = await p.settle(undefined, { scope: this.scope });
+        out.closed += r.closed;
+        out.returned += r.returned;
+      }
+    return out;
+  }
+
+  /**
+   * How much to sign for at a time: `aheadSegments` keys, at most the
+   * channel. Not capped by the budget: the steps would then show the key
+   * server what is left of it (a lasting setting that sets a viewer apart).
+   * The budget is still kept key by key; credit signed past it is unused
+   * and comes back at the close (a key server that keeps it is cheating,
+   * as with any credit signed ahead).
+   */
+  private ahead(price: number, capacity: number) {
+    const n = this.opts.aheadSegments ?? 1;
+    return Math.max(price, Math.min(n === 0 ? capacity : n * price, capacity));
+  }
+
   keyUrl(index: number) {
     return `${this.manifest.keyServer}/content/${this.manifest.contentId}/key/${index}`;
   }
@@ -379,20 +410,19 @@ export class KeySession {
     const rel = this.opts.release;
     // Channel mode, terms already known: pay straight away, no 402 round trip.
     const known = this.terms;
-    if (known?.channels && known.price <= seg.price && this.opts.mode === 'channel' && this.opts.channels && !rel?.prefer && this.spent + known.price <= this.opts.budget) {
+    if (known?.channels && known.price <= seg.price && this.opts.mode === 'channel' && this.opts.channels && !this.channelRefused && !rel?.prefer && this.spent + known.price <= this.opts.budget) {
       const ref = this.opts.referral;
       const refHeaders: Record<string, string> = ref && ref.percent > 0 ? { 'X-PPK-Referrer': ref.pubkey, 'X-PPK-Commission': String(ref.percent) } : {};
       const price = known.price;
       const remaining = this.manifest.segments.length - index;
       const capacity = channelCapacity(remaining, price);
-      const n = this.opts.aheadSegments ?? 1;
-      const ahead = Math.max(price, Math.min(n === 0 ? capacity : n * price, capacity, this.opts.budget - this.spent)); // never signed past the budget
       let r: Awaited<ReturnType<NonNullable<SessionOptions['channels']>['buy']>> | undefined;
       try {
-        r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead, scope: this.scope }, refHeaders);
+        r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope }, refHeaders);
       } catch (e) {
+        if (e instanceof ChannelRefused) this.channelRefused = e.message;
         // Key server down: with release agents, take the full path below (it routes around it); else stop, as before.
-        if (!rel) return fail(`could not pay through a channel: ${(e as Error).message}`);
+        else if (!rel) return fail(`could not pay through a channel: ${(e as Error).message}`);
         r = undefined;
       }
       if (r) {
@@ -420,22 +450,24 @@ export class KeySession {
     const refHeaders: Record<string, string> = ref && ref.percent > 0 ? { 'X-PPK-Referrer': ref.pubkey, 'X-PPK-Commission': String(ref.percent) } : {};
 
     // 3a. A payment channel: one signature, no mint call (one swap the first time, to open it).
-    if (this.opts.mode === 'channel' && this.opts.channels && challenge.headers.get('X-PPK-Channels')) {
+    if (this.opts.mode === 'channel' && this.opts.channels && !this.channelRefused && challenge.headers.get('X-PPK-Channels')) {
       const remaining = this.manifest.segments.length - index;
       const capacity = channelCapacity(remaining, price);
-      let res: Response;
+      let res: Response | undefined;
       try {
-        const n = this.opts.aheadSegments ?? 1;
-        const ahead = Math.max(price, Math.min(n === 0 ? capacity : n * price, capacity, this.opts.budget - this.spent)); // never signed past the budget
-        const r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead, scope: this.scope }, refHeaders);
+        const r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope }, refHeaders);
         res = r.res;
         if (r.opened) this.opts.onEvent({ type: 'channel', capacity: r.opened.capacity });
       } catch (e) {
-        return fail(`could not pay through a channel: ${(e as Error).message}`);
+        // Refused for privacy (nothing spent): pay this viewing per key instead.
+        if (!(e instanceof ChannelRefused)) return fail(`could not pay through a channel: ${(e as Error).message}`);
+        this.channelRefused = e.message;
       }
-      this.spent += price; // signed over: the key server can claim it whatever happens next
-      if (res.status !== 200) return fail(`key server refused the channel payment (${res.status}: ${await res.text()})`);
-      return this.accept(index, res, price, cipher, t0, 'by channel signature');
+      if (res) {
+        this.spent += price; // signed over: the key server can claim it whatever happens next
+        if (res.status !== 200) return fail(`key server refused the channel payment (${res.status}: ${await res.text()})`);
+        return this.accept(index, res, price, cipher, t0, 'by channel signature');
+      }
     }
 
     // 3b. Pay: a prepaid locked proof if the creator accepts them, else a fresh bearer token.
@@ -445,7 +477,8 @@ export class KeySession {
         const remaining = this.manifest.segments.length - index;
         const affordable = Math.floor((this.opts.budget - this.spent) / Math.max(price, 1));
         const count = Math.max(1, Math.min(remaining, affordable));
-        this.purse = await prepayLocked(this.wallet, { creatorPubkey: pr.nut10.data, count, price, lockSeconds: 3600 });
+        // The locktime counts from the key server's clock (its Date header), not this device's.
+        this.purse = await prepayLocked(this.wallet, { creatorPubkey: pr.nut10.data, count, price, lockSeconds: 3600, now: Date.parse(challenge.headers.get('Date') ?? '') / 1000 });
         this.opts.onEvent({ type: 'prepaid', count, amount: count * price });
       }
       token = spendFromPurse(this.purse, price);
