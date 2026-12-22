@@ -122,6 +122,8 @@ export class ChannelPayer {
   private base = new Map<string, string>();
   /** Channels this payer forgot (given away, checked, never funded): dropped from the store whoever else wrote them. */
   private readonly forgotten = new Set<string>();
+  /** Set by forgetGiven until written: every channel kept for a check is dropped from the store, whichever tab kept it. */
+  private dropGiven = false;
   private readonly writes = { last: Promise.resolve() as Promise<unknown> };
 
   private constructor(
@@ -173,6 +175,7 @@ export class ChannelPayer {
     const changed = (id: string) => now.has(id) && this.base.get(id) !== now.get(id);
     const out: unknown[] = [];
     const seen = new Set<string>();
+    const dropped: string[] = [];
     for (const e of stored) {
       if (!isCurrent(e)) {
         out.push(e);
@@ -180,11 +183,23 @@ export class ChannelPayer {
       }
       seen.add(e.channel_id);
       if (this.forgotten.has(e.channel_id)) continue;
+      if (this.dropGiven && e.state === 'given' && !now.has(e.channel_id)) {
+        dropped.push(e.channel_id);
+        continue;
+      }
       out.push(changed(e.channel_id) ? this.channels.find((c) => c.channel_id === e.channel_id) : e);
     }
     // Opened here (or changed here after another tab dropped it): added. Unchanged and gone from the store: another tab forgot it.
     for (const c of this.channels) if (!seen.has(c.channel_id) && changed(c.channel_id)) out.push(c);
-    return { data: JSON.stringify(out), written: () => void (this.base = now) };
+    const dropping = this.dropGiven;
+    return {
+      data: JSON.stringify(out),
+      written: () => {
+        this.base = now;
+        for (const id of dropped) this.forgotten.add(id);
+        if (dropping) this.dropGiven = false;
+      },
+    };
   }
 
   /** The NUT-XX sender for a stored channel; it reads and writes the stored object itself. */
@@ -494,9 +509,54 @@ export class ChannelPayer {
     void this.save().catch(() => undefined);
   }
 
-  /** Given channels whose check is due. */
+  /** Given channels whose check is due (and that no other tab has checked or forgotten since: see stillStored). */
   givenDue(now = Math.floor(Date.now() / 1000)): string[] {
-    return this.channels.filter((c) => c.state === 'given' && (c.checkAfter ?? 0) <= now).map((c) => c.channel_id);
+    const stored = this.storedIds();
+    return this.channels.filter((c) => c.state === 'given' && (c.checkAfter ?? 0) <= now && (!stored || stored.has(c.channel_id))).map((c) => c.channel_id);
+  }
+
+  /**
+   * The channel ids in the store now, if it can be read at once (localStorage):
+   * a channel kept for a check that another tab has since checked, or forgot
+   * when the viewer turned the check off, is not in it any more.
+   */
+  private storedIds(): Set<string> | undefined {
+    if (!this.store?.read) return undefined;
+    try {
+      const all = JSON.parse(this.store.read() ?? '[]') as unknown;
+      return new Set(Array.isArray(all) ? all.filter(isCurrent).map((c) => c.channel_id) : []);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The viewer turned the opt-in check off: forget every channel kept for a
+   * check, in this payer and in the store (those other tabs kept too).
+   * Nothing about them is kept on the device. Returns how many were
+   * forgotten.
+   */
+  async forgetGiven(): Promise<number> {
+    const ids = new Set(this.channels.filter((c) => c.state === 'given').map((c) => c.channel_id));
+    for (const id of this.storedGiven()) ids.add(id);
+    for (const c of this.channels.filter((x) => x.state === 'given')) {
+      this.channels.splice(this.channels.indexOf(c), 1);
+      this.senders.delete(c.channel_id);
+      this.forgotten.add(c.channel_id);
+    }
+    this.dropGiven = true;
+    await this.save();
+    return ids.size;
+  }
+
+  /** Ids of channels kept for a check in the store (empty if it cannot be read at once). */
+  private storedGiven(): string[] {
+    try {
+      const all = JSON.parse(this.store?.read?.() ?? '[]') as unknown;
+      return Array.isArray(all) ? all.filter(isCurrent).filter((c) => c.state === 'given').map((c) => c.channel_id) : [];
+    } catch {
+      return [];
+    }
   }
 
   /**
@@ -511,6 +571,15 @@ export class ChannelPayer {
    */
   checkGiven(channelId: string): Promise<{ returned: number; done: boolean }> {
     return this.serial(async () => {
+      const stored = this.storedIds();
+      if (stored && !stored.has(channelId)) {
+        // Checked by another tab, or forgotten when the viewer turned the check off: nothing to ask.
+        const i = this.channels.findIndex((c) => c.channel_id === channelId && c.state === 'given');
+        if (i >= 0) this.channels.splice(i, 1);
+        this.senders.delete(channelId);
+        this.forgotten.add(channelId);
+        return { returned: 0, done: true };
+      }
       const r = await this.settleNow(undefined, { only: channelId });
       const c = this.channels.find((x) => x.channel_id === channelId);
       if (c?.state !== 'closed') return { returned: r.returned, done: false };
