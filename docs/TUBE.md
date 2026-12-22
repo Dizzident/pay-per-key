@@ -468,7 +468,7 @@ What is left:
 
 ### Cost (`scripts/bench-ohttp.ts`; PERFORMANCE.md has the table)
 
-At 50 ms latency per request, the first key comes 59–74 ms later than direct (about one round trip: the key server's gateway key on first contact), and each later request 2–8 ms later. The relay used 0.6–2 ms of CPU per request (4 ms per MB of large segments). It carried 1.9% more bytes than the segments themselves with 1.5–4.4 MB segments, and 18% more with 72 KB ones, where the 1 KiB key and mint messages count. That is the price of hiding the address from every server, so **OHTTP is the default** (Required), with Off for those who don't want it.
+At 50 ms latency per request, the first key comes 59–74 ms later than direct (about one round trip: the key server's gateway key on first contact), and each later request 2–8 ms later. A relay that is 25 ms from the gateways adds that to every request: 197 ms on the first key, 110 ms on each segment in per-segment payment. The relay used 0.6–2 ms of CPU per request (4 ms per MB of large segments). It carried 1.9% more bytes than the segments themselves with 1.5–4.4 MB segments, and 18% more with 72 KB ones, where the 1 KiB key and mint messages count. That is the price of hiding the address from every server, so **OHTTP is the default** (Required), with Off for those who don't want it.
 
 ### Tests
 
