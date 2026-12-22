@@ -114,7 +114,9 @@ async function watch(page: Page, title: string) {
   expect(ch.params.capacity === total * 2 && ch.balance === ch.params.capacity, `one signature prepaid the whole video (${ch.balance} sat for ${total} keys)`);
   expect(ch.state === 'closed' && ch.used < ch.balance, `left after ${ch.used / 2} keys; the channel closed`);
   expect(start - end <= ch.used + 4, `paid ${start - end} sat: the ${ch.used} sat used plus fees, not the ${ch.balance} sat prepaid`);
-  // Closing the tab instead: the next visit settles what was left open.
+  // Closing the tab instead. The next visit does NOT take the leftover back by
+  // itself (that would link the abandoned viewing to this visit, GAPS V2); the
+  // viewer can, knowingly, from Network & wallet.
   await page.locator('.grid .card', { hasText: 'Zone plate' }).click();
   await page.waitForSelector('.checks li:has-text("signature is valid")', { timeout: 15_000 });
   await page.waitForSelector('video[data-ready]', { timeout: 60_000 }); // the player is ready: play now works
@@ -127,10 +129,19 @@ async function watch(page: Page, title: string) {
   await again.goto(COMMONS);
   await again.evaluate((s) => Object.entries(JSON.parse(s) as Record<string, string>).forEach(([k, v]) => localStorage.setItem(k, v)), storage);
   await again.reload();
-  await allClosed(again);
-  await again.waitForTimeout(500);
-  const back = parseInt(await again.locator('#balance').innerText());
-  expect(back > beforeClose, `after closing the tab mid-video, the next visit got the unused credit back (${beforeClose} -> ${back} sat)`);
+  await again.waitForSelector('.grid .card');
+  await again.waitForTimeout(4000); // time for any automatic settling to have happened
+  const stayed = parseInt(await again.locator('#balance').innerText());
+  expect(stayed === beforeClose, `after closing the tab mid-video, the next visit does not take the leftover back by itself (${beforeClose} -> ${stayed} sat)`);
+  await again.goto(`${COMMONS}#/network`);
+  const note = again.locator('p', { hasText: 'closing the tab' });
+  await note.waitFor({ timeout: 15_000 });
+  expect(/\d+ sat wait in channels/.test(await note.innerText()), `Network & wallet says what is waiting and what taking it back reveals: ${(await note.innerText()).slice(0, 60)}…`);
+  await again.click('button:has-text("Close all and take the change back")');
+  const back = await again
+    .waitForFunction((b) => parseInt(document.querySelector('#balance')?.textContent ?? '0') > b, beforeClose, { timeout: 30_000 })
+    .then(() => again.locator('#balance').innerText().then((t) => parseInt(t)), () => stayed);
+  expect(back > beforeClose, `the viewer's click took the unused credit back (${beforeClose} -> ${back} sat)`);
   await again.close();
 }
 
