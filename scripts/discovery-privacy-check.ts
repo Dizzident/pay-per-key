@@ -19,7 +19,8 @@ import { KIND, POW, RelayPool, now, parseVideo, pubkeyOf, sign, signWithPow, vid
 import { curationTemplate } from '../src/tube/curation.ts';
 import { startRelay } from '../src/tube/relay.ts';
 
-const { values: a } = parseArgs({ options: { browser: { type: 'string', default: '/usr/bin/brave' } } });
+const { values: a, positionals } = parseArgs({ options: { browser: { type: 'string', default: '/usr/bin/brave' } }, allowPositionals: true });
+if (positionals[0]) a.browser = positionals[0]; // like the other smokes: <browser> as the first argument
 const root = fileURLToPath(new URL('../tube/', import.meta.url));
 const newSk = () => bytesToHex(generateSecretKey());
 

@@ -103,7 +103,9 @@ export async function gatherCandidates(q: Querier, o: { limit?: number; now?: nu
   const book = new IdentityBook(o.pins, 0);
   if (authors.length) await book.resolve(q, authors);
   const kept = book.latestPerIdentity([...byAddress.values()].filter((v) => book.accepts(v.event)));
-  const profiles = authors.length ? await ask([{ kinds: [KIND.profile, KIND.blossomServers], authors }]) : [];
+  // Curators' names too: every list's author, so this stays the same for every viewer.
+  const named = [...new Set([...authors, ...lists.map((l) => l.curator)])].sort().slice(0, limit);
+  const profiles = named.length ? await ask([{ kinds: [KIND.profile, KIND.blossomServers], authors: named }]) : [];
   const sellers = new Map<string, Set<string>>();
   for (const ev of first) {
     if (ev.kind !== KIND.seedOffer) continue;
