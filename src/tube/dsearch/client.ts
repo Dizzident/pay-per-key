@@ -38,8 +38,9 @@ export type Mode = 'full' | 'bucket' | 'query';
 export const REVEALS: Record<Mode, string> = {
   full: 'Nothing about your searches: every viewer downloads the same whole index; the node learns only that this index was downloaded, and when.',
   bucket:
-    'In practice, your search words: from which shards you fetch (the shard of each word, then the shards of its results), the node that serves them can work out your search words (measured: the word exactly in 29 of 32 one-word searches at 100,000 videos, 32 of 32 at 1,000,000). Not your address (OHTTP), not who paid.',
-  query: 'Your search words, to the node that answers (and the results it sends). Not your address (OHTTP), not who paid. A node that also runs a key server, or works with one, can guess from timing which result you then watch.',
+    'In practice, your search words: from which shards you fetch (the shard of each word, then the shards of its results), the node that serves them can work out your search words (measured on synthetic catalogues: the word exactly in 24 of 26 one-word searches at 10,000 videos, 29 of 31 at 100,000, 32 of 32 at 1,000,000). Not your address (OHTTP), not who paid.',
+  query:
+    'Your search words, to the node that answers (and the results it sends). Not your address (OHTTP), not who paid. The relay, which knows your address, learns from the size of the answer roughly how common your search words are. A node that also runs a key server, or works with one, can guess from timing which result you then watch.',
 };
 
 export interface NodeOffer {
