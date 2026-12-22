@@ -235,6 +235,23 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     }
     return r;
   };
+  /** Credit a referring site (millisats), in the current epoch. */
+  const creditReferrer = (referrer: string, msat: number) => {
+    const r = referralNow(referrer);
+    if (epochSec > 0) {
+      r.pendingMsat = (r.pendingMsat ?? 0) + msat;
+      r.epoch = epochNow();
+    } else r.owedMsat += msat;
+    referrals.put(referrer, r);
+    stats.commissionCreditedMsat += msat;
+  };
+  /**
+   * The site that referred each channel's viewer, and its percent, from the
+   * channel's first paid key: a close that keeps more than the keys sold (a
+   * viewing cut short gives the rest of its channel away, maybe after the page
+   * is gone) credits the site its share of that too. Kept until the close.
+   */
+  const channelReferral = db.table<{ referrer: string; percent: number }>('channel-referral');
   const lockedPubkey = opts.locked ? secpPublicKey(opts.locked.privkey) : undefined;
   /** Secrets of locked proofs already accepted, kept until their lock expires (after that they are refused anyway). */
   const seen = {
@@ -335,7 +352,29 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     opts.channels && channelSk
       ? purses.map((p) => [
           p.url,
-          startChannelReceiver({ ...opts.channels!, watchtower: p.primary ? watchtower : undefined, wallet: p.wallet, mintUrl: p.url, unit, privkey: channelSk, stats, items: 'keys', log, db: p.db, collect: (proofs, sk) => p.redeem(proofs, sk).finally(afterIncome) }),
+          startChannelReceiver({
+            ...opts.channels!,
+            watchtower: p.primary ? watchtower : undefined,
+            wallet: p.wallet,
+            mintUrl: p.url,
+            unit,
+            privkey: channelSk,
+            stats,
+            items: 'keys',
+            log,
+            db: p.db,
+            collect: (proofs, sk) => p.redeem(proofs, sk).finally(afterIncome),
+            onClosed: (id, c) => {
+              const ref = channelReferral.get(id);
+              if (!ref) return;
+              channelReferral.delete(id);
+              const surplus = c.balance - c.consumed;
+              if (surplus <= 0) return;
+              const msat = Math.floor((surplus * 1000 * ref.percent) / 100);
+              creditReferrer(ref.referrer, msat);
+              log(`credited ${msat} msat (${ref.percent}%) to referring site ${ref.referrer.slice(0, 8)} on ${surplus} ${unit} closed beyond the keys sold`);
+            },
+          }),
         ])
       : [],
   );
@@ -535,13 +574,10 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     if (/^[0-9a-f]{64}$/.test(referrer) && asked > 0 && terms && terms.max > 0 && (!terms.sites?.length || terms.sites.includes(referrer))) {
       const percent = Math.min(asked, terms.max);
       const msat = Math.floor((seg.price * 1000 * percent) / 100);
-      const r = referralNow(referrer);
-      if (epochSec > 0) {
-        r.pendingMsat = (r.pendingMsat ?? 0) + msat;
-        r.epoch = epochNow();
-      } else r.owedMsat += msat;
-      referrals.put(referrer, r);
-      stats.commissionCreditedMsat += msat;
+      creditReferrer(referrer, msat);
+      // Paid by channel: the rest of the channel, if it closes above what was sold, is shared the same way.
+      const chId = typeof channelHeader === 'string' ? parsePaymentHeader(channelHeader)?.channel_id : undefined;
+      if (chId && !channelReferral.has(chId)) channelReferral.put(chId, { referrer, percent }, Math.floor(Date.now() / 1000) + 7 * 86_400);
       extra['X-PPK-Commission-Credited'] = String(msat);
       log(`credited ${msat} msat (${percent}%) to referring site ${referrer.slice(0, 8)}`);
     }

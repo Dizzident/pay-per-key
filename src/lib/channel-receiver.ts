@@ -77,6 +77,12 @@ export interface ChannelReceiverOptions {
   /** What is sold, for log lines ("keys", "segments"). */
   items?: string;
   /**
+   * After a close: the balance it closed at, and the value of the items sold
+   * on the channel. More than sold: credit signed ahead and kept, or the rest
+   * of a channel the payer gave away (docs/CHANNELS.md, "Leftover channels").
+   */
+  onClosed?: (channelId: string, closed: { balance: number; consumed: number }) => void;
+  /**
    * Where channels are kept. Every payment is written here before it is
    * accepted, so a restart loses neither money (the latest signed balance)
    * nor track of what was already sold against it. Without it, channels
@@ -366,6 +372,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     persist(id);
     o.stats.channelsClosed++;
     o.log(`closed channel ${id.slice(0, 8)} (${why}): ${out.reply.balance} ${o.unit} over ${u.sales} ${o.items ?? 'sales'}, +${net} ${o.unit} after fees, two mint swaps in all`);
+    o.onClosed?.(id, { balance: out.reply.balance, consumed: u.consumed });
     return u.closed;
   }
 
