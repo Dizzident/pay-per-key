@@ -115,8 +115,22 @@ became PAID 1.5 s after it was created with nobody paying, and a melt at
 code drives NUT-04/05 correctly, in the right order, and keeps the books on
 both sides, including failure and recovery (forced with FakeWallet's
 per-invoice description overrides). They do not prove that value crossed
-from one mint to the other. That needs two mints on real Lightning nodes,
-for example two regtest LND/CLN nodes with a channel between them.
+from one mint to the other.
+
+**On real Lightning they can (2026-12-21).** `npm run regtest:up` runs two
+mints on two LND regtest nodes with a channel between them, and
+`test/regtest.test.ts` shows:
+- value leaving one mint and arriving at the other;
+- the channel balances moving by exactly the amount;
+- refused payments, and payments hung in flight across a restart.
+
+See [REGTEST.md](REGTEST.md). It found two bugs:
+- a hung melt blocked the purse;
+- a pending melt's change was lost after a crash.
+
+Both are fixed. Moves and `payInvoice` now run the melt outside the wallet's
+queue, and a key server settles moves still in flight every 30 s
+(`settleMovesMs`).
 
 ### Costs and limits
 

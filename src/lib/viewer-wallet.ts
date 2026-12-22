@@ -135,11 +135,12 @@ export class ViewerWallet {
    * payment the proofs stay ours. If it is still in flight they are held
    * aside (saved, not spendable) until settlePending() learns the outcome.
    */
-  async payInvoice(bolt11: string): Promise<InvoicePayment> {
+  async payInvoice(bolt11: string, opts: { /** How long to wait for the mint's answer before reporting the payment in flight (default 60 s). */ waitMs?: number } = {}): Promise<InvoicePayment> {
     const q = await this.wallet.createMeltQuoteBolt11(bolt11);
     const amount = q.amount.toNumber();
     const need = amount + q.fee_reserve.toNumber();
-    return this.serial(async () => {
+    const base = { amount, quote: q.quote };
+    const { send, held } = await this.serial(async () => {
       const { keep, send } = this.wallet.selectProofsToSend(this.proofs, need, true);
       const inputFee = this.wallet.getFeesForProofs(send).toNumber();
       if (!send.length || total(send) - inputFee < need) throw new Error(`insufficient balance: have ${this.balance}, need ${need + inputFee} (invoice, fee reserve and input fee)`);
@@ -148,40 +149,51 @@ export class ViewerWallet {
       this.proofs = keep;
       this.pendingMelts.push(held);
       await this.save();
-      const drop = () => this.pendingMelts.splice(this.pendingMelts.indexOf(held), 1);
-      try {
-        const r = await this.wallet.meltProofsBolt11(q, send);
-        if (r.quote.state === MeltQuoteState.PAID) {
-          drop();
-          this.proofs.push(...r.change);
+      return { send, held };
+    });
+    // Applied once, in the wallet's queue; a no-op for the proofs if settlePending() got there first.
+    const apply = (o: { r?: Awaited<ReturnType<Wallet['meltProofsBolt11']>>; e?: Error }) =>
+      this.serial(async (): Promise<InvoicePayment> => {
+        const mine = this.pendingMelts.includes(held);
+        const resolve = async (back: Proof[]) => {
+          if (!mine) return;
+          this.pendingMelts.splice(this.pendingMelts.indexOf(held), 1);
+          this.proofs.push(...back);
           await this.save();
-          return { state: 'paid', amount, fee: total(send) - total(r.change) - amount, quote: q.quote };
+        };
+        if (o.r?.quote.state === MeltQuoteState.PAID) {
+          await resolve(o.r.change);
+          return { ...base, state: 'paid', fee: total(send) - total(o.r.change) - amount };
         }
-        if (r.quote.state === MeltQuoteState.UNPAID) {
-          drop();
-          this.proofs.push(...send);
-          await this.save();
-          return { state: 'failed', amount, fee: 0, quote: q.quote, detail: 'the mint could not pay the invoice' };
+        if (o.r?.quote.state === MeltQuoteState.UNPAID) {
+          await resolve(send);
+          return { ...base, state: 'failed', fee: 0, detail: 'the mint could not pay the invoice' };
         }
-        return { state: 'pending', amount, fee: 0, quote: q.quote, detail: 'payment in flight' };
-      } catch (e) {
+        if (o.r) return { ...base, state: 'pending', fee: 0, detail: 'payment in flight' };
         // No answer, or an error: the proofs' state at the mint says what happened.
+        const detail = o.e?.message;
         const states = await this.wallet.checkProofsStates(send).catch(() => []);
         if (states.length === send.length && states.every((st) => st.state === 'UNSPENT')) {
-          drop();
-          this.proofs.push(...send);
-          await this.save();
-          return { state: 'failed', amount, fee: 0, quote: q.quote, detail: (e as Error).message };
+          await resolve(send);
+          return { ...base, state: 'failed', fee: 0, detail };
         }
         if (states.length === send.length && states.every((st) => st.state === 'SPENT')) {
           // Paid, but the answer (and with it any change) was lost.
-          drop();
-          await this.save();
-          return { state: 'paid', amount, fee: total(send) - amount, quote: q.quote, detail: 'change lost with the answer' };
+          await resolve([]);
+          return { ...base, state: 'paid', fee: total(send) - amount, detail: 'change lost with the answer' };
         }
-        return { state: 'pending', amount, fee: 0, quote: q.quote, detail: (e as Error).message };
-      }
-    });
+        return { ...base, state: 'pending', fee: 0, detail };
+      });
+    // The melt runs outside the wallet's queue: over real Lightning a payment
+    // can stay in flight for minutes, and the wallet must stay usable meanwhile.
+    const answer = this.wallet.meltProofsBolt11(q, send).then((r) => ({ r }), (e: Error) => ({ e }));
+    let timer: Parameters<typeof clearTimeout>[0];
+    const first = await Promise.race([answer, new Promise<undefined>((res) => (timer = setTimeout(res, opts.waitMs ?? 60_000)))]);
+    clearTimeout(timer);
+    if (first) return apply(first);
+    // Still in flight: answer now, and apply the mint's answer (with its change) when it comes.
+    void answer.then(apply).catch(() => undefined);
+    return { ...base, state: 'pending', fee: 0, detail: 'payment in flight' };
   }
 
   /** Ask the mint about Lightning payments still in flight: failed ones give their proofs back. Returns how many were resolved. */

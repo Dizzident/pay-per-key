@@ -165,6 +165,23 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 - **Finding:** no Nostr key-rotation NIP is merged (checked 2026-12-21). NIP-D8 is the open draft that keeps the identity key as the identifier.
 - **Deviation:** no OpenTimestamps. Conflicts are contested instead of ordered, and pins are trust on first use.
 
+## Phase 12: Real conditions: Lightning, mint capacity, networks, audit packet ✅ COMPLETED (2026-12-21)
+- ✅ **Mints on real (test) Lightning** (docs/REGTEST.md):
+  - `npm run regtest:up` / `regtest:down`: bitcoind, two LND nodes with a channel, a Nutshell mint on each. Images pinned by digest; everything bound to 127.0.0.1.
+  - `test/regtest.test.ts`: value leaves mint A and arrives at mint B, and the channel balances move by exactly the amount; refused payments; payments hung in flight across a restart; a key server's hung move.
+  - The existing channel and key-server tests pass unchanged against a regtest mint (`test/lib/regtest-payer.ts`).
+- ✅ **Two bugs FakeWallet hid, fixed:**
+  - a hung melt blocked the purse's lock;
+  - a pending melt's change was lost after a crash.
+
+  Melts now run outside the lock, the key server settles moves every 30 s, and a move records its change outputs' exact NUT-13 counters.
+- ✅ **Mint capacity** (docs/PERFORMANCE.md, `scripts/bench-mint.ts`): one Nutshell process on SQLite serves about 200 concurrent viewers in `online` mode, or about 5,000 with channels. It is CPU-bound, and above about 100 swaps/s SQLite lock errors appear.
+- ✅ **Real network conditions** (docs/PERFORMANCE.md, `scripts/bench-network.ts`): kernel netem (latency, rate, loss) in an unprivileged network namespace. The single-video player now has every quality level, as ppk·tube has.
+- ✅ **Security review packet** (docs/SECURITY_REVIEW.md). Three of its observations were confirmed and fixed:
+  - a proof listed twice in one locked payment counted twice;
+  - locked proofs without a locktime could be replayed once their record expired;
+  - a move's crash recovery could re-add outputs the purse had handed out.
+
 ## Later / open
 - The channel draft's V3 extension (MuSig2 cooperative close).
 - Watchtower: close expiring channels for offline creators (separate channel and payout keys first).
@@ -173,7 +190,7 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 - Commission escrow or atomic splits, so a site need not trust the creator's key server to pay what it owes.
 - Curators (NIP-51 lists) as chosen recommendation sources; paying mirrors per byte with the same 402 flow; pay-to-comment against spam (NIP-61 nutzaps).
 - OpenTimestamps (NIP-03) on key-rotation events, so conflicting commitments can be ordered.
-- Mints on real Lightning (regtest) to show a move between mints end to end; federated mints.
+- Federated mints; Nutshell on PostgreSQL with several workers (mint capacity past one core).
 - ⏳ A threshold key-release committee, so the creator doesn't need to stay online.
 - ⏳ A ZK eligibility proof (age) via Longfellow ZK or Self.
 - ⏳ Manifest discovery and distribution over Nostr; segment distribution over BitTorrent or IPFS.

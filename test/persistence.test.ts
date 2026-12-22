@@ -61,7 +61,7 @@ test('a key server restart loses no money and reopens no replays', async (t) => 
   assert.equal((await buy(1, { 'X-PPK-Channel': await payHeader(3, path(1)) })).status, 200, 'the second from credit');
 
   // ---- locked proofs accepted offline, not yet redeemed
-  const lock = new P2PKBuilder().addLockPubkey(creator.pk).toOptions();
+  const lock = new P2PKBuilder().addLockPubkey(creator.pk).lockUntil(Math.floor(Date.now() / 1000) + 7200).addRefundPubkey(newSecpKey().pk).toOptions();
   const lockedToken = getEncodedToken({ mint: MINT, unit: 'sat', proofs: await wallet.lockOut(2, lock, [2]) });
   assert.equal((await buy(2, { 'X-Cashu': lockedToken })).status, 200);
   assert.equal(ks.stats.pendingLocked, 1);

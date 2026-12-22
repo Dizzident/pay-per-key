@@ -158,8 +158,10 @@ export async function checkSharePayment(
   const now = Math.floor(Date.now() / 1000);
   const creatorPart: Proof[] = [];
   const fee: Proof[] = [];
+  const inThis = new Set<string>();
   for (const p of proofs) {
-    if (o.seen.has(p.secret)) return { ok: false, reason: 'proof already presented' };
+    if (o.seen.has(p.secret) || inThis.has(p.secret)) return { ok: false, reason: 'proof already presented' };
+    inThis.add(p.secret);
     let kind: string, data: { data: string; tags?: string[][] };
     try {
       [kind, data] = parseP2PKSecret(p.secret) as [string, { data: string; tags?: string[][] }];

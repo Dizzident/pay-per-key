@@ -77,8 +77,11 @@ export async function acceptLockedProofs(
   opts: { creatorPubkey: string; minLockSeconds: number; seen: { has(secret: string): boolean; add(secret: string): unknown } },
 ): Promise<LockedCheck> {
   const now = Math.floor(Date.now() / 1000);
+  const inThis = new Set<string>();
   for (const p of proofs) {
-    if (opts.seen.has(p.secret)) return { ok: false, reason: 'proof already presented' };
+    // Twice in one payment would count twice here; the mint would only take it once.
+    if (opts.seen.has(p.secret) || inThis.has(p.secret)) return { ok: false, reason: 'proof already presented' };
+    inThis.add(p.secret);
     let kind: string, data: { data: string; tags?: string[][] };
     try {
       [kind, data] = parseP2PKSecret(p.secret) as [string, { data: string; tags?: string[][] }];
@@ -89,8 +92,11 @@ export async function acceptLockedProofs(
     const tag = (name: string) => data.tags?.find((t) => t[0] === name)?.slice(1);
     // Extra spending keys would let someone else redeem it before us.
     if (tag('pubkeys')?.length || (tag('n_sigs') && tag('n_sigs')![0] !== '1')) return { ok: false, reason: 'lock admits other spenders' };
+    // A locktime is required: the record of used secrets expires after it, so without one an
+    // old, redeemed proof would be accepted again once its record is pruned.
     const locktime = tag('locktime');
-    if (locktime && Number(locktime[0]) < now + opts.minLockSeconds) return { ok: false, reason: 'refund locktime too soon' };
+    if (!locktime) return { ok: false, reason: 'no refund locktime: pay online instead' };
+    if (!(Number(locktime[0]) >= now + opts.minLockSeconds)) return { ok: false, reason: 'refund locktime too soon' };
   }
   const { invalid } = await verifyMintSignatures(proofs, (id) => wallet.getKeyset(id), { require: true });
   if (invalid.length) return { ok: false, reason: 'missing or invalid DLEQ (not signed by the mint)' };

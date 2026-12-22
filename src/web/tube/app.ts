@@ -708,6 +708,7 @@ async function watch(pk: string, d: string) {
     autoStartLoad: false,
     maxBufferLength: 8,
     maxMaxBufferLength: 12,
+    startLevel: 0, // lowest quality first, then up: much faster first frame on slow links (docs/PERFORMANCE.md)
     keyLoadPolicy: { default: { maxTimeToFirstByteMs: 20_000, maxLoadTimeMs: 30_000, timeoutRetry: null, errorRetry: null } },
   });
   hls.on(Hls.Events.ERROR, (_e, data) => {

@@ -73,11 +73,23 @@ describe('fee-amortised locked payments (needs a local test mint)', { skip: mint
   });
 
   it('rejects a locked proof presented twice', async () => {
-    const t = token(await lockWith(new P2PKBuilder().addLockPubkey(creatorLock.pk).toOptions()));
+    const long = () => new P2PKBuilder().addLockPubkey(creatorLock.pk).lockUntil(now() + 7200).addRefundPubkey(newSecpKey().pk).toOptions();
+    const t = token(await lockWith(long()));
     assert.equal((await buy(t, 0)).status, 200);
     const replay = await buy(t, 1);
     assert.equal(replay.status, 400);
     assert.match(await replay.text(), /already presented/);
+    // The same proof listed twice in one payment counts once: a 1-sat proof twice does not pay a 2-sat key, nor two keys.
+    const [p] = await lockWith(long());
+    const twice = await buy(token([p!, p!]), 2);
+    assert.equal(twice.status, 400);
+    assert.match(await twice.text(), /already presented/);
+  });
+
+  it('rejects a lock with no refund locktime (its used-secret record could not expire safely)', async () => {
+    const res = await buy(token(await lockWith(new P2PKBuilder().addLockPubkey(creatorLock.pk).toOptions())));
+    assert.equal(res.status, 400);
+    assert.match(await res.text(), /no refund locktime/);
   });
 
   it('rejects a proof locked to someone else', async () => {
@@ -100,7 +112,7 @@ describe('fee-amortised locked payments (needs a local test mint)', { skip: mint
   });
 
   it('rejects forged or unproven proofs (DLEQ required offline)', async () => {
-    const [a, b] = await lockWith(new P2PKBuilder().addLockPubkey(creatorLock.pk).toOptions(), 2);
+    const [a, b] = await lockWith(new P2PKBuilder().addLockPubkey(creatorLock.pk).lockUntil(now() + 7200).addRefundPubkey(newSecpKey().pk).toOptions(), 2);
     const forged = { ...a!, C: b!.C }; // signature belongs to a different secret
     const r1 = await buy(token([forged]));
     assert.equal(r1.status, 400);

@@ -35,6 +35,8 @@ export interface KeyServerOptions {
   overflow?: 'refuse' | 'move';
   /** Smallest move worth its Lightning fee (default 10). */
   minMove?: number;
+  /** How often to ask the mints about moves still in flight (default 30 s). */
+  settleMovesMs?: number;
   unit?: string;
   port?: number;
   host?: string;
@@ -177,7 +179,7 @@ function httpAuth(header: string | undefined, method: string, path: string): Nos
  * receives a bearer ecash token in the `X-Cashu` header (NUT-24), redeems it at
  * the mint (which makes double-spends fail), and returns a 16-byte AES key.
  */
-export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: Server; url: string; stats: KeyServerStats; purse: () => number; balances: () => Record<string, { balance: number; pending: number }>; moveBetweenMints: (from: string, to: string, amount: number, opts?: { invoiceDescription?: string }) => Promise<PurseMoveResult>; rebalance: () => Promise<PurseMoveResult[]>; flush: () => Promise<void>; collectRelease: () => Promise<void>; closeExpiringChannels: () => Promise<void>; checkChannelOutputs: () => Promise<void>; uploadToTower: () => Promise<void>; close: () => Promise<void> }> {
+export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: Server; url: string; stats: KeyServerStats; purse: () => number; balances: () => Record<string, { balance: number; pending: number }>; moveBetweenMints: (from: string, to: string, amount: number, opts?: { invoiceDescription?: string; waitMs?: number }) => Promise<PurseMoveResult>; rebalance: () => Promise<PurseMoveResult[]>; settleMoves: () => Promise<PurseMoveResult[]>; flush: () => Promise<void>; collectRelease: () => Promise<void>; closeExpiringChannels: () => Promise<void>; checkChannelOutputs: () => Promise<void>; uploadToTower: () => Promise<void>; close: () => Promise<void> }> {
   const unit = opts.unit ?? 'sat';
   const log = opts.log ?? (() => {});
   const stateFile = opts.stateFile ?? join(opts.outDir, 'private', 'state.db');
@@ -214,7 +216,15 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
   for (const p of purses)
     if (p.balance || p.pendingCount) log(`restored from ${db.path}: ${p.balance} ${unit} in the purse at ${p.url}, ${p.pendingCount} locked proofs to redeem there`);
   if (referrals.size()) log(`restored commission owed to ${referrals.size()} sites`);
-  for (const r of await MintPurse.resumeMoves(purses).catch(() => [])) log(`resumed a move between mints: ${r.state}`);
+  // Moves between mints left in flight (by a crash, or a slow Lightning payment): finished as the mints settle them.
+  let settling: Promise<PurseMoveResult[]> | undefined;
+  const settleMoves = () =>
+    (settling ??= MintPurse.resumeMoves(purses)
+      .catch(() => [] as PurseMoveResult[])
+      .finally(() => (settling = undefined)));
+  await settleMoves();
+  const movesTimer = purses.length > 1 ? setInterval(() => void settleMoves(), opts.settleMovesMs ?? 30_000) : undefined;
+  movesTimer?.unref();
 
   // ---- exposure: how much one mint may hold (GAPS P6)
   const hasRoom = (p: MintPurse, amount = 0) => opts.maxPerMint === undefined || p.held + amount <= opts.maxPerMint;
@@ -569,13 +579,15 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     /** Per mint: redeemed ecash, and locked proofs accepted but not yet redeemed. */
     balances: () => Object.fromEntries(purses.map((p) => [p.url, { balance: p.balance, pending: p.pending }])),
     /** Move `amount` from one accepted mint to another over Lightning (NUT-05 melt, NUT-04 mint). */
-    moveBetweenMints: (from: string, to: string, amount: number, o?: { invoiceDescription?: string }) => {
+    moveBetweenMints: (from: string, to: string, amount: number, o?: { invoiceDescription?: string; waitMs?: number }) => {
       const a = purseAt(from);
       const b = purseAt(to);
       if (!a || !b) throw new Error('both mints must be accepted by this key server');
       return a.moveTo(b, amount, o);
     },
     rebalance,
+    /** Finish moves still in flight now, rather than at the next timer tick. */
+    settleMoves,
     flush,
     collectRelease,
     closeExpiringChannels: async () => receiver?.closeExpiring(),
@@ -583,6 +595,8 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     uploadToTower: async () => receiver?.uploadToTower(),
     close: async () => {
       if (flushTimer) clearInterval(flushTimer);
+      if (movesTimer) clearInterval(movesTimer);
+      await settling;
       if (releaseTimer) clearInterval(releaseTimer);
       for (const r of receivers.values()) r.stop();
       await flush();
