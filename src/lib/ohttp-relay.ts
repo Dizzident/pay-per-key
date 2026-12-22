@@ -46,7 +46,7 @@ export interface RelayOptions {
   /** BENCHMARK ONLY: wait this long before forwarding each request (the relay-to-gateway network hop). */
   hopDelayMs?: number;
   /** TEST ONLY: everything the relay handled for one request: the gateway, and the bytes either way. */
-  inspect?: (e: { gateway: string; request: Uint8Array; response: Uint8Array; clientHeaders: IncomingMessage['headers']; remoteAddress?: string }) => void;
+  inspect?: (e: { gateway: string; request: Uint8Array; response: Uint8Array; clientHeaders: IncomingMessage['headers']; remoteAddress?: string; arrived: number }) => void;
 }
 
 const MAX_REQUEST = 1024 * 1024;
@@ -91,6 +91,7 @@ export async function startOhttpRelay(o: RelayOptions = {}): Promise<{ server: S
   };
 
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    const arrived = performance.now();
     const fail = (status: number, why: string) => {
       counts.refused++;
       res.writeHead(status, { ...CORS, 'Content-Type': 'text/plain' }).end(why);
@@ -145,7 +146,7 @@ export async function startOhttpRelay(o: RelayOptions = {}): Promise<{ server: S
         for await (const c of r as AsyncIterable<Buffer>) parts.push(c);
         const out = new Uint8Array(Buffer.concat(parts));
         counts.bytesOut += out.length;
-        o.inspect({ gateway, request: body, response: out, clientHeaders: req.headers, remoteAddress: req.socket.remoteAddress });
+        o.inspect({ gateway, request: body, response: out, clientHeaders: req.headers, remoteAddress: req.socket.remoteAddress, arrived });
         return void res.end(out);
       }
       // Streamed: the relay holds no more of a large answer than the socket buffers.

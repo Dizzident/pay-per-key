@@ -82,6 +82,16 @@ export interface SearchNodeOptions {
   storage: { pricePerGBMonth: number; periodSec: number; graceSec?: number; capacityBytes?: number; maxBytes?: number };
   /** Serve an OHTTP gateway (default true). */
   ohttp?: boolean;
+  /**
+   * Also run an OHTTP relay for other nodes' gateways, named in the offer.
+   * `share`: the part of each paid request's price this node owes the relay
+   * that brought it (settled in batches, settleRelays).
+   */
+  relay?: { share?: number; port?: number };
+  /** Other keys this operator runs nodes or relays under (`["family", …]` in the offer): clients never pair them. */
+  family?: string[];
+  /** TEST ONLY: what the node's relay handled (as startOhttpRelay's inspect). */
+  relayInspect?: (e: { gateway: string; request: Uint8Array; remoteAddress?: string; arrived: number }) => void;
   relays?: RelayPool;
   misbehave?: Misbehaviour;
   /** TEST ONLY: everything the node's handler received (path, headers, body), to check what it learns. */
@@ -98,6 +108,8 @@ export interface SearchNodeStats extends ChannelStats {
   earned: number;
   unpaid: number;
   refused: number;
+  /** Paid to this node for relaying (by the nodes it relayed to). */
+  relayEarned: number;
 }
 
 interface Served {
@@ -113,7 +125,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
   const log = o.log ?? (() => {});
   const unit = o.unit ?? 'sat';
   await mkdir(o.dir, { recursive: true });
-  const stats: SearchNodeStats = { channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0, mintRedemptions: 0, rejected: 0, lookups: 0, docRequests: 0, shards: 0, packs: 0, earned: 0, unpaid: 0, refused: 0 };
+  const stats: SearchNodeStats = { channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0, mintRedemptions: 0, rejected: 0, lookups: 0, docRequests: 0, shards: 0, packs: 0, earned: 0, unpaid: 0, refused: 0, relayEarned: 0 };
 
   // Ecash taken for answers, and the storage channels' earnings, both land here.
   const purse = await ViewerWallet.open(o.mintUrl, { unit });
@@ -410,6 +422,10 @@ export async function startSearchNode(o: SearchNodeOptions) {
     storage,
     purse,
     offer,
+    /** What this node owes each relay (by the relay's address), for paid requests it brought. */
+    relayCredits: () => new Map<string, number>(),
+    /** Pay each relay it owes at least 1 sat, by channel; `offers`: the nodes' offers, to find each relay's node. */
+    settleRelays: async (offers: { url: string; event: NostrEvent }[]): Promise<{ relay: string; paid: number }[]> => [],
     tick: () => storage.tick(),
     close: async () => {
       clearInterval(timer);

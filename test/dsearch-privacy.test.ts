@@ -31,7 +31,9 @@ import { ChannelPayer } from '../src/lib/channel-payer.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
 import { startOhttpRelay } from '../src/lib/ohttp-relay.ts';
 import { GATEWAY_PATH, OhttpClient, pinScope, pinsFromTags } from '../src/lib/ohttp.ts';
-import { buildIndex, indexEvent, parseIndexEvent, parseQuery, shardOf, type BuiltIndex } from '../src/tube/dsearch/index.ts';
+import { buildIndex, indexEvent, parseIndexEvent, parseQuery, shardOf, splitRecords, type BuiltIndex } from '../src/tube/dsearch/index.ts';
+import { bucketCandidates } from '../src/tube/dsearch/inference.ts';
+import { sign, videoEvent, parseVideo } from '../src/tube/nostr.ts';
 import { startSearchNode } from '../src/tube/dsearch/node.ts';
 import { DSearchClient, REVEALS, parseNodeOffer, type Mode, type NodeOffer } from '../src/tube/dsearch/client.ts';
 import { IndexFunder } from '../src/tube/dsearch/funder.ts';
@@ -61,6 +63,8 @@ const viewerFetch: typeof fetch = async (input, init) => {
 interface Seen {
   node: { what: string; address?: string; text: string }[];
   relay: { up: number; down: number; from?: string }[];
+  /** Where each search's requests start in `node` (searches after a sync or a first one). */
+  marks: number[];
 }
 
 describe('distributed search: what each mode reveals, and to whom (needs a local test mint)', { skip: !up && `no mint at ${MINT}` }, () => {
@@ -71,7 +75,7 @@ describe('distributed search: what each mode reveals, and to whom (needs a local
   let node: Awaited<ReturnType<typeof startSearchNode>>;
   let relay: Awaited<ReturnType<typeof startOhttpRelay>>;
   let offer: NodeOffer;
-  let seen: Seen = { node: [], relay: [] };
+  let seen: Seen = { node: [], relay: [], marks: [] };
 
   before(async () => {
     root = await mkdtemp(join(tmpdir(), 'ppk-dsearch-priv-'));
@@ -101,7 +105,7 @@ describe('distributed search: what each mode reveals, and to whom (needs a local
 
   /** One viewer (a fresh wallet), through the relay, searching `queries` in `mode`; what the node and relay saw. */
   async function viewer(mode: Mode, queries: string[], o: { syncOnly?: boolean } = {}): Promise<Seen> {
-    seen = { node: [], relay: [] };
+    seen = { node: [], relay: [], marks: [] };
     const wallet = await ViewerWallet.open(MINT);
     await wallet.topUp(60);
     // The gateway's keys come from the node's signed offer, as in the app (never from the relay on trust).
@@ -110,11 +114,14 @@ describe('distributed search: what each mode reveals, and to whom (needs a local
     const c = new DSearchClient({ commitment: parseIndexEvent(event)!, nodes: [offer], wallet, mode, fetch: ohttp.fetch.bind(ohttp) });
     if (o.syncOnly) await c.sync();
     for (const q of queries) {
+      seen.marks.push(seen.node.length);
       const r = await c.search(q);
       if (q === 'fractal') assert.ok(r.hits.length > 0, 'it finds the fractal video');
     }
     return seen;
   }
+  /** The node's view of search `k` of a viewer: its requests, in order. */
+  const search = (s: Seen, k: number) => s.node.slice(s.marks[k], s.marks[k + 1] ?? s.node.length).map((r) => r.what);
   const words = (qs: string[]) => qs.flatMap((q) => parseQuery(q).lookups).filter((w) => w.length >= 3);
 
   it('no node sees the viewer’s address, in any mode; only the relay does', async () => {
@@ -158,7 +165,7 @@ describe('distributed search: what each mode reveals, and to whom (needs a local
     assert.ok(classes.length <= 2 && classes.every((k) => k >= 14), `answers in at most two power-of-two classes from 16 KiB: ${[...sizes]}`);
   });
 
-  it("'bucket' reveals which shards hold the words and the results, and nothing else: as its label says, so it stays opt-in", async () => {
+  it("'bucket' reveals which shards hold the words and the results, and nothing else", async () => {
     const q = 'drifting across';
     const a = await viewer('bucket', [q]);
     const b = await viewer('bucket', ['piano lesson']);
@@ -168,8 +175,74 @@ describe('distributed search: what each mode reveals, and to whom (needs a local
     assert.deepEqual(new Set(asked), new Set(parseQuery(q).lookups.map((w) => shardOf(w, S))), 'exactly the shards of its words');
     for (const w of words([q])) assert.ok(!a.node.some((r) => r.text.includes(w)), `"${w}" itself never reaches the node`);
     assert.ok(a.node.every((r) => r.what.startsWith('GET ')), 'nothing but shard (and manifest) downloads');
-    assert.match(REVEALS.bucket, /shards/);
+  });
+
+  it("'bucket': the node works out the word from the shards it served, and the label says so (opt-in)", async () => {
+    // A node holds the whole index: for each word of the term shard fetched, it can compute which
+    // document shards a search for it fetches, and keep the words that match what was fetched.
+    let identified = 0;
+    const tried = ['chess', 'drifting', 'math', 'politics', 'fractal'];
+    for (const w of tried) {
+      const s = await viewer('bucket', [w]);
+      const term = s.node.map((r) => /\/shard\/t\/(\d+)/.exec(r.what)?.[1]).filter(Boolean).map(Number);
+      const docs = s.node.map((r) => /\/shard\/d\/(\d+)/.exec(r.what)?.[1]).filter(Boolean).map(Number);
+      assert.equal(term.length, 1);
+      const shardWords = splitRecords(index.termShards[term[0]!]!);
+      const words = bucketCandidates(index.manifest, shardWords, docs);
+      assert.ok(words.includes(w), `the real word is among the candidates for "${w}"`);
+      assert.ok(words.length * 3 <= shardWords.length, `"${w}": ${words.length} of the shard's ${shardWords.length} words fit what was fetched`);
+      // Only the word, or prefixes of it that find the same videos.
+      if (words.every((x) => w.startsWith(x) || x.startsWith(w))) identified++;
+    }
+    assert.ok(identified >= 3, `the node worked out ${identified} of ${tried.length} words exactly`);
+    assert.match(REVEALS.bucket, /work out your search words/, 'the label says the node can work out the words');
     assert.match(REVEALS.bucket, /Not your address/);
+  });
+
+  it("'bucket': a search's requests depend only on its own words, not on the order typed or on what this session searched before", async () => {
+    // 'fractal' and 'drifting across' share a result (video 0), so they share a document shard.
+    const after = await viewer('bucket', ['fractal', 'drifting across']);
+    const alone = await viewer('bucket', ['drifting across']);
+    const swapped = await viewer('bucket', ['across drifting']);
+    // (A session's first search also fetches the manifest and the node's info page, the same for everyone.)
+    const shards = (s: Seen, k: number) => search(s, k).filter((w) => w.includes('/shard/'));
+    assert.deepEqual(shards(after, 1), shards(alone, 0), 'the same requests as a viewer who searched only that');
+    assert.deepEqual(shards(swapped, 0), shards(alone, 0), 'word order does not show');
+    const nums = shards(alone, 0).map((w) => w.split('/shard/')[1]);
+    assert.deepEqual(nums, [...nums].sort(), 'shards in order of their numbers, not of the words or of the ranking');
+  });
+
+  it("'query': two ways of typing the same search send the node the same request, and never the text as typed", async () => {
+    const a = await viewer('query', ['Piano  LESSON!']);
+    const b = await viewer('query', ['piano lesson']);
+    assert.deepEqual(search(a, 0), search(b, 0));
+    assert.ok(!a.node.some((r) => /LESSON|Piano|!/.test(r.text)), 'nothing of how it was typed');
+  });
+
+  it("'full' works through the relay when the index is larger than one OHTTP message (16 MiB)", async () => {
+    // 700 videos with long descriptions: an index of about 20 MB, built with the default options.
+    const sk = newSk();
+    const filler = Array.from({ length: 3000 }, (_, i) => `w${(i * 7919) % 5000}`).join(' ');
+    const big = Array.from({ length: 700 }, (_, i) =>
+      parseVideo(sign(videoEvent({ contentId: `big-${i}`, title: `Long video ${i}`, summary: `${filler} item${i}`, hashtags: ['long'], duration: 20, manifestSha256: '0'.repeat(63) + (i % 10), manifestUrls: [`http://127.0.0.1:7999/b${i}`], thumbnailUrls: [], dim: '640x360', price: { amount: 1, unit: 'sat', perSeconds: 4 }, keyServer: 'http://127.0.0.1:7998', mint: MINT, publishedAt: 1_760_000_000 + i }), sk))!,
+    );
+    const bigIndex = buildIndex(big, new Map(), { createdAt: 1_760_000_000 });
+    assert.ok(bigIndex.manifest.packs.reduce((t, p) => t + p[1], 0) > 16 * 1024 * 1024, 'larger than one OHTTP message');
+    const bigEvent = indexEvent('big', bigIndex.manifest, newSk());
+    const n = await startSearchNode({ name: 'big', dir: join(root, 'big'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 1, docs: 1, shard: 1, pack: 1 }, storage: { pricePerGBMonth: 10, periodSec: 3600 } });
+    try {
+      const w = await ViewerWallet.open(MINT);
+      await w.topUp(50);
+      await new IndexFunder({ payer: await ChannelPayer.load(w), index: bigIndex, event: bigEvent }).place(n.url);
+      const o = parseNodeOffer(await n.offer())!;
+      const pins = pinsFromTags(o.event.tags, pinScope(o.event)).get(n.url)!;
+      const ohttp = new OhttpClient({ relay: relay.url, fetch: viewerFetch, keys: { [`${n.url}${GATEWAY_PATH}`]: pins }, check: 'off' });
+      const c = new DSearchClient({ commitment: parseIndexEvent(bigEvent)!, nodes: [o], wallet: w, mode: 'full', fetch: ohttp.fetch.bind(ohttp) });
+      const r = await c.search('item42');
+      assert.equal(r.hits[0]?.v.d, 'big-42');
+    } finally {
+      await n.close();
+    }
   });
 
   it("'query' reveals the words to the node: as its label says, so it stays opt-in", async () => {

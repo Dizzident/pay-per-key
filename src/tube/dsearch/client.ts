@@ -26,6 +26,7 @@ import {
   type DocRecord, type Entry, type IndexCommitment, type Manifest, type RankedHit, type ShardRef,
 } from './index.ts';
 import type { DocAnswer, RecordProof, TermAnswer } from './node.ts';
+import type { Router } from './routes.ts';
 
 export type Mode = 'full' | 'bucket' | 'query';
 
@@ -82,6 +83,8 @@ export interface ClientOptions {
   mode: Mode;
   /** The fetch to reach nodes with: in the app, OHTTP through a relay. */
   fetch?: typeof fetch;
+  /** Or relays to choose from, per search (src/tube/dsearch/routes.ts): never a relay of the node's own operator. */
+  router?: Router;
   /** Ask this many nodes the same lookup and compare ('query' mode; each one reads the words). Default 1. */
   crossCheck?: number;
   log?: (m: string) => void;
@@ -130,7 +133,13 @@ export class DSearchClient {
     return this.o.commitment.manifestSha;
   }
   private nodes() {
-    return this.o.nodes.filter((n) => n.serves.includes(this.x) && !this.flagged.has(n.url));
+    const ns = this.o.nodes.filter((n) => n.serves.includes(this.x) && !this.flagged.has(n.url));
+    return this.o.router ? this.o.router.order(ns) : ns;
+  }
+  /** How this search reaches node `n`: through the relay the router chose for it, or the one fetch given. */
+  private via(n: NodeOffer): typeof fetch {
+    if (!this.o.router) return this.f;
+    return this.o.router.fetchTo(n) ?? (() => Promise.reject(new Error(`no route to ${n.url}`)));
   }
   private flag(node: string, why: string, caught: { node: string; why: string }[]) {
     this.flagged.set(node, why);
@@ -156,7 +165,7 @@ export class DSearchClient {
     if (typeof body === 'string') body = body + ' '.repeat(Math.ceil(Math.max(1, body.length) / BODY_PAD) * BODY_PAD - body.length);
     this.stats.requests++;
     this.stats.bytesUp += typeof body === 'string' ? body.length : 0;
-    const res = await this.f(`${node.url}${path}`, { ...init, body, headers });
+    const res = await this.via(node)(`${node.url}${path}`, { ...init, body, headers });
     if (!res.ok && refund) await refund().catch(() => false);
     return res;
   }
@@ -166,7 +175,7 @@ export class DSearchClient {
     if (this.manifest) return this.manifest;
     for (const n of this.nodes()) {
       try {
-        const res = await this.f(`${n.url}/dsearch/${this.x}/manifest`);
+        const res = await this.via(n)(`${n.url}/dsearch/${this.x}/manifest`);
         if (!res.ok) continue;
         const bytes = new Uint8Array(await res.arrayBuffer());
         this.stats.bytesDown += bytes.length;
@@ -189,7 +198,7 @@ export class DSearchClient {
     let h = this.holdings.get(n.url);
     if (!h) {
       try {
-        const info = (await (await this.f(`${n.url}/dsearch/info`)).json()) as { indexes: { x: string; packs: string[] }[] };
+        const info = (await (await this.via(n)(`${n.url}/dsearch/info`)).json()) as { indexes: { x: string; packs: string[] }[] };
         h = new Set(info.indexes.find((i) => i.x === this.x)?.packs ?? []);
       } catch {
         h = new Set();
@@ -271,6 +280,7 @@ export class DSearchClient {
   // ---------------------------------------------------------------- the three ways
 
   async search(query: string, limit = 20): Promise<SearchResult> {
+    this.o.router?.begin();
     await this.load();
     // A full copy first: never a shard fetched because of what was searched.
     if (this.o.mode === 'full' && !this.synced) await this.sync();
@@ -432,6 +442,7 @@ export class DSearchClient {
    * searches make no requests at all.
    */
   async sync(): Promise<{ bytes: number }> {
+    this.o.router?.begin();
     const m = await this.load();
     const caught: { node: string; why: string }[] = [];
     let bytes = 0;
