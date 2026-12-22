@@ -36,6 +36,8 @@ export interface Ev {
   features: string[];
   /** Normalised content (for the anonymity-set check): numbers kept, identifiers blanked. */
   shape?: string;
+  /** The HTTP status the observer answered (absent for derived events). */
+  status?: number;
 }
 
 export const activity = new AsyncLocalStorage<string>();
@@ -170,7 +172,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if ((init?.method ?? 'GET') === 'POST' && res.headers.get('content-type')?.includes('json')) idsOf(text, ids, stamps);
   const what = `${init?.method ?? 'GET'} ${path.replace(/[0-9a-f]{16,}/g, ':id')}`;
   const features = [...new Set(stamps.map((s) => clockFeature(s, nowSec)))];
-  state.events.push({ to: d.to, by: tag ? 'viewer' : 'service', tag, t: performance.now(), what, ids: [...ids], features, shape: JSON.stringify(shown) });
+  state.events.push({ to: d.to, by: tag ? 'viewer' : 'service', tag, t: performance.now(), what, ids: [...ids], features, shape: JSON.stringify(shown), status: res.status });
   return res;
 }) as typeof fetch;
 

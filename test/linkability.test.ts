@@ -71,6 +71,20 @@ if (twoKeysets.length) await learnKeysets(MINT_2KS);
 const log = process.env.PPK_LOG ? (tag: string) => (m: string) => console.log(`  [${tag}] ${m}`) : () => () => undefined;
 const VIEWS: View[] = ['ks', 'mint', 'ks+mint', 'tower'];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Wait for a condition (polled), not a fixed time: under load, servers answer late. */
+async function until(cond: () => Promise<boolean> | boolean, ms: number, why: () => string) {
+  const end = performance.now() + ms;
+  while (!(await cond())) {
+    if (performance.now() > end) assert.fail(why());
+    await sleep(200);
+  }
+}
+/**
+ * The key server hands the watchtower a channel only once it has been idle
+ * this long. Long enough that "not while it is being paid" holds even on a
+ * loaded machine; the uploads after it are waited for, not slept for.
+ */
+const TOWER_IDLE_SEC = 3;
 
 function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
   const rerandomized = kind === 'rerandomized';
@@ -86,6 +100,7 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
     let files: Awaited<ReturnType<typeof startSeeder>>;
     let tower: Awaited<ReturnType<typeof startWatchtower>>;
     const accountSk = newSecpKey().sk;
+    const ksTail: string[] = [];
     const results: Record<string, Record<View, string[]>> = {};
     const loads: Record<string, ReturnType<typeof mintLoad>> = {};
 
@@ -93,10 +108,13 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
       root = await mkdtemp(join(tmpdir(), 'ppk-link-'));
       tower = await startWatchtower({ name: 'tower', dir: join(root, 'tower'), mintUrl: MINT, fee: 1, checkMs: 3_600_000, log: log('tower') });
       const ksOpts = { outDir: root, mintUrl: MINT, stateFile: ':memory:', log: log('ks') };
+      // (The main key server's last log lines go into failure messages.)
+      const ksLog = log('ks');
       ks = await startKeyServer({
         ...ksOpts,
+        log: (m) => (ksTail.push(m), ksTail.splice(0, ksTail.length - 30), ksLog(m)),
         locked: { privkey: newSecpKey().sk },
-        channels: { privkey: newSecpKey().sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000, watchtower: { url: tower.url, accountSk, everyMs: 3_600_000, idleSec: 1 } },
+        channels: { privkey: newSecpKey().sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000, watchtower: { url: tower.url, accountSk, everyMs: 3_600_000, idleSec: TOWER_IDLE_SEC } },
       });
       ksCloser = await startKeyServer({ ...ksOpts, channels: { privkey: newSecpKey().sk, minLifetime: 1, closeMarginSec: 7200, checkMs: 3_600_000, checkOutputsMs: 3_600_000 } });
       ksShort = await startKeyServer({ ...ksOpts, channels: { privkey: newSecpKey().sk, minLifetime: 1, maxLifetime: 4, closeMarginSec: 0, checkMs: 3_600_000, checkOutputsMs: 3_600_000 } });
@@ -213,7 +231,8 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           await ks.uploadToTower();
           await watch(me, 'B', videos[1]!, { settle: true });
           assert.deepEqual(me.payer().list().map((c) => c.mode), rerandomized ? ['rerandomized', 'rerandomized'] : ['ordinary', 'ordinary']);
-          await sleep(1100);
+          // Past the idle time: a closed channel is still never handed over.
+          await sleep(TOWER_IDLE_SEC * 1000 + 100);
           await ks.uploadToTower();
         });
         assert.deepEqual(r, none);
@@ -236,24 +255,35 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         let towerUploads: Ev[] = [];
         const { r } = await scenario('channel per viewing, interrupted', async (me) => {
           await watch(me, 'A', videos[0]!, { keys: 2 });
+          const lastPaid = Math.max(...state.events.filter((e) => e.tag === 'A' && e.to === 'ks' && /\/key\/\d+$/.test(e.what)).map((e) => e.t));
           // While it is being paid the tower is told nothing (that would show it the pace).
           await ks.uploadToTower();
+          assert.ok(performance.now() - lastPaid < TOWER_IDLE_SEC * 1000, `(precondition) asked within the idle time of the last payment: ${Math.round(performance.now() - lastPaid)} ms`);
           assert.equal(state.events.filter((e) => e.to === 'tower').length, 0);
           // The tab closes: no settle. A new page loads the same stored channels.
           await me.reload();
           await me.run('load', () => me.payer().settleOnLoad());
           assert.equal(me.payer().list().filter((c) => c.state === 'open').length, 1, "the cut-short viewing's channel is left alone");
           assert.ok(me.payer().leftOver > 0);
-          // Idle now: the key server hands the tower its final balance, once.
-          await sleep(1100);
+          // Idle now: the key server hands the tower its final balance, once. Waited for (idleness, the
+          // tower's fee and its answer take a variable time under load), not slept for.
+          const posts = () => state.events.filter((e) => e.to === 'tower' && e.what.startsWith('POST'));
+          await until(
+            async () => (await ks.uploadToTower(), posts().some((e) => e.status === 200)),
+            30_000,
+            () => `the tower never accepted the upload; posts: ${posts().map((e) => e.status).join(',') || 'none'}; key server log:\n${ksTail.join('\n')}`,
+          );
+          // Once: asked again, the key server has nothing new to hand over.
+          const n = posts().length;
           await ks.uploadToTower();
-          await ks.uploadToTower();
-          towerUploads = state.events.filter((e) => e.to === 'tower' && e.what.startsWith('POST'));
+          assert.equal(posts().length, n, 'handed over once');
+          towerUploads = posts();
           await watch(me, 'B', videos[1]!, { settle: true });
         });
         assert.deepEqual(r, none);
         // One upload (the first is refused with 402 until the fee comes with it), of the final balance.
         assert.ok(towerUploads.length >= 1 && towerUploads.length <= 2, `one upload (and its paid retry): ${towerUploads.length}`);
+        assert.deepEqual(towerUploads.map((e) => e.status).filter((x) => x === 200), [200], 'accepted once');
       });
 
       // ---------------------------------------------------------------- leftover channels: what each way of getting the money back links
