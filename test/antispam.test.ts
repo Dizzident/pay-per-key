@@ -46,7 +46,11 @@ test('miner: output is a standard NIP-13 event (nostr-tools verifies it and coun
   assert.equal(Number(r.tags.at(-1)![1]) % 4, 3, 'worker 3 of 4 tries nonces 3, 7, 11, …');
   assert.ok(verifyEvent(sign({ kind: 1, created_at: 5, tags: r.tags, content: 'y' }, sk)));
   const progress: number[] = [];
-  const s = await mineSliced({ pubkey: pubkeyOf(sk), created_at: 5, kind: 1, tags: [], content: 'z' }, 14, { onProgress: (n) => progress.push(n), sliceMs: 2 });
+  // mineSliced's first slice tries 256 nonces; with a random key, about 1 run in 64 finds the work there and
+  // reports no progress. Pick content whose work is not in the first 256 nonces, so a slice always passes.
+  let content = 'z';
+  while (new Miner({ pubkey: pubkeyOf(sk), created_at: 5, kind: 1, tags: [], content }, 14).run(256)) content += 'z';
+  const s = await mineSliced({ pubkey: pubkeyOf(sk), created_at: 5, kind: 1, tags: [], content }, 14, { onProgress: (n) => progress.push(n), sliceMs: 2 });
   assert.ok(getPow(s.id) >= 14 && progress.length > 0, `sliced, with ${progress.length} progress reports`);
   // mineSync agrees with signWithPow.
   assert.ok(getPow(mineSync({ pubkey: pubkeyOf(sk), created_at: 5, kind: 1, tags: [], content: '' }, 6).id) >= 6);
