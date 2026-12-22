@@ -23,7 +23,7 @@ import { SpilmanChannel, checkFundingSpend, keysetInfoFromWallet, proofY, type C
 import { ViewerWallet, type ProofStore } from '../src/lib/viewer-wallet.ts';
 import { ChannelPayer } from '../src/lib/channel-payer.ts';
 
-export type Observer = 'ks' | 'mint' | 'tower' | 'seeder' | 'agent' | 'site';
+export type Observer = 'ks' | 'mint' | 'tower' | 'seeder' | 'agent' | 'site' | 'search';
 export interface Ev {
   to: Observer;
   /** Made by a device (with the activity it was made for), by a service on its own, or what an observer can compute. */
