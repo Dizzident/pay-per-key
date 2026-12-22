@@ -34,7 +34,7 @@ import { GATEWAY_PATH, OhttpClient, pinScope, pinsFromTags } from '../src/lib/oh
 import { buildIndex, indexEvent, parseIndexEvent, parseQuery, shardOf, splitRecords, type BuiltIndex } from '../src/tube/dsearch/index.ts';
 import { bucketCandidates } from '../src/tube/dsearch/inference.ts';
 import { sign, videoEvent, parseVideo } from '../src/tube/nostr.ts';
-import { startSearchNode } from '../src/tube/dsearch/node.ts';
+import { padJson, startSearchNode } from '../src/tube/dsearch/node.ts';
 import { DSearchClient, REVEALS, parseNodeOffer, type Mode, type NodeOffer } from '../src/tube/dsearch/client.ts';
 import { IndexFunder } from '../src/tube/dsearch/funder.ts';
 import { catalogue } from './lib/dsearch-fixture.ts';
@@ -252,5 +252,16 @@ describe('distributed search: what each mode reveals, and to whom (needs a local
     assert.ok(a.node.some((r) => r.text.includes('piano') && r.text.includes('lesson')), 'the node reads the words');
     assert.match(REVEALS.query, /search words/);
     assert.match(REVEALS.query, /Not your address/);
+  });
+
+  it("'query': the relay, which knows the address, learns how common the words were from the answer's size class, and the label says so", async () => {
+    // At this fixture's size every answer fits the 16 KiB floor. At scale it does not: a word in most
+    // of a million videos has an entry of 1.8 MB, a rare one a few bytes, so the answer's power-of-two
+    // class (16 KiB to 4 MiB, measured by scripts/bench-dsearch.ts) tells the relay roughly how common
+    // the searched words were. The label must say so, and to whom.
+    const common = '{"terms":[],"docs":[]' + ' '.repeat(40_000) + '}';
+    assert.ok(padJson(common).length > padJson('{}').length, 'a larger answer goes to a larger class');
+    assert.match(REVEALS.query, /how common your search words are/);
+    assert.match(REVEALS.query, /relay/);
   });
 });
