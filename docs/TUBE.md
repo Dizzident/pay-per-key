@@ -393,6 +393,10 @@ Platforms recommend by watching everyone. Here nothing is watched: recommendatio
 
 **Limits.** At scale "every video" is not a request a client can make; the broad request then has to become something coarser that is still the same for many viewers (whole tags, time buckets, a curator's whole list), and a relay learns the coarse interest. Listings beyond the newest 500 (or 200 on Subscriptions) are not seen. Curator inclusions are only as honest as the proof of work makes them. Crediting curators is a choice between paying them and telling the creator's key server one more thing.
 
+### Beyond the device: distributed, paid search (research)
+
+On-device search covers what the device holds. [DISTRIBUTED_SEARCH.md](DISTRIBUTED_SEARCH.md) explores searching a whole catalogue through nodes paid to keep an index (`src/tube/dsearch/`): downloading the whole index (`full`, reveals nothing more, 197 MB at 100,000 videos), asking a node through an OHTTP relay (`query`, reveals the words to the node but not who asked), fetching only the shards a search needs (`bucket`, which turned out to reveal the words too), and PIR. None of it is in the app; on-device search stays the default.
+
 ### Tests
 
 - `test/discovery.test.ts`: NIP-51 list parsing (addresses only, `e` tags, `name` instead of `title`, newest version wins), curator commission rules, a site's relay storing only lists that name its videos; ranking (no signals: the same page for everyone; subscriptions, followed lists and watched tags; watched videos left out; fading history; seeders lift a video; lists without work don't count); the local index (every word, prefixes, tag-only, accents, creator names, ranking by field, persistence, bounded size, coverage); history off by default, nothing written while off, forgetting; and the request check: three viewers with different signals send identical requests, none naming a watched video, including the second round when the broad request is capped.

@@ -271,6 +271,19 @@ Still open: on poor 3G every run still stalls 8–9 times. hls.js stays at 240p,
 
 That is about five round trips. Nothing here needs fixing at this scale. A real relay with millions of events would need indexed queries (NIP-50, or per-site curation), which is GAPS D3.
 
+## Distributed search
+
+`tsx scripts/bench-dsearch.ts` (details and every number in [DISTRIBUTED_SEARCH.md](DISTRIBUTED_SEARCH.md#measurements)): synthetic catalogues of signed events, one node and one relay, each request paid with a fresh token.
+
+| Per search, median, latency 0 | 10k videos | 100k | 1M |
+|---|---|---|---|
+| `query`: time, download, node CPU | 116 ms, 66 KB, 27 ms | 161 ms, 262 KB, 45 ms | 232 ms, 524 KB, 108 ms |
+| `bucket`: time, download, requests | 0.4 s, 0.8 MB, 5 | 2.6 s, 6.0 MB, 34 | 1.9 s, 6.2 MB, 24 |
+| `full`: search after a sync of | 14 ms; 22 MB in 0.8 s | 73 ms; 197 MB in 4.1 s | 99 ms; 1.83 GB in 30 s |
+| On-device over all events: search, memory | 3.4 ms, 141 MB | 49 ms, 763 MB | 502 ms, 6.1 GB |
+
+Paying is most of the time of a `query` (21 ms free against 116 ms paid at 10k) and nearly all of `bucket`'s: two swaps per request. One mint (about 100 swaps a second) carries about 50 paid requests a second.
+
 ## Not measured yet
 
 - Seeders and storage hosts under load. They share the channel receiver and group commit, but their throughput depends on bandwidth.

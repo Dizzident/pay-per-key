@@ -1,0 +1,340 @@
+# Distributed, paid search
+
+**Question:** can search scale past what one device can hold, without anyone learning what a viewer searches for? The proposal: index the catalogue, store the index across many nodes, have a feed or video host pay people to host it, and pay those hosts again for each search run against them. Requests are masked: a relay that cannot read them forwards them to a node that can, and the answer comes back encrypted to the searcher. That is Oblivious HTTP (RFC 9458), which the app already uses for keys, segments and the mint.
+
+**Short answer:** the storage, payment and integrity parts work and are cheap. Privacy is the hard part. Only one mode reveals nothing more than today's on-device search: downloading the whole index (`full`), which costs 22 MB at 10,000 videos, 197 MB at 100,000 and 1.8 GB at 1,000,000. Asking a node (`query`, the OHTTP design) tells that node the words, though not who asked; one operator holding both the relay and the node also learns who. Fetching only the shards a search needs (`bucket`) was meant as a middle way, but the node can work out the words from which shards were fetched, nearly every time. Private information retrieval (PIR) hides the words from the node. It is practical for the word lookup but not yet for fetching the results. **On-device search stays the default.** The other modes are opt-in, and each says what it reveals and to whom.
+
+> Research prototype. Test mints only, no real money. Nothing here changes the app: its search is still on the device (`src/tube/search-index.ts`), and these modes are not offered in its UI.
+
+Contents: [What is built](#what-is-built) · [The three modes](#the-three-modes-and-what-each-reveals) · [Threat model](#threat-model-who-learns-what) · [The OHTTP baseline in depth](#the-ohttp-baseline-in-depth) · [PIR](#option-c-private-information-retrieval) · [Integrity](#integrity) · [Availability, Sybil and lazy nodes](#availability-sybil-and-lazy-nodes) · [Economics](#economics) · [Fit with Nostr](#fit-with-nostr) · [Measurements](#measurements) · [Against on-device search](#against-on-device-search) · [Recommendation](#recommendation) · [What stays open](#what-stays-open)
+
+## What is built
+
+| Part | Code | What it does |
+|---|---|---|
+| Index | `src/tube/dsearch/index.ts` | Built only from public NIP-71 video events (and creators' names), deterministically: anyone can rebuild it from the same events and compare. Every word and every prefix of it from 2 letters is a **term**; a term's entry lists the videos it occurs in, with 8 bits saying in which fields, so the client ranks exactly as on-device search does. Entries go to **term shards** by a hash of the term; the signed events go to **document shards** of 128, newest first. Each shard is a Merkle tree (RFC 6962 hashing). Shards are packed into **packs** of at most 8 MiB, the pieces storage hosts are paid to keep. The **manifest** lists every shard's hash, root and place; the publisher signs its sha256 in an addressable event (kind 30069). |
+| Search node | `src/tube/dsearch/node.ts` | A storage host (`src/tube/storage.ts`) with query routes. Paid per request with a fresh Cashu token (402 with a NUT-18 request when missing), **redeemed at the mint before answering**, so a spent token is refused. Serves an OHTTP gateway and, optionally, an OHTTP relay for other nodes. Announces itself in a replaceable event (kind 10069): URL, mint, prices, the indexes it serves, its gateway keys, its relay, its declared family. |
+| Funder | `src/tube/dsearch/funder.ts` | The site, feed or curator that pays for the index: places each pack with several nodes, and pays each node per period by channel **only after a chunk check** (random 4 KiB chunks with Merkle paths, the backup agent's own check). An endowment (BACKUPS.md) would also work: packs are ordinary pieces with a public root. |
+| Client | `src/tube/dsearch/client.ts` | Three modes, `full`, `bucket` and `query` (below). Checks every answer against the signed manifest; a node caught lying is flagged and another asked. Every result is a signed video event whose looked-up words must match the index's entries, so a dishonest publisher is caught too. |
+| Routes | `src/tube/dsearch/routes.ts` | Which relay to reach which node through, per search: never a relay and a node of the same operator (same key, a declared family, or the same host), and nothing at all when no other route exists. `guard`: one relay per session, the node chosen per search. `spread`: both chosen per search. |
+| Inference | `src/tube/dsearch/inference.ts` | Not used by the client: what a node can work out from `bucket` requests. The tests and the benchmark run it. |
+| Benchmarks | `scripts/bench-dsearch.ts`, `scripts/dsearch-timing.ts`, `scripts/lib/dsearch-synth.ts` | Synthetic catalogues of really signed events at 10k, 100k and 1M videos; each mode through a relay; the timing join. |
+
+Tests: `test/dsearch.test.ts` (integrity, payment), `test/dsearch-privacy.test.ts` (what each mode sends the node and the relay), `test/dsearch-routes.test.ts` (node-run relays, routes, relay payment, collusion measured), `test/dsearch-linkability.test.ts` (search nodes in the linkability model).
+
+## The three modes, and what each reveals
+
+Every request goes through an OHTTP relay, encrypted to the node's gateway key, which is pinned in the node's signed offer. Each is paid with a fresh token that carries no DLEQ proof, so the node and the mint together cannot tell which earlier swap made it.
+
+| Mode | What it sends | The node learns | The relay learns | Label (`REVEALS`, shown to the viewer) |
+|---|---|---|---|---|
+| **On-device** (today's default) | Nothing: the query runs on listings cached in the browser, filled by the same request every viewer makes | Nothing | Nothing | – |
+| **`full`** | Every pack, in order, before any search; then nothing per search | That someone downloaded this index, and when: the same requests for every viewer, whatever they search (tested) | The viewer's address, that they downloaded an index of this size | "Nothing about your searches…" |
+| **`bucket`** | Per search, the term shard of each word, then the document shards of the results | Which shards. From them it can **work out the words**: one term shard holds hundreds or thousands of unrelated words, but the document shards fetched next fit only one of them, in 24 of 26 one-word searches at 10k videos, 29 of 31 at 100k, 32 of 32 at 1M | The address, how many requests (so roughly how many words and results); not which shards (all padded to one size per kind) | "In practice, your search words…" |
+| **`query`** | Per search, the normalised words (sorted, with which are tags only), not the text as typed | The words and the results it sends | The address, and the answer's size class: roughly how common the words are (16 KiB to 4 MiB at 1M videos) | "Your search words, to the node that answers… The relay, which knows your address, learns from the size of the answer roughly how common your search words are…" |
+
+On-device search and `full` reveal the same: nothing per search. Both stay within the rule that privacy comes first. `bucket` and `query` reveal more, so they can only ever be opt-in.
+
+The `bucket` finding deserves a note, because it was the mode's whole point. Splitting the document shards off to a second node does not help: the document shards alone fit only one word of the whole index in 17 of 31 one-word searches at 100k videos, and at most 5 words in 25 of 31 (`--doc-only`). A shard of 128 videos, newest first, is a time window; a word's results fall in a pattern of windows almost nobody else's share.
+
+## Threat model: who learns what
+
+### Each party alone
+
+| Party | Sees | Does not see |
+|---|---|---|
+| **Search node** (`query`) | The words of each search, its results, when. Tokens that link nothing (tested). In `bucket`, the shards, and from them the words. | The address (OHTTP). Who paid. Anything tying two searches together but their words and their timing. |
+| **OHTTP relay** | The searcher's address, which node (gateway), how many requests, their padded sizes, when. | Words, shards, tokens, results. |
+| **Mint** (through its own gateway) | Each swap the searcher's wallet makes to pay, and the node redeeming that token moments later: "someone paid node N, now". | The address. The words. Which searcher (fresh proofs, no DLEQ). |
+| **Funding host** | Which nodes hold which packs; their check results; what it pays them. | Anything about searches, unless it also runs a node or a relay. |
+| **Publisher** | Nothing about searches. It chooses what is indexed: leaving a creator out shows in the `sources` digest when anyone rebuilds from the same events; indexing a video under words its event does not contain is caught by the client. | – |
+| **Nostr relays** | Node offers and index commitments are fetched with the same request by everyone. Watching a result then subscribes to that video's comments and offers, over WebSocket, with the address (TUBE.md, "What each party still learns", 5). | – |
+
+### Colluding parties
+
+| Together | What they learn | Measured |
+|---|---|---|
+| **Relay + node** (one operator, or two that share logs) | The address joined to the words, by timing: the relay knows when it forwarded each request to the node's gateway, the node when it arrived. | Every search, in `test/dsearch-routes.test.ts`. Under load, joining in arrival order was right for 99 to 100% of searches at up to 400 a second (`scripts/dsearch-timing.ts`, below). |
+| **Node + mint** | Nothing more: the token's proofs carry no DLEQ, so the swap that made them cannot be told. | `test/dsearch-linkability.test.ts` (tokens that keep DLEQ do link, as the test's control shows). |
+| **Node + key server** | Which result was then watched, by timing: a search for "piano lesson" answered at *t*, keys for one of its results bought from *t* + 5 s. In a crowd this is a guess, with few searchers a near-certainty. | Not identifiers, so not in the linkability model; same situation as the key server's own timing (TUBE.md, 3). |
+| **Node + Nostr relay** | The address, through the video watched: the Nostr relay sees the address subscribe to a result's comments seconds after the node answered. | Not measured; Nostr traffic is not behind OHTTP (TUBE.md, 5). The strongest of the residual links. |
+| **Relay + mint** | Nothing about searches: the relay already knows the address and the timing. | – |
+| **Funder + node or relay** | As that node or relay. A funder running its own nodes and relays is an operator like any other: the routes keep its relay and its node apart only if it says they are one operator, or they share a host. | – |
+| **Node + the searcher's ISP** | The ISP sees traffic to the relay with timing; the node sees the words with timing: the same join as relay + node, less precise. | Not measured. |
+
+## The OHTTP baseline in depth
+
+### a. What the node learns from the query, and what links one searcher's queries
+
+The node reads the words (normalised: lower case, accents removed, sorted, tags marked), and the results it sends back. Before this round it also got the query as typed, with its capitals, spacing and punctuation, which is a fingerprint; now two ways of typing the same search send the same bytes (tested).
+
+Can it tie one searcher's searches together, or to what they watch next?
+
+| Link | Can the node use it? | Why |
+|---|---|---|
+| **Payment token** | No | A fresh token per request, without DLEQ proofs: the node and the mint together cannot tell which swap made it (`test/dsearch-linkability.test.ts`). A token reused, or one keeping its DLEQ, would link; the test's control shows the model catches that. |
+| **The connection** | No | Each request is its own OHTTP message with a fresh HPKE context; the relay's connections to the gateway carry everyone's requests. |
+| **A session** | Barely | A session's first search also fetches the manifest and the node's info page (free, the same for everyone), so the node can see that a session began. Nothing in it ties that session to a later one. |
+| **Shared rare words** | Yes | A search refined ("sourdough", then "sourdough bread") shares a word nobody else searched. In the collusion test, the node alone linked exactly that pair. Spreading searches over nodes (`spread`) leaves each node fewer of one person's searches to link. |
+| **Timing** | Yes, at a quiet node | Two searches a minute apart, when nobody else searched, are probably one person's. A busy node blurs this. Not modelled as identifiers. |
+| **Order of shard fetches** (`bucket`) | No longer | It followed the words' order and the results' ranking; shards are now fetched in number order. |
+| **Shards not fetched** (`bucket`) | No longer | A shard cached from an earlier search was not fetched again, so a search's requests showed what that session had fetched before. Shards are now fetched afresh for each search. |
+| **Later key purchases** | Only with others | The node alone never sees a purchase. With the key server, or with the Nostr relay, timing ties a search to the viewing that follows (above). |
+
+### b. Relay and node colluding: does spreading help?
+
+Measured with the linkability model (`test/dsearch-routes.test.ts`). Three operators, A, B and C, each run a node and a relay, each on its own address. Three devices ("me" and two others) each make six searches in `query` mode, each device from its own address. Each relay records the address of each request and when it came, each node the words and when they came. A colluding relay and node join their records by timing. The test checks the join against the truth: it was never wrong.
+
+"Exposed" means the address joined to the words, for one of "me"'s six searches. "Pairs linked" counts pairs of "me"'s searches that a party can tie together, by the address or by a word only "me" searched.
+
+| Routes | Exposed to one operator (worst) | Exposed to two colluding operators (AB, AC, BC) | Pairs linked by relay A, B, C | Pairs linked by node A, B, C |
+|---|---|---|---|---|
+| One operator's relay and node (nothing prevented it before this round) | **6 of 6** | 6, 6, 0 | 15, 0, 0 | 1, 0, 0 |
+| A fixed pair: relay A, node B | 0 | 6, 0, 0 | 15, 0, 0 | 0, 1, 0 |
+| `guard`: one relay per session, node per search | 0 | 3, 3, 0 | 15, 0, 0 | 0, 0, 0 |
+| `spread`: both per search | 0 | 3, 2, 1 | 6, 3, 0 | 0, 0, 1 |
+
+What it shows:
+- **Separating operators is what matters.** With one operator at both ends, every search is exposed and linked. With two, none is, unless they collude.
+- **Spreading divides the exposure; it does not remove it.** Against two colluding operators, a fixed pair exposes all or nothing, and `guard` and `spread` expose part. In expectation, with a fraction *f* of operators colluding, about *f*² of searches are exposed whichever way routes are chosen. `guard` concentrates the risk: if the guard relay is honest, nothing is ever exposed. `spread` gives every colluding pair a sample of everyone's searches.
+- **A relay links everything it carries by address.** It cannot read the words, but under `guard` it knows that this address searched six times. `spread` cuts that to each relay's share.
+- **The default is `guard`.** Most searchers are then never exposed. A colluding pair gets all of one guard's users' searches to the nodes it runs, and nothing from anyone else.
+
+### c. Search nodes relaying for each other
+
+No separate relay operator is needed: a node can run a relay too (`relay` option). Its offer names the relay (`["relay", <url>]`), which runs on the node's own address and connects to gateways from it. Tested: through node A's relay, node B read the words and never saw the address, and relay A saw the address and none of the words.
+
+**The route must use two operators.** A node that relays to itself, or to a node it colludes with, is the relay-and-node case above. The client checks what it can (`sameOperator`): the same key, a declared family (`["family", <pubkey>, …]`, like Tor's MyFamily), or the same host. When only such a route exists, it sends nothing, not even directly (tested). What it cannot catch is an operator that hides: two keys, two hosts, no family. Against that, only spreading over many independent operators helps, and the table above shows how much it helps.
+
+**How relays are paid, without the payment linking anything.** Three ways were weighed:
+
+| | How | What it reveals | Verdict |
+|---|---|---|---|
+| **Nodes pay relays** (built) | The node's gateway tells it which relay each request came through (`X-PPK-Via`: the relay's address, its TCP peer, which the node sees anyway, with a secret so a client cannot write it). Each paid request credits that relay a share of the price (`relayShare`, default 0.2). `settleRelays` pays each relay owed at least 1 sat, by channel, in a batch (hourly, say). | Nothing from the searcher: the relay is paid by the node, out of the node's own wallet, in batches unrelated to any one search (tested: the settlement carries none of the searcher's tokens, words or address). The mint sees node B pay node A a sum per hour. | Chosen. No extra mint operation per search; the relay forwards junk for nothing (only paid requests count); a replayed request carries a spent token, so it is refused and not counted. |
+| The searcher pays the relay | A second fresh token per request, in the outer request to the relay | Nothing new to the relay (it has the address already). The mint sees two swaps per search and both redemptions, and can pair them by timing; it would then also need the relay and the node to make anything of it. | Works, but doubles the mint's work and the fees per search. |
+| A channel to the relay | The searcher opens a payment channel with the relay | The channel is a long-lived identifier: it links the searcher across addresses (home, work, phone) | Rejected |
+
+`test/dsearch-routes.test.ts` runs the chosen way end to end: three searches through relay A to node B, B owes A 3 sat at a share of 0.5, pays it in one channel payment, and A's records of the settlement contain nothing of the searcher.
+
+### d. Timing, when one operator runs both
+
+`scripts/dsearch-timing.ts`: 32 searchers, each from its own address, search through one relay to one node at random (Poisson) times; nodes charging nothing, so each search is one request; an index of 2,000 videos. Two passive joins: each node request to the latest relay request that arrived before it, and the *n*-th node request to the *n*-th relay request (the relay forwards in the order requests arrive).
+
+| Searches per second at the node | Searches | Right: latest arrival before | Right: in order | Relay arrival to node arrival, median |
+|---|---|---|---|---|
+| 1 | 40 | 100% | 100% | 0.95 ms |
+| 10 | 100 | 96.0% | 100% | 0.99 ms |
+| 100 | 1,000 | 91.6% | 100% | 0.65 ms |
+| 400 | 2,000 | 72.3% | 99.1% | 0.60 ms |
+
+A crowd does not hide anyone from a relay and node that collude. The relay forwards at once and the hop takes under a millisecond, so requests reach the node in the order they reached the relay: matching them in order was right 99 to 100% of the time, even at 400 searches a second. Only the naive "latest arrival" rule gets confused by a crowd (72% at 400 a second). And this is a passive pair: a relay that wanted certainty could simply forward to its partner one request at a time. The only defences are not letting one operator hold both ends (built), or more hops with mixing, as mixnets do.
+
+**Mixnets, for comparison only.** Loopix (USENIX Security 2017) sends each message through several mix nodes, each holding it for a random, exponentially distributed delay, and every client sends cover traffic at a steady rate, so even an observer of the whole network cannot match what goes in with what comes out. Nym is a deployed network built on that design, with mix nodes paid in its own token. Against our relay-and-node pair, a mixnet would put several independent hops and seconds of delay between the address and the words. The cost is latency, constant cover traffic (bandwidth, and battery on phones) and a separate network to depend on. OHTTP has one hop and no mixing, so it protects only against parties that do not share logs.
+
+## Option (c): private information retrieval
+
+PIR lets a client fetch entry *i* of a server's database without the server learning *i*. Single-server schemes based on lattices touch every byte of the database for every query, so the server's work grows with the index, and either the client downloads a "hint" first or each query carries large keys.
+
+Nothing was written from scratch. Three existing implementations were built and run on this machine at the index's own shapes; a fourth was reviewed.
+
+| Implementation | Kind | Maintained? | Browser client | Run here |
+|---|---|---|---|---|
+| [YPIR](https://github.com/menonsamir/ypir) (Menon, Wu; USENIX Security 2024), YPIR+SP mode | index PIR, no hint, no client state | research code; last change April 2025 | no (Rust, AVX-512) | yes |
+| [Respire](https://github.com/AMACB/respire) (Burton, Menon, Wu; CCS 2024) | index PIR for small records, with batching | research code; last change August 2024 | no (Rust) | yes |
+| [ChalametPIR](https://github.com/itzmeanjan/chalametpir) (FrodoPIR + binary fuse filter, ia.cr/2024/092) | **keyword** PIR: look up by the word itself | yes: v0.8.0, July 2025 | yes: the client builds to WebAssembly | yes |
+| [Apple swift-homomorphic-encryption](https://github.com/apple/swift-homomorphic-encryption) | keyword PIR, used in production (Live Caller ID Lookup) | yes: 1.2.0, December 2026 | no (Swift) | no: no Swift toolchain here; reviewed only |
+
+Measured on an AMD Ryzen 7 9800X3D (8 cores, 16 threads) shared with other work: the load average was 16 to 38 throughout, so every time below is an upper bound. Harnesses and raw results are outside the repository (a Rust harness for ChalametPIR, the authors' own binaries for YPIR and Respire); the commands are in "Measurements".
+
+**Looking up a word: ChalametPIR, keyword PIR.** One key per term, a value of 256 bytes. ChalametPIR pads every value to the longest, so a term's whole entry cannot be the value (the longest is 1.8 MB at 1M videos); 256 bytes holds a word's count and about 80 of its results in rank order, which is the whole entry for most words and the first results of common ones.
+
+| Terms | Catalogue | Server setup, per index version | Server memory | Hint (once per version, the same for every client) | Client setup | Upload per word | Download per word | Server per word | Client per word |
+|---|---|---|---|---|---|---|---|---|---|
+| 10,000 | (a test) | 0.4 s | 0.1 GB | 1.5 MB | 0.06 s | 51 KB | 0.9 KB | 0.15 ms | 7 ms |
+| 100,000 | (a test) | 5.6 s | 1.1 GB | 1.6 MB | 0.6 s | 475 KB | 0.9 KB | 1.1 ms | 81 ms |
+| 382,336 | 10,000 videos | 126 s | 4.1 GB | 1.8 MB | 2.2 s | 1.75 MB | 1.0 KB | 4.6 ms | 287 ms |
+| 1,373,593 | 100,000 videos | 12.5 min | 14.5 GB | 1.8 MB | 8.7 s | 6.2 MB | 1.0 KB | 13 ms | 0.89 s |
+| 2,114,533 | 1,000,000 videos | about 23 min (extrapolated) | about 22 GB | 1.8 MB | about 13 s | about 9.5 MB | 1.0 KB | about 20 ms | about 1.4 s |
+
+Client times are native code; in a browser, through WebAssembly, expect them to be slower.
+
+**Fetching shards or documents by number: YPIR+SP.** No hint and nothing kept per client: each query carries its own keys.
+
+| Database | Records | Setup | Upload | Download | Server per query |
+|---|---|---|---|---|---|
+| Term shards, 10k videos | 200 × 64 KiB (13 MB) | 8.7 s | 487 KB | 233 KB | 207 ms |
+| Term shards, 100k | 1,300 × 64 KiB (85 MB) | 7.8 s | 487 KB | 233 KB | 232 ms |
+| Term shards, 1M | 10,500 × 64 KiB (688 MB) | 12.3 s | 588 KB | 233 KB | 258 ms |
+| Documents, 10k | 10,000 × 2 KiB (20 MB) | 0.7 s | 588 KB | 12 KB | 20 ms |
+| Documents, 100k | 100,000 × 2 KiB (205 MB) | 2.4 s | 1.39 MB | 12 KB | 41 ms |
+| Documents, 1M | 1,000,000 × 2 KiB (2 GB) | 17.4 s | 7.8 MB | 12 KB | 209 ms |
+
+(Term shards are cut into 64 KiB pieces: the largest shard, 1.95 MB at 1M, would otherwise set every record's size.)
+
+**Small records in batches: Respire.**
+
+| Database | Records fetched | Upload | Download | Server | Client keys, sent once |
+|---|---|---|---|---|---|
+| 262,144 × 256 B (64 MiB) | 1 | 2.3 KB | 2.0 KB | 0.30 s | 3.9 MB |
+| 1,048,576 × 256 B (256 MiB) | 1 | 4.1 KB | 2.0 KB | 0.61 s | 3.9 MB |
+| 1,048,576 × 256 B (256 MiB) | 32 at once | 67 KB | 31.8 KB | 9.4 s | 4.6 MB |
+
+What the numbers say:
+
+1. **Looking up the words privately is practical.** With ChalametPIR the node's work per word is milliseconds, and the hint is the same for every client, so nothing ties one client's queries together. The costs are elsewhere. The upload grows with the number of terms (about 4.5 bytes per term): 1.75 MB per word at 10,000 videos, 6.2 MB at 100,000, about 9.5 MB at 1,000,000. The client's work grows too: 0.9 s per word and 8.7 s of setup at 100,000 videos, natively. And the server's setup, for each new index version, takes 2 minutes and 4 GB at 10,000 videos, 12.5 minutes and 14.5 GB at 100,000.
+2. **Fetching the results privately is not.** Once the client knows the result numbers, fetching their signed events from a node in the clear gives the words away (the document shards alone do, above). By PIR it costs one query per result: 20 results at 1M videos is 156 MB of upload and 4 s of server time with YPIR+SP. Respire batches 32 records for 67 KB, but at 9.4 s of server time for 256 MB of 256-byte records, and video events are about 1.3 KB each.
+3. **A hybrid would avoid fetching results at all.** The device keeps a small card per video (number, title, creator, thumbnail hash, event id, about 100 to 150 bytes): about 1.5 MB at 10,000 videos, 15 MB at 100,000, 150 MB at 1,000,000. That is a twelfth of `full`. The words are looked up by PIR, the results ranked and shown from the cards, and a video's signed event is fetched only when it is opened, which already tells the key server and the Nostr relays. Not built; recall for common words with 256-byte values is not measured.
+4. **Keys kept per client would link queries.** Respire (like Spiral) needs the client's public keys at the server, 3.9 MB. Kept between queries, they tie together everything that client asks; sent with every query, they cost 3.9 MB each. ChalametPIR and YPIR+SP keep nothing per client.
+5. **Maintenance and browsers.** Only ChalametPIR has releases (v0.8.0, July 2025) and a client that builds to WebAssembly; it is one person's project and has not been audited. YPIR and Respire are the authors' research code, without releases. Apple's library is maintained and in production, but its server is Swift and it was not run here; no numbers are quoted for it.
+6. **No in-app prototype.** The node is TypeScript and every candidate's server is Rust or Swift; a node would run it beside itself. The harness above exercises the real exchange (setup, hint, query, answer, decode, values checked) at the index's shapes, which is what decides whether to build it.
+
+## Integrity
+
+Unchanged from the first commits, and tested in `test/dsearch.test.ts`. A node can refuse, but cannot change an answer unnoticed:
+
+- Every term entry and every document comes with a Merkle path to its shard's root in the signed manifest; an absent word is shown by its two neighbours, adjacent in the sorted shard. Caught and tested: a node that drops a creator's videos from its entries, says a word is in no video, adds a video of its own, or answers from an older index. The client flags it, never asks it again, and gets the honest answer from another node.
+- A node that reorders results changes nothing: the client ranks.
+- The publisher is checked too: every result is a validly signed video event, and each looked-up word's entry must say exactly what the event says. A publisher that indexes a video under words its creator never signed is refused.
+- The index is deterministic: anyone can rebuild it from the same events and compare the manifest hash. Leaving a creator out changes the `sources` digest.
+- `full` checks each pack's hash and each shard's hash within it.
+
+What the Merkle checks cannot give: **completeness of the catalogue** (the publisher chooses which events to index; the client can trust several publishers, or rebuild) and **availability** (below).
+
+## Availability, Sybil and lazy nodes
+
+- **Availability.** Each pack is placed with several nodes; the client tries the next node holding it when one refuses, fails or is caught. A node can deny service, nothing more. The funder replaces nodes that fail checks, as the backup agent does (BACKUPS.md).
+- **Lazy nodes.** A node is paid for storage only for periods in which it passes a chunk check (tested: one that threw away half a pack was caught, not paid for that pack, and paid for its others). A node that keeps nothing and fetches each challenged chunk from another node on demand passes; it still serves, at its own cost, so the index stays available. A node that answers from a stale index is caught by the Merkle checks.
+- **Sybil nodes.** One operator with many keys can hold many replicas. For availability this is the backups' problem (spread packs over operators, never two pieces to one key). For privacy it is worse: the routes keep apart only the operators they can recognise. Spreading reduces what a hidden operator sees to about its share squared, as measured above; it does not reduce it to zero. Real separation needs operators who are known to be separate (as Apple's iCloud Private Relay contracts separate companies for its two hops), which a permissionless network can only approximate with reputation: the site's list, follows, how long a node has been paid.
+
+## Economics
+
+Prices in the benchmark are 1 sat per request (lookup, document, shard or pack). At $100,000 per bitcoin, 1 sat is a tenth of a cent.
+
+**Storage: the funder pays.** A site, feed or curator pays nodes to keep the index, at storage hosts' prices (7 to 15 sat per GB-month, BACKUPS.md), per period and only after a chunk check:
+
+| Catalogue | Index | Three copies at 10 sat/GB-month |
+|---|---|---|
+| 10,000 videos | 22.2 MB | 0.7 sat a month |
+| 100,000 | 197 MB | 5.9 sat a month |
+| 1,000,000 | 1.83 GB | 55 sat a month (5.5¢) |
+
+So storage costs almost nothing: 0.007 to 0.015 sat per stored MB a month. Nodes earn from searches, not from storage.
+
+**Searches: the searcher pays the node, the node pays the relay.**
+
+| Mode | Paid per search (10k / 100k / 1M videos) | At $100,000/BTC |
+|---|---|---|
+| `query` | 1 sat (one request; a second only when more results are fetched) | 0.1¢ |
+| `bucket` | median 5 / 34 / 24 sat; 90th percentile 38 / 78 / 81 | 0.5¢ to 8¢ |
+| `full` | nothing per search; a whole copy costs 3 / 24 / 221 sat (one per pack), again for each new index version | up to 22¢ a copy |
+| PIR (words) | not priced; per word, the node's work is milliseconds and the bandwidth megabytes | |
+
+A relay earns `relayShare` (0.2) of each paid request it carried, paid by the node in hourly batches.
+
+What a request costs the node, against 1 sat: CPU for a `query` answer is 13 ms at 10,000 videos and 90 ms at 1,000,000 (measured, nodes not charging). The node keeps only 256 shards decoded, so at 1M most lookups read a shard from its pack and rebuild its Merkle tree; a larger cache, or trees stored with the packs, should remove most of that (not measured).. At 40 sat per core-hour, 90 ms is 0.001 sat; a 524 KB answer at $0.01 per GB is 0.005 sat. The price is set by what the market bears, not by cost.
+
+**The mint is the limit.** Each paid request is two swaps: one by the searcher's wallet to make a fresh token, and one by the node to redeem it before answering. One Nutshell mint on SQLite does about 100 swaps a second (PERFORMANCE.md), so about 50 paid requests a second: 50 `query` searches a second, or 2 `bucket` searches. Payment also takes time: 45 to 95 ms per request in `query` (paid against free: 116 ms against 21 at 10,000 videos), and most of the `bucket` time (2.6 s paid, 0.2 s free, at 100,000). Channels would cut the mint's work, but a channel is a long-lived identifier that ties a searcher's searches together, so they are used only where identity is already known: funder to node, node to relay.
+
+**What each payment reveals:**
+
+| Payment | To the payee | To the mint |
+|---|---|---|
+| Searcher to node: a fresh token per request, no DLEQ | Nothing: not who paid, not which earlier searches (tested) | Someone swapped (without an address: the mint is reached through OHTTP), and node N redeemed about that much moments later. Per node, search volume over time. |
+| Funder to node: a channel, per period, after a check | Who funds it, which it knows anyway | That this funder pays this node each period |
+| Node to relay: a channel, hourly | How many paid requests it carried to that node, which it knows anyway | How much traffic relay A carried to node B each hour; nothing per search |
+
+## Fit with Nostr
+
+- **Everything is a signed event.** The index commitment is an addressable event (kind 30069, per publisher and index name), naming the manifest by its sha256. A node's offer is replaceable (kind 10069): URL, mint, prices, indexes served, its OHTTP gateway keys (the same `ohttp` pin tags as seeders' and storage hosts' offers, TUBE.md), its relay and its family. Both kinds are ours, not standard; if this went further they would want a NIP.
+- **Discovery of nodes is private.** Every client asks relays for the same kinds (all node offers, a publisher's commitments), whatever it searches.
+- **The index is built only from public NIP-71 events** and kind 0 names. Anyone can publish one; sites and curators can each publish their own, and a client can trust several and compare.
+- **Against NIP-50.** A NIP-50 search tells the Nostr relay the query together with the address (it comes over a WebSocket). `query` mode tells a node the words but not the address, and the node's answer can be checked, which a relay's cannot.
+- **What Nostr does not give:** the relays still see the address when a result is opened (TUBE.md, 5), which is where search privacy leaks next.
+
+## Measurements
+
+All on synthetic catalogues (`scripts/lib/dsearch-synth.ts`): really signed NIP-71 events, titles of 3 to 9 words and descriptions of 8 to 60 drawn from a Zipf vocabulary of 400,000 made-up words (s = 1.05), 4,000 tags, a creator per 20 videos. Queries are drawn the same way (popular words searched more): one, two or three words, a fifth of them ending in a prefix. One node and one relay on this machine, the client through the relay, each search paid with a fresh token from a Docker test mint. "Latency" is added to every request the client makes (50 ms: a round trip to a relay far away). The machine was shared and loaded (load average 16 to 38), so times are pessimistic.
+
+Commands: `tsx scripts/bench-dsearch.ts --sizes 10000,100000,1000000 --latency 0,50 --queries 20` (and `--free --modes query,bucket` for nodes charging nothing; `--doc-only` for the inference from document shards alone), `tsx scripts/dsearch-timing.ts`. Results are written to `out/dsearch-bench/`.
+
+**The index**
+
+| | 10k videos | 100k | 1M |
+|---|---|---|---|
+| Terms (words and prefixes) | 382,336 | 1,373,593 | 2,114,533 |
+| Term shards; size median / largest | 153; 59 / 93 KB | 1,057; 53 / 283 KB | 8,126; 42 KB / 1.95 MB |
+| Document shards (128 videos, about 167 KB) | 79 | 782 | 7,813 |
+| Index (terms + documents) | 22.2 MB (9.2 + 13.0) | 197 MB (66.5 + 130) | 1.83 GB (529 MB + 1.30 GB) |
+| Packs of 8 MiB | 3 | 24 | 221 |
+| Manifest | 37 KB | 293 KB | 2.5 MB |
+| The events themselves | 12.7 MB | 127 MB | 1.27 GB |
+| Build (one thread) | 4.1 s | 35.6 s | 6 min |
+
+The largest entries are the commonest prefixes ("so", "sou", "sout": 913,000 videos, 1.8 MB at 1M). Because every term shard is padded to the largest, a term shard costs 1.95 MB to fetch at 1M although the median is 42 KB.
+
+**Per search, through the relay** (median, with 90th percentile where it matters; 20 queries; latency 0 / 50 ms)
+
+| | Mode | Time | Requests | Up | Down | Paid | Node CPU | Relay CPU |
+|---|---|---|---|---|---|---|---|---|
+| 10k | `query` | 116 / 215 ms | 1 | 2 KB | 66 KB (p90 262 KB) | 1 sat | 27 ms | 1.6 ms |
+| | `bucket` | 374 / 611 ms (p90 3.0 / 4.6 s) | 5 (p90 38) | – | 0.77 MB (p90 6.4 MB) | 5 sat | 67 ms | 3.7 ms |
+| | `full` | 14 / 8 ms after a sync of 22 MB in 0.8 / 0.6 s | 0 (sync: 3) | – | 0 | 0 (sync: 3 sat) | 0 (sync: 0.3 s) | 0 (sync: 42 ms) |
+| | on-device, all events | 3.4 ms | 0 | – | 0 (load: 12.7 MB, 0.1 s; 141 MB of memory) | 0 | – | – |
+| 100k | `query` | 161 / 250 ms | 1 | 2 KB | 262 KB (p90 524 KB) | 1 sat | 45 ms | 1.3 ms |
+| | `bucket` | 2.6 / 3.8 s (p90 5.7 / 9.9 s) | 34 (p90 78) | – | 6.0 MB (p90 13.6 MB) | 34 sat | 474 ms | 24 ms |
+| | `full` | 73 / 75 ms after a sync of 197 MB in 4.1 / 4.9 s | 0 (sync: 24) | – | 0 | 0 (sync: 24 sat) | 0 (sync: 2.1 s) | 0 (sync: 0.3 s) |
+| | on-device, all events | 49 ms | 0 | – | 0 (load: 127 MB, 1.5 s; 763 MB) | 0 | – | – |
+| 1M | `query` | 232 / 282 ms | 1 | 2 KB | 524 KB (p90 4.2 MB) | 1 sat | 108 ms | 1.9 ms |
+| | `bucket` | 1.9 / 2.8 s (p90 6.6 / 9.0 s) | 24 (p90 81) | – | 6.2 MB (p90 17.6 MB) | 24 sat | 435 ms | 33 ms |
+| | `full` | 99 / 91 ms after a sync of 1.83 GB in 30 / 40 s | 0 (sync: 221) | – | 0 | 0 (sync: 221 sat) | 0 (sync: 18 s) | 0 (sync: 2.3 s) |
+| | on-device, all events | 502 ms | 0 | – | 0 (load: 1.27 GB, 12 s; 6.1 GB) | 0 | – | – |
+
+With nodes charging nothing (latency 0): `query` 21 / 116 / 205 ms and `bucket` 55 / 215 / 251 ms at 10k / 100k / 1M; node CPU per `query` 13 / 46 / 90 ms. Payment is most of the difference.
+
+Every session also fetches the manifest first: 37 KB, 293 KB or 2.5 MB, the same for everyone.
+
+**What the node works out in `bucket` mode** (one-word searches; `inference.ts`)
+
+| | 10k | 100k | 1M |
+|---|---|---|---|
+| Word identified from term shard + document shards | 24 of 26 | 29 of 31 | 32 of 32 |
+| Terms in the word's term shard (median) | 2,505 | about 1,300 | 259 |
+| From the document shards alone: exactly | 7 of 26 | 17 of 31 | not run |
+| From the document shards alone: at most 5 candidates | 13 of 26 | 25 of 31 | not run |
+
+## Against on-device search
+
+Today's app searches on the device, over the listings it already holds: every viewer fetches the same lists, so relays learn nothing from a search, but the search covers only what the device fetched. To search a whole catalogue on the device, the device needs the catalogue; the "on-device, all events" rows show what that costs.
+
+| | Reveals per search | Before the first search | Per search | Covers |
+|---|---|---|---|---|
+| **On-device (default)** | Nothing | The listings every viewer fetches | Nothing | What the device holds |
+| On-device, whole catalogue | Nothing | 12.7 MB / 127 MB / 1.27 GB of events; 141 MB / 763 MB / 6.1 GB of memory in this implementation | 3 / 49 / 502 ms | Everything |
+| **`full`** | Nothing (the node learns that a copy was taken) | 22 MB / 197 MB / 1.83 GB, 3 / 24 / 221 sat; again for each new version | 14 / 73 / 99 ms, nothing sent | Everything |
+| **`bucket`** | The words, to the node, nearly always; the address and the number of requests, to the relay | Manifest | 0.8 / 6.0 / 6.2 MB, 5 / 34 / 24 sat, 0.4 / 2.6 / 1.9 s | Everything |
+| **`query`** | The words and results, to the node; the address and how common the words are (answer size), to the relay | Manifest | 66 / 262 / 524 KB, 1 sat, 0.1 / 0.2 / 0.2 s | Everything |
+| PIR for words + cards (not built) | Nothing to the node; the address and the number of lookups (fixed) to the relay | Hint 1.8 MB; cards 1.5 / 15 / 150 MB | 1.75 / 6.2 / 9.5 MB up per word; 5 / 13 / 20 ms of server time; 0.3 / 0.9 / 1.4 s of client time | Everything, with limited recall for common words |
+
+`full` is on-device search with the index fetched from paid nodes. It reveals nothing more than the default, so it is the only distributed mode that could become a default under the rule that privacy comes first. Its cost is the download, which grows with the catalogue: reasonable at 10,000 videos, heavy on a phone at 100,000, impractical at 1,000,000.
+
+## Recommendation
+
+1. **Keep on-device search the default.** No mode here reveals less, and only `full` reveals as little. Nothing in the app changes.
+2. **Build `full` next, for catalogues up to about 100,000 videos.** It is the one way to search past the device's listings without telling anyone anything. Two things are needed first: an append-only layout, so a new index version adds packs instead of changing them all (document shards are ordered newest first today, so one new video shifts every shard and forces a fresh download of everything), and a way to fetch only the newest packs. Offer it as "download the search index (197 MB)", off by default because of its size, not its privacy.
+3. **Keep `query` opt-in, with its label, through `guard` routes only.** It is cheap and fast, and it reveals the words to one node that does not know who asked. Pad its answers to one size per index (see "What stays open"), or keep saying, as the label now does, that the relay learns how common the words were.
+4. **Drop `bucket`.** It was meant to hide the words from the node; measured, the node works them out from the shards nearly every time, and it costs 5 to 34 times as much as `query` (each of those sats a separate payment, two swaps at the mint), and takes seconds. It reveals about what `query` reveals, at many times the price. Keep it in the code as the measured negative result, not as an offered mode.
+5. **Prototype PIR for words, with cards on the device, at 100,000 videos.** ChalametPIR for the lookups (a Rust sidecar beside the node, the WebAssembly client in the browser), cards for the results (15 MB). Measure recall for common words. This is the only route found that hides the words from the node without downloading the whole index.
+6. **Relays: nodes relay for each other and are paid by the node they carry to**, as built. Never one operator at both ends; the client sends nothing rather than use such a route.
+
+## What stays open
+
+- **The Nostr relays and the key server still see what is watched next.** A node working with either can join a search to the viewing that follows, by timing. The Nostr relays also see the address (comments and offers are fetched over WebSocket, not through OHTTP). This is the largest link left, and it is the same for on-device search: it is about watching, not searching.
+- **Operators who hide.** Routes keep apart only the operators they can recognise. One operator with two keys on two hosts and no declared family defeats them; spreading lowers the exposure to roughly the square of its share.
+- **A relay and a node that collude** join address to words for every search they both carry (measured: 99 to 100% at up to 400 searches a second). Only mixing hops (as in mixnets) would change that, at a cost in latency and cover traffic.
+- **The relay learns how common the words were** from a `query` answer's size class (16 KiB to 4 MiB at 1M). Padding every answer to the largest class costs about 8 times the median download; splitting large entries into fixed-size proven pieces would let answers be one size cheaply, and would also shrink `bucket` shards and PIR records. Not built.
+- **The mint's capacity**: two swaps per paid request. `query` at scale needs several mints, or a way to pay for several requests at once without a lasting identifier.
+- **Index updates** force a full new download (`full`) and a new PIR setup (minutes, gigabytes of memory).
+- **The manifest** is 2.5 MB at 1M videos and is fetched every session.
+- **Node CPU** per `query` grows with the index (13 ms at 10k, 90 ms at 1M): the node keeps 256 shards decoded, and at 1M most lookups miss. A larger cache, or Merkle trees stored with the packs, should remove most of it.
+- **Not measured:** recall of 256-byte PIR values for common words; real networks, many nodes, many relays; phones; real catalogues (word distributions here are synthetic).
+- **Kinds 30069 and 10069** are this prototype's own and would need a NIP.

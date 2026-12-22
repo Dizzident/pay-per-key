@@ -225,6 +225,14 @@ The user's choice among the measured options (docs/CHANNELS.md, "Leftover channe
   - **Opt-in "Check later that money left in a closed tab reached the creator"** (off by default): the record is kept and checked at the mint alone, one channel at a time, at random moments after its lifetime; change from a lost give-away comes back. Links each such viewing to its check for the mint and for the key server and mint together; never two viewings to each other; looks the same as the default while watching.
   - **Not offered:** a viewer-chosen channel size (it would set the viewer apart in every funding).
 
+## Research: distributed, paid search (D3) ✅ COMPLETED (2026-12-22)
+Goal: search a whole catalogue through nodes paid to host an index, without anyone learning more about the searcher than on-device search reveals ([DISTRIBUTED_SEARCH.md](../DISTRIBUTED_SEARCH.md)). Branch `dindex`; nothing in the app changes.
+- ✅ Sharded index with Merkle proofs and a signed commitment (kind 30069); paid search nodes (kind 10069, a fresh token per request, redeemed before answering); a funder paying for storage after chunk checks; a client with `full`, `bucket` and `query` modes that checks every answer.
+- ✅ Nodes relay for each other (OHTTP); routes never pair one operator's relay and node; nodes pay relays a share of what they carry, in hourly channel batches.
+- ✅ Measured at 10k, 100k and 1M synthetic videos; collusion and timing measured; PIR evaluated (ChalametPIR, YPIR+SP, Respire).
+- **Finding:** only `full` reveals nothing more than on-device search. `bucket` reveals the words (the node works them out from the shards). `query` reveals the words to the node, and how common they are to the relay.
+- **Deviation:** no in-app PIR prototype; a Rust harness at the index's shapes instead.
+
 ## Later / open
 - The channel draft's V3 extension (MuSig2 cooperative close).
 - Watchtower: close expiring channels for offline creators (separate channel and payout keys first).
