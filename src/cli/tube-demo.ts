@@ -85,6 +85,9 @@ const say = (m: string) => console.log(m);
 // relay, so none of them sees a viewer's address, and the relay sees no request.
 const children: ChildProcess[] = [];
 async function service(name: string, script: string, args: string[], ready: string) {
+  // Something already answering here (a copy left by an earlier run) would pass the ready check
+  // below while our child dies on EADDRINUSE: the demo would then run someone else's old service.
+  if (await fetch(ready).then(() => true, () => false)) throw new Error(`${name}: ${ready} already answers (a copy left running by an earlier demo?); stop it first`);
   const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(new URL(script, import.meta.url)), ...args], { stdio: ['ignore', 'inherit', 'inherit'] });
   children.push(child);
   for (let i = 0; i < 100; i++) {

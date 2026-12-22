@@ -157,7 +157,11 @@ async function watch(page: Page, title: string) {
   await playSome(page);
   const beforeCrash = parseInt(await page.locator('#balance').innerText());
   const storage = await page.evaluate(() => JSON.stringify(localStorage));
-  await (await page.context().newCDPSession(page)).send('Page.crash').catch(() => {});
+  // Page.crash never answers (the page is gone): fire it and wait for the crash event instead.
+  const cdp = await page.context().newCDPSession(page);
+  const crashed = page.waitForEvent('crash', { timeout: 15_000 }).then(() => true, () => false);
+  void cdp.send('Page.crash').catch(() => {});
+  expect(await crashed, 'the page crashed (no pagehide)');
   await page.close().catch(() => {});
   const again = await newPage();
   await again.goto(COMMONS);
