@@ -16,7 +16,7 @@ import {
   type CloseReply,
   type CloseRequest,
 } from './channel-wire.ts';
-import type { ProofStore, ViewerWallet } from './viewer-wallet.ts';
+import { writeMerged, type Merged, type ProofStore, type ViewerWallet } from './viewer-wallet.ts';
 
 export { closeMessage, verifyCloseRequest, type CloseReply } from './channel-wire.ts';
 
@@ -107,6 +107,8 @@ const MAX_CLOCK_GAP = 3600;
  */
 export class ChannelRefused extends Error {}
 
+const isCurrent = (x: unknown): x is Stored => typeof x === 'object' && x !== null && 'channel_id' in x && 'sender_secret_key' in x;
+
 /**
  * The viewer's side of payment channels (NUT-XX Spilman channels, see
  * src/lib/spilman): at most one open channel per receiver, opened on first
@@ -116,21 +118,26 @@ export class ChannelRefused extends Error {}
  */
 export class ChannelPayer {
   private readonly senders = new Map<string, SpilmanSender>();
+  /** Each channel as this payer last read or wrote it (JSON): one that differs now was changed here. */
+  private base = new Map<string, string>();
+  /** Channels this payer forgot (given away, checked, never funded): dropped from the store whoever else wrote them. */
+  private readonly forgotten = new Set<string>();
+  private readonly writes = { last: Promise.resolve() as Promise<unknown> };
 
   private constructor(
     readonly wallet: ViewerWallet,
     private readonly channels: Stored[],
-    /** Entries in an older format, kept untouched (they are not used). */
-    private readonly legacy: unknown[],
     private readonly store?: ProofStore,
     private readonly opts: ChannelPayerOptions = {},
-  ) {}
+  ) {
+    for (const c of channels) this.base.set(c.channel_id, JSON.stringify(c));
+  }
 
+  /** Entries in an older format are left in the store as they are (they are not used). */
   static async load(wallet: ViewerWallet, store?: ProofStore, opts: ChannelPayerOptions = {}): Promise<ChannelPayer> {
     const saved = await store?.load();
     const all = saved ? (JSON.parse(saved) as unknown[]) : [];
-    const isCurrent = (x: unknown): x is Stored => typeof x === 'object' && x !== null && 'channel_id' in x && 'sender_secret_key' in x;
-    return new ChannelPayer(wallet, all.filter(isCurrent), all.filter((x) => !isCurrent(x)), store, opts);
+    return new ChannelPayer(wallet, all.filter(isCurrent), store, opts);
   }
 
   private queue: Promise<unknown> = Promise.resolve();
@@ -141,8 +148,43 @@ export class ChannelPayer {
     return p;
   }
 
-  private async save() {
-    await this.store?.save(JSON.stringify([...this.legacy, ...this.channels]));
+  /**
+   * Write this payer's changes to the store, never its whole list: other
+   * tabs keep their channels in the same entry (audit 2026-12-22, F6). What
+   * is stored now is read again; the channels this payer changed since it
+   * last read or wrote them replace their stored copies; the ones it opened
+   * are added; the ones it forgot are dropped; everything else stays as
+   * stored. With localStorage this all happens before save() returns, so a
+   * channel given away at pagehide leaves storage before its request goes.
+   */
+  private save(): Promise<void> {
+    return this.store ? writeMerged(this.store, (current) => this.merged(current), this.writes) : Promise.resolve();
+  }
+
+  private merged(current: string | null): Merged {
+    let stored: unknown[] = [];
+    try {
+      const all = current ? (JSON.parse(current) as unknown) : [];
+      if (Array.isArray(all)) stored = all;
+    } catch {
+      /* unreadable: what this payer holds is all there is */
+    }
+    const now = new Map(this.channels.map((c) => [c.channel_id, JSON.stringify(c)]));
+    const changed = (id: string) => now.has(id) && this.base.get(id) !== now.get(id);
+    const out: unknown[] = [];
+    const seen = new Set<string>();
+    for (const e of stored) {
+      if (!isCurrent(e)) {
+        out.push(e);
+        continue;
+      }
+      seen.add(e.channel_id);
+      if (this.forgotten.has(e.channel_id)) continue;
+      out.push(changed(e.channel_id) ? this.channels.find((c) => c.channel_id === e.channel_id) : e);
+    }
+    // Opened here (or changed here after another tab dropped it): added. Unchanged and gone from the store: another tab forgot it.
+    for (const c of this.channels) if (!seen.has(c.channel_id) && changed(c.channel_id)) out.push(c);
+    return { data: JSON.stringify(out), written: () => void (this.base = now) };
   }
 
   /** The NUT-XX sender for a stored channel; it reads and writes the stored object itself. */
@@ -260,6 +302,7 @@ export class ChannelPayer {
           // The mint signed nothing: nothing is locked; forget the channel.
           this.channels.splice(this.channels.indexOf(s), 1);
           this.senders.delete(s.channel_id);
+          this.forgotten.add(s.channel_id);
         } else s.state = 'closed-remote'; // unknown: settle() finds out (and refunds after expiry)
         await this.save();
         throw e;
@@ -448,7 +491,7 @@ export class ChannelPayer {
     const spread = crypto.getRandomValues(new Uint32Array(1))[0]! % CHECK_SPREAD;
     c.state = 'given';
     c.checkAfter = c.params.expiry_timestamp + CHECK_MARGIN + spread;
-    void this.save();
+    void this.save().catch(() => undefined);
   }
 
   /** Given channels whose check is due. */
@@ -487,7 +530,8 @@ export class ChannelPayer {
     if (i < 0) return;
     this.channels.splice(i, 1);
     this.senders.delete(channelId);
-    void this.save();
+    this.forgotten.add(channelId);
+    void this.save().catch(() => undefined);
   }
 
   /** Value waiting in scoped channels left by interrupted viewings (not settled on load). */

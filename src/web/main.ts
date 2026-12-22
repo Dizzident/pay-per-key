@@ -19,6 +19,8 @@ let playlists: string[] = []; // blob: URLs of the current video's playlists
 const localStore = (key: string): ProofStore => ({
   load: async () => localStorage.getItem(key),
   save: async (data) => localStorage.setItem(key, data),
+  // Read at once, so a write merges with what other tabs wrote (ProofStore).
+  read: () => localStorage.getItem(key),
 });
 
 function setStatus(text: string, bad = false) {

@@ -19,7 +19,8 @@ import type { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import { IdentityBook, asIdentity, type Querier } from '../../tube/identity.ts';
 import type { VideoInfo } from '../../tube/nostr.ts';
 
-const ls = (k: string) => ({ load: async () => localStorage.getItem(k), save: async (d: string) => localStorage.setItem(k, d) });
+/** One localStorage entry, shared by the app's tabs: read at once, so each tab writes only its own changes (ProofStore). */
+const ls = (k: string) => ({ load: async () => localStorage.getItem(k), save: async (d: string) => localStorage.setItem(k, d), read: () => localStorage.getItem(k) });
 const PREFER = 'ppkPreferMint';
 
 export class TubeMints {

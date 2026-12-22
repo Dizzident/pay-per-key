@@ -27,10 +27,52 @@ export interface InvoicePayment {
   detail?: string;
 }
 
-/** Where a wallet keeps its proofs: a file in Node, localStorage in the browser, or nothing. */
+/**
+ * Where a wallet keeps its proofs (and a ChannelPayer its channels): a file
+ * in Node, localStorage in the browser, or nothing.
+ *
+ * Several tabs of an origin share one localStorage entry, each with its own
+ * copy of the list in memory. So a writer never puts its whole list over
+ * what is stored: it reads the entry again and writes back only its own
+ * changes (what it added, changed or removed since it last read or wrote).
+ * `read` reads what is stored now, at once: only for a store whose `save`
+ * also writes at once (localStorage). The read and the write then happen
+ * together, before the caller goes on. Without it, the entry is read with
+ * `load` first and written after that answer, one write at a time.
+ */
 export interface ProofStore {
   load(): Promise<string | null>;
   save(data: string): Promise<void>;
+  read?(): string | null;
+}
+
+/** A writer's changes applied to what is stored now: the data to write, and what to note once it is written. */
+export interface Merged {
+  data: string;
+  written(): void;
+}
+
+/**
+ * Write `merge(what is stored now)`: at once if the store can be read at
+ * once (the read and the write before this returns, for localStorage),
+ * otherwise after reading it, one write at a time (`chain`).
+ */
+export function writeMerged(store: ProofStore, merge: (current: string | null) => Merged, chain: { last: Promise<unknown> }): Promise<void> {
+  if (store.read) {
+    try {
+      const m = merge(store.read());
+      return store.save(m.data).then(() => m.written());
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
+  const p = chain.last.then(async () => {
+    const m = merge(await store.load());
+    await store.save(m.data);
+    m.written();
+  });
+  chain.last = p.catch(() => undefined);
+  return p;
 }
 
 /**
@@ -39,6 +81,11 @@ export interface ProofStore {
  * unlinkability is what makes the viewer anonymous to the key server.
  */
 export class ViewerWallet {
+  /** The proofs (by secret) and Lightning payments in flight (by quote) as this wallet last read or wrote them: what differs now is its own change. */
+  private baseProofs: Set<string>;
+  private baseMelts: Set<string>;
+  private readonly writes = { last: Promise.resolve() as Promise<unknown> };
+
   private constructor(
     readonly wallet: Wallet,
     readonly mintUrl: string,
@@ -46,7 +93,10 @@ export class ViewerWallet {
     private proofs: Proof[],
     private readonly store?: ProofStore,
     private pendingMelts: PendingMelt[] = [],
-  ) {}
+  ) {
+    this.baseProofs = new Set(proofs.map((p) => p.secret));
+    this.baseMelts = new Set(pendingMelts.map((m) => m.quote));
+  }
 
   static async open(
     mintUrl: string,
@@ -89,9 +139,40 @@ export class ViewerWallet {
     return p;
   }
 
+  /**
+   * Write this wallet's changes since it last read or wrote the store: the
+   * proofs it added or spent, the payments it started or settled. Proofs
+   * another tab added or spent stay as that tab left them (see ProofStore).
+   */
   private async save() {
-    const proofs = serializeProofs(this.proofs);
-    await this.store?.save(JSON.stringify(this.pendingMelts.length ? { proofs, pendingMelts: this.pendingMelts } : proofs));
+    if (this.store) await writeMerged(this.store, (current) => this.merged(current), this.writes);
+  }
+
+  private merged(current: string | null): Merged {
+    let stored: { proofs: Proof[]; pendingMelts: PendingMelt[] } = { proofs: [], pendingMelts: [] };
+    try {
+      const data = current ? (JSON.parse(current) as string[] | { proofs: string[]; pendingMelts?: PendingMelt[] }) : [];
+      stored = Array.isArray(data) ? { proofs: deserializeProofs(data), pendingMelts: [] } : { proofs: deserializeProofs(data.proofs), pendingMelts: data.pendingMelts ?? [] };
+    } catch {
+      /* unreadable: what this wallet holds is all there is */
+    }
+    const mine = new Set(this.proofs.map((p) => p.secret));
+    const spent = new Set([...this.baseProofs].filter((s) => !mine.has(s)));
+    const proofs = stored.proofs.filter((p) => !spent.has(p.secret));
+    const kept = new Set(proofs.map((p) => p.secret));
+    for (const p of this.proofs) if (!this.baseProofs.has(p.secret) && !kept.has(p.secret)) proofs.push(p);
+    const myMelts = new Set(this.pendingMelts.map((m) => m.quote));
+    const settled = new Set([...this.baseMelts].filter((q) => !myMelts.has(q)));
+    const melts = stored.pendingMelts.filter((m) => !settled.has(m.quote));
+    for (const m of this.pendingMelts) if (!this.baseMelts.has(m.quote) && !melts.some((x) => x.quote === m.quote)) melts.push(m);
+    const list = serializeProofs(proofs);
+    return {
+      data: JSON.stringify(melts.length ? { proofs: list, pendingMelts: melts } : list),
+      written: () => {
+        this.baseProofs = mine;
+        this.baseMelts = myMelts;
+      },
+    };
   }
 
   /** Drop all proofs (e.g. after switching to a fresh test mint). */
