@@ -25,11 +25,11 @@ npm run tube:publish -- --name "Your Name" --input my-video.mp4 \
 
 1. **Identity.** On first use a creator gets 12 words, from which come its Nostr key (NIP-06) and, derived from that, a manifest-signing key and a key for receiving prepaid ecash (`out/tube/creators/<name>/creator.json`). It also gets a cold recovery key, committed on the relays and written to `recovery.json` to be copied offline and deleted (see [Identity](#identity-one-secret-and-a-way-back)). No sign-up is involved.
 2. **Encrypt.** ffmpeg cuts the video into 4-second HLS segments, and each is encrypted with its own AES-128 key. The keys stay in the creator's private directory.
-3. **Upload.** The encrypted segments, the signed manifest and an unencrypted preview frame are PUT to every mirror on the creator's list. Each upload is authorized by a short-lived signed event naming the blob's hash (Blossom BUD-02). Mirrors store bytes by hash, so the same blob has the same address everywhere.
+3. **Upload.** The encrypted segments, the signed manifest, plain HLS playlists that name the segments by hash (see [Other apps](#other-apps-open-standards)) and an unencrypted preview frame are PUT to every mirror on the creator's list. Each upload is authorized by a short-lived signed event naming the blob's hash (Blossom BUD-02). Mirrors store bytes by hash, so the same blob has the same address everywhere.
 4. **Announce.** The publisher sends three signed events to every relay:
    - the profile;
    - the list of mirrors (kind 10063);
-   - the video event, which carries the title, summary, hashtags, duration, the price per segment, the creator's key server and accepted mint, and the manifest's sha256 with its mirror URLs.
+   - the video event (NIP-71), which carries the title, summary, hashtags, duration, the price per segment, the creator's key server and accepted mint, the manifest's sha256 with its mirror URLs, and an HLS variant any NIP-71 client can open (`--no-hls` leaves it out).
 
    The relays' answers are printed. In the demo, Relay B answers `blocked: this relay does not carry this author` for Rosa Quill.
 5. **Sell keys.** The creator's key server answers each key request with a 402 Payment Required and releases the key for ecash. The money goes to the creator, minus a small mint fee.
@@ -401,7 +401,90 @@ So proof of work **prices out bulk spam from scripts and botnets of browsers, no
 7. **Comments are linkable to each other.** They are signed with one pseudonymous key per browser, which isn't linked to the wallet but does link all of that browser's comments together.
 8. **The demo servers are minimal.** The relay and Blossom server here are about 150 lines each, enough for the demo. Real deployments would use existing ones (strfry, nostr-rs-relay, a production Blossom server); the site and publisher only speak the protocols.
 
-   Other NIP-71 clients would see these videos but couldn't play them, because they don't understand the manifest.
+   Other apps can now play these videos if they can pay a 402 (see [Other apps](#other-apps-open-standards)).
+
+## Other apps: open standards
+
+If only this app could play these videos, the app would be the one thing that could deplatform a creator: drop a creator from the app and nobody could watch them. So every piece is published in a form other software can use, and the parts no standard covers are written down as drafts an independent implementer can follow:
+
+- `docs/spec/drafts/nip-xx-paid-encrypted-media.md`: the manifest, its signature and hashes, how the event points at it, where the key server is named, and the per-segment key flow.
+- `docs/spec/drafts/nut-24-segment-keys.md`: a profile of Cashu NUT-24 for selling the 16-byte keys over HTTP 402.
+
+They are local drafts: nothing has been submitted anywhere.
+
+### What maps onto existing standards
+
+| Piece | Standard | Notes |
+|---|---|---|
+| Announcement | NIP-71, kind 34235 (addressable), `d` = contentId | `title`, `published_at`, `alt` and `t` as NIP-71 defines them. |
+| Playable variant | NIP-71 / NIP-92 `imeta` with `m application/x-mpegURL`, `x`, `url`, `fallback`, `dim`, `duration`, `image` | Listed first. Its `x` is the sha256 of the playlist blob. |
+| Media | HLS, `METHOD=AES-128`, one key and IV per segment | Any HLS player can decrypt, given the keys. |
+| Storage | Blossom BUD-01 (GET/HEAD by hash, Range), BUD-02 (upload), BUD-11 (auth), BUD-03 (kind 10063 server list) | The playlist names segments by relative hash (`<sha256>.ts`), so it has the same bytes on every server and works from any mirror holding the blobs. |
+| Paying for keys | Cashu NUT-24 (402 + `X-Cashu`, NUT-18 `creqA`, retry with a `cashuB` token) | See the profile for the fee rule and the `nut10` deviation. |
+
+### What does not fit
+
+- **The manifest is new:** a JSON file with its own `m` type, signed with Ed25519 over RFC 8785 canonical JSON. It pins each segment's ciphertext and plaintext hash, its IV and its price, and names the key server. NIP-71 has nowhere to put any of this. Clients that do not know the `m` type skip that imeta.
+- **NIP-71 cannot say "encrypted" or "paid".** A NIP-71 client without NUT-24 lists the video, opens the playlist, and fails at the first key with a 402.
+- **No price fields:** the price is in the signed manifest, and in our own `ppk-*` hint tags.
+- **`x` covers one file,** the playlist or the manifest. Segment integrity comes from the manifest, or from the hashes in the playlist's segment names.
+- **Extensions** not needed for playback:
+  - payment channels (`X-PPK-Channel`);
+  - referral commission headers;
+  - key-release agents;
+  - the `ppk-price`, `ppk-keyserver`, `ppk-mint` and `ppk-commission` tags.
+
+### Reading both forms
+
+The app (`src/web/tube/listing.ts`) and `parseVideo` read both forms:
+
+- **Ours:** the manifest imeta plus the `ppk-*` tags, with or without the HLS imeta.
+- **The draft's minimal form:** just the manifest imeta (and optionally the HLS one). The price is then taken from the manifest, and the app says so instead of comparing it with the listing.
+
+Mirrors to fetch from are the creator's server list plus every announced URL, for the manifest and for the playlist alike.
+
+### A second client, written from the drafts
+
+`interop/ppk-min-client.mjs` is about 200 lines of plain JavaScript. It uses nostr-tools, cashu-ts and `node:crypto`, and imports nothing from `src/`. It:
+
+1. finds a video on a relay;
+2. fetches the manifest by hash from Blossom, falling back to the author's kind 10063 servers;
+3. checks the hash, the signature, the contentId and the `d` tag;
+4. checks the HLS playlist against the manifest;
+5. mints test ecash;
+6. for each segment: fetches the ciphertext and checks its hash, answers the 402 with a token, decrypts, and checks the plaintext hash;
+7. writes the MPEG-TS.
+
+`test/interop.test.ts` runs it against a relay, two Blossom servers and a key server started in the test:
+
+- once on our event;
+- once on a minimal-form event whose only URL is dead, so it has to find the manifest through the author's server list;
+- once with a price ceiling below the manifest's, where it must refuse before paying.
+
+ffprobe reads the output as a 320×180 video with audio.
+
+### Privacy: what the open forms reveal
+
+- **Nothing new in the playlist.** Everything in it (segment count and durations, IVs, hashes, the key server URL) was already public in the manifest, and so were the imeta fields (`dim`, `duration`, the preview).
+- **Hashes are public.** Anyone can tell that two mirrors hold the same video, and a mirror can tell which video a fetch is for. That was already so for the manifest form.
+- **Prefetch by generic players.** A NIP-71 client that starts loading HLS as soon as a video is shown (hls.js does by default) asks the key server for the first key, and gets a 402, before the viewer chooses to watch. That tells the creator's key server, and the network, that this address displayed the video.
+  - Our app does not do this: it loads nothing before play.
+  - The draft tells clients not to either.
+  - A creator who wants no such requests can publish with `--no-hls`. Only the manifest form is then announced, and clients that don't understand it never touch the key server.
+  - This form is on by default, because without it the creator depends on this app.
+- **BUD-03 fallback** asks relays for the author's server list. Relays already see profile lookups like that.
+- **Not added:** no viewer identifiers. Blob fetches need no authorization (BUD-01 GETs are anonymous), and key requests carry only the token.
+
+### The demo Blossom server and the BUDs
+
+`src/tube/blossom.ts` now follows the parts of BUD-01, BUD-02 and BUD-11 an outside client relies on (`test/blossom-bud.test.ts`):
+
+- a `201` for a new upload and `200` for one already stored;
+- `409` when `X-SHA-256` does not match the body;
+- descriptor URLs always carry an extension (`.bin` if the type is unknown);
+- Range requests (`206` and `416`), `OPTIONS` with `Allow` exposed, and `405` with `Allow`;
+- BUD-11 `server` scoping;
+- uploads authorized in base64url without padding.
 
 ## Running it
 

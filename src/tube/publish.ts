@@ -1,5 +1,6 @@
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import type { ContentTerms } from '../lib/keyserver.ts';
+import { HLS_BLOB_TYPE, blossomPlaylists } from '../lib/blossom-hls.ts';
 import { join } from 'node:path';
 import { sha256Hex, type CreatorKeys } from '../lib/crypto.ts';
 import { secpPublicKey } from '../lib/locked.ts';
@@ -137,6 +138,13 @@ export interface PublishVideoOptions {
   /** Every mint the key server accepts, the primary first (default: just `mint`). Listed in the signed manifest. */
   mints?: string[];
   blossoms: string[];
+  /**
+   * Also publish plain HLS playlists to Blossom and an HLS imeta (default
+   * true), so NIP-71 clients that speak NUT-24 can play the video. Off: only
+   * the manifest form, and clients that do not know it never contact the key
+   * server (docs/TUBE.md, "Other apps").
+   */
+  hls?: boolean;
   relays: RelayPool;
   root: string;
   log?: Log;
@@ -188,6 +196,7 @@ export async function publishVideo(c: Creator, o: PublishVideoOptions): Promise<
   const manifestSha256 = sha256Hex(manifestBytes);
   const thumbBytes = await readFile(pkg.thumbnail!);
   const thumbSha = sha256Hex(thumbBytes);
+  const playlists = o.hls === false ? { entry: undefined, blobs: [] } : blossomPlaylists(m);
   const blobs: { bytes: Uint8Array; type: string; sha: string; what: string }[] = [
     { bytes: manifestBytes, type: 'application/json', sha: manifestSha256, what: 'manifest' },
     { bytes: thumbBytes, type: 'image/jpeg', sha: thumbSha, what: 'thumbnail' },
@@ -199,6 +208,8 @@ export async function publishVideo(c: Creator, o: PublishVideoOptions): Promise<
         r.segments.map(async (s, i) => ({ bytes: await readFile(join(pkg.publicDir, s.uri)), type: 'video/mp2t', sha: s.cipherSha256, what: `${r.height}p segment ${i}` })),
       ),
     )),
+    // The NIP-71 form: plain HLS playlists as blobs, segments by relative hash (lib/blossom-hls.ts).
+    ...playlists.blobs.map((p, i) => ({ bytes: p.bytes, type: HLS_BLOB_TYPE, sha: p.sha256, what: `playlist ${i}` })),
   ];
   const uploads = new Map<string, string>();
   const okMirrors: string[] = [];
@@ -230,6 +241,7 @@ export async function publishVideo(c: Creator, o: PublishVideoOptions): Promise<
       keyServer: keyServerUrl(c),
       mint: o.mint,
       commission: terms.commission,
+      hls: playlists.entry && { sha256: playlists.entry.sha256, urls: okMirrors.map((b) => `${b}/${playlists.entry!.sha256}.m3u8`) },
     });
   const ev = sign({ ...template, tags: [...template.tags, ...behalf(c)] }, c.nostrSk);
   const relays = await o.relays.publish(ev);

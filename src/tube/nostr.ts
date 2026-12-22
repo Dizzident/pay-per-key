@@ -14,6 +14,7 @@ import { finalizeEvent, getPublicKey, verifyEvent, type Event as NostrEvent, typ
 import { hexToBytes } from '../lib/iso.ts';
 import { checkTerms, type ReleaseTerms } from '../lib/release.ts';
 import { mineSync } from '../lib/pow.ts';
+import { HLS_IMETA_MIME } from '../lib/blossom-hls.ts';
 
 export type { NostrEvent };
 
@@ -333,8 +334,15 @@ export interface VideoInfo {
   /** Where the manifest blob can be fetched (url + fallbacks). */
   manifestUrls: string[];
   thumbnails: string[];
-  /** Advertised price; the manifest is authoritative and is checked before paying. */
+  /**
+   * Advertised price (`ppk-price`); the manifest is authoritative and is
+   * checked before paying. Events in the draft's minimal form may leave it
+   * out (`priceListed` false): the price is then only in the manifest.
+   */
   price: { amount: number; unit: string; perSeconds: number };
+  priceListed: boolean;
+  /** The NIP-71 HLS form (docs/spec/drafts): a playlist blob on Blossom servers, if announced. */
+  hls?: { sha256: string; urls: string[] };
   keyServer: string;
   mint: string;
   /**
@@ -345,7 +353,7 @@ export interface VideoInfo {
   commission: { max: number; sites: string[] };
 }
 
-const PPK_MANIFEST_MIME = 'application/vnd.pay-per-key.manifest+json';
+export const PPK_MANIFEST_MIME = 'application/vnd.pay-per-key.manifest+json';
 export const PPK_TAG = 'pay-per-key';
 
 export function videoEvent(v: {
@@ -363,8 +371,11 @@ export function videoEvent(v: {
   mint: string;
   commission?: { max: number; sites?: string[] };
   publishedAt?: number;
+  /** The HLS playlist blob (lib/blossom-hls.ts) and its URLs on each mirror: listed first, for NIP-71 clients. */
+  hls?: { sha256: string; urls: string[] };
 }): Omit<EventTemplate, 'created_at'> {
   const [url, ...fallbacks] = v.manifestUrls;
+  const [hlsUrl, ...hlsFallbacks] = v.hls?.urls ?? [];
   return {
     kind: KIND.video,
     content: v.summary,
@@ -373,6 +384,19 @@ export function videoEvent(v: {
       ['title', v.title],
       ['published_at', String(v.publishedAt ?? now())],
       ['alt', `Pay-per-key video: ${v.title}. Encrypted; keys are sold per segment over HTTP 402.`],
+      // A NIP-71 variant a stock HLS player can open (it then needs to pay for keys: NUT-24).
+      ...(v.hls && hlsUrl
+        ? [[
+            'imeta',
+            `url ${hlsUrl}`,
+            `x ${v.hls.sha256}`,
+            `m ${HLS_IMETA_MIME}`,
+            `dim ${v.dim}`,
+            `duration ${v.duration.toFixed(3)}`,
+            ...v.thumbnailUrls.map((u) => `image ${u}`),
+            ...hlsFallbacks.map((u) => `fallback ${u}`),
+          ]]
+        : []),
       [
         'imeta',
         `url ${url}`,
@@ -396,14 +420,20 @@ export function videoEvent(v: {
 /** Parse a video announcement; undefined if it is not a (well-formed) pay-per-key video. */
 export function parseVideo(ev: NostrEvent): VideoInfo | undefined {
   if (ev.kind !== KIND.video) return undefined;
-  const imeta = ev.tags.find((t) => t[0] === 'imeta' && t.includes(`m ${PPK_MANIFEST_MIME}`));
+  // Two forms are read: ours (manifest imeta plus ppk-* tags) and the draft's
+  // minimal NIP-71 form (manifest imeta, optionally an HLS imeta; price, key
+  // server and mints only in the signed manifest).
+  const imetas = ev.tags.filter((t) => t[0] === 'imeta').map(imetaFields);
+  const fields = imetas.find((f) => f.some(([k, v]) => k === 'm' && v.toLowerCase() === PPK_MANIFEST_MIME));
   const price = ev.tags.find((t) => t[0] === 'ppk-price');
   const d = tagValue(ev, 'd');
-  if (!imeta || !price || !d) return undefined;
-  const fields = imeta.slice(1).map((f) => [f.slice(0, f.indexOf(' ')), f.slice(f.indexOf(' ') + 1)] as const);
-  const get = (k: string) => fields.filter(([f]) => f === k).map(([, v]) => v);
+  if (!fields || !d) return undefined;
+  const get = (k: string, f = fields) => f.filter(([x]) => x === k).map(([, v]) => v);
   const sha = get('x')[0];
   if (!sha || !/^[0-9a-f]{64}$/.test(sha)) return undefined;
+  const hlsFields = imetas.find((f) => f.some(([k, v]) => k === 'm' && /^application\/(x-mpegurl|vnd\.apple\.mpegurl)$/i.test(v)));
+  const hlsSha = hlsFields && get('x', hlsFields)[0];
+  const hlsUrls = hlsFields ? [...get('url', hlsFields), ...get('fallback', hlsFields)] : [];
   return {
     event: ev,
     address: `${KIND.video}:${ev.pubkey}:${d}`,
@@ -417,7 +447,9 @@ export function parseVideo(ev: NostrEvent): VideoInfo | undefined {
     manifestSha256: sha,
     manifestUrls: [...get('url'), ...get('fallback')],
     thumbnails: get('image'),
-    price: { amount: Number(price[1]), unit: price[2] ?? 'sat', perSeconds: Number(price[3] ?? 4) },
+    price: price ? { amount: Number(price[1]), unit: price[2] ?? 'sat', perSeconds: Number(price[3] ?? 4) } : { amount: 0, unit: 'sat', perSeconds: 4 },
+    priceListed: !!price,
+    ...(hlsSha && /^[0-9a-f]{64}$/.test(hlsSha) && hlsUrls.length ? { hls: { sha256: hlsSha, urls: hlsUrls } } : {}),
     keyServer: tagValue(ev, 'ppk-keyserver') ?? '',
     mint: tagValue(ev, 'ppk-mint') ?? '',
     commission: (() => {
@@ -427,6 +459,9 @@ export function parseVideo(ev: NostrEvent): VideoInfo | undefined {
     })(),
   };
 }
+
+/** An imeta tag's space-separated "key value" fields (NIP-92). */
+const imetaFields = (t: string[]) => t.slice(1).filter((f) => f.includes(' ')).map((f) => [f.slice(0, f.indexOf(' ')), f.slice(f.indexOf(' ') + 1)] as const);
 
 export interface Profile {
   name: string;
@@ -477,8 +512,9 @@ export function blossomAuth(skHex: string, sha256: string, what: string): string
     },
     skHex,
   );
+  // BUD-11: base64url, no padding.
   const utf8 = new TextEncoder().encode(JSON.stringify(ev));
-  return `Nostr ${btoa(Array.from(utf8, (c) => String.fromCharCode(c)).join(''))}`;
+  return `Nostr ${btoa(Array.from(utf8, (c) => String.fromCharCode(c)).join('')).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`;
 }
 
 export interface BlobDescriptor {

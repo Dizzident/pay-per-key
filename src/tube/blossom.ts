@@ -36,13 +36,21 @@ interface Meta {
   uploaders: string[];
 }
 
-const EXT: Record<string, string> = { 'image/jpeg': '.jpg', 'application/json': '.json', 'video/mp2t': '.ts' };
+const EXT: Record<string, string> = { 'image/jpeg': '.jpg', 'application/json': '.json', 'video/mp2t': '.ts', 'application/x-mpegurl': '.m3u8', 'application/vnd.apple.mpegurl': '.m3u8' };
+/** BUD-02: a descriptor's url always has an extension; `.bin` when the type is unknown. */
+const extFor = (type: string) => EXT[type.toLowerCase()] ?? '.bin';
+/** Methods per endpoint (BUD-01 feature discovery). */
+const METHODS = { blob: 'GET, HEAD, OPTIONS', upload: 'PUT, OPTIONS' } as const;
 
 /**
- * A minimal Blossom media server (BUD-01 get/head, BUD-02 upload with signed
- * authorization). Blobs are addressed by their sha256, so any Blossom server
- * can mirror any other and clients can verify what they receive. The demo
- * could use any Blossom implementation instead.
+ * A minimal Blossom media server: BUD-01 (GET/HEAD by sha256 with optional
+ * extension, Range requests, OPTIONS feature discovery, 405 with Allow) and
+ * BUD-02 upload (201 when new, 200 when known, X-SHA-256 checked) with BUD-11
+ * authorization (kind 24242, expiration, `t upload`, `x` and `server`
+ * scoping). Blobs are addressed by their sha256, so any Blossom server can
+ * mirror any other and clients can verify what they receive. The demo could
+ * use any Blossom implementation instead. GETs need no authorization: a
+ * viewer is never asked to identify itself to fetch ciphertext.
  */
 export async function startBlossom(opts: BlossomOptions): Promise<{ server: Server; url: string; stats: { served: number; busy: number; replicated: number }; close: () => Promise<void> }> {
   const log = opts.log ?? (() => {});
@@ -85,7 +93,8 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
     if (!header?.startsWith('Nostr ')) return 'missing Nostr authorization';
     let ev: NostrEvent;
     try {
-      ev = JSON.parse(Buffer.from(header.slice(6), 'base64').toString('utf8')) as NostrEvent;
+      // BUD-11 says base64url without padding; plain base64 is accepted too (Node decodes both).
+      ev = JSON.parse(Buffer.from(header.slice(6).trim(), 'base64').toString('utf8')) as NostrEvent;
     } catch {
       return 'malformed authorization';
     }
@@ -95,15 +104,17 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
     if (tagValue(ev, 't') !== 'upload') return 'authorization is not for upload';
     const xs = tagValues(ev, 'x');
     if (xs.length && !xs.includes(sha)) return 'authorization is for a different blob';
+    const servers = tagValues(ev, 'server');
+    if (servers.length && !servers.includes(new URL(base).hostname.toLowerCase())) return 'authorization is for other servers';
     return ev;
   }
 
   const server = createServer(async (req, res) => {
     const headers: Record<string, string> = {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-SHA-256, *',
+      'Access-Control-Allow-Headers': 'Authorization, *',
       'Access-Control-Allow-Methods': 'GET, HEAD, PUT, OPTIONS',
-      'Access-Control-Expose-Headers': 'X-Reason',
+      'Access-Control-Expose-Headers': 'X-Reason, Allow, Content-Length, Content-Range, Accept-Ranges',
     };
     const fail = (status: number, reason: string) => {
       res.writeHead(status, { ...headers, 'X-Reason': reason, 'Content-Type': 'text/plain' });
@@ -111,11 +122,22 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
     };
     try {
       const path = new URL(req.url ?? '/', 'http://x').pathname;
-      if (req.method === 'OPTIONS') return res.writeHead(204, { ...headers, Allow: 'GET, HEAD, PUT, OPTIONS' }).end();
+      const m = /^\/([0-9a-f]{64})(\.[a-z0-9]+)?$/.exec(path);
+      const endpoint = path === '/upload' ? METHODS.upload : m ? METHODS.blob : undefined;
+      if (endpoint) {
+        const allow = { Allow: endpoint, 'Access-Control-Allow-Methods': endpoint, 'Access-Control-Max-Age': '86400' };
+        if (req.method === 'OPTIONS') return res.writeHead(204, { ...headers, ...allow }).end();
+        if (!endpoint.split(', ').includes(req.method ?? '')) {
+          res.writeHead(405, { ...headers, ...allow, 'X-Reason': 'method not supported here' });
+          return res.end();
+        }
+      } else if (req.method === 'OPTIONS') return res.writeHead(204, headers).end();
 
       if (req.method === 'PUT' && path === '/upload') {
         const body = await readBody(req, opts.maxBytes ?? 200 * 1024 * 1024);
         const sha = createHash('sha256').update(body).digest('hex');
+        const claimed = req.headers['x-sha-256'];
+        if (typeof claimed === 'string' && claimed.toLowerCase() !== sha) return fail(409, 'X-SHA-256 does not match the body');
         const auth = checkAuth(req.headers.authorization, sha);
         if (typeof auth === 'string') return fail(401, auth);
         const metaFile = join(opts.dir, `${sha}.json`);
@@ -126,12 +148,11 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
           : { type, size: body.length, uploaded: now(), uploaders: [auth.pubkey] };
         if (!prev) await writeFile(join(opts.dir, sha), body);
         await writeFile(metaFile, JSON.stringify(meta));
-        const desc: BlobDescriptor = { url: `${base}/${sha}${EXT[meta.type] ?? ''}`, sha256: sha, size: meta.size, type: meta.type, uploaded: meta.uploaded };
-        res.writeHead(200, { ...headers, 'Content-Type': 'application/json' });
+        const desc: BlobDescriptor = { url: `${base}/${sha}${extFor(meta.type)}`, sha256: sha, size: meta.size, type: meta.type, uploaded: meta.uploaded };
+        res.writeHead(prev ? 200 : 201, { ...headers, 'Content-Type': 'application/json' });
         return res.end(JSON.stringify(desc));
       }
 
-      const m = /^\/([0-9a-f]{64})(\.[a-z0-9]+)?$/.exec(path);
       if ((req.method === 'GET' || req.method === 'HEAD') && m) {
         const sha = m[1]!;
         const meta = await readFile(join(opts.dir, `${sha}.json`), 'utf8').then((t) => JSON.parse(t) as Meta, () => undefined);
@@ -146,14 +167,29 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
           return fail(503, 'busy: over capacity');
         }
         if (req.method === 'GET' && replicating) stats.replicated++;
-        res.writeHead(200, { ...headers, 'Content-Type': meta.type, 'Content-Length': String(meta.size), 'Cache-Control': 'public, max-age=31536000, immutable' });
+        const common = { ...headers, 'Content-Type': meta.type || 'application/octet-stream', 'Accept-Ranges': 'bytes', 'Cache-Control': 'public, max-age=31536000, immutable' };
+        // RFC 9110 byte ranges (one range): what video players ask for.
+        const range = typeof req.headers.range === 'string' ? /^bytes=(\d*)-(\d*)$/.exec(req.headers.range.trim()) : null;
+        if (req.method === 'GET' && req.headers.range !== undefined) {
+          const start = range?.[1] ? Number(range[1]) : range?.[2] ? Math.max(0, meta.size - Number(range[2])) : NaN;
+          const end = range?.[1] && range[2] ? Math.min(Number(range[2]), meta.size - 1) : meta.size - 1;
+          if (!range || !(start >= 0 && start <= end && start < meta.size)) {
+            res.writeHead(416, { ...common, 'Content-Range': `bytes */${meta.size}`, 'X-Reason': 'range not satisfiable' });
+            return res.end();
+          }
+          stats.served++;
+          const body = (await readFile(join(opts.dir, sha))).subarray(start, end + 1);
+          res.writeHead(206, { ...common, 'Content-Range': `bytes ${start}-${end}/${meta.size}`, 'Content-Length': String(body.length) });
+          return res.end(body);
+        }
+        res.writeHead(200, { ...common, 'Content-Length': String(meta.size) });
         if (req.method === 'HEAD') return res.end();
         stats.served++;
         return res.end(await readFile(join(opts.dir, sha)));
       }
       if (path === '/') {
         res.writeHead(200, { ...headers, 'Content-Type': 'text/plain' });
-        return res.end(`${opts.name}: Blossom server (BUD-01, BUD-02)\n`);
+        return res.end(`${opts.name}: Blossom server (BUD-01, BUD-02, BUD-11)\n`);
       }
       return fail(404, 'not found');
     } catch (e) {

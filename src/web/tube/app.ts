@@ -7,6 +7,7 @@
  *   - a Cashu mint: the viewer's anonymous wallet
  * Nothing from a relay is trusted as HTML; every check that matters is done here.
  */
+import { announcedOrigins, cardPrice, priceCheck } from './listing.ts';
 import Hls from 'hls.js';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { npubEncode } from 'nostr-tools/nip19';
@@ -313,7 +314,7 @@ function card(e: { v: VideoInfo; seenOn: string[] }, compact = false) {
   return h(
     'a',
     { class: compact ? 'card compact' : 'card', href: `#/watch/${v.pubkey}/${encodeURIComponent(v.d)}` },
-    h('div', { class: 'thumb' }, thumb(v), h('span', { class: 'dur' }, fmtDuration(v.duration)), sponsors(site, v) ? h('span', { class: 'price free' }, 'Free · ad-supported') : h('span', { class: 'price' }, `${perMinute(v)} ${v.price.unit}/min`)),
+    h('div', { class: 'thumb' }, thumb(v), h('span', { class: 'dur' }, fmtDuration(v.duration)), sponsors(site, v) ? h('span', { class: 'price free' }, 'Free · ad-supported') : h('span', { class: 'price' }, cardPrice(v))),
     h(
       'div',
       { class: 'meta' },
@@ -516,8 +517,8 @@ async function watch(pk: string, d: string) {
             { class: 'small strong' },
             `${ago(v.publishedAt)} · ${fmtDuration(v.duration)} · `,
             sponsored
-              ? h('span', { class: 'freebadge' }, `Free to watch: ${site.name} pays the creator ${perMinute(v)} ${v.price.unit}/min`)
-              : `${v.price.amount} ${v.price.unit} per ${v.price.perSeconds} s (${perMinute(v)} ${v.price.unit}/min, about ${totalPrice(v)} ${v.price.unit} for all of it)`,
+              ? h('span', { class: 'freebadge' }, `Free to watch: ${site.name} pays the creator${v.priceListed ? ` ${perMinute(v)} ${v.price.unit}/min` : ''}`)
+              : v.priceListed ? `${v.price.amount} ${v.price.unit} per ${v.price.perSeconds} s (${perMinute(v)} ${v.price.unit}/min, about ${totalPrice(v)} ${v.price.unit} for all of it)` : cardPrice(v),
           ),
           h('p', {}, v.summary),
           h('div', {}, v.hashtags.map((t) => h('a', { class: 'tag', href: `#/t/${encodeURIComponent(t)}` }, `#${t}`))),
@@ -560,11 +561,9 @@ async function watch(pk: string, d: string) {
   const { manifest: m, url: manifestUrl } = got;
   check(true, `Manifest matches the hash in the announcement, and its signature is valid`);
   const maxPrice = Math.max(...m.segments.map((s) => s.price));
-  if (maxPrice > v.price.amount) {
-    check(false, `Manifest asks ${maxPrice} ${m.unit} per segment but the listing said ${v.price.amount}: refusing to play`);
-    return;
-  }
-  check(true, `Price per segment (${maxPrice} ${m.unit}) is what the listing says`);
+  const priced = priceCheck(v, maxPrice, m.unit);
+  check(priced.ok, priced.text);
+  if (priced.ok === false) return;
   check(null, `Keys come from the creator’s own key server (${m.keyServer}); it is paid in ecash and never learns who you are`);
   check(null, 'Each encrypted segment is checked against its hash before paying, and each key against the decrypted result before playing');
   check(null, sponsored ? `${site.name} pays for this video${site.sponsor?.ad ? ' and shows a short ad first' : ''}; if its budget runs out, you pay` : 'You pay the creator directly');
@@ -587,7 +586,7 @@ async function watch(pk: string, d: string) {
 
   // Mirror order: the creator's servers and the announced locations, minus
   // anything switched off; mirrors that refused earlier go to the back.
-  const mirrorBases = [...new Set([...(serverLists.get(pk) ?? []), ...v.manifestUrls.map(origin)].map(origin))].filter((o) => safeUrl(o));
+  const mirrorBases = [...new Set([...(serverLists.get(pk) ?? []), ...announcedOrigins(v)].map(origin))].filter((o) => safeUrl(o));
   const penalty = new Map<string, number>();
   const sources = (i: number, level: number) =>
     mirrorBases
