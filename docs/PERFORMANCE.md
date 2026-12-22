@@ -60,10 +60,10 @@ They are now batched. The periodic check sends the commitment outputs of every d
 | per viewing of 64 keys | swaps (viewer + key server) | read-only (restore, checkstate) | an hour of 4-second segments |
 |---|---|---|---|
 | `online`: a token per key | 106.7 (42.7 + 64.0) | 0 | about 1,500 swaps |
-| a channel per viewing, at most 16 keys (now) | 12.0 (4.0 + 8.0) | 8.0 | about 171 swaps (57 channels of 16 keys) |
+| a channel per viewing, 16 keys (now) | 12.0 (4.0 + 8.0) | 8.0 | about 171 swaps (57 channels of 16 keys) |
 | a channel per viewing, at most 64 keys (before 2026-12-22) | 3.0 (1.0 + 2.0) | 2.0 | about 45 swaps (15 channels of 64 keys) |
 
-A channel costs the funding swap, the close and the creator's sweep, plus a viewer sweep when there is change (a viewer who leaves early): 3 or 4 swaps. A channel never holds more than 16 keys (`CHANNEL_SEGMENTS`), so that its size depends on the video alone (not on the viewer's budget), and so that a tab closed mid-video gives at most 16 keys' worth to the creator (CHANNELS.md, "Leftover channels"); a longer video opens another after each 16. That was 64 until 2026-12-22: the smaller size costs 4 times the channel swaps and restores on a long viewing (still about 9 times fewer swaps than `online`), and adds no rebuffering against a mint 150–300 ms away (`scripts/bench-channel-size.ts`: the slowest key, one that opens a channel, took under 0.5 s against 8 s of buffer). The two restores are the key server's blocked-close checks, batched across all its channels (above); rerandomized channels need none. Online-mode tokens are sometimes paid without a swap (the wallet holds the exact amount), so the viewer makes fewer than one swap per key.
+A channel costs the funding swap, the close and the creator's sweep, plus a viewer sweep when there is change (a viewer who leaves early, or a channel not used up: since 2026-12-22 every channel holds 16 keys, so the last channel of a viewing to the end has change unless the video's length is a multiple of 16): 3 or 4 swaps. A channel always holds 16 keys (`CHANNEL_SEGMENTS`), so that its size says nothing about the viewer's budget or the video's length (CHANNELS.md, "Amounts and denominations"), and so that a tab closed mid-video gives at most 16 keys' worth to the creator (CHANNELS.md, "Leftover channels"); a longer video opens another after each 16. That was 64 until 2026-12-22: the smaller size costs 4 times the channel swaps and restores on a long viewing (still about 9 times fewer swaps than `online`), and adds no rebuffering against a mint 150–300 ms away (`scripts/bench-channel-size.ts`: the slowest key, one that opens a channel, took under 0.5 s against 8 s of buffer). The two restores are the key server's blocked-close checks, batched across all its channels (above); rerandomized channels need none. Online-mode tokens are sometimes paid without a swap (the wallet holds the exact amount), so the viewer makes fewer than one swap per key.
 
 ## Mint capacity
 
@@ -107,7 +107,7 @@ Assumptions:
 |---|---|---|---|
 | `online` (default) | 900 keys × 2 swaps = 1,800 swaps: 14.6 s | about **190** | about 245 |
 | channel per creator, 6 minutes each (the old projection) | 10 channels × 4 swaps = 40 swaps (0.32 s), plus up to 1,280 restored outputs (0.16 s): 0.49 s | about **5,500** | about 7,400 |
-| channel per viewing, at most 16 keys (the app now) | 57 channels × 3 swaps = 171 swaps (1.37 s), plus up to 1,824 restored outputs (2 checks of up to 16 per channel: 0.24 s): 1.6 s | about **1,700** | about 2,200 |
+| channel per viewing, 16 keys (the app now) | 57 channels × 3 swaps = 171 swaps (1.37 s), plus up to 1,824 restored outputs (2 checks of up to 16 per channel: 0.24 s): 1.6 s | about **1,700** | about 2,200 |
 
 Notes on the table:
 - **`online` is the upper estimate.** In the browser runs, the viewer's wallet often already held exact proofs and needed no swap: 3 mint requests for 5 keys (see "Real network conditions"). With that, the figure rises toward 250 at 75% CPU.
@@ -116,9 +116,9 @@ Notes on the table:
   - 8 checks per channel: the first, one a minute for the 6 minutes it is paid, and one at close.
 
   The restores are a third of a channel's mint work. Swaps are the rest.
-- **The mint processes no Lightning payments here.** Top-ups (NUT-04) and withdrawals (NUT-05) come on top: a few per viewer per day.
+- **The mint processes no Lightning payments here.** Top-ups (NUT-04) and withdrawals (NUT-05) come on top: a few per viewer per day. Since 2026-12-22 a top-up is minted in proofs of at most 64 sat (CHANNELS.md, "Amounts and denominations"): still one request, but about one blind signature per 64 sat (157 for 10,000 sat, against 5), at most 500 per top-up.
 
-So one Nutshell process on SQLite serves about 200 viewers watching at once in the default `online` mode, or about 1,700 in channel mode as the app now uses it (a channel per viewing, at most 16 keys; about 5,000 with the old projection's channel per creator, which links a creator's viewings). That is the cost of the privacy decisions above: in `online`, about 9 times the mint capacity per viewer of channel mode; and in channel mode, a quarter of what 64-key channels would allow, for a closed tab that costs at most 16 keys' worth and links nothing. A million concurrent viewers in `online` mode need about 5,000 mint cores, and need mints that scale past one process. Whether Nutshell on PostgreSQL with several workers does that is not measured.
+So one Nutshell process on SQLite serves about 200 viewers watching at once in the default `online` mode, or about 1,700 in channel mode as the app now uses it (a channel per viewing, 16 keys each; about 5,000 with the old projection's channel per creator, which links a creator's viewings). That is the cost of the privacy decisions above: in `online`, about 9 times the mint capacity per viewer of channel mode; and in channel mode, a quarter of what 64-key channels would allow, for a closed tab that costs at most 16 keys' worth and links nothing. A million concurrent viewers in `online` mode need about 5,000 mint cores, and need mints that scale past one process. Whether Nutshell on PostgreSQL with several workers does that is not measured.
 
 ## Player (browser)
 

@@ -69,10 +69,10 @@ a copy made on notes that sold nothing ──▶ that video needs 4× the notes 
 - **Stay with a seeder that served you,** since its channel is already open.
 - **At most two seeder channels per video.** After that, wait for one of yours rather than open a third, because every channel locks money until it closes.
 - **Check before opening a channel.** First send a free request: 402 means the seeder has room, 503 means it's busy.
-- **Lock only what the rest of the video needs** in a seeder channel.
+- **A seeder channel is the size of any channel**: 16 segments at the seeder's price, however much of the video is left (until 2026-12-22, the rest of the video: that pointed to candidate videos; CHANNELS.md, "Amounts and denominations").
 - **Take the payment back on any refusal** (busy, not held yet). If the seeder kept the signature anyway, the next payment re-signs the same balance, so nothing is paid twice.
 - **Busy everywhere means buffering, not failure.** Retry with backoff for up to 45 seconds while seeders arrive.
-- **Short of cash:** close your other channels to get their unused money back, then retry. A channel never used closes cooperatively at zero, with everything returned at once instead of at expiry.
+- **Short of cash:** close your other channels to get their unused money back, then retry. Still short of a whole channel: no paid seeder for this viewing (a smaller channel would show a low balance); free mirrors still serve. A channel never used closes cooperatively at zero, with everything returned at once instead of at expiry.
 - **Never pay a seeder more per segment than the key costs** (a sanity cap in ppk·tube).
 
 ## Results

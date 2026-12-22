@@ -19,7 +19,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { getDecodedToken, Wallet } from '@cashu/cashu-ts';
-import { SpilmanChannel, checkFundingSpend, keysetInfoFromWallet, proofY, type ChannelParams } from '../src/lib/spilman/index.ts';
+import { SpilmanChannel, checkFundingSpend, keysetInfoFromWallet, proofY, type AmountRules, type ChannelParams } from '../src/lib/spilman/index.ts';
 import { ViewerWallet, type ProofStore } from '../src/lib/viewer-wallet.ts';
 import { ChannelPayer } from '../src/lib/channel-payer.ts';
 
@@ -38,6 +38,17 @@ export interface Ev {
   shape?: string;
   /** The HTTP status the observer answered (absent for derived events). */
   status?: number;
+  /**
+   * A mint request's amounts, proof by proof: inputs (with their Y) and
+   * outputs (with their B_). What the mint sees of a swap, a top-up (outputs
+   * only) or a melt, whoever made it.
+   */
+  coins?: { in: Coin[]; out: Coin[] };
+}
+/** One proof in a mint request: its amount, and its Y (an input) or B_ (an output). */
+export interface Coin {
+  d: number;
+  id: string;
 }
 
 export const activity = new AsyncLocalStorage<string>();
@@ -142,6 +153,21 @@ function shapeOf(x: unknown, nowSec: number): unknown {
   return x;
 }
 
+/** The amounts of a mint request (NUT-03 swap, NUT-04 mint, NUT-05 melt), proof by proof. */
+function coinsOf(body: string): Ev['coins'] {
+  let x: { inputs?: { amount: number | string; secret: string }[]; outputs?: { amount: number | string; B_: string }[] };
+  try {
+    x = JSON.parse(body);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(x?.inputs) && !Array.isArray(x?.outputs)) return undefined;
+  return {
+    in: (x.inputs ?? []).map((p) => ({ d: Number(p.amount), id: proofY(p.secret) })),
+    out: (x.outputs ?? []).map((o) => ({ d: Number(o.amount), id: o.B_.toLowerCase() })),
+  };
+}
+
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = String(input instanceof Request ? input.url : input);
@@ -172,7 +198,8 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if ((init?.method ?? 'GET') === 'POST' && res.headers.get('content-type')?.includes('json')) idsOf(text, ids, stamps);
   const what = `${init?.method ?? 'GET'} ${path.replace(/[0-9a-f]{16,}/g, ':id')}`;
   const features = [...new Set(stamps.map((s) => clockFeature(s, nowSec)))];
-  state.events.push({ to: d.to, by: tag ? 'viewer' : 'service', tag, t: performance.now(), what, ids: [...ids], features, shape: JSON.stringify(shown), status: res.status });
+  const coins = d.to === 'mint' && typeof init?.body === 'string' ? coinsOf(init.body) : undefined;
+  state.events.push({ to: d.to, by: tag ? 'viewer' : 'service', tag, t: performance.now(), what, ids: [...ids], features, shape: JSON.stringify(shown), status: res.status, ...(coins && { coins }) });
   return res;
 }) as typeof fetch;
 
@@ -396,4 +423,322 @@ export async function analyse(name: string, stores: { store: { data?: string; ev
     if (process.env.PPK_LOG) for (const [k, w] of l) console.log(`  ${name} / ${v}: ${k} via ${w.join(' | ')} [${why(all, v, ...(k.split('-') as [string, string])).join(', ')}]`);
   }
   return { r, events: all };
+}
+
+
+// ------------------------------------------------------------------ amounts (CHANNELS.md, independent review items 4 and 5)
+//
+// Amounts are not identifiers: two proofs of 8 sat look the same. But the
+// mint sees every request's amounts, input by input and output by output,
+// and they can still point somewhere:
+//  (a) to candidate videos: what a viewing pays, and how (a channel funded
+//      for the rest of the video, a token per key at the video's price);
+//  (b) back to where a proof came from: its amount is visible when it is
+//      made and when it is spent, so an amount few others hold can be
+//      followed from one request to the next (item 4);
+//  (c) to the wallet: which proofs a viewer spends shows what it holds
+//      (item 5: halving, a low balance, the wallet's composition).
+
+/** Requests that move money at the mint (swaps, top-ups, melts) and were answered: not restores or state checks. */
+export const moneyMoves = (evs: Ev[]) => evs.filter((e) => e.to === 'mint' && e.coins && /\/v1\/(swap|mint\/bolt\d+|melt\/bolt\d+)$/.test(e.what) && e.status === 200);
+
+/** Identifiers a receiver can derive from the channels (funding and commitment outputs): proofs that belong to channels, not wallets. */
+const channelIds = (evs: Ev[]) => new Set(evs.filter((e) => e.by === 'derived').flatMap((e) => e.ids));
+
+/** The activity each identifier belongs to (where it first appeared from a device, or was derived). */
+function owners(evs: Ev[]) {
+  const owner = new Map<string, string>();
+  for (const e of [...evs].sort((a, b) => a.t - b.t)) if (e.by !== 'service' && e.tag) for (const id of e.ids) if (!owner.has(id)) owner.set(id, e.tag);
+  return owner;
+}
+
+const sorted = (xs: number[]) => [...xs].sort((a, b) => a - b);
+
+/**
+ * (a) What the mint sees of a viewing's payments, in amounts, from the
+ * requests the key server makes for it: each key's token redeemed (`online`:
+ * "pay <its value>"); each channel's close ("close <funding> -> <the
+ * commitment outputs>"), whose outputs, sorted by amount as NUT-XX orders
+ * them, constrain the balance; and the key server's sweep of its own
+ * commitment outputs right after ("sweep <their value>"), which shows its
+ * part, so the balance. The list is sorted: the order of the requests is
+ * timing, counted separately. The viewer's own swaps are not here: their
+ * amounts depend on its wallet (see `amountShape`).
+ */
+export function viewingAmounts(evs: Ev[], tag: string): string[] {
+  const owner = owners(evs);
+  const ch = channelIds(evs);
+  const out: string[] = [];
+  for (const e of moneyMoves(evs).filter((x) => x.by === 'service')) {
+    const c = e.coins!;
+    if (!c.in.some((x) => owner.get(x.id) === tag)) continue;
+    const sum = c.in.reduce((t, x) => t + x.d, 0);
+    if (c.out.some((x) => ch.has(x.id))) out.push(`close ${sum} -> ${sorted(c.out.map((x) => x.d)).join(',')}`);
+    else if (c.in.every((x) => ch.has(x.id))) out.push(`sweep ${sum}`);
+    else out.push(`pay ${sum}`);
+  }
+  return out.sort();
+}
+
+/**
+ * (c) The amounts of every request a device makes to the mint for an
+ * activity (inputs and outputs, sorted within each request): equal for two
+ * viewers whose wallets the mint cannot tell apart.
+ */
+export function amountShape(evs: Ev[], tag: string): string[] {
+  return moneyMoves(evs)
+    .filter((e) => e.by === 'viewer' && e.tag === tag)
+    .map((e) => `${e.what} in=${sorted(e.coins!.in.map((x) => x.d)).join(',')} out=${sorted(e.coins!.out.map((x) => x.d)).join(',')}`);
+}
+
+/**
+ * (b) Following amounts (review item 4). Blind signatures cut every
+ * cryptographic tie between the request that makes a proof and the one that
+ * spends it, but the proof's amount shows at both ends. The observer (the
+ * mint; with a key server it knows no more here, since the close itself
+ * shows the mint which proofs were a channel's) keeps, for every activity of
+ * every device, the wallet proofs it made (outputs of its swaps and
+ * top-ups, by amount; channel outputs excluded), less those it spent itself.
+ * It cannot know which of them someone else spent since, so they stay
+ * candidates. For each wallet proof an activity spends that it could not
+ * have made itself:
+ *
+ * - `sets[activity]`: the fewest activities, on any device, that hold a
+ *   proof of that amount (over the activity's inputs): the anonymity set of
+ *   its most telling input; one, another activity's: a link;
+ * - `joint[activity]`: the fewest activities that could have supplied, alone,
+ *   all the wallet proofs of one of its requests (when one could); one,
+ *   while the activity held none of them itself: a link too.
+ *
+ * Within one activity everything is linked by timing (as in `links`), so an
+ * activity's requests count as one. A service's request that spends a
+ * viewer's wallet proofs (a key server redeeming a token) counts as a spend
+ * of the activity that paid it (its inputs only: the outputs are the
+ * service's).
+ */
+export function amountFlow(evs: Ev[]): { links: string[]; sets: Record<string, number>; joint: Record<string, number> } {
+  const ch = channelIds(evs);
+  const owner = owners(evs);
+  const held = new Map<string, Map<number, number>>(); // activity -> amount -> count
+  const bump = (tag: string, d: number, n: number) => {
+    const m = held.get(tag) ?? new Map<number, number>();
+    m.set(d, (m.get(d) ?? 0) + n);
+    held.set(tag, m);
+  };
+  const links = new Set<string>();
+  const sets: Record<string, number> = {};
+  const joint: Record<string, number> = {};
+  const spender = (e: Ev) => (e.by === 'viewer' ? e.tag : e.coins!.in.map((x) => (ch.has(x.id) ? undefined : owner.get(x.id))).find(Boolean));
+  for (const e of moneyMoves(evs).filter((x) => spender(x)).sort((a, b) => a.t - b.t)) {
+    const tag = spender(e)!;
+    const ins = e.coins!.in.filter((x) => !ch.has(x.id)).map((x) => x.d);
+    if (ins.length) {
+      for (const d of ins) {
+        if ((held.get(tag)?.get(d) ?? 0) > 0) continue; // perhaps its own: says nothing
+        const cands = [...held].filter(([, m]) => (m.get(d) ?? 0) > 0).map(([t]) => t);
+        sets[tag] = Math.min(sets[tag] ?? Infinity, cands.length);
+        if (cands.length === 1) links.add([tag, cands[0]!].sort().join('-'));
+      }
+      const need = new Map<number, number>();
+      for (const d of ins) need.set(d, (need.get(d) ?? 0) + 1);
+      const could = [...held].filter(([t, m]) => t !== tag && [...need].every(([d, n]) => (m.get(d) ?? 0) >= n)).map(([t]) => t);
+      // (None could: the proofs came from several activities, which this measure does not try to tell.)
+      if (could.length) joint[tag] = Math.min(joint[tag] ?? Infinity, could.length);
+      if (could.length === 1 && !held.get(tag)) links.add([tag, could[0]!].sort().join('-'));
+      for (const d of ins) if ((held.get(tag)?.get(d) ?? 0) > 0) bump(tag, d, -1);
+    }
+    if (e.by === 'viewer') for (const x of e.coins!.out) if (!ch.has(x.id)) bump(tag, x.d, 1);
+  }
+  return { links: [...links].sort(), sets, joint };
+}
+
+// ------------------------------------------------------------------ (a) amounts over a catalogue
+//
+// What one viewing's amounts tell the mint depends on every other video
+// that would show the same: an anonymity set over a catalogue. A recorded
+// viewing covers a handful of videos, so the amounts are predicted for any
+// video (`predictAmounts`), and the test checks the prediction against
+// recorded viewings of real videos, in every way a viewing ends.
+
+/** A video: its length in 4-second segments and its price per segment (sat). */
+export interface Video {
+  segments: number;
+  price: number;
+}
+/** How a viewing ends: watched to the end; left in the app (its channels settled at what was bought); cut short (tab closed: each channel given away whole). */
+export type Ending = 'end' | 'left' | 'given';
+/**
+ * How channels are sized: at most `segments` keys each; `fixed`: always
+ * exactly that many keys' worth (else the rest of the video, at most that).
+ * `roundUp` (catalogue only, not built): a channel closed below its capacity
+ * is paid up to the next power of two keys ('pow2') or in full ('full').
+ * `sweepLater` (catalogue only, not built): the key server sweeps its part
+ * of a close at some later moment, not at once, so the mint cannot tie the
+ * sweep (which shows the key server's part exactly) to the close by timing;
+ * the close alone shows only the sum of both parts, split into outputs.
+ */
+export interface Sizing {
+  segments: number;
+  fixed: boolean;
+  roundUp?: 'pow2' | 'full';
+  sweepLater?: boolean;
+}
+
+/** The value of a token paying `price` with its redemption fee (cashu-ts `send` with `includeFees`). */
+export function tokenTotal(price: number, rules: AmountRules): number {
+  const n = rules.select(price).length;
+  let fee = rules.feeForInputs(n);
+  while (rules.feeForInputs(n + rules.select(fee).length) > fee) fee++;
+  return price + fee;
+}
+
+/** What the mint sees of a channel's close at `balance` (its funding, the inputs' sum, and the commitment outputs), and of the key server's sweep of its part. */
+export function closeAmounts(capacity: number, balance: number, rules: AmountRules, sweepLater = false): string[] {
+  const F = rules.minimumFundingAmount(capacity);
+  const receiver = rules.inverseValue(balance);
+  const outs = [...rules.select(receiver), ...rules.select(rules.valueAfterFees(F) - receiver)];
+  return [`close ${F} -> ${sorted(outs).join(',')}`, ...(sweepLater ? [] : [`sweep ${receiver}`])];
+}
+
+/** The balance a channel is closed at: what was bought, unless paid up (`roundUp`). */
+function closedAt(bought: number, capacity: number, price: number, roundUp: Sizing['roundUp']) {
+  if (!roundUp || bought >= capacity) return bought;
+  if (roundUp === 'full') return capacity;
+  return Math.min(capacity, 2 ** Math.ceil(Math.log2(bought / price)) * price);
+}
+
+/**
+ * A viewing of `v` that bought its first `keys` keys and ended as `end`,
+ * from what the mint sees (the strings of `viewingAmounts`): `units`, the
+ * distinct requests (a channel's close; a key's token), and `key`, all of
+ * them together (what the mint learns if it can group the viewing's
+ * requests, by timing). `extra`: keys paid beyond those bought (`roundUp`).
+ */
+export function viewingObservation(mode: 'online' | 'channel', v: Video, keys: number, end: Ending, rules: AmountRules, sizing: Sizing, cache = new Map<string, string[]>()) {
+  if (mode === 'online') {
+    const unit = `pay ${tokenTotal(v.price, rules)}`;
+    return { units: [unit], key: `${unit} x${keys}`, extra: 0 };
+  }
+  const close = (c: number, b: number) => {
+    const k = `${c}/${b}`;
+    let s = cache.get(k);
+    if (s === undefined) cache.set(k, (s = closeAmounts(c, b, rules, sizing.sweepLater)));
+    return s;
+  };
+  const S = sizing.segments;
+  const full = Math.ceil(keys / S) - 1; // channels bought to the end (all but the last)
+  const i = full * S; // the last channel opened at this key
+  const capacity = (sizing.fixed ? S : Math.min(S, v.segments - i)) * v.price;
+  const bought = (keys - i) * v.price;
+  const balance = end === 'given' ? capacity : closedAt(bought, capacity, v.price, sizing.roundUp);
+  const last = close(capacity, balance);
+  const fullUnits = close(S * v.price, S * v.price);
+  // Grouped by timing, the viewing's closes (and sweeps) together: what each close shows, how many of the full ones.
+  return { units: full ? [...fullUnits, ...last] : last, key: `${fullUnits.join(';')}x${full}|${last.join(';')}`, extra: (balance - bought) / v.price, full, fullUnits, last };
+}
+
+/** The same, as the sorted list `viewingAmounts` gives for a recorded viewing. */
+export function predictAmounts(mode: 'online' | 'channel', v: Video, keys: number, end: Ending, rules: AmountRules, sizing: Sizing): string[] {
+  if (mode === 'online') return Array.from({ length: keys }, () => `pay ${tokenTotal(v.price, rules)}`);
+  const o = viewingObservation(mode, v, keys, end, rules, sizing) as ReturnType<typeof viewingObservation> & { full: number; fullUnits: string[]; last: string[] };
+  return [...Array.from({ length: o.full }, () => o.fullUnits).flat(), ...o.last].sort();
+}
+
+/** mulberry32: a small seeded generator, so the catalogue is the same every run. */
+function rng(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** The synthetic catalogue's price mix: sat per 4-s segment, and the share of videos at each. */
+export const CATALOGUE_PRICES: [price: number, share: number][] = [[1, 0.4], [2, 0.25], [3, 0.1], [5, 0.15], [10, 0.1]];
+
+/**
+ * A synthetic catalogue (no real data; the assumptions are stated so they can
+ * be checked): lengths log-normal with a median of 6 minutes and σ = 1.2 in
+ * log space (10% under 77 s, 10% over 28 min), clamped to 8 s – 3 h, in
+ * 4-second segments; prices per segment as CATALOGUE_PRICES.
+ */
+export function catalogue(n = 10_000, seed = 7): Video[] {
+  const r = rng(seed);
+  const out: Video[] = [];
+  for (let i = 0; i < n; i++) {
+    const z = Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+    const seconds = Math.min(3 * 3600, Math.max(8, 360 * Math.exp(1.2 * z)));
+    let u = r();
+    let price = CATALOGUE_PRICES[CATALOGUE_PRICES.length - 1]![0];
+    for (const [p, share] of CATALOGUE_PRICES) if ((u -= share) < 0) {
+      price = p;
+      break;
+    }
+    out.push({ segments: Math.ceil(seconds / 4), price });
+  }
+  return out;
+}
+
+/**
+ * Anonymity sets of every viewing of the catalogue that ends as `end` (for
+ * `left` and `given`, after each number of keys, 1 to the video's length,
+ * each weighing 1/length so every video weighs the same): how many videos of
+ * the catalogue could have produced what the mint saw. `perUnit`: of its
+ * most telling request alone (a channel's close; a key's token); `grouped`:
+ * of all its requests together (the mint grouping them by timing, as the
+ * linkability model assumes within one activity). Viewings are in the same
+ * order for every mode and sizing, so two runs compare viewing by viewing.
+ */
+export function anonymitySets(videos: Video[], mode: 'online' | 'channel', end: Ending, rules: AmountRules, sizing: Sizing) {
+  const cache = new Map<string, string[]>();
+  type Count = { n: number; last: number };
+  const units: Count[][] = [];
+  const keys: Count[] = [];
+  const weights: number[] = [];
+  const extra: number[] = [];
+  // Distinct videos per observation; videos are visited in order, so "a new video" is "not the last one counted".
+  const byUnit = new Map<string, Count>();
+  const byKey = new Map<string, Count>();
+  const add = (m: Map<string, Count>, k: string, vi: number) => {
+    let c = m.get(k);
+    if (!c) m.set(k, (c = { n: 1, last: vi }));
+    else if (c.last !== vi) {
+      c.n++;
+      c.last = vi;
+    }
+    return c;
+  };
+  videos.forEach((v, vi) => {
+    const first = end === 'end' ? v.segments : 1;
+    for (let k = first; k <= v.segments; k++) {
+      const o = viewingObservation(mode, v, k, end, rules, sizing, cache);
+      units.push(o.units.map((u) => add(byUnit, u, vi)));
+      keys.push(add(byKey, o.key, vi));
+      weights.push(1 / (v.segments - first + 1));
+      extra.push(o.extra);
+    }
+  });
+  return {
+    weights,
+    perUnit: units.map((us) => us.reduce((m, c) => Math.min(m, c.n), Infinity)),
+    grouped: keys.map((c) => c.n),
+    /** Keys paid beyond those bought, per viewing (`roundUp`). */
+    extra,
+  };
+}
+
+/** Weighted summary of a distribution of anonymity sets: 10th percentile, median, and the share of viewings narrowed to `few` videos or fewer. */
+export function summarise(sets: number[], weights: number[], few = 10) {
+  const order = sets.map((s, i) => [s, weights[i]!] as const).sort((a, b) => a[0] - b[0]);
+  const total = weights.reduce((t, w) => t + w, 0);
+  const at = (q: number) => {
+    let acc = 0;
+    for (const [s, w] of order) if ((acc += w) >= q * total) return s;
+    return order[order.length - 1]![0];
+  };
+  const under = order.filter(([s]) => s <= few).reduce((t, [, w]) => t + w, 0) / total;
+  return { p10: at(0.1), median: at(0.5), few: Math.round(under * 1000) / 10 };
 }
