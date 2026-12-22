@@ -264,10 +264,26 @@ export function deterministicWallet(db: StateDb) {
      * Outputs reserved but never marked saved: ask the mint for their
      * signatures, keep those still unspent and not already in `have`.
      */
-    async recover(wallet: Wallet, have: Set<string>): Promise<Proof[]> {
+    /** Restore exactly these outputs (e.g. one melt's change), keeping those unspent and not in `have`. */
+    async recoverRange(wallet: Wallet, have: Set<string>, keysetId: string, start: number, count: number): Promise<Proof[]> {
+      if (count <= 0) return [];
+      const { proofs } = await wallet.restore(start, count, { keysetId });
+      const fresh = proofs.filter((p) => !have.has(p.secret));
+      if (!fresh.length) return [];
+      const states = await wallet.checkProofsStates(fresh);
+      return fresh.filter((_, i) => states[i]?.state === 'UNSPENT');
+    },
+    /** The next counter per keyset now (record it before an operation whose outputs may need restoring later). */
+    counters: (): Record<string, number> => Object.fromEntries(next.all()),
+    /**
+     * `since`: restore from these counters instead of the last saved ones.
+     * Needed for outputs whose answer is still pending (a melt's change)
+     * while later operations are saved past them.
+     */
+    async recover(wallet: Wallet, have: Set<string>, since?: Record<string, number>): Promise<Proof[]> {
       const found: Proof[] = [];
       for (const [keysetId, n] of next.all()) {
-        const from = saved.get(keysetId) ?? 0;
+        const from = since ? (since[keysetId] ?? 0) : (saved.get(keysetId) ?? 0);
         if (n <= from) continue;
         const { proofs } = await wallet.restore(from, n - from, { keysetId });
         const fresh = proofs.filter((p) => !have.has(p.secret));

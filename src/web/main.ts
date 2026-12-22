@@ -1,5 +1,5 @@
 import Hls from 'hls.js';
-import { verifyManifest, type SignedManifest } from '../lib/manifest.ts';
+import { hlsMaster, hlsPlaylist, levelCount, verifyManifest, type SignedManifest } from '../lib/manifest.ts';
 import { ViewerWallet, type ProofStore } from '../lib/viewer-wallet.ts';
 import type { CatalogEntry } from '../lib/packager.ts';
 import { KeySession, type SessionEvent } from './session.ts';
@@ -14,6 +14,7 @@ const log = $('log');
 let wallet: ViewerWallet | undefined;
 let session: KeySession | undefined;
 let hls: Hls | undefined;
+let playlists: string[] = []; // blob: URLs of the current video's playlists
 
 const localStore = (key: string): ProofStore => ({
   load: async () => localStorage.getItem(key),
@@ -96,6 +97,8 @@ function onSessionEvent(e: SessionEvent) {
 
 async function watch(manifestUrl: string) {
   hls?.destroy();
+  playlists.forEach((u) => URL.revokeObjectURL(u));
+  playlists = [];
   session = undefined;
   strip.replaceChildren();
   if (!wallet) await openWallet();
@@ -137,14 +140,28 @@ async function watch(manifestUrl: string) {
   hls = new Hls({
     loader: payingLoader(session) as unknown as typeof Hls.DefaultConfig.loader,
     autoStartLoad: false, // pay nothing until the viewer presses play
-    maxBufferLength: 8, // buy at most ~2 segments ahead of what is being watched
-    maxMaxBufferLength: 12,
+    // Buy at most ~2 segments ahead of what is being watched. `?buffer=<seconds>` overrides it (scripts/bench-network.ts).
+    maxBufferLength: Number(new URLSearchParams(location.search).get('buffer')) || 8,
+    maxMaxBufferLength: Math.max(12, Number(new URLSearchParams(location.search).get('buffer')) * 1.5 || 0),
+    // Start at the lowest quality and let hls.js step up: on a poor 3G link the first frame comes in
+    // 4.2 s instead of 9.8 s, at a cost of ~0.1 s and one low-quality segment on broadband (docs/PERFORMANCE.md).
+    // `?start=<level>` overrides it for scripts/bench-network.ts (-1: by bandwidth estimate).
+    startLevel: new URLSearchParams(location.search).has('start') ? Number(new URLSearchParams(location.search).get('start')) : 0,
     keyLoadPolicy: { default: { maxTimeToFirstByteMs: 20_000, maxLoadTimeMs: 30_000, timeoutRetry: null, errorRetry: null } },
   });
   hls.on(Hls.Events.ERROR, (_ev, data) => {
     if (data.fatal) setStatus(`Playback error: ${data.details}`, true);
   });
-  hls.loadSource(new URL('index.m3u8', manifestUrl).href);
+  // All quality levels under a master playlist, as ppk·tube does, so hls.js can step down on a slow link
+  // (index.m3u8 has the top level only). Every level uses the same keys.
+  const s = session;
+  const blobUrl = (text: string) => URL.createObjectURL(new Blob([text], { type: 'application/vnd.apple.mpegurl' }));
+  const variants = Array.from({ length: levelCount(m) }, (_, l) => blobUrl(hlsPlaylist(m, (seg) => s.segmentUrl(seg.index, l), l)));
+  playlists = variants.length > 1 ? [...variants, blobUrl(hlsMaster(m, (l) => variants[l]!))] : variants;
+  hls.loadSource(playlists.at(-1)!);
+  hls.on(Hls.Events.LEVEL_SWITCHING, (_e, data) => {
+    s.level = Math.max(0, variants.indexOf(hls!.levels[data.level]?.uri ?? ''));
+  });
   hls.attachMedia(video);
   let started = false;
   video.onplay = () => {

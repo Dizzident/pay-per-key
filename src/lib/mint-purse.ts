@@ -37,6 +37,8 @@ export interface PurseHooks {
   onRedeemed?: (proofs: Proof[]) => Promise<void> | void;
   /** TEST ONLY: returns true once to fail right after the mint answers a redemption, before saving. */
   crashNow?: () => boolean;
+  /** TEST ONLY: awaited after a move's proofs leave the purse, just before the melt (e.g. to freeze the payee's node). */
+  beforeMelt?: () => Promise<void> | void;
 }
 
 /** One move between mints, as recorded before each step. */
@@ -52,6 +54,14 @@ interface MoveRecord {
   fee?: number;
   detail?: string;
   at: number;
+  /** The NUT-13 counters reserved for the melt's change outputs (NUT-08 blanks): restored exactly, after a crash. */
+  change?: { keysetId: string; start: number; count: number };
+  /**
+   * The counters when the move was recorded: a fallback for a crash in the
+   * moment between reserving the change outputs and recording them. It may
+   * also pick up later outputs the purse handed out and are still unspent.
+   */
+  counters?: Record<string, number>;
 }
 
 export interface PurseMoveResult {
@@ -209,40 +219,122 @@ export class MintPurse {
    * this purse pays it (NUT-05 melt, change back via NUT-08), then `to`
    * mints the ecash. Costs the Lightning fee plus input fees, paid here.
    */
-  async moveTo(to: MintPurse, amount: number, opts: { invoiceDescription?: string; timeoutMs?: number } = {}): Promise<PurseMoveResult> {
+  async moveTo(to: MintPurse, amount: number, opts: { invoiceDescription?: string; timeoutMs?: number; /** How long to wait for the melt's answer before reporting it in flight (default 60 s). */ waitMs?: number } = {}): Promise<PurseMoveResult> {
     if (to === this || to.url === this.url) throw new Error('source and destination are the same mint');
     if (to.unit !== this.unit) throw new Error('units differ');
     if (!(Number.isInteger(amount) && amount > 0)) throw new Error('amount must be a positive integer');
     const moves = this.sharedMoves(to);
     const id = randomBytes(8).toString('hex');
-    const rec = await this.serial(async () => {
+    const { r, melt, send } = await this.serial(async () => {
       const mq = await to.wallet.createMintQuoteBolt11(amount, opts.invoiceDescription);
       const melt = await this.wallet.createMeltQuoteBolt11(mq.request);
       const need = melt.amount.toNumber() + melt.fee_reserve.toNumber();
       const { keep, send } = this.wallet.selectProofsToSend(this.proofs, need, true);
       if (!send.length || sum(send) - this.wallet.getFeesForProofs(send).toNumber() < need) throw new Error(`purse at ${this.url} holds ${this.balance} ${this.unit}; the move needs ${need} plus input fees`);
-      const r: MoveRecord = { from: this.url, to: to.url, amount, mintQuote: mq.quote, meltQuote: melt.quote, proofs: serializeProofs(send), state: 'melting', at: Date.now() };
+      const r: MoveRecord = { from: this.url, to: to.url, amount, mintQuote: mq.quote, meltQuote: melt.quote, proofs: serializeProofs(send), state: 'melting', at: Date.now(), counters: this.dw.counters() };
       // The proofs leave the purse and the move is on record in one step, before the mint sees them.
       this.commit(keep, () => moves.put(id, r));
-      try {
-        const res = await this.wallet.meltProofsBolt11(melt, send);
-        if (res.quote.state === MeltQuoteState.PAID) {
-          r.state = 'minting';
-          r.fee = sum(send) - sum(res.change) - amount;
-          this.commit([...this.proofs, ...res.change], () => moves.put(id, r));
-        } else if (res.quote.state === MeltQuoteState.UNPAID) {
-          r.state = 'failed';
-          r.detail = 'the mint could not pay the invoice';
-          this.commit([...this.proofs, ...send], () => moves.put(id, r));
-        } else r.detail = 'payment in flight';
-      } catch (e) {
-        r.detail = (e as Error).message;
-        await this.settleMelt(id, r, moves);
-      }
-      return r;
+      return { r, melt, send };
     });
-    if (rec.state === 'minting') await to.finishMove(id, rec, moves, opts.timeoutMs);
-    return this.report(rec);
+    // The melt runs outside the purse's queue: over real Lightning a payment can
+    // stay in flight for minutes (until the payee settles or an HTLC times out),
+    // and the purse must keep taking payments meanwhile. Whichever comes first,
+    // the melt's answer or settleMoves() asking the mint, applies the outcome once.
+    await this.hooks.beforeMelt?.();
+    const onCountersReserved = (c: { keysetId: string; start: number; count: number }) => {
+      r.change = { keysetId: c.keysetId, start: c.start, count: c.count };
+      this.db.atomic(() => moves.put(id, r));
+    };
+    const answer = this.wallet.meltProofsBolt11(melt, send, { onCountersReserved }).then((res) => ({ res }), (e: Error) => ({ e }));
+    let timer: Parameters<typeof clearTimeout>[0];
+    const first = await Promise.race([answer, new Promise<undefined>((res) => (timer = setTimeout(res, opts.waitMs ?? 60_000)))]);
+    clearTimeout(timer);
+    const finish = async (o: Awaited<typeof answer>) => {
+      const changed = await this.serial(() => this.applyMelt(id, r, send, o, moves));
+      if (r.state === 'minting' && (await to.finishMove(id, r, moves, opts.timeoutMs))) return true;
+      return changed && r.state === 'failed';
+    };
+    if (!first) {
+      r.detail = 'payment in flight';
+      void answer.then(async (o) => (await finish(o)) && this.report(r)).catch(() => undefined);
+      return this.report(r);
+    }
+    await finish(first);
+    return this.report(r);
+  }
+
+  /** Apply a melt's answer to a move still 'melting'; false if something else settled it first. */
+  private async applyMelt(id: string, r: MoveRecord, send: Proof[], o: { res?: Awaited<ReturnType<Wallet['meltProofsBolt11']>>; e?: Error }, moves: ReturnType<MintPurse['movesT']>): Promise<boolean> {
+    const cur = moves.get(id);
+    if (cur?.state !== 'melting') return Object.assign(r, cur), false;
+    if (o.res?.quote.state === MeltQuoteState.PAID) {
+      r.state = 'minting';
+      r.fee = sum(send) - sum(o.res.change) - r.amount;
+      this.commit([...this.proofs, ...o.res.change], () => moves.put(id, r));
+      return true;
+    }
+    if (o.res?.quote.state === MeltQuoteState.UNPAID) {
+      r.state = 'failed';
+      r.detail = 'the mint could not pay the invoice';
+      this.commit([...this.proofs, ...send], () => moves.put(id, r));
+      return true;
+    }
+    if (o.res) return (r.detail = 'payment in flight'), false;
+    r.detail = o.e?.message;
+    return this.settleMelt(id, r, moves);
+  }
+
+  /** Ask the source mint how a melt ended; false if still in flight (or settled by someone else). Run in the purse's queue. */
+  private async settleMelt(id: string, r: MoveRecord, moves: ReturnType<MintPurse['movesT']>): Promise<boolean> {
+    const cur = moves.get(id);
+    if (cur?.state !== 'melting') return Object.assign(r, cur), false;
+    const sent = deserializeProofs(r.proofs);
+    const q = await this.wallet.checkMeltQuoteBolt11(r.meltQuote).catch(() => undefined);
+    if (q?.state === MeltQuoteState.PAID) {
+      // Paid; our change outputs were deterministic, so the mint re-signs them (NUT-09).
+      const have = new Set(this.proofs.map((p) => p.secret));
+      const change = await (r.change ? this.dw.recoverRange(this.wallet, have, r.change.keysetId, r.change.start, r.change.count) : this.dw.recover(this.wallet, have, r.counters)).catch(() => [] as Proof[]);
+      r.state = 'minting';
+      r.fee = sum(sent) - sum(change) - r.amount;
+      this.commit([...this.proofs, ...change], () => moves.put(id, r));
+      return true;
+    }
+    if (q?.state === MeltQuoteState.UNPAID) {
+      const states = await this.wallet.checkProofsStates(sent).catch(() => []);
+      const unspent = sent.filter((_, i) => states[i]?.state === 'UNSPENT');
+      r.state = 'failed';
+      this.commit([...this.proofs, ...unspent], () => moves.put(id, r));
+      return true;
+    }
+    return false; // PENDING or no answer: left as 'melting', settled later
+  }
+
+  /** Mint the moved ecash at the destination once its invoice is paid; true if this call finished the move. */
+  private async finishMove(id: string, r: MoveRecord, moves: ReturnType<MintPurse['movesT']>, timeoutMs = 60_000): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (moves.get(id)?.state === 'done') return Object.assign(r, moves.get(id)), false;
+      const q = await this.wallet.checkMintQuoteBolt11(r.mintQuote).catch(() => undefined);
+      if (q?.state === MintQuoteState.PAID) break;
+      if (q?.state === MintQuoteState.ISSUED) {
+        // Minted before a crash: the proofs were recovered at start-up.
+        return this.serial(async () => {
+          if (moves.get(id)?.state === 'done') return false;
+          r.state = 'done';
+          this.db.atomic(() => moves.put(id, r));
+          return true;
+        });
+      }
+      if (Date.now() > deadline) return false; // stays 'minting': settled later
+      await new Promise((res) => setTimeout(res, 500));
+    }
+    return this.serial(async () => {
+      if (moves.get(id)?.state === 'done') return Object.assign(r, moves.get(id)), false;
+      const minted = await this.wallet.mintProofsBolt11(r.amount, r.mintQuote);
+      r.state = 'done';
+      this.commit([...this.proofs, ...minted], () => moves.put(id, r));
+      return true;
+    });
   }
 
   private report(r: MoveRecord): PurseMoveResult {
@@ -260,50 +352,11 @@ export class MintPurse {
     return (this.primary ? this : other.primary ? other : this).movesT();
   }
 
-  /** After a melt with no clear answer: the quote (or the proofs) at the mint say whether it was paid. */
-  private async settleMelt(id: string, r: MoveRecord, moves: ReturnType<MintPurse['movesT']>) {
-    const sent = deserializeProofs(r.proofs);
-    const q = await this.wallet.checkMeltQuoteBolt11(r.meltQuote).catch(() => undefined);
-    if (q?.state === MeltQuoteState.PAID) {
-      // Paid; our change outputs were deterministic, so the mint re-signs them (NUT-09).
-      const change = await this.dw.recover(this.wallet, new Set(this.proofs.map((p) => p.secret))).catch(() => [] as Proof[]);
-      r.state = 'minting';
-      r.fee = sum(sent) - sum(change) - r.amount;
-      this.commit([...this.proofs, ...change], () => moves.put(id, r));
-      return;
-    }
-    if (q?.state === MeltQuoteState.UNPAID) {
-      const states = await this.wallet.checkProofsStates(sent).catch(() => []);
-      const unspent = sent.filter((_, i) => states[i]?.state === 'UNSPENT');
-      r.state = 'failed';
-      this.commit([...this.proofs, ...unspent], () => moves.put(id, r));
-    }
-    // PENDING or no answer: left as 'melting', resumed later.
-  }
-
-  /** Mint at this (destination) purse what the other mint paid for. */
-  private async finishMove(id: string, r: MoveRecord, moves: ReturnType<MintPurse['movesT']>, timeoutMs = 60_000) {
-    const deadline = Date.now() + timeoutMs;
-    for (;;) {
-      const q = await this.wallet.checkMintQuoteBolt11(r.mintQuote).catch(() => undefined);
-      if (q?.state === MintQuoteState.ISSUED) {
-        // Minted before a crash: the proofs were recovered at start-up.
-        r.state = 'done';
-        this.db.atomic(() => moves.put(id, r));
-        return;
-      }
-      if (q?.state === MintQuoteState.PAID) break;
-      if (Date.now() > deadline) return; // stays 'minting': resumed later
-      await new Promise((res) => setTimeout(res, 500));
-    }
-    await this.serial(async () => {
-      const minted = await this.wallet.mintProofsBolt11(r.amount, r.mintQuote);
-      r.state = 'done';
-      this.commit([...this.proofs, ...minted], () => moves.put(id, r));
-    });
-  }
-
-  /** Finish or settle moves a crash (or a slow payment) left open. `purses` must include both ends. */
+  /**
+   * Finish moves left in flight: at start-up (after a crash), and periodically
+   * while running (a Lightning payment can take a while to settle). Returns
+   * the moves this call finished.
+   */
   static async resumeMoves(purses: MintPurse[]): Promise<PurseMoveResult[]> {
     const primary = purses.find((p) => p.primary) ?? purses[0];
     if (!primary) return [];
@@ -315,10 +368,12 @@ export class MintPurse {
       const to = purses.find((p) => p.url === r.to);
       if (!from || !to) continue;
       const state = () => r.state as MoveRecord['state']; // changed by the calls below
-      if (state() === 'melting') await from.serial(() => from.settleMelt(id, r, moves));
-      if (state() === 'minting') await to.finishMove(id, r, moves, 5_000);
-      if (state() === 'done' || state() === 'failed') out.push(from.report(r));
+      let finished = false;
+      if (state() === 'melting') finished = (await from.serial(() => from.settleMelt(id, r, moves))) && state() === 'failed';
+      if (state() === 'minting') finished = await to.finishMove(id, r, moves, 5_000);
+      if (finished) out.push(from.report(r));
     }
     return out;
   }
+
 }

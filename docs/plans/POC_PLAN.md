@@ -194,7 +194,24 @@ Goal: recommendations, curators and search with no server learning a viewer's hi
 - ✅ **Rotation** (`src/lib/ohttp-gateway.ts`): keys valid 90 days, successor 30 days before; `rotateGatewayKey` / `ohttp-gateway --rotate` keeps old keys 7 days; gateways serve all current keys with their expiry; `refreshOhttpPins` re-signs a creator's records (the demo runs it at every start, which also upgrades records from before this step).
 - ✅ **Consistency** (RFC 9540 §7.1; draft-ietf-privacypass-key-consistency §4.2.2 and -consistency-mirror §5.2, both expired): each pinned key is checked against the relay's shared cache alongside the first request; a gateway serving another key or more than 3 is refused for the session.
 - ✅ **Measured** (`scripts/bench-ohttp.ts --only direct,fetched,pinned,pinned-first`, PERFORMANCE.md): at 50 ms latency the first key comes 8–16 ms after direct (it was 63–68 ms): the first-contact key fetch is gone. Waiting for the consistency check would cost it back (60–70 ms).
-**Decision:** pinned keys only under Required; the consistency check runs alongside the first request rather than before it (a gateway can only exploit a targeted key with a colluding Nostr relay, which already sees the address and the video page).
+**Decision:** pinned keys only under Required. The consistency check runs before the first request to each gateway (`check: 'first'`, changed 2026-12-22, privacy first): a key served to one viewer alone is refused before anything is sent with it, at about one round trip on first contact.
+
+## Phase 14: Real conditions: Lightning, mint capacity, networks, audit packet ✅ COMPLETED (2026-12-21)
+- ✅ **Mints on real (test) Lightning** (docs/REGTEST.md):
+  - `npm run regtest:up` / `regtest:down`: bitcoind, two LND nodes with a channel, a Nutshell mint on each. Images pinned by digest; everything bound to 127.0.0.1.
+  - `test/regtest.test.ts`: value leaves mint A and arrives at mint B, and the channel balances move by exactly the amount; refused payments; payments hung in flight across a restart; a key server's hung move.
+  - The existing channel and key-server tests pass unchanged against a regtest mint (`test/lib/regtest-payer.ts`).
+- ✅ **Two bugs FakeWallet hid, fixed:**
+  - a hung melt blocked the purse's lock;
+  - a pending melt's change was lost after a crash.
+
+  Melts now run outside the lock, the key server settles moves every 30 s, and a move records its change outputs' exact NUT-13 counters.
+- ✅ **Mint capacity** (docs/PERFORMANCE.md, `scripts/bench-mint.ts`): one Nutshell process on SQLite serves about 200 concurrent viewers in `online` mode, or about 5,000 with channels. It is CPU-bound, and above about 100 swaps/s SQLite lock errors appear.
+- ✅ **Real network conditions** (docs/PERFORMANCE.md, `scripts/bench-network.ts`): kernel netem (latency, rate, loss) in an unprivileged network namespace. The single-video player now has every quality level, as ppk·tube has.
+- ✅ **Security review packet** (docs/SECURITY_REVIEW.md). Three of its observations were confirmed and fixed:
+  - a proof listed twice in one locked payment counted twice;
+  - locked proofs without a locktime could be replayed once their record expired;
+  - a move's crash recovery could re-add outputs the purse had handed out.
 
 ## Later / open
 - The channel draft's V3 extension (MuSig2 cooperative close).
@@ -205,7 +222,7 @@ Goal: recommendations, curators and search with no server learning a viewer's hi
 - Paying mirrors per byte with the same 402 flow; pay-to-comment against spam (NIP-61 nutzaps).
 - Discovery at scale: coarse requests that many viewers share (tag or time buckets); per-video data on the watch page without telling relays which video.
 - OpenTimestamps (NIP-03) on key-rotation events, so conflicting commitments can be ordered.
-- Mints on real Lightning (regtest) to show a move between mints end to end; federated mints.
+- Federated mints; Nutshell on PostgreSQL with several workers (mint capacity past one core).
 - ⏳ A threshold key-release committee, so the creator doesn't need to stay online.
 - ⏳ A ZK eligibility proof (age) via Longfellow ZK or Self.
 - ⏳ Manifest discovery and distribution over Nostr; segment distribution over BitTorrent or IPFS.
