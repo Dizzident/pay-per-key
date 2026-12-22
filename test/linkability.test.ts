@@ -46,6 +46,7 @@ import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { ChannelPayer } from '../src/lib/channel-payer.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
 import { KeySession } from '../src/web/session.ts';
+import { GiveAway, directPrepare } from '../src/web/give-away.ts';
 import { startWatchtower } from '../src/tube/watchtower.ts';
 import { SpilmanSender, keysetInfoFromWallet, outputKeysetId } from '../src/lib/spilman/index.ts';
 import { signCloseRequest, type ChannelOffer } from '../src/lib/channel-wire.ts';
@@ -284,6 +285,47 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         // One upload (the first is refused with 402 until the fee comes with it), of the final balance.
         assert.ok(towerUploads.length >= 1 && towerUploads.length <= 2, `one upload (and its paid retry): ${towerUploads.length}`);
         assert.deepEqual(towerUploads.map((e) => e.status).filter((x) => x === 200), [200], 'accepted once');
+      });
+
+      it('viewings cut short, their channels given to the creator at pagehide: the viewer keeps nothing of them, and no observer links them to each other, to a later visit, or to anything (no more than a finished per-viewing channel)', async () => {
+        const given: { id: string; capacity: number }[] = [];
+        const { r, events: evs, me } = await scenario('channel per viewing, given away at pagehide', async (me) => {
+          for (const [tag, v] of [['A', videos[0]!], ['B', videos[1]!]] as const) {
+            const s = await watch(me, tag, v, { keys: 2 });
+            // In the app: after each payment, the give-away of any new channel is made ready (through OHTTP).
+            const ga = new GiveAway(s, directPrepare);
+            await ga.arm();
+            const ch = me.payer().list().find((c) => c.scope === s.scope)!;
+            given.push({ id: ch.channelId, capacity: ch.capacity });
+            // The tab closes: one keepalive request with the page's last breath (its answer is lost with it).
+            await me.run(tag, async () => assert.equal(ga.fire(), 1, 'one channel given away'));
+            assert.deepEqual(me.payer().list().filter((c) => c.scope === s.scope), [], 'the viewer keeps nothing of the channel');
+          }
+          // The key server closes each at its full capacity (the creator gets it all, split as any close).
+          await until(
+            () => given.every((g) => ksTail.some((l) => l.includes(`closed channel ${g.id.slice(0, 8)}`) && l.includes(`: ${g.capacity} sat over`))),
+            30_000,
+            () => `not closed at capacity (${JSON.stringify(given)}); key server log:\n${ksTail.join('\n')}`,
+          );
+          // A later visit: nothing is left to take back, so "Close all" sends nothing.
+          await me.reload();
+          await me.run('later', async () => {
+            await me.payer().settleOnLoad();
+            assert.equal(me.payer().leftOver, 0);
+            assert.equal((await me.payer().settle()).closed, 0, '"Close all" has nothing to close');
+          });
+          await watch(me, 'C', videos[2]!, { settle: true });
+          // Idle and given away: the tower is never handed these channels.
+          await sleep(TOWER_IDLE_SEC * 1000 + 100);
+          await ks.uploadToTower();
+        });
+        assert.deepEqual(r, none, `links: ${JSON.stringify(r)}`);
+        assert.deepEqual(r, results['channel per viewing'] ?? none, 'no more than a finished per-viewing channel');
+        assert.equal(evs.filter((e) => e.to === 'tower').length, 0, 'nothing uploaded to the tower');
+        // Nothing is sent about A or B once the page that played them is gone.
+        const after = (tag: string) => evs.filter((e) => e.by === 'viewer' && e.tag === tag && e.t > Math.max(...evs.filter((x) => x.tag === tag && x.what.endsWith('/close')).map((x) => x.t)));
+        assert.deepEqual([...after('A'), ...after('B')], []);
+        assert.equal(me.payer().lockedRemaining, 0);
       });
 
       // ---------------------------------------------------------------- leftover channels: what each way of getting the money back links

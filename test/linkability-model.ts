@@ -340,8 +340,20 @@ export function shape(evs: Ev[], tag: string, to: Observer): string[] {
 
 // ------------------------------------------------------------------ devices and scenarios
 
-export const memoryStore = (): ProofStore & { data?: string } => {
-  const s: ProofStore & { data?: string } = { load: async () => s.data ?? null, save: async (d) => void (s.data = d) };
+/**
+ * A device's channel store. `ever`: every channel it has stored, even one
+ * since forgotten (e.g. given away at pagehide): what an observer can derive
+ * from a channel does not go away when the viewer deletes it.
+ */
+export const memoryStore = (): ProofStore & { data?: string; ever: Map<string, StoredChannel> } => {
+  const s: ProofStore & { data?: string; ever: Map<string, StoredChannel> } = {
+    ever: new Map(),
+    load: async () => s.data ?? null,
+    save: async (d) => {
+      s.data = d;
+      for (const c of JSON.parse(d) as StoredChannel[]) if (c.channel_id) s.ever.set(c.channel_id, structuredClone(c));
+    },
+  };
   return s;
 };
 
@@ -372,8 +384,8 @@ export async function device(name: string, mint: string, o: { topUp?: number; sk
 }
 
 /** The links each view makes among the activities of "me", from everything recorded since `state.events` was reset. */
-export async function analyse(name: string, stores: { store: { data?: string } }[], views: View[]) {
-  const channels = stores.flatMap((d) => JSON.parse(d.store.data ?? '[]') as StoredChannel[]);
+export async function analyse(name: string, stores: { store: { data?: string; ever?: Map<string, StoredChannel> } }[], views: View[]) {
+  const channels = stores.flatMap((d) => (d.store.ever ? [...d.store.ever.values()] : (JSON.parse(d.store.data ?? '[]') as StoredChannel[])));
   const all = [...state.events, ...(await quietly(() => derived(state.events, channels)))];
   const r = {} as Record<View, string[]>;
   for (const v of views) {
