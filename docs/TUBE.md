@@ -365,7 +365,7 @@ So proof of work **prices out bulk spam from scripts and botnets of browsers, no
    - It is the one censorable piece: its domain or IP can be blocked.
 
    Possible fixes: run it as a Tor onion service, give the keys to several resellers, or move to threshold key release, where several independent parties hold shares of each key.
-3. **Fees dominate at tiny prices, unless you use a channel.** In per-segment mode, the demo paid 5 sat to the creator and 14 sat in total, because the mint rounds its fee up to a whole sat on every swap. Prepaid batches bring this down to about 1.07× (FINDINGS §4). Payment channels (Network & wallet → Payment channel) cost about 3 units of fees per video, however long it is. With a millisatoshi mint they make prices like 10 msat per segment possible ([CHANNELS.md](CHANNELS.md)).
+3. **Fees dominate at tiny prices, unless you use a channel.** In per-segment mode, the demo paid 5 sat to the creator and 14 sat in total, because the mint rounds its fee up to a whole sat on every swap. Prepaid batches bring this down to about 1.07× (FINDINGS §4). Payment channels, now the default (a new one for each video: it links nothing more than per-segment tokens, CHANNELS.md "Linkability"), cost about 3 units of fees per video, up to 64 segments. With a millisatoshi mint they make prices like 10 msat per segment possible ([CHANNELS.md](CHANNELS.md)).
 
    For scale, at a bitcoin price of $100,000 one sat is a tenth of a US cent. That makes "microcents" about 100× smaller than anything sold here.
 4. **The mint is trusted with the money.**

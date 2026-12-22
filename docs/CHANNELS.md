@@ -210,17 +210,53 @@ Key servers scale out too:
 
 ## What this costs, and what is left
 
-- **Purchases on one channel are linkable (V2).** The creator sees one pseudonym buy a series of keys. With a token per key, only a single viewing was linkable, by timing.
-
-  The demo opens a channel per video watched and closes it at the end. That links nothing beyond what streaming already reveals, and costs about 3 swaps per video. Longer channels save mint load and link more.
+- **Purchases on one channel are linkable (V2).** The creator sees one pseudonym buy a series of keys. A channel per viewing, the app's default, links nothing beyond one viewing: see "Linkability" below. Longer channels (one per creator and day) save mint load and link every viewing on them.
 - **The creator must close in time (T2).** After expiry the viewer can take back everything, including what it paid. The key server closes channels 5 minutes before expiry, and the test "takes everything back after expiry" shows what happens if it doesn't.
 
-  A **watchtower** (`src/tube/watchtower.ts`) now covers a key server that is down. With the `channels.watchtower` option, the key server hands the tower, for each channel whose balance went up, the close itself: a complete `/v1/swap` request at the latest balance with both signatures (`SpilmanReceiver.closeSwapRequest`), signed with the creator's tower-account key, to submit at expiry − `leadSec` (default 120 s, after the key server's own close). The tower's fee for a new channel is paid from the key server's purse; with no float, the channel is not watched. The tower can only make the mint pay both parties their deterministic outputs, each locked to its owner. When the key server comes back, it finds the funding spent and recovers its outputs from the mint (NUT-09), and the viewer does the same (test `a watchtower closes the channels of a key server that died`). A rerandomized close is the same to the tower (it posts the swap, `rerandomize: true` included); the key server then reads the mint's `R` for the spent funding (NUT-07) and restores its outputs at the derived points (tested in `test/spilman-rerandomized.test.ts`). A blocked ordinary channel cannot be closed by the tower either.
+  A **watchtower** (`src/tube/watchtower.ts`) now covers a key server that is down. With the `channels.watchtower` option, the key server hands the tower, for each channel whose balance went up and that has been idle for `idleSec` (default 60 s) or is within `nearSec` (default 10 min) of its deadline, the close itself: a complete `/v1/swap` request at the latest balance with both signatures (`SpilmanReceiver.closeSwapRequest`), signed with the creator's tower-account key, to submit at expiry − `leadSec` (default 120 s, after the key server's own close). The tower's fee for a new channel is paid from the key server's purse; with no float, the channel is not watched. The tower can only make the mint pay both parties their deterministic outputs, each locked to its owner. When the key server comes back, it finds the funding spent and recovers its outputs from the mint (NUT-09), and the viewer does the same (test `a watchtower closes the channels of a key server that died`). A rerandomized close is the same to the tower (it posts the swap, `rerandomize: true` included); the key server then reads the mint's `R` for the spent funding (NUT-07) and restores its outputs at the derived points (tested in `test/spilman-rerandomized.test.ts`). A blocked ordinary channel cannot be closed by the tower either.
 - **Earnings arrive at close.** Money in open channels isn't spendable yet, so commission payouts to sites (Phase 6) wait for a close. The key server closes idle channels when a site claims. If a viewer's or site's channel is closed under them, their next purchase opens a new one and the old change is collected (tested).
 - **State must survive restarts (E1, fixed in Phase 10).** Losing the latest signature loses the creator's money; losing the record of used funding lets one funding back two channels; losing how much prepaid credit was used lets it be spent twice. Each channel is now one row in SQLite (`src/lib/state-db.ts`), written durably before the key goes out (about 28 µs on an NVMe disk). A close the mint executed but the server never recorded is recovered from the mint (NUT-09), and the server's own wallet uses deterministic secrets (NUT-13), so a crash between the mint's answer and saving the proofs loses nothing (`test/persistence.test.ts`).
-- **Money waits in channels.** A viewer's capacity is locked until close: at the end of the video in the demo, or at expiry at the latest. A site keeps 200 sat per creator it sponsors.
+- **Money waits in channels.** A viewer's capacity is locked until close: at the end of the video, or, for a viewing cut short by closing the tab, until the viewer chooses to take its change back (see Linkability). A site keeps 200 sat per creator it sponsors.
 - **The draft is followed exactly, in both its modes (E5).** See "NUT-XX: what is exact" below. Still missing: its planned V3 extension.
 - **Checking is CPU-bound in JavaScript (E2).** Use a native library in production, and let viewers sign ahead.
+
+## Linkability: a channel per viewing links nothing more than a token per key
+
+Privacy comes first: the app's default payment mode may change only to one shown to link nothing more than `online` (a fresh bearer token per key). `test/linkability.test.ts` is that test. It runs real viewings against the local mint through the app's own purchase code (`KeySession`, `ChannelPayer`), records every request each observer receives (body, headers, its own answers, time), and links two requests when they share an identifier the observer can see or compute:
+
+- **key server**: everything in the requests it receives (channel ids, payment signatures, token proofs, keys inside secrets), plus everything it can derive from a channel's parameters: the funding and commitment outputs at every balance, their `B_`, secrets, `Y`s and keys (and, for a rerandomized close, the points the mint signed);
+- **mint**: everything in its requests and its own answers (`Y`s, secrets, `C`, `B_`, `C_`, DLEQ values, keys inside secrets);
+- **key server and mint together**: both;
+- **watchtower**: the uploads it receives.
+
+The ground truth is the activity each request was made for: viewing A, viewing B, a later page load, the top-up that funded the wallet, a final spend of everything left in the wallet. A link between two activities is what a mode must not add. Within one viewing everything is linked in every mode, by timing and content id, and is not counted. Links by connection (IP address) are out of scope: without Tor or OHTTP they link everything in every mode (GAPS V1). Requests a service makes on its own (the key server checking many channels in one restore) are split by activity first: their grouping is the service's choice and says nothing about who paid. Results, on the 3338 mint and, rerandomized, on 3341:
+
+| links between activities | key server | mint | key server + mint | watchtower |
+|---|---|---|---|---|
+| `online`: a token per key | none | none | none | (none used) |
+| a channel per creator, reused (as V2 describes) | **A–B** | none | **A–B** | none |
+| **a channel per viewing** (default) | none | none | none | none |
+| a channel per viewing, tab closed mid-viewing | none | none | none | none (one upload: the final balance) |
+| control: that viewing's change taken back later | **A–later** | none | **A–later** | none |
+
+Every scenario ends by spending everything left in the wallet, so a proof the mint had been shown before would link that spend. "Viewing linked to the top-up" never occurs.
+
+What a channel per viewing takes (all in this change):
+
+- **A fresh channel for each viewing, never reused.** `KeySession` gives each viewing its own scope (`ChannelWant.scope`): its channels to the key server and to seeders pay for nothing else, and the end of the viewing settles only them.
+- **Its size depends on the video alone**: the rest of the video, at most 64 keys (`channelCapacity` in session.ts), not the viewer's budget, which would set viewers apart; the budget is enforced key by key, and what is unused comes back at the close. A wallet that cannot cover it halves the size (coarse steps) until it can.
+- **Closed at the end of the viewing**: when the video ends, or when the viewer leaves it in the app. The next viewing's funding waits for that settle (`ChannelPayer` runs them in order), so nothing of A happens after B has begun.
+- **The change comes back without a trace.** The sweep's outputs are fresh and are never shown to the mint before they are spent. The settle used to ask the mint (NUT-07) whether the swept proofs were unspent, which showed it their `Y`s: the mint, alone, then linked the sweep to whatever those proofs paid for next. The test found it (mint: A–spend; key server + mint: A–spend) and it is gone. Proofs restored after a crash are swapped for fresh ones instead (`ViewerWallet.adopt`).
+- **A viewing cut short (tab closed, reload, crash)** leaves its channel open. Nothing about it is sent later: on load, `settleOnLoad` leaves scoped channels alone. The key server closes it before expiry and is paid then; its watchtower gets its final balance once, after it has been idle. The viewer's unspent part waits until the viewer takes it back ("Close all and take the change back" in Network & wallet, which says what that costs). Taking it back, at any time, tells the key server (and, with the mint, the pair) that this viewing's viewer is back now: the control row. Recovering it automatically would make that link every time.
+- **The watchtower never sees the pace.** It used to get every balance increase, every 30 s. It now gets a channel's close only once the channel is idle (default 60 s) or its deadline is near (10 min): for a per-viewing channel closed while the viewer is there, never.
+
+The test also found a link in `online` itself. Payment tokens carried the proofs' DLEQ proofs (NUT-12): `e` and `s` are the mint's own answer to the swap that made the proofs, and `r` gives `B_`. A token spent in viewing B whose proofs came from a swap in viewing A let the key server and the mint, together, link A and B. Tokens are now sent without them (the key server redeems at once and needs none).
+
+What the test does not count, and is the same or smaller than `online`:
+
+- **Amounts.** The mint sees a channel's size at funding and the split at close: the creator's part (what this viewing paid) and the viewer's change. With tokens it sees, swap by swap, a price-sized payment and the wallet's change. Both are standard denominations; neither links two viewings by an identifier. A viewer who signs ahead (`ahead` other than 1) pays in larger steps than others and stands out to the key server.
+- **Within a viewing**, a channel links purchases by its id, where tokens linked them by timing and content id. The baseline counts the viewing as linked either way.
+- **The rerandomized close** (`rerandomize: true`, V3) tells the mint the swap is a channel close; an ordinary close tells it too (a 2-of-2 `SIG_ALL` swap). Neither links viewings (the 3341 run above).
 
 ## NUT-XX: what is exact
 
@@ -265,4 +301,4 @@ Not built:
 2. Interoperate with another NUT-XX implementation (the reference one in the draft's PR, or cdk-spilman) over a shared transport.
 3. Pay mirrors per byte through the same channels (gap D1). Hosting then becomes a business, with the same mint load.
 4. Run the demo's mints with NUT-03 PR #463 once Nutshell releases it, so channels are rerandomized by default; until then, a default `closeAbove` sized to what a creator is willing to lose per ordinary channel.
-5. Make channel length a viewer setting: per video for privacy, per creator and day for fewer mint operations.
+5. Channel length is per viewing by default (it links nothing more than a token per key); a longer one (per creator and day: `KeySession`'s `channelScope`) could become a viewer setting, with what it links stated.

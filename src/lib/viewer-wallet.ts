@@ -72,6 +72,11 @@ export class ViewerWallet {
     return total(this.proofs);
   }
 
+  /** Could the wallet send `amount` now, its input fees included? (Offline.) */
+  canSend(amount: number): boolean {
+    return amount <= this.balance && this.wallet.selectProofsToSend(this.proofs, amount, true).send.length > 0;
+  }
+
   private queue: Promise<unknown> = Promise.resolve();
   /**
    * Run wallet changes one at a time. Each change reads the proof list, waits
@@ -258,6 +263,31 @@ export class ViewerWallet {
     });
   }
 
+  /**
+   * Take in proofs of ours restored from the mint (NUT-09) after a crash:
+   * perhaps already in the wallet, perhaps spent since. They are swapped for
+   * fresh proofs (dropping any copy held), so the wallet never keeps a proof
+   * whose Y the mint has been shown outside a spend. Returns the value added.
+   */
+  adopt(proofs: Proof[]): Promise<number> {
+    return this.serial(async () => {
+      const mine = new Set(proofs.map((p) => p.secret));
+      const swap = async (ps: Proof[]) => (ps.length ? this.wallet.receive(getEncodedToken({ mint: this.mintUrl, unit: this.unit, proofs: ps })) : []);
+      let got: Proof[];
+      try {
+        got = await swap(proofs);
+      } catch {
+        // Some are spent (taken and spent before the crash): asking about them is fine, they are swapped away next.
+        const states = await this.wallet.checkProofsStates(proofs);
+        got = await swap(proofs.filter((_, i) => states[i]?.state === 'UNSPENT')).catch(() => []);
+      }
+      const before = this.balance;
+      this.proofs = [...this.proofs.filter((p) => !mine.has(p.secret)), ...got];
+      await this.save();
+      return Math.max(0, this.balance - before);
+    });
+  }
+
   /** Take in a token (e.g. a commission payout), unlocking it with `privkey` if it is P2PK-locked to us. */
   receive(token: string, privkey?: string): Promise<number> {
     return this.serial(async () => {
@@ -280,7 +310,11 @@ export class ViewerWallet {
       await this.save();
       return r.send;
     });
-    const token = getEncodedToken({ mint: this.mintUrl, unit: this.unit, proofs: send });
+    // Without the DLEQ proofs (NUT-12): the payee redeems at the mint at once and
+    // needs none, and their `r` (and e, s) would let it and the mint, together,
+    // tell which earlier swap made these proofs, perhaps one for another
+    // viewing (test/linkability.test.ts).
+    const token = getEncodedToken({ mint: this.mintUrl, unit: this.unit, proofs: send.map(({ dleq: _, ...p }) => p) });
     return {
       token,
       refund: async () => {
