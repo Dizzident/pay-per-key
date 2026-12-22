@@ -227,6 +227,9 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
       await ga.arm();
       const id = d.payer().list().find((c) => c.scope === s.scope)!.channelId;
       await d.run(tag, async () => assert.equal(ga.fire(), 1, 'one channel given away'));
+      // Both copies' answers recorded (after the key server's close), before anything is analysed.
+      const full = d.name === 'me' ? tag : `${d.name}:${tag}`;
+      if (!o.lose) await until(() => state.events.filter((e) => e.tag === full && e.what.endsWith('/close')).length >= 2, 30_000, () => `the give-away of ${full} was not answered; key server log:\n${ksTail.join('\n')}`);
       return { s, id };
     }
 

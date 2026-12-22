@@ -43,7 +43,7 @@ import { cheapestFor, plan, videoValue } from '../../lib/backup-math.ts';
 import { TubeMints, authorsFor, followCreators, forSiteRules, identities } from './resilience.ts';
 import { discovery } from './discover-ui.ts';
 import { networkPrivacyPanel, setupNetworkPrivacy, type OhttpConfig } from '../network-privacy.ts';
-import { GiveAway } from '../give-away.ts';
+import { GiveAway, scheduleChecks } from '../give-away.ts';
 
 // ------------------------------------------------------------------ helpers
 
@@ -137,6 +137,8 @@ const settings = {
   ahead: store.get<number>('ahead', 1),
   /** Buy encrypted bytes from paid seeders when no free mirror can serve them. */
   seeders: store.get<boolean>('seeders', true),
+  /** Opt-in: keep channels given away at pagehide, and check later (alone, at random moments) that the give-away arrived. */
+  checkGiven: store.get<boolean>('checkGiven', false),
 };
 function saveSettings() {
   store.set('disabledRelays', [...settings.disabledRelays]);
@@ -146,6 +148,7 @@ function saveSettings() {
   store.set('budget', settings.budget);
   store.set('ahead', settings.ahead);
   store.set('seeders', settings.seeders);
+  store.set('checkGiven', settings.checkGiven);
 }
 
 /** Paid seeders seen this session (for the network page), by base URL. */
@@ -752,7 +755,7 @@ async function watch(pk: string, d: string) {
       : undefined,
   });
   const s = session;
-  giveAway = new GiveAway(s, privacy.prepare);
+  giveAway = new GiveAway(s, privacy.prepare, { keep: () => settings.checkGiven });
   // pagehide: the tab closes or the page is left. freeze (Chromium): a hidden page is about to be
   // frozen, and may then be discarded with no pagehide. Not visibilitychange: a tab switch is not leaving.
   const leave = () => void giveAway?.fire();
@@ -1087,6 +1090,17 @@ function network() {
       : []),
     h(
       'label',
+      { class: 'radio' },
+      h('input', { type: 'checkbox', checked: settings.checkGiven, onchange: (e: Event) => ((settings.checkGiven = (e.target as HTMLInputElement).checked), saveSettings()) }),
+      ' Check later that money left in a closed tab reached the creator ',
+      h(
+        'span',
+        { class: 'muted small' },
+        `(off by default. When you close a tab mid-video, what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, goes to the creator; if that message is lost on the way, the change stays at the mint and is lost to you. With this on, this device keeps a record of each video you left that way until its check, which comes at a random moment over an hour after you left, alone, and asks the mint about that channel: if change was left, it comes back. Each check tells the mint, and the creator if the two compare notes, that the viewer of that video is back at that moment. It does not link two videos to each other.)`,
+      ),
+    ),
+    h(
+      'label',
       { class: 'budget' },
       'With a channel, prepay per signature: ',
       h(
@@ -1384,4 +1398,12 @@ async function route() {
 
 window.addEventListener('hashchange', () => void route());
 await openWallet();
+// Channels given away and kept for the viewer's check (opt-in): each checked alone, at its own moment, never while a video plays.
+scheduleChecks(() => (tubeMints ? [...tubeMints.payers.values()] : []), {
+  busy: () => {
+    const v = document.querySelector('video');
+    return !!v && !v.paused && !v.ended;
+  },
+  done: (returned) => void (returned > 0 && (refreshBalance(), alertBar(`A give-away from a closed tab never reached its creator: ${returned} sat of change came back.`))),
+});
 await route();

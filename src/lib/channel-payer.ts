@@ -30,8 +30,14 @@ interface Stored extends SenderState {
   scope?: string;
   /** Value of the items actually bought. `balance` (signed) can be higher when signing ahead. */
   used?: number;
-  /** closed-remote: the receiver closed it; our change is still to be collected. */
-  state: 'open' | 'closed-remote' | 'closed';
+  /**
+   * closed-remote: the receiver closed it; our change is still to be collected.
+   * given: given away at pagehide and kept for the viewer's opt-in check
+   * (`checkGiven`, from `checkAfter`); never paid from, settled or left over.
+   */
+  state: 'open' | 'closed-remote' | 'closed' | 'given';
+  /** A given channel's check: not before this (unix seconds), after the channel's lifetime. */
+  checkAfter?: number;
 }
 
 /** How a viewer wants a channel: its size, its lifetime, and how much to prepay with each signature. */
@@ -83,6 +89,14 @@ export function chooseCommitmentMode(want: 'auto' | CommitmentMode, mintRerandom
 }
 
 const sum = (ps: Proof[]) => ps.reduce((t, p) => t + p.amount.toNumber(), 0);
+
+/**
+ * A given channel is checked (opt-in) only once the key server must have
+ * closed it: after its expiry, plus this, plus a random wait of up to
+ * CHECK_SPREAD, so the check's moment says little about the viewing's.
+ */
+const CHECK_MARGIN = 600;
+const CHECK_SPREAD = 12 * 3600;
 
 /** Most a receiver's clock may differ from ours (its time sets the channel's expiry). */
 const MAX_CLOCK_GAP = 3600;
@@ -156,6 +170,7 @@ export class ChannelPayer {
       unit: s.params.unit,
       mode: s.params.commitment_mode ?? ('ordinary' as const),
       scope: s.scope,
+      checkAfter: s.checkAfter,
     }));
   }
 
@@ -165,7 +180,7 @@ export class ChannelPayer {
    * cooperative close).
    */
   get lockedRemaining() {
-    return this.channels.filter((s) => s.state !== 'closed').reduce((t, s) => t + s.params.capacity - this.used(s), 0);
+    return this.channels.filter((s) => s.state === 'open' || s.state === 'closed-remote').reduce((t, s) => t + s.params.capacity - this.used(s), 0);
   }
 
   private usable(c: Stored, server: string, price: number, margin: number, scope: string | undefined, now = Math.floor(Date.now() / 1000)) {
@@ -416,6 +431,46 @@ export class ChannelPayer {
   }
 
   /**
+   * A channel given away (web/give-away.ts): forgotten, or with `keep` (the
+   * viewer's opt-in check) kept as 'given' until its check, due at a random
+   * moment after its lifetime. Synchronous up to the store's save.
+   */
+  giveUp(channelId: string, keep = false) {
+    const c = this.channels.find((x) => x.channel_id === channelId);
+    if (!c) return;
+    if (!keep) return this.forget(channelId);
+    const spread = crypto.getRandomValues(new Uint32Array(1))[0]! % CHECK_SPREAD;
+    c.state = 'given';
+    c.checkAfter = c.params.expiry_timestamp + CHECK_MARGIN + spread;
+    void this.save();
+  }
+
+  /** Given channels whose check is due. */
+  givenDue(now = Math.floor(Date.now() / 1000)): string[] {
+    return this.channels.filter((c) => c.state === 'given' && (c.checkAfter ?? 0) <= now).map((c) => c.channel_id);
+  }
+
+  /**
+   * The opt-in check of one channel given away: did the give-away arrive? Asks
+   * the mint alone (NUT-07 on the funding, NUT-09 restore of our commitment
+   * outputs), never the key server. If a lost give-away left change at the
+   * mint (the key server closed at the last balance), it is swept back; if
+   * nobody closed it, it is refunded after expiry. Then the record is
+   * forgotten. `done: false`: not settled yet (still open before expiry, or
+   * the mint did not answer); try again later. The caller runs each check
+   * alone, at its own moment: two together would link the two viewings.
+   */
+  checkGiven(channelId: string): Promise<{ returned: number; done: boolean }> {
+    return this.serial(async () => {
+      const r = await this.settleNow(undefined, { only: channelId });
+      const c = this.channels.find((x) => x.channel_id === channelId);
+      if (c?.state !== 'closed') return { returned: r.returned, done: false };
+      this.forget(channelId);
+      return { returned: r.returned, done: true };
+    });
+  }
+
+  /**
    * Forget a channel given away: its keys, its funding, everything. It is
    * never paid from, settled, recovered or counted as left over again, and
    * the device keeps nothing that ties it to that viewing. Synchronous up to
@@ -431,10 +486,11 @@ export class ChannelPayer {
 
   /** Value waiting in scoped channels left by interrupted viewings (not settled on load). */
   get leftOver() {
-    return this.channels.filter((s) => s.state !== 'closed' && s.scope !== undefined).reduce((t, s) => t + s.params.capacity - this.used(s), 0);
+    return this.channels.filter((s) => (s.state === 'open' || s.state === 'closed-remote') && s.scope !== undefined).reduce((t, s) => t + s.params.capacity - this.used(s), 0);
   }
 
-  private async settleNow(keyServer?: string, opts: { dueWithin?: number; except?: string; scope?: string; includeScoped?: boolean } = {}): Promise<{ closed: number; returned: number; peers: string[] }> {
+  /** `only`: one given channel (checkGiven): the mint alone is asked, never the receiver. */
+  private async settleNow(keyServer?: string, opts: { dueWithin?: number; except?: string; scope?: string; includeScoped?: boolean; only?: string } = {}): Promise<{ closed: number; returned: number; peers: string[] }> {
     let closed = 0;
     const peers: string[] = []; // whose channels were closed, for the viewer's log
     let returned = 0;
@@ -442,9 +498,10 @@ export class ChannelPayer {
     const w = this.wallet;
     const due = (c: Stored) => opts.dueWithin === undefined || c.params.expiry_timestamp - now <= opts.dueWithin;
     const inScope = (c: Stored) => (opts.scope !== undefined ? c.scope === opts.scope : opts.includeScoped !== false || c.scope === undefined);
-    const candidates = this.channels.filter(
-      (c) => (c.state === 'closed-remote' || (c.state === 'open' && due(c))) && (!keyServer || c.keyServer === keyServer) && c.keyServer !== opts.except && inScope(c),
-    );
+    const candidates =
+      opts.only !== undefined
+        ? this.channels.filter((c) => c.channel_id === opts.only && c.state === 'given')
+        : this.channels.filter((c) => (c.state === 'closed-remote' || (c.state === 'open' && due(c))) && (!keyServer || c.keyServer === keyServer) && c.keyServer !== opts.except && inScope(c));
     /**
      * Proofs the mint has just made for us (a sweep, a refund): add them as
      * they are. Never ask the mint about them (NUT-07): that would show it
@@ -479,7 +536,7 @@ export class ChannelPayer {
         let refund: Proof[] | undefined;
         /** The refund came straight from our own refund swap (not restored from the mint). */
         let refundFresh = false;
-        if (s.status === 'open') {
+        if (s.status === 'open' && opts.only === undefined) {
           // 1. Ask the receiver to close now and hand back our outputs' signatures.
           // Signed ahead but not used (or never used): offer to settle for what we bought.
           const used = this.used(s);
@@ -513,7 +570,8 @@ export class ChannelPayer {
         }
         if (s.status === 'open') {
           // Spent by a close that left us nothing: nothing to wait for. Otherwise still open at the receiver: try later.
-          if (!expired || (await sender.fundingState(w.wallet).catch(() => 'unknown')) !== 'spent') continue;
+          // (A given channel's check asks before expiry too: the funding was just asked about, by the same check.)
+          if ((!expired && opts.only === undefined) || (await sender.fundingState(w.wallet).catch(() => 'unknown')) !== 'spent') continue;
         }
         if (s.status === 'refunded') {
           // The refund proofs: from the swap, or again from the mint if a crash lost them.
