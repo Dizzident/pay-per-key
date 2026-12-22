@@ -36,6 +36,8 @@ export const KIND = {
   blossomServers: 10063, // BUD-03
   blossomAuth: 24242, // BUD-02
   video: 34235, // NIP-71, addressable (editable) normal video
+  /** NIP-51 video curation set: a curator's named list of videos (`a` tags), addressable per list. */
+  videoCuration: 30005,
   /** pay-per-key (non-standard): "I sell the encrypted segments of this manifest", addressable per manifest, expires (NIP-40). */
   seedOffer: 30065,
   /** pay-per-key (non-standard), ephemeral: "this video is in demand / its free sources are busy". Relays pass it on without storing it. */
@@ -58,10 +60,11 @@ export const KIND = {
  * NIP-13 proof of work (bits) the app puts on what anyone can post for free,
  * and the minimums the demo's open relays and seeders ask (GAPS D2, D8):
  * about a second of one browser thread for a comment, a quarter of that for
- * a wanted note (posted in the background while watching). Measured in
- * docs/TUBE.md, "Spam and fake demand".
+ * a wanted note (posted in the background while watching), and as much for
+ * a curator's list (only lists with it count towards a video's popularity,
+ * src/tube/discovery.ts). Measured in docs/TUBE.md, "Spam and fake demand".
  */
-export const POW: Record<number, number> = { [KIND.comment]: 20, [KIND.want]: 18 };
+export const POW: Record<number, number> = { [KIND.comment]: 20, [KIND.want]: 18, [KIND.videoCuration]: 18 };
 
 export const now = () => Math.floor(Date.now() / 1000);
 

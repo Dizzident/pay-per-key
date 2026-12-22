@@ -165,13 +165,26 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 - **Finding:** no Nostr key-rotation NIP is merged (checked 2026-12-21). NIP-D8 is the open draft that keeps the identity key as the identifier.
 - **Deviation:** no OpenTimestamps. Conflicts are contested instead of ordered, and pins are trust on first use.
 
+## Phase 12: Discovery without surveillance (D3) ✅ COMPLETED (2026-12-21)
+Goal: recommendations, curators and search with no server learning a viewer's history or interests (docs/TUBE.md, "Discovery without surveillance").
+- ✅ **Recommendations on the device** (`src/tube/discovery.ts`, `#/foryou`): subscriptions, followed lists, an opt-in local history and their tags; popularity only from seeders and lists with proof of work; reasons on each card. The requests are fixed: the same for every viewer.
+- ✅ **Curators** (`src/tube/curation.ts`, `src/tube/curator.ts`, `#/lists`, `npm run tube:curate`): NIP-51 video curation sets (kind 30005) with `a` tags; follow locally; publish your own from the app with a lists-only key; the demo publishes two curators. Curators earn the creator-allowed commission through `X-PPK-Referrer` if the viewer opts in.
+- ✅ **Search on the device** (`src/tube/search-index.ts`): the default; NIP-50 to relays only on request or by setting.
+- ✅ **Commission totals by epoch** (`referralEpochSec`, an hour by default; 20 s in the demo): a referrer can't time viewings by polling.
+- ✅ **Subscriptions page** asks for every video and filters locally (it used to ask relays for the followed creators).
+- ✅ Local state (`src/web/tube/local-state.ts`): history off by default, 200 entries, 90 days, "Forget my history"; search and curator crediting off by default.
+
+  Tests: `test/discovery.test.ts`, `test/sites.test.ts` (epochs); `scripts/discovery-privacy-check.ts` (the real app's frames, in a browser, against its own relay).
+  **Decision:** history is off by default, following the project's rule that defaults stay the most private; recommendations still work from subscriptions, lists and public popularity. **Still open:** the watch page tells relays which video was opened (its comments, offers and release terms); "ask for everything" does not scale; no in-app commission claim for lists published from the browser.
+
 ## Later / open
 - The channel draft's V3 extension (MuSig2 cooperative close).
 - Watchtower: close expiring channels for offline creators (separate channel and payout keys first).
 - Key-release agents holding key shares (k-of-k XOR), each paid per share.
 - Backups: spreading pieces by operator, network or region; endowments over several mints with separate auditor sets per piece.
 - Commission escrow or atomic splits, so a site need not trust the creator's key server to pay what it owes.
-- Curators (NIP-51 lists) as chosen recommendation sources; paying mirrors per byte with the same 402 flow; pay-to-comment against spam (NIP-61 nutzaps).
+- Paying mirrors per byte with the same 402 flow; pay-to-comment against spam (NIP-61 nutzaps).
+- Discovery at scale: coarse requests that many viewers share (tag or time buckets); per-video data on the watch page without telling relays which video.
 - OpenTimestamps (NIP-03) on key-rotation events, so conflicting commitments can be ordered.
 - Mints on real Lightning (regtest) to show a move between mints end to end; federated mints.
 - ⏳ A threshold key-release committee, so the creator doesn't need to stay online.

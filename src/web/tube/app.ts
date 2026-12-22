@@ -40,6 +40,7 @@ import { commissionTerms, describePolicy, judgeVideo, sponsors, type SitePolicy 
 import { POW_COMMENT_HINT, commentPow, powFor, progressText, signWithWork, splitComments } from './pow-client.ts';
 import { cheapestFor, plan, videoValue } from '../../lib/backup-math.ts';
 import { TubeMints, authorsFor, followCreators, forSiteRules, identities } from './resilience.ts';
+import { discovery } from './discover-ui.ts';
 
 // ------------------------------------------------------------------ helpers
 
@@ -175,6 +176,7 @@ async function loadVideos(extra: { authors?: string[]; search?: string; tag?: st
   out.splice(0, out.length, ...kept.filter((e) => judgeVideo(site, forSiteRules(e.v)).ok));
   for (const e of out) videos.set(e.v.address, e);
   for (const [old, e] of replaced) if (out.includes(e)) videos.set(old, e);
+  discover.indexVideos(out); // public listings, for search on this device
   await loadProfiles(out.map((e) => e.v.pubkey));
   renderTopics();
   return { list: out.sort((a, b) => b.v.publishedAt - a.v.publishedAt), errors: res.errors };
@@ -183,8 +185,10 @@ async function loadVideos(extra: { authors?: string[]; search?: string; tag?: st
 async function loadProfiles(pubkeys: string[]) {
   const missing = [...new Set(pubkeys)].filter((p) => !profiles.has(p));
   if (!missing.length) return;
-  const res = await pool.query([{ kinds: [KIND.profile, KIND.blossomServers], authors: missing }]);
-  for (const ev of res.events) {
+  noteProfiles((await pool.query([{ kinds: [KIND.profile, KIND.blossomServers], authors: missing }])).events);
+}
+function noteProfiles(events: NostrEvent[]) {
+  for (const ev of events) {
     if (ev.kind === KIND.profile) {
       const p = parseProfile(ev);
       if (p) profiles.set(ev.pubkey, p);
@@ -362,10 +366,13 @@ async function subscriptions() {
     return;
   }
   show(h('p', { class: 'muted' }, 'Asking relays…'));
-  const { list, errors } = await loadVideos({ authors: [...settings.subs] });
+  // Asked for every video and filtered here, so relays can't tell whom you follow (GAPS D3).
+  const all = await loadVideos();
+  const subs = new Set([...settings.subs].map((p) => identities.identityOf(p)));
+  const { list, errors } = { ...all, list: all.list.filter((e) => subs.has(identities.identityOf(e.v.pubkey))) };
   show(
     h('h1', {}, 'Subscriptions'),
-    h('p', { class: 'muted small' }, 'Stored only in this browser. Relays see a request for these creators’ videos, not who is asking.'),
+    h('p', { class: 'muted small' }, 'Stored only in this browser. Relays are asked for every video, the same request as the home page, so they cannot tell whom you follow.'),
     relayErrors(errors),
     grid(list, 'No videos yet from the creators you follow.'),
   );
@@ -452,6 +459,7 @@ async function watch(pk: string, d: string) {
     return;
   }
   const { v, seenOn } = entry;
+  discover.watched(v); // kept only if the viewer keeps a history, and only in this browser
   // An old link to a creator's retired key opens the successor's announcement (GAPS D5).
   pk = v.pubkey;
   await loadProfiles([pk]);
@@ -483,7 +491,7 @@ async function watch(pk: string, d: string) {
   );
 
   const sponsored = sponsors(site, v);
-  const terms = commissionTerms(site, v);
+  const terms = discover.referral(v, commissionTerms(site, v)); // the site, or a curator if the viewer chose to credit them
   const ad = sponsored && site.sponsor?.ad ? h('div', { class: 'ad', hidden: '' }) : null;
 
   const commentsBox = h('section', { class: 'comments' });
@@ -540,7 +548,7 @@ async function watch(pk: string, d: string) {
           ...(session?.bandwidth ? [['Paid to seeders for bandwidth', `${session.bandwidth} sat`] as const] : []),
           ['Your total incl. mint fees', `${session?.cost ?? 0} sat`],
           ...(session?.inChannels ? [['Waiting in a channel (comes back)', `${session.inChannels} sat`] as const] : []),
-          [`Commission to ${site.name}`, terms.percent > 0 ? `${fmtMsat(session?.commissionMsat ?? 0)} (${terms.percent}%)` : 'none'],
+          [`Commission to ${terms.to}`, terms.percent > 0 ? `${fmtMsat(session?.commissionMsat ?? 0)} (${terms.percent}%)` : 'none'],
           ['Your wallet', wallet ? `${wallet.balance} sat` : '–'],
         ] as const
       ).flatMap(([k, val]) => [h('dt', {}, k), h('dd', {}, val)]),
@@ -568,7 +576,7 @@ async function watch(pk: string, d: string) {
   check(null, `Keys come from the creator’s own key server (${m.keyServer}); it is paid in ecash and never learns who you are`);
   check(null, 'Each encrypted segment is checked against its hash before paying, and each key against the decrypted result before playing');
   check(null, sponsored ? `${site.name} pays for this video${site.sponsor?.ad ? ' and shows a short ad first' : ''}; if its budget runs out, you pay` : 'You pay the creator directly');
-  check(null, `Commission: ${terms.percent > 0 ? `${terms.percent}% of each payment goes to ${site.name}, out of the creator's share` : 'none'} (${terms.why})`);
+  check(null, `Commission: ${terms.percent > 0 ? `${terms.percent}% of each payment goes to ${terms.to}, out of the creator's share` : 'none'} (${terms.why})`);
 
   if (!wallet) await openWallet();
   if (!wallet) {
@@ -687,7 +695,7 @@ async function watch(pk: string, d: string) {
     sources,
     seeders: seederList,
     seedPayer: channels,
-    referral: terms.percent > 0 ? { pubkey: site.pubkey, percent: terms.percent } : undefined,
+    referral: terms.percent > 0 ? { pubkey: terms.pubkey, percent: terms.percent } : undefined,
     sponsor: sponsored
       ? async (index) => {
           const r = await fetch('/api/sponsor', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ address: v.address, index }) });
@@ -1255,6 +1263,18 @@ $('search').addEventListener('submit', (e) => {
   location.hash = q ? `#/search/${encodeURIComponent(q)}` : '#/';
 });
 
+// Recommendations, curators' lists and local search (GAPS D3): logic in discover-ui.ts.
+const discover = discovery({
+  h, show, card, relayErrors, site, nameOf, relayName, enabledRelays,
+  pool: () => pool,
+  subs: settings.subs,
+  remember: (entries, profileEvents) => {
+    for (const e of entries) videos.set(e.v.address, e);
+    noteProfiles(profileEvents);
+  },
+  relaySearch: (q) => loadVideos({ search: q }),
+});
+
 async function route() {
   cleanup?.();
   cleanup = undefined;
@@ -1270,7 +1290,13 @@ async function route() {
       case 't':
         return await home({ tag: parts[1] });
       case 'search':
-        return await home({ search: parts[1] });
+        return await discover.search(parts[1]!); // on this device; relays only if the viewer asks
+      case 'foryou':
+        return await discover.forYou();
+      case 'lists':
+        return await discover.lists();
+      case 'list':
+        return await discover.list(parts[1]!);
       case 'subs':
         return await subscriptions();
       case 'network':
