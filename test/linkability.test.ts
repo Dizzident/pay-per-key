@@ -46,7 +46,9 @@ import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { ChannelPayer } from '../src/lib/channel-payer.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
 import { KeySession } from '../src/web/session.ts';
-import { GiveAway, directPrepare } from '../src/web/give-away.ts';
+import { GiveAway, directPrepare, type Prepare } from '../src/web/give-away.ts';
+import { createServer } from 'node:http';
+import { writeFile } from 'node:fs/promises';
 import { startWatchtower } from '../src/tube/watchtower.ts';
 import { SpilmanSender, keysetInfoFromWallet, outputKeysetId } from '../src/lib/spilman/index.ts';
 import { signCloseRequest, type ChannelOffer } from '../src/lib/channel-wire.ts';
@@ -100,6 +102,9 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
     let ksShort: Awaited<ReturnType<typeof startKeyServer>>;
     let files: Awaited<ReturnType<typeof startSeeder>>;
     let tower: Awaited<ReturnType<typeof startWatchtower>>;
+    /** A site that refers viewers (10% commission): what it serves them, and what the key server tells it it is owed. */
+    let site: { url: string; close: () => Promise<void> };
+    const SITE = 'a'.repeat(64);
     const accountSk = newSecpKey().sk;
     const ksTail: string[] = [];
     const results: Record<string, Record<View, string[]>> = {};
@@ -108,7 +113,8 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
     before(async () => {
       root = await mkdtemp(join(tmpdir(), 'ppk-link-'));
       tower = await startWatchtower({ name: 'tower', dir: join(root, 'tower'), mintUrl: MINT, fee: 1, checkMs: 3_600_000, log: log('tower') });
-      const ksOpts = { outDir: root, mintUrl: MINT, stateFile: ':memory:', log: log('ks') };
+      // Commission visible to the site at once (no epochs): the most it could learn.
+      const ksOpts = { outDir: root, mintUrl: MINT, stateFile: ':memory:', log: log('ks'), referralEpochSec: 0 };
       // (The main key server's last log lines go into failure messages.)
       const ksLog = log('ks');
       ks = await startKeyServer({
@@ -130,10 +136,22 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
       observe(MINT, 'mint');
       for (const k of [ks, ksCloser, ksShort]) observe(k.url, 'ks');
       observe(tower.url, 'tower');
+      // The creator allows sites 10% on every video.
+      for (const v of videos) await writeFile(join(root, 'private', v.contentId, 'terms.json'), JSON.stringify({ commission: { max: 10 } }));
+      // The site: its pages (the viewer loads one at each visit), and its own look at what it is owed (POST /poll).
+      const siteServer = createServer((req, res) => {
+        if (req.method === 'POST' && req.url === '/poll')
+          void fetch(`${ks.url}/referrals/${SITE}`).then(async (r) => res.writeHead(200, { 'Content-Type': 'application/json' }).end(await r.text()));
+        else res.writeHead(200, { 'Content-Type': 'text/html' }).end('<!doctype html>');
+      });
+      await new Promise<void>((r) => siteServer.listen(0, '127.0.0.1', r));
+      site = { url: `http://127.0.0.1:${(siteServer.address() as { port: number }).port}`, close: () => new Promise((r) => siteServer.close(() => r())) };
+      observe(site.url, 'site');
     });
     after(async () => {
       for (const k of [ks, ksCloser, ksShort]) await k.close();
       await files.close();
+      await site.close();
       await tower.close();
       await rm(root, { recursive: true, force: true });
     });
@@ -142,12 +160,14 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
     /** The video as sold by another of our key servers (same keys, same files). */
     const at = (v: PackageResult, server: { url: string }): PackageResult => ({ ...v, signed: { ...v.signed, manifest: { ...v.signed.manifest, keyServer: server.url } as Manifest } });
 
-    interface WatchOpts { keys?: number; settle?: boolean; scope?: string; budget?: number; ahead?: number; mode?: 'online' | 'channel' | 'locked' }
+    interface WatchOpts { keys?: number; settle?: boolean; scope?: string; budget?: number; ahead?: number; mode?: 'online' | 'channel' | 'locked'; viaSite?: boolean }
     /** Watch a video's first `keys` keys as the app does; `settle`: the viewing ends (video ended, or the viewer left the page in the app). */
     async function watch(d: Device, tag: string, v: PackageResult, o: WatchOpts = {}) {
       const mode = o.mode ?? 'channel';
       return d.run(tag, async () => {
-        const s = new KeySession(v.signed.manifest, manifestUrl(v), d.wallet, { budget: o.budget ?? 100, mode, channels: d.payer(), aheadSegments: o.ahead, onEvent: () => undefined, channelScope: o.scope });
+        // Through the site: the viewer loads its page, and every key request names it (10% commission).
+        if (o.viaSite) void (await fetch(`${site.url}/`)).body?.cancel();
+        const s = new KeySession(v.signed.manifest, manifestUrl(v), d.wallet, { budget: o.budget ?? 100, mode, channels: d.payer(), aheadSegments: o.ahead, onEvent: () => undefined, channelScope: o.scope, ...(o.viaSite && { referral: { pubkey: SITE, percent: 10 } }) });
         const n = o.keys ?? v.signed.manifest.segments.length;
         for (let i = 0; i < n; i++) await s.buyKey(i);
         assert.equal(s.keys.size, n);
@@ -163,6 +183,7 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
       crowdView?: (d: Device) => Promise<unknown>;
       skew?: number;
       topUp?: number;
+      views?: View[];
     }
     /** One scenario: a crowd, then the device under test ("me": a fresh wallet), then its final spend; returns the links per observer. */
     async function scenario(name: string, run: (me: Device) => Promise<void>, o: ScenarioOpts = {}) {
@@ -189,12 +210,25 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
       } finally {
         skews.clear();
       }
-      const { r, events: all } = await analyse(name, devices, VIEWS);
+      const { r, events: all } = await analyse(name, devices, o.views ?? VIEWS);
       results[name] = r;
       for (const tag of new Set(all.filter((e) => e.tag && !e.tag.includes(':') && e.tag !== 'topup' && e.tag !== 'spend').map((e) => e.tag!))) loads[`${name} ${tag}`] = mintLoad(all, tag);
       return { r, events: all, me };
     }
     const none = Object.fromEntries(VIEWS.map((v) => [v, []]));
+    /**
+     * Watch the first `keys` keys of a video, then the tab closes: the give-away goes at pagehide
+     * (`lose`: it never arrives). `keep`: the opt-in "check later" setting.
+     */
+    async function cutShort(d: Device, tag: string, v: PackageResult, o: WatchOpts & { keep?: boolean; lose?: boolean } = {}) {
+      const s = await watch(d, tag, v, { keys: 2, ...o });
+      const prepare: Prepare = o.lose ? async () => ({ send: () => undefined }) : directPrepare;
+      const ga = new GiveAway(s, prepare, { keep: () => !!o.keep });
+      await ga.arm();
+      const id = d.payer().list().find((c) => c.scope === s.scope)!.channelId;
+      await d.run(tag, async () => assert.equal(ga.fire(), 1, 'one channel given away'));
+      return { s, id };
+    }
 
     if (kind !== 'two keysets') {
       it('online (a fresh token per key): no observer links two viewings, or a viewing to the top-up', async () => {
@@ -326,6 +360,71 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         const after = (tag: string) => evs.filter((e) => e.by === 'viewer' && e.tag === tag && e.t > Math.max(...evs.filter((x) => x.tag === tag && x.what.endsWith('/close')).map((x) => x.t)));
         assert.deepEqual([...after('A'), ...after('B')], []);
         assert.equal(me.payer().lockedRemaining, 0);
+      });
+
+      it('viewings through a site, cut short and given away: the site gets its commission on all of it, and the site (alone, with the key server, with both) links nothing', async () => {
+        const views: View[] = [...VIEWS, 'site', 'site+ks', 'site+ks+mint'];
+        const poll = () => fetch(`${site.url}/poll`, { method: 'POST' }).then(async (r) => ((await r.json()) as { owedMsat: number }).owedMsat);
+        let credited = 0;
+        const { r } = await scenario('channel per viewing through a site, given away at pagehide', async (me) => {
+          const owed0 = await poll();
+          const a = await cutShort(me, 'A', videos[0]!, { viaSite: true });
+          await poll();
+          const b = await cutShort(me, 'B', videos[1]!, { viaSite: true });
+          await until(async () => (await poll()) - owed0 >= 800, 30_000, () => `the site was not credited 10% of both channels; key server log:\n${ksTail.join('\n')}`);
+          credited = (await poll()) - owed0;
+          await me.reload();
+          await me.run('later', async () => void (await fetch(`${site.url}/`)).body?.cancel());
+          await watch(me, 'later', videos[2]!, { viaSite: true, settle: true });
+          await poll();
+          assert.ok(a.id !== b.id);
+        }, { crowdView: (d) => watch(d, 'A', videos[0]!, { viaSite: true, settle: true }), views });
+        assert.equal(credited, 800, '10% of 4 sat, for each of the two channels: on the keys sold and on what was given');
+        assert.deepEqual(r, Object.fromEntries(views.map((v) => [v, []])), `links: ${JSON.stringify(r)}`);
+      });
+
+      it('opt-in "check later": each viewing given away is linked to the moment of its own check, for the mint and for the key server and mint together; never to the other', async () => {
+        const { r } = await scenario('given away, checked later (it arrived)', async (me) => {
+          const a = await cutShort(me, 'A', videos[0]!, { keep: true });
+          const b = await cutShort(me, 'B', videos[1]!, { keep: true });
+          await until(() => [a, b].every((x) => ksTail.some((l) => l.includes(`closed channel ${x.id.slice(0, 8)}`))), 30_000, () => `not closed; key server log:\n${ksTail.join('\n')}`);
+          await me.reload();
+          // Each check alone, at its own moment.
+          await me.run('checkA', async () => assert.deepEqual(await me.payer().checkGiven(a.id), { returned: 0, done: true }));
+          await me.run('checkB', async () => assert.deepEqual(await me.payer().checkGiven(b.id), { returned: 0, done: true }));
+          assert.deepEqual(me.payer().list().filter((c) => c.state === 'given'), [], 'no record left after the checks');
+        });
+        console.log(`  check later, arrived: ${JSON.stringify(r)}`);
+        assert.deepEqual(r.ks, []);
+        assert.deepEqual(r.tower, []);
+        assert.deepEqual(r.mint, ['A-checkA', 'B-checkB']);
+        assert.deepEqual(r['ks+mint'], ['A-checkA', 'B-checkB']);
+      });
+
+      it('opt-in "check later": a give-away that never arrived (the key server closed at the last balance): the check brings the change back, linked to that moment as above', async () => {
+        const { r, me } = await scenario('given away, checked later (it was lost)', async (me) => {
+          const a = await cutShort(me, 'A', at(videos[0]!, ksCloser), { keep: true, lose: true });
+          await ksCloser.closeExpiringChannels();
+          await me.reload();
+          const before = me.wallet.balance;
+          await me.run('checkA', async () => {
+            const got = await me.payer().checkGiven(a.id);
+            assert.ok(got.done && got.returned > 0, `change back: ${JSON.stringify(got)}`);
+          });
+          assert.ok(me.wallet.balance > before);
+        });
+        console.log(`  check later, lost: ${JSON.stringify(r)}`);
+        assert.deepEqual(r.ks, []);
+        assert.deepEqual(r.mint, ['A-checkA']);
+        assert.deepEqual(r['ks+mint'], ['A-checkA']);
+        assert.equal(me.payer().list().length, 0);
+      });
+
+      it('opt-in "check later" does not set a viewer apart while it watches: the key server and the mint receive the same from a viewer with it on and one with it off', async () => {
+        const { events: evs } = await scenario('check later: on and off look alike', async (me) => {
+          await cutShort(me, 'A', videos[0]!, { keep: true });
+        }, { crowd: 1, crowdView: (d) => cutShort(d, 'A', videos[0]!, { keep: false }) });
+        for (const to of ['ks', 'mint'] as const) assert.deepEqual(shape(evs, 'A', to), shape(evs, 'c1:A', to), `${to}: the same requests, identifiers blanked`);
       });
 
       // ---------------------------------------------------------------- leftover channels: what each way of getting the money back links
