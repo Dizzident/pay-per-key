@@ -71,7 +71,7 @@ async function watch(page: Page, title: string) {
   const keys = strip.length;
   expect(/opened a payment channel to Kit Fox/.test(log), 'one channel opened (one mint swap)');
   expect((log.match(/by channel signature/g) ?? []).length === keys, `all ${keys} keys paid by signature, no mint call`);
-  expect(/closed the payment channel: \d+ sat change back/.test(log), `channel closed when the video ended: ${log.match(/closed the payment channel[^\n]*/)?.[0]}`);
+  expect(/closed the channel to the key server: \d+ sat change back/.test(log), `channel closed when the video ended: ${log.match(/closed the channel to the key server[^\n]*/)?.[0]}`);
   const l = await ledger(page);
   const paid = parseInt(l['Paid by you to the creator']!);
   const end = parseInt(await page.locator('#balance').innerText());

@@ -376,7 +376,7 @@ export class ChannelPayer {
    * channels, nothing else). `includeScoped: false`: leave every scoped
    * channel alone (see settleOnLoad).
    */
-  settle(keyServer?: string, opts: { dueWithin?: number; scope?: string; includeScoped?: boolean } = {}): Promise<{ closed: number; returned: number }> {
+  settle(keyServer?: string, opts: { dueWithin?: number; scope?: string; includeScoped?: boolean } = {}): Promise<{ closed: number; returned: number; peers: string[] }> {
     return this.serial(() => this.settleNow(keyServer, opts));
   }
 
@@ -402,8 +402,9 @@ export class ChannelPayer {
     return this.channels.filter((s) => s.state !== 'closed' && s.scope !== undefined).reduce((t, s) => t + s.params.capacity - this.used(s), 0);
   }
 
-  private async settleNow(keyServer?: string, opts: { dueWithin?: number; except?: string; scope?: string; includeScoped?: boolean } = {}): Promise<{ closed: number; returned: number }> {
+  private async settleNow(keyServer?: string, opts: { dueWithin?: number; except?: string; scope?: string; includeScoped?: boolean } = {}): Promise<{ closed: number; returned: number; peers: string[] }> {
     let closed = 0;
+    const peers: string[] = []; // whose channels were closed, for the viewer's log
     let returned = 0;
     const now = Math.floor(Date.now() / 1000);
     const w = this.wallet;
@@ -499,11 +500,12 @@ export class ChannelPayer {
         }
         s.state = 'closed';
         closed++;
+        peers.push(s.keyServer);
         await this.save();
       } catch {
         // The mint or the receiver failed mid-way: the channel is still ours; try again later.
       }
     }
-    return { closed, returned };
+    return { closed, returned, peers };
   }
 }

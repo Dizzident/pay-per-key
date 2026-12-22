@@ -298,13 +298,14 @@ export class KeySession {
    * to the key server and to any seeder, including one whose offer has
    * since been dropped, and take the change back.
    */
-  async settleChannels(): Promise<{ closed: number; returned: number }> {
-    const out = { closed: 0, returned: 0 };
+  async settleChannels(): Promise<{ closed: number; returned: number; peers: string[] }> {
+    const out = { closed: 0, returned: 0, peers: [] as string[] };
     for (const p of new Set([this.opts.channels, this.opts.seedPayer]))
       if (p) {
         const r = await p.settle(undefined, { scope: this.scope });
         out.closed += r.closed;
         out.returned += r.returned;
+        out.peers.push(...r.peers);
       }
     return out;
   }

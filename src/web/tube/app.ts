@@ -289,8 +289,11 @@ function refreshBalance() {
 }
 /** Close every channel of a viewing (key server and seeders) and take the change back; logs what came back. */
 async function settleViewing(s: KeySession, say?: (msg: string) => void) {
-  const r = await s.settleChannels().catch(() => ({ closed: 0, returned: 0 }));
-  if (r.closed) say?.(`closed ${r.closed === 1 ? 'the payment channel' : `${r.closed} payment channels`}: ${r.returned} sat change back in your wallet`);
+  const r = await s.settleChannels().catch(() => ({ closed: 0, returned: 0, peers: [] as string[] }));
+  if (r.closed) {
+    const to = r.peers.map((u) => `the channel to ${u === s.manifest.keyServer ? 'the key server' : mirrorName(u)}`);
+    say?.(`closed ${to.length ? to.join(' and ') : `${r.closed} payment channel${r.closed === 1 ? '' : 's'}`}: ${r.returned} sat change back in your wallet`);
+  }
   refreshBalance();
 }
 // With an external wallet (config.vault), this page is a pocket: it holds only
