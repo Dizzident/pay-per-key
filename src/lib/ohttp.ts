@@ -184,10 +184,12 @@ export interface OhttpOptions {
   /**
    * Key consistency (RFC 9540 §7.1): check a pinned key against the copy the
    * relay's shared cache gets from the gateway (the "shared proxy with key
-   * confirmation" of draft-ietf-privacypass-key-consistency). 'background'
-   * (default): the first request does not wait; a mismatch stops further use
-   * of that gateway. 'first': the first request to a gateway waits for the
-   * check. 'off': no check.
+   * confirmation" of draft-ietf-privacypass-key-consistency). 'first'
+   * (default, privacy first): the first request to a gateway waits for the
+   * check, so a key served to one viewer alone is refused before anything is
+   * sent with it; it costs about one round trip on first contact.
+   * 'background': the first request does not wait; a mismatch stops further
+   * use of that gateway. 'off': no check.
    */
   check?: 'background' | 'first' | 'off';
   /**
@@ -419,9 +421,10 @@ export class OhttpClient {
     if (failed) return { reason: failed };
     const p = this.pinned(gateway);
     let keys = p.keys;
-    if (keys.length && (this.opts.check ?? 'background') !== 'off') {
+    const check = this.opts.check ?? 'first';
+    if (keys.length && check !== 'off') {
       const c = this.consistent(gateway, keys);
-      if (this.opts.check === 'first' && (await c.result) === 'failed') return { reason: this.failed.get(gateway)! };
+      if (check === 'first' && (await c.result) === 'failed') return { reason: this.failed.get(gateway)! };
       if (c.done === 'ok') keys = [...keys.filter((k) => c.served.has(k.config)), ...keys.filter((k) => !c.served.has(k.config))];
     }
     const clients = keys.map((k) => this.clientOf(k.config)).filter((c): c is OHTTPClient => !!c);

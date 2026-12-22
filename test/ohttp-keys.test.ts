@@ -127,7 +127,8 @@ describe('OHTTP: a relay that substitutes its own gateway keys', () => {
     const ks = await keyServer();
     const evil = await maliciousRelay();
     try {
-      const client = new OhttpClient({ relay: evil.url, keys: { [ks.gateway]: ks.pins } });
+      // 'background' check, so the request is sent and the key can arrive: the point here is what the relay can read.
+      const client = new OhttpClient({ relay: evil.url, keys: { [ks.gateway]: ks.pins }, check: 'background' });
       const got = await client.fetch(keyUrl(ks.url), { headers: { 'X-Cashu': TOKEN } }).then(
         async (r) => Buffer.from(await r.arrayBuffer()),
         (e: Error) => e,
@@ -141,7 +142,7 @@ describe('OHTTP: a relay that substitutes its own gateway keys', () => {
     }
   });
 
-  it('reads no key purchase: browser (installOhttp, keys learned from the creator’s signed video event)', async () => {
+  it('reads no key purchase: browser (installOhttp, keys learned from the creator’s signed video event; the default check refuses before sending)', async () => {
     const ks = await keyServer();
     const evil = await maliciousRelay();
     const np = setupNetworkPrivacy({ relay: evil.url });
@@ -152,7 +153,9 @@ describe('OHTTP: a relay that substitutes its own gateway keys', () => {
         (e: Error) => e,
       );
       assert.deepEqual(evil.read, [], `the relay read the request in clear: ${JSON.stringify(evil.read)}`);
-      assert.ok(Buffer.isBuffer(got) && got.equals(KEY), `the key still arrives: ${String(got)}`);
+      // The default check ('first') compares the pinned key with the relay's shared copy before sending: this relay
+      // lies about it, so nothing is sent at all. (It could only refuse service anyway; it never sees the request.)
+      assert.match(String(got), /not one the gateway gives everyone/, `refused before sending: ${String(got)}`);
     } finally {
       np.uninstall?.();
       await close(evil.server);
@@ -190,7 +193,7 @@ describe('OHTTP: key consistency (RFC 9540 §7.1)', () => {
     const evil = await maliciousRelay(); // its /keys hands out its own key: not the pinned one
     const events: string[] = [];
     try {
-      const client = new OhttpClient({ relay: evil.url, keys: { [ks.gateway]: ks.pins }, onEvent: (e) => events.push(e.reason ?? '') });
+      const client = new OhttpClient({ relay: evil.url, keys: { [ks.gateway]: ks.pins }, check: 'background', onEvent: (e) => events.push(e.reason ?? '') });
       assert.equal((await client.fetch(keyUrl(ks.url), { headers: { 'X-Cashu': TOKEN } })).status, 200, 'the first request does not wait for the check');
       await until(() => client.state(ks.gateway).check !== 'pending');
       assert.equal(client.state(ks.gateway).check, 'failed');
