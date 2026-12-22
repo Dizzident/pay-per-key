@@ -27,14 +27,32 @@ export function relayOf(o: NodeOffer): RelayOffer | undefined {
 /** The other keys an offer declares as run by the same operator (`["family", <pubkey>, …]`). */
 export const familyOf = (o: { event: { tags: string[][] } }) => o.event.tags.filter((t) => t[0] === 'family').flatMap((t) => t.slice(1));
 
-/** Are this relay and this node run by one operator, as far as the client can tell? */
+const hostOf = (url: string) => {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return url;
+  }
+};
+
+/**
+ * Are this relay and this node run by one operator, as far as the client can
+ * tell? The same key; either naming the other's key as its family; or the
+ * same host. An operator who hides that it runs both (two keys, two hosts,
+ * no family) is not caught here: that is what spreading searches over many
+ * operators is for (docs/DISTRIBUTED_SEARCH.md).
+ */
 export function sameOperator(r: RelayOffer, n: NodeOffer): boolean {
-  return false;
+  return r.pubkey === n.pubkey || r.family.includes(n.pubkey) || familyOf(n).includes(r.pubkey) || hostOf(r.url) === hostOf(n.url);
 }
 
 /**
- * 'guard': one relay for the whole session, the node chosen per search.
- * 'spread': both chosen per search.
+ * 'guard': one relay for the whole session (chosen at random), the node
+ *   chosen per search among the other operators' nodes. The relay sees every
+ *   search's address but no words; if it colludes, it is with the nodes it
+ *   is paired with.
+ * 'spread': both chosen per search (always two operators): each relay sees
+ *   only its share of a viewer's searches.
  */
 export type RoutePolicy = 'guard' | 'spread';
 
@@ -46,28 +64,54 @@ export interface RouterOptions {
   fetchVia: (relay: RelayOffer) => typeof fetch;
 }
 
+/** Chooses, per search, which nodes to ask and which relay to reach each through: never one operator's relay and node, never direct. */
 export class Router {
-  private chosen = new Map<string, RelayOffer>();
+  private guard?: RelayOffer;
+  /** This search's relay for each node. */
+  private chosen = new Map<string, RelayOffer | null>();
   private fetches = new Map<string, typeof fetch>();
+  private readonly random: () => number;
 
-  constructor(private readonly o: RouterOptions) {}
+  constructor(private readonly o: RouterOptions) {
+    this.random = o.random ?? Math.random;
+  }
 
-  /** A new search. */
+  get policy(): RoutePolicy {
+    return this.o.policy ?? 'guard';
+  }
+
+  /** A new search: in 'spread', new relays. */
   begin() {
     this.chosen.clear();
   }
 
-  /** The nodes to try for this search, in order; each has a relay (relayFor). */
+  /** The nodes to try for this search, in a random order; only those with a relay of another operator. */
   order(nodes: NodeOffer[]): NodeOffer[] {
-    return nodes.filter((n) => this.relayFor(n));
+    const a = nodes.filter((n) => this.relayFor(n));
+    for (let i = a.length - 1; i > 0; i--) {
+      const j = Math.floor(this.random() * (i + 1));
+      [a[i], a[j]] = [a[j]!, a[i]!];
+    }
+    return a;
   }
 
-  /** The relay this search reaches `node` through. */
+  /** The relay this search reaches `node` through, or undefined: then the node is not asked at all. */
   relayFor(node: NodeOffer): RelayOffer | undefined {
-    return this.o.relays[0];
+    const had = this.chosen.get(node.url);
+    if (had !== undefined) return had ?? undefined;
+    let r: RelayOffer | undefined;
+    if (this.policy === 'guard') {
+      this.guard ??= this.o.relays[Math.floor(this.random() * this.o.relays.length)];
+      r = this.guard && !sameOperator(this.guard, node) ? this.guard : undefined;
+    } else {
+      const ok = this.o.relays.filter((x) => !sameOperator(x, node));
+      r = ok.length ? ok[Math.floor(this.random() * ok.length)] : undefined;
+    }
+    this.chosen.set(node.url, r ?? null);
+    return r;
   }
 
-  /** The fetch to reach `node` with in this search. */
+  /** The fetch to reach `node` with in this search (through its relay), or undefined. */
   fetchTo(node: NodeOffer): typeof fetch | undefined {
     const r = this.relayFor(node);
     if (!r) return undefined;

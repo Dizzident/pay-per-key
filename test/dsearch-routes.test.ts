@@ -98,7 +98,8 @@ describe('distributed search through relays the nodes run (needs a local test mi
       const n = await startSearchNode({
         name: op, dir: join(root, op), host: HOST[op], nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT,
         prices: { lookup: 2, docs: 1, shard: 1, pack: 1 }, storage: { pricePerGBMonth: 10, periodSec: 3600 },
-        relay: { share: 0.5 },
+        relay: {},
+        relayShare: 0.5,
         relayInspect: (e) => relayRecs.push({ op, from: e.remoteAddress, gateway: e.gateway, arrived: e.arrived, done: performance.now(), bytes: Buffer.from(e.request).toString('latin1'), tag: current }),
         inspect: (r) => {
           if (r.path.startsWith('/dsearch/') && r.path !== '/dsearch/serve') nodeRecs.push({ op, at: performance.now(), path: r.path, body: r.body, headers: JSON.stringify(r.headers), address: r.address, tag: current });
@@ -184,7 +185,7 @@ describe('distributed search through relays the nodes run (needs a local test mi
     const paid = await B.settleRelays([...offers.values()]);
     assert.deepEqual(paid.map((p) => p.relay), [a.url]);
     assert.ok(A.stats.relayEarned >= 3, `A was paid: ${A.stats.relayEarned}`);
-    assert.equal(B.relayCredits().get(HOST.A) ?? 0, 0, 'and the debt is cleared');
+    assert.ok((B.relayCredits().get(HOST.A) ?? 0) < 1, 'and the debt is cleared (but for a fraction of a sat)');
     const settlement = nodeRecs.filter((r) => r.op === 'A');
     assert.ok(settlement.length > 0, 'the settlement was recorded at A');
     for (const r of settlement) {

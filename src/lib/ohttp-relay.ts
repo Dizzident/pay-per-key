@@ -43,6 +43,8 @@ export interface RelayOptions {
   allowGateway?: (url: URL) => boolean;
   /** How long a gateway's key configuration is cached (default 10 minutes). */
   keysTtlMs?: number;
+  /** The local address to connect to gateways from (a relay run beside a search node: the node's own, so gateways can tell which relay brought a request). */
+  localAddress?: string;
   /** BENCHMARK ONLY: wait this long before forwarding each request (the relay-to-gateway network hop). */
   hopDelayMs?: number;
   /** TEST ONLY: everything the relay handled for one request: the gateway, and the bytes either way. */
@@ -53,11 +55,11 @@ const MAX_REQUEST = 1024 * 1024;
 const agents = { http: new HttpAgent({ keepAlive: true }), https: new HttpsAgent({ keepAlive: true }) };
 
 /** POST the encapsulated bytes to the gateway, with nothing else (node:http, streamed back: less CPU than fetch). */
-function forward(gateway: string, body: Uint8Array): Promise<IncomingMessage> {
+function forward(gateway: string, body: Uint8Array, via = agents): Promise<IncomingMessage> {
   const u = new URL(gateway);
   const tls = u.protocol === 'https:';
   return new Promise((resolve, reject) => {
-    const r = (tls ? httpsRequest : httpRequest)(u, { method: 'POST', agent: tls ? agents.https : agents.http, headers: { 'Content-Type': 'message/ohttp-req', 'Content-Length': String(body.length) }, timeout: 30_000 }, resolve);
+    const r = (tls ? httpsRequest : httpRequest)(u, { method: 'POST', agent: tls ? via.https : via.http, headers: { 'Content-Type': 'message/ohttp-req', 'Content-Length': String(body.length) }, timeout: 30_000 }, resolve);
     r.on('timeout', () => r.destroy(new Error('gateway timed out')));
     r.on('error', reject);
     r.end(body);
@@ -73,6 +75,7 @@ const CORS = {
 
 export async function startOhttpRelay(o: RelayOptions = {}): Promise<{ server: Server; url: string; stats: () => RelayStats; close: () => Promise<void> }> {
   const counts = { requests: 0, keyRequests: 0, refused: 0, bytesIn: 0, bytesOut: 0 };
+  const own = o.localAddress ? { http: new HttpAgent({ keepAlive: true, localAddress: o.localAddress }), https: new HttpsAgent({ keepAlive: true, localAddress: o.localAddress }) } : agents;
   const cpu0 = process.cpuUsage();
   const keys = new Map<string, { at: number; status: number; body: Uint8Array }>();
   const allowed = (raw: string | null): string | undefined => {
@@ -133,7 +136,7 @@ export async function startOhttpRelay(o: RelayOptions = {}): Promise<{ server: S
       counts.bytesIn += body.length;
       if (o.hopDelayMs) await new Promise((r) => setTimeout(r, o.hopDelayMs));
       // Only the bytes and the content type go on: no client headers, no address, no forwarding headers.
-      const r = await forward(gateway, body).catch(() => undefined);
+      const r = await forward(gateway, body, own).catch(() => undefined);
       if (!r) return fail(502, 'gateway unreachable');
       if (r.statusCode !== 200 || r.headers['content-type'] !== 'message/ohttp-res') {
         r.resume();

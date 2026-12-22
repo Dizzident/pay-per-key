@@ -37,6 +37,12 @@ export const KIND_INDEX = 30069;
 /** pay-per-key (non-standard), replaceable per node: "I serve these indexes, at these prices", with its OHTTP gateway keys. */
 export const KIND_SEARCH_NODE = 10069;
 export const TOKENIZER = 'ppk-tokens-1';
+/**
+ * Packs are at most this large by default: half of one OHTTP message (16 MiB,
+ * src/lib/ohttp.ts), so a full copy can be fetched through the relay, pack by
+ * pack, with room for the encapsulation.
+ */
+export const DEFAULT_PACK_BYTES = 8 * 1024 * 1024;
 
 /** Field bits: whole word (0-3), a word starting with the term (4-7). */
 export const F = { title: 0, tags: 1, creator: 2, summary: 3 } as const;
@@ -348,7 +354,7 @@ export interface BuildOptions {
   docsPerShard?: number;
   /** Target size of a term shard. */
   termShardBytes?: number;
-  /** Largest pack (one storage piece). */
+  /** Largest pack (one storage piece; default DEFAULT_PACK_BYTES). */
   packBytes?: number;
   createdAt?: number;
 }
@@ -445,7 +451,7 @@ export class IndexBuilder {
     const docShards = this.docShardFiles;
     const docRoots = docShards.map((f) => treeRoot(treeLevels(splitRecords(f))));
     // Packs: shards in order (term shards, then doc shards), cut at packBytes.
-    const packMax = this.o.packBytes ?? 64 * 1024 * 1024;
+    const packMax = this.o.packBytes ?? DEFAULT_PACK_BYTES;
     const packs: Uint8Array[] = [];
     let cur: Uint8Array[] = [];
     let curSize = 0;

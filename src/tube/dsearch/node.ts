@@ -22,6 +22,7 @@
  * unnoticed, only refuse.
  */
 import { createServer, type IncomingMessage, type Server } from 'node:http';
+import { randomBytes } from 'node:crypto';
 import { mkdir, open, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PaymentRequest, Wallet, getTokenMetadata } from '@cashu/cashu-ts';
@@ -30,11 +31,13 @@ import { startChannelReceiver, type ChannelStats } from '../../lib/channel-recei
 import { StateDb, deterministicWallet } from '../../lib/state-db.ts';
 import { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import { attachOhttpGateway } from '../../lib/ohttp-gateway.ts';
+import { startOhttpRelay } from '../../lib/ohttp-relay.ts';
+import { ChannelPayer } from '../../lib/channel-payer.ts';
 import { pinTags } from '../../lib/ohttp.ts';
 import { pubkeyOf, sign, type NostrEvent, type RelayPool } from '../nostr.ts';
 import { startStorage } from '../storage.ts';
 import {
-  KIND_SEARCH_NODE, candidates, decodeEntry, docsNeeded, entryTerm, manifestBytes, parseIndexEvent, parseQuery, pathOf, sha256Hex, shardOf, splitRecords, treeLevels,
+  KIND_SEARCH_NODE, candidates, decodeEntry, docsNeeded, entryTerm, manifestBytes, parseIndexEvent, pathOf, sha256Hex, shardOf, splitRecords, treeLevels,
   type DocRecord, type Entry, type Manifest, type ShardRef, decodeDoc,
 } from './index.ts';
 
@@ -83,11 +86,17 @@ export interface SearchNodeOptions {
   /** Serve an OHTTP gateway (default true). */
   ohttp?: boolean;
   /**
-   * Also run an OHTTP relay for other nodes' gateways, named in the offer.
-   * `share`: the part of each paid request's price this node owes the relay
-   * that brought it (settled in batches, settleRelays).
+   * Also run an OHTTP relay, named in the offer, on this node's own address
+   * (and connecting to gateways from it), for other nodes' searches.
    */
-  relay?: { share?: number; port?: number };
+  relay?: { port?: number };
+  /**
+   * The part of each paid request's price this node pays the relay that
+   * brought it (default 0.2), owed per relay and paid in batches by channel
+   * (settleRelays). The searcher pays the node only; nothing of theirs goes
+   * to the relay.
+   */
+  relayShare?: number;
   /** Other keys this operator runs nodes or relays under (`["family", …]` in the offer): clients never pair them. */
   family?: string[];
   /** TEST ONLY: what the node's relay handled (as startOhttpRelay's inspect). */
@@ -259,11 +268,20 @@ export async function startSearchNode(o: SearchNodeOptions) {
       stats.refused++;
       return [400, `payment rejected: ${(e as Error).message}`];
     }
+    // Paid, through a relay: that relay is owed its share.
+    const via = req.headers['x-ppk-via'];
+    const [addr, secret] = typeof via === 'string' ? via.split(' ') : [];
+    if (addr && secret === viaSecret && share > 0) credits.set(addr, (credits.get(addr) ?? 0) + price * share);
     return undefined;
   }
 
   let base = '';
   let gateway: Awaited<ReturnType<typeof attachOhttpGateway>> | undefined;
+  /** What the gateway adds to say which relay a request came through (so a client cannot claim it). */
+  const viaSecret = randomBytes(16).toString('hex');
+  /** Owed to each relay (by its address), for paid requests it brought. */
+  const credits = new Map<string, number>();
+  const share = Math.min(1, Math.max(0, o.relayShare ?? 0.2));
   const json = { 'Content-Type': 'application/json' };
 
   async function handle(req: IncomingMessage, path: string, send: (s: number, b: string | Uint8Array, h?: Record<string, string>) => Promise<void>) {
@@ -283,6 +301,17 @@ export async function startSearchNode(o: SearchNodeOptions) {
       await announce();
       return send(200, JSON.stringify({ x: c.manifestSha, packs: [...held(body.manifest)] }), json);
     }
+    const fee = /^\/dsearch\/relay-fee\/(\d{1,9})\/([0-9a-f]{16})$/.exec(path);
+    if (fee && req.method === 'GET') {
+      // Another node paying this one for relaying, by channel.
+      const header = req.headers['x-ppk-channel'];
+      if (typeof header !== 'string') return send(402, 'pay by channel', { 'X-PPK-Channels': '/channel/info' });
+      const amount = Number(fee[1]);
+      const err = await receiver.pay(header, path, `relay-fee/${fee[2]}`, amount);
+      if (err) return send(400, err);
+      stats.relayEarned += amount;
+      return send(200, JSON.stringify({ paid: amount }), json);
+    }
     const m = /^\/dsearch\/([0-9a-f]{64})\/(manifest|lookup|docs|shard\/([td])\/(\d+)|pack\/(\d+))$/.exec(path);
     if (!m) return send(404, 'not found');
     let s = served.get(m[1]!);
@@ -293,12 +322,13 @@ export async function startSearchNode(o: SearchNodeOptions) {
     if (o.misbehave?.kind === 'stale' && served.has(o.misbehave.manifestSha)) s = served.get(o.misbehave.manifestSha)!;
 
     if (what === 'lookup' && req.method === 'POST') {
-      let body: { terms: string[]; query?: string; limit?: number };
+      let body: { terms: string[]; words?: [string, boolean][]; limit?: number };
       try {
         body = JSON.parse(await readBody(req, 64 << 10)) as typeof body;
         if (!Array.isArray(body.terms) || body.terms.length > 32 || body.terms.some((t) => typeof t !== 'string' || t.length > 100)) throw new Error();
+        if (body.words !== undefined && (!Array.isArray(body.words) || body.words.length > 32 || body.words.some((w) => !Array.isArray(w) || typeof w[0] !== 'string' || !body.terms.includes(w[0]) || typeof w[1] !== 'boolean'))) throw new Error();
       } catch {
-        return send(400, 'expected {"terms": [up to 32 words], "query"?, "limit"?}');
+        return send(400, 'expected {"terms": [up to 32 words], "words"?: [[word, tag only], …], "limit"?}');
       }
       const paid = await takePayment(req, o.prices.lookup);
       if (paid) return send(...paid);
@@ -306,12 +336,12 @@ export async function startSearchNode(o: SearchNodeOptions) {
       const out = await Promise.all(body.terms.map((t) => lookup(s, t)));
       // The documents the client will need to rank: computed as the client will (it checks them).
       let docs: DocAnswer[] = [];
-      if (body.query) {
-        const q = parseQuery(body.query);
+      if (body.words?.length) {
+        const terms = body.words.map(([t, tagOnly]) => ({ t, tagOnly }));
         const entries = new Map(out.map((x) => [x.answer.term, x.entry]));
-        const cs = candidates(q.terms, entries);
+        const cs = candidates(terms, entries);
         const limit = Math.min(100, Math.max(1, body.limit ?? 20));
-        docs = (await Promise.all(docsNeeded(cs, limit, q.terms.length > 1).map((no) => docProof(s, no)))).filter((d): d is DocAnswer => !!d);
+        docs = (await Promise.all(docsNeeded(cs, limit, terms.length > 1).map((no) => docProof(s, no)))).filter((d): d is DocAnswer => !!d);
         if (o.misbehave?.kind === 'invent-doc') docs.unshift({ no: cs[0]?.no ?? 0, proof: { index: (cs[0]?.no ?? 0) % s.manifest.docsPerShard, rec: b64(new TextEncoder().encode(JSON.stringify({ e: o.misbehave.event, n: 'Invented' }))), path: docs[0]?.proof.path ?? [] } });
         if (o.misbehave?.kind === 'reorder') docs.reverse();
       }
@@ -387,7 +417,14 @@ export async function startSearchNode(o: SearchNodeOptions) {
   }
   await new Promise<void>((r) => server.listen(o.port ?? 0, o.host ?? '127.0.0.1', r));
   base = `http://${o.host ?? '127.0.0.1'}:${(server.address() as { port: number }).port}`;
-  if (o.ohttp !== false) gateway = await attachOhttpGateway(server, { keyFile: join(o.dir, 'ohttp-gateway.key') });
+  if (o.ohttp !== false) gateway = await attachOhttpGateway(server, { keyFile: join(o.dir, 'ohttp-gateway.key'), via: viaSecret });
+  const host = o.host ?? '127.0.0.1';
+  const relay = o.relay
+    ? await startOhttpRelay({
+        port: o.relay.port ?? 0, host, localAddress: host === '0.0.0.0' || host === '::' ? undefined : host,
+        inspect: o.relayInspect ? (e) => o.relayInspect!(e) : undefined,
+      })
+    : undefined;
 
   /** The node's signed offer: where it is, its prices and mint, the indexes it serves, its gateway keys. */
   async function offer(): Promise<NostrEvent> {
@@ -401,6 +438,8 @@ export async function startSearchNode(o: SearchNodeOptions) {
           ['mint', o.mintUrl],
           ['price', String(o.prices.lookup), String(o.prices.docs), String(o.prices.shard), String(o.prices.pack), unit],
           ...[...served.keys()].map((x) => ['x', x]),
+          ...(relay ? [['relay', relay.url]] : []),
+          ...(o.family?.length ? [['family', ...o.family]] : []),
           ...(gateway ? pinTags(base, await gateway.pins()) : []),
         ],
       },
@@ -410,6 +449,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
   async function announce() {
     if (o.relays) await o.relays.publish(await offer()).catch(() => undefined);
   }
+  let payer: ChannelPayer | undefined;
   await announce();
   const timer = setInterval(() => void storage.tick(), 5_000);
   timer.unref();
@@ -423,12 +463,39 @@ export async function startSearchNode(o: SearchNodeOptions) {
     purse,
     offer,
     /** What this node owes each relay (by the relay's address), for paid requests it brought. */
-    relayCredits: () => new Map<string, number>(),
-    /** Pay each relay it owes at least 1 sat, by channel; `offers`: the nodes' offers, to find each relay's node. */
-    settleRelays: async (offers: { url: string; event: NostrEvent }[]): Promise<{ relay: string; paid: number }[]> => [],
+    relayCredits: () => new Map(credits),
+    /**
+     * Pay each relay owed at least 1 sat, by channel from this node's purse,
+     * to the node whose offer names that relay (`offers`). Meant to run in
+     * batches (hourly, say), so a payment's timing says nothing of any one
+     * search. Returns what was paid.
+     */
+    settleRelays: async (offers: { url: string; event: NostrEvent }[]): Promise<{ relay: string; paid: number }[]> => {
+      payer ??= await ChannelPayer.load(purse);
+      const out: { relay: string; paid: number }[] = [];
+      for (const [addr, owed] of credits) {
+        const amount = Math.floor(owed + 1e-9);
+        if (amount < 1) continue;
+        const to = offers.find((x) => {
+          const r = x.event.tags.find((t) => t[0] === 'relay')?.[1];
+          return r && new URL(r).hostname === addr;
+        });
+        if (!to) continue;
+        const relayUrl = to.event.tags.find((t) => t[0] === 'relay')![1]!;
+        const { res } = await payer.buy(to.url, `${to.url}/dsearch/relay-fee/${amount}/${randomBytes(8).toString('hex')}`, amount, { capacity: Math.max(64, amount * 16), lifetime: 7 * 86_400 });
+        if (!res.ok) {
+          log(`${o.name}: could not pay relay ${relayUrl}: ${res.status} ${await res.text()}`);
+          continue;
+        }
+        credits.set(addr, owed - amount);
+        out.push({ relay: relayUrl, paid: amount });
+      }
+      return out;
+    },
     tick: () => storage.tick(),
     close: async () => {
       clearInterval(timer);
+      await relay?.close();
       receiver.stop();
       await new Promise<void>((r) => server.close(() => r()));
       db.close();

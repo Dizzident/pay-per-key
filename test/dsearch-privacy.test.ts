@@ -208,8 +208,10 @@ describe('distributed search: what each mode reveals, and to whom (needs a local
     const shards = (s: Seen, k: number) => search(s, k).filter((w) => w.includes('/shard/'));
     assert.deepEqual(shards(after, 1), shards(alone, 0), 'the same requests as a viewer who searched only that');
     assert.deepEqual(shards(swapped, 0), shards(alone, 0), 'word order does not show');
-    const nums = shards(alone, 0).map((w) => w.split('/shard/')[1]);
-    assert.deepEqual(nums, [...nums].sort(), 'shards in order of their numbers, not of the words or of the ranking');
+    for (const kind of ['t', 'd']) {
+      const nums = shards(alone, 0).map((w) => w.split('/shard/')[1]!).filter((x) => x.startsWith(kind));
+      assert.deepEqual(nums, [...nums].sort(), `${kind} shards in order of their numbers, not of the words or of the ranking`);
+    }
   });
 
   it("'query': two ways of typing the same search send the node the same request, and never the text as typed", async () => {

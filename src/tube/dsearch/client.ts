@@ -6,8 +6,12 @@
  *   order, for every viewer, whatever they search), then search on the
  *   device. Reveals nothing more than the on-device search of today.
  * - 'bucket': download only the shards that hold the query's words, and the
- *   document shards that hold its results. The node learns which shards:
- *   each a random mix of about terms/shards unrelated words.
+ *   document shards that hold its results. The node learns which shards, and
+ *   from them can usually work out the words: a term shard mixes many
+ *   unrelated words, but the document shards fetched next fit only one of
+ *   them (src/tube/dsearch/inference.ts). Each search fetches its shards
+ *   afresh and in the order of their numbers, so its requests depend on its
+ *   own words only, not on earlier searches or the order typed.
  * - 'query': send the words to a node, which answers with their entries and
  *   the top documents. The node reads the words.
  *
@@ -33,7 +37,8 @@ export type Mode = 'full' | 'bucket' | 'query';
 /** What each way of searching reveals, and to whom: the label the app shows (and the tests check). */
 export const REVEALS: Record<Mode, string> = {
   full: 'Nothing about your searches: every viewer downloads the same whole index; the node learns only that this index was downloaded, and when.',
-  bucket: 'Which index shards your words are in, to the node that serves them (each shard mixes many unrelated words), and which shards hold your results. Not your address (OHTTP), not who paid.',
+  bucket:
+    'In practice, your search words: from which shards you fetch (the shard of each word, then the shards of its results), the node that serves them can work out your search words (measured: the word exactly in 29 of 32 one-word searches at 100,000 videos, 32 of 32 at 1,000,000). Not your address (OHTTP), not who paid.',
   query: 'Your search words, to the node that answers (and the results it sends). Not your address (OHTTP), not who paid. A node that also runs a key server, or works with one, can guess from timing which result you then watch.',
 };
 
@@ -119,7 +124,11 @@ export class DSearchClient {
   readonly stats = { requests: 0, paid: 0, bytesUp: 0, bytesDown: 0 };
   private readonly f: typeof fetch;
   private holdings = new Map<string, Set<string>>();
-  /** Shards and packs fetched in this session ('bucket', 'full'). */
+  /**
+   * Shards held: the whole index after a sync ('full'), or those fetched for
+   * the current search ('bucket', forgotten after it: a later search fetches
+   * what it needs again, so what it asks for shows nothing of earlier ones).
+   */
   private shards = new Map<string, Uint8Array[]>();
   private synced = false;
   /** Nodes caught while loading the manifest: reported with the next search. */
@@ -284,6 +293,7 @@ export class DSearchClient {
     await this.load();
     // A full copy first: never a shard fetched because of what was searched.
     if (this.o.mode === 'full' && !this.synced) await this.sync();
+    if (!this.synced) this.shards.clear();
     const q = parseQuery(query);
     const caught = this.loadCaught.splice(0);
     if (!q.terms.length) return { hits: [], reveals: REVEALS[this.o.mode], caught };
@@ -296,7 +306,7 @@ export class DSearchClient {
       return new Map([...given, ...more]);
     };
     if (this.o.mode === 'query') {
-      const r = await this.lookup(q.lookups, query, limit, caught);
+      const r = await this.lookup(q, limit, caught);
       entries = r.entries;
       docs = await getDocs(candidates(q.terms, entries), r.docs);
     } else {
@@ -307,9 +317,16 @@ export class DSearchClient {
     return { hits: rank(candidates(q.terms, entries), docs, q.phrase, q.terms.length > 1, limit), reveals: REVEALS[this.o.mode], caught };
   }
 
-  /** 'query': the words to a node, which answers with proven entries and the top documents. */
-  private async lookup(terms: string[], query: string, limit: number, caught: { node: string; why: string }[]) {
+  /**
+   * 'query': the words to a node, which answers with proven entries and the
+   * top documents. Only the normalised words go, sorted, with which are tags
+   * only (what the node needs to choose the documents): not the text as
+   * typed, nor the words' order.
+   */
+  private async lookup(q: ReturnType<typeof parseQuery>, limit: number, caught: { node: string; why: string }[]) {
     const m = this.manifest!;
+    const terms = [...q.lookups].sort();
+    const words = q.terms.map((x) => [x.t, x.tagOnly] as [string, boolean]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : Number(a[1]) - Number(b[1])));
     const packs = [...new Set(terms.map((t) => m.termShards[shardOf(t, m.termShards.length)]![4]))];
     const tries = await this.nodesFor(packs);
     const wanted = Math.max(1, this.o.crossCheck ?? 1);
@@ -319,7 +336,7 @@ export class DSearchClient {
       if (this.flagged.has(n.url)) continue;
       let body: { terms: TermAnswer[]; docs: DocAnswer[] };
       try {
-        const res = await this.request(n, `/dsearch/${this.x}/lookup`, n.prices.lookup, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ terms, query, limit }) });
+        const res = await this.request(n, `/dsearch/${this.x}/lookup`, n.prices.lookup, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ terms, words, limit }) });
         if (!res.ok) continue;
         const text = await res.text();
         this.stats.bytesDown += text.length;
@@ -416,9 +433,12 @@ export class DSearchClient {
 
   private async entriesByShard(terms: string[], caught: { node: string; why: string }[]) {
     const m = this.manifest!;
+    const S = m.termShards.length;
+    // In the order of the shards' numbers, not of the words.
+    for (const n of [...new Set(terms.map((t) => shardOf(t, S)))].sort((a, b) => a - b)) await this.shard('t', n, caught);
     const out = new Map<string, Entry | null>();
     for (const t of terms) {
-      const recs = await this.shard('t', shardOf(t, m.termShards.length), caught);
+      const recs = await this.shard('t', shardOf(t, S), caught);
       const rec = recs.find((r) => entryTerm(r) === t);
       out.set(t, rec ? decodeEntry(rec) : null);
     }
@@ -427,6 +447,8 @@ export class DSearchClient {
 
   private async docsByShard(nos: number[], caught: { node: string; why: string }[]) {
     const m = this.manifest!;
+    // In the order of the shards' numbers, not of the ranking.
+    for (const n of [...new Set(nos.map((no) => Math.floor(no / m.docsPerShard)))].sort((a, b) => a - b)) await this.shard('d', n, caught);
     const out = new Map<number, DocRecord>();
     for (const no of nos) {
       const recs = await this.shard('d', Math.floor(no / m.docsPerShard), caught);

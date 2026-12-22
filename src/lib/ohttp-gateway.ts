@@ -23,7 +23,7 @@ import { GATEWAY_PATH, OHTTP_MAX_MESSAGE, OHTTP_SUITE, directFetch, pinOf, type 
 /** Largest encapsulated request taken (viewer requests are small: a token, a channel payment). */
 const MAX_REQUEST = 1024 * 1024;
 /** Never passed to the target, whatever the client put in the inner request. */
-const STRIP_IN = ['cookie', 'forwarded', 'via', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip', 'host', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'te', 'expect'];
+const STRIP_IN = ['x-ppk-via', 'cookie', 'forwarded', 'via', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip', 'host', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'te', 'expect'];
 /** Not passed back to the client. */
 const STRIP_OUT = ['set-cookie', 'connection', 'keep-alive', 'transfer-encoding', 'content-encoding', 'content-length'];
 
@@ -41,6 +41,14 @@ export interface GatewayOptions {
    * restarts. Without it a new key is made at each start.
    */
   keyFile?: string;
+  /**
+   * Tell the server which relay each request came through: an `X-PPK-Via`
+   * header with the relay's address (the gateway's TCP peer, which the
+   * server's operator sees anyway) and this secret, so the server can tell
+   * it from a header a client wrote (any such header is removed first). For
+   * search nodes, which pay the relays that bring them paid requests.
+   */
+  via?: string;
   /** TEST ONLY: called with each outer request as the gateway received it (from the relay), and each inner request it decrypted. */
   inspect?: (outer: { headers: IncomingMessage['headers']; remoteAddress?: string }, inner: Request) => void;
 }
@@ -215,6 +223,7 @@ export async function ohttpGateway(o: GatewayOptions & { route: (url: URL) => st
     if (!target) return reply(new Response('this gateway does not serve that origin', { status: 403 }));
     const headers = new Headers(request.headers);
     for (const h of STRIP_IN) headers.delete(h);
+    if (o.via) headers.set('x-ppk-via', `${req.socket.remoteAddress ?? ''} ${o.via}`);
     let answer: Response;
     try {
       answer = await directFetch(target, {
