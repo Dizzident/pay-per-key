@@ -6,7 +6,10 @@
  *
  *   POST /relay?gateway=<gateway URL>   message/ohttp-req → message/ohttp-res
  *   GET  /keys?gateway=<gateway URL>    the gateway's application/ohttp-keys,
- *                                       cached and the same for every client
+ *                                       cached and the same for every client:
+ *                                       what clients check their pinned keys
+ *                                       against (key consistency), never a key
+ *                                       they use on trust
  *   GET  /stats                         totals: requests, bytes, CPU
  *
  * It must be run by someone other than the gateways' operators: a relay that

@@ -12,7 +12,8 @@ import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { verifyManifest, type SignedManifest } from '../src/lib/manifest.ts';
 import { KeySession } from '../src/web/session.ts';
 import { startBlossom } from '../src/tube/blossom.ts';
-import { RelayPool } from '../src/tube/nostr.ts';
+import { KIND, RelayPool, pubkeyOf } from '../src/tube/nostr.ts';
+import { setupNetworkPrivacy } from '../src/web/network-privacy.ts';
 import { creatorDir, loadOrCreateCreator, publishVideo } from '../src/tube/publish.ts';
 import { startRelay } from '../src/tube/relay.ts';
 
@@ -60,11 +61,11 @@ describe('Oblivious HTTP (offline)', () => {
     await new Promise<void>((r) => target.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${(target.address() as { port: number }).port}`;
     const seenByGateway: { headers: IncomingHttpHeaders; remoteAddress?: string; inner: Request }[] = [];
-    await attachOhttpGateway(target, { inspect: (outer, inner) => seenByGateway.push({ ...outer, inner }) });
+    const gw = await attachOhttpGateway(target, { inspect: (outer, inner) => seenByGateway.push({ ...outer, inner }) });
     let relayClient: string | undefined;
     const relay = await startOhttpRelay({ inspect: (e) => (relayClient = e.remoteAddress) });
     try {
-      const client = new OhttpClient({ relay: relay.url, fetch: viewerFetch });
+      const client = new OhttpClient({ relay: relay.url, fetch: viewerFetch, keys: { [`${base}${GATEWAY_PATH}`]: await gw.pins() }, check: 'off' });
       // The app's own request even carries a cookie: the client drops it before encrypting.
       const res = await client.fetch(`${base}/content/0123/key/3`, { headers: { 'X-Cashu': 'cashuBtoken', Cookie: 'app=leak' } });
       assert.equal(res.status, 402);
@@ -105,11 +106,11 @@ describe('Oblivious HTTP (offline)', () => {
     });
     await new Promise<void>((r) => target.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${(target.address() as { port: number }).port}`;
-    await attachOhttpGateway(target);
+    const gw = await attachOhttpGateway(target);
     const handled: { gateway: string; request: Uint8Array; response: Uint8Array }[] = [];
     const relay = await startOhttpRelay({ inspect: (e) => handled.push(e) });
     try {
-      const client = new OhttpClient({ relay: relay.url });
+      const client = new OhttpClient({ relay: relay.url, keys: { [`${base}${GATEWAY_PATH}`]: await gw.pins() }, check: 'off' });
       const token = 'cashuBo2FteBVodHRwOi8vMTI3LjAuMC4xOjMzMzhhdWNzYXRhdIGiYWlIAJr-secret-token';
       const got = new Uint8Array(await (await client.fetch(`${base}/content/feedface/key/7`, { headers: { 'X-Cashu': token } })).arrayBuffer());
       assert.deepEqual(Buffer.from(got), key);
@@ -137,8 +138,7 @@ describe('Oblivious HTTP (offline)', () => {
     }
   });
 
-  it('gateways forward only to their own target; key rotation is picked up; "require" never goes direct', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'ppk-ohttp-'));
+  it('gateways forward only to their own target; "require" never goes direct; "prefer" falls back to the relay\'s key, then direct', async () => {
     const hits: string[] = [];
     const target = createServer((req, res) => (hits.push(req.url ?? ''), res.end('ok')));
     await new Promise<void>((r) => target.listen(0, '127.0.0.1', r));
@@ -146,33 +146,45 @@ describe('Oblivious HTTP (offline)', () => {
     const other = createServer((req, res) => (hits.push(`other ${req.url}`), res.end('other')));
     await new Promise<void>((r) => other.listen(0, '127.0.0.1', r));
     const otherBase = `http://127.0.0.1:${(other.address() as { port: number }).port}`;
-    const gw = await startOhttpGateway({ targets: [base], keyFile: join(dir, 'k1') });
-    const relay = await startOhttpRelay({ keysTtlMs: 1 });
+    const gw = await startOhttpGateway({ targets: [base] });
+    const relay = await startOhttpRelay();
     try {
-      const client = new OhttpClient({ relay: relay.url, gateways: { [base]: gw.gateway, [otherBase]: gw.gateway } });
+      const client = new OhttpClient({ relay: relay.url, gateways: { [base]: gw.gateway, [otherBase]: gw.gateway }, keys: { [gw.gateway]: await gw.pins() } });
       assert.equal(await (await client.fetch(`${base}/a`)).text(), 'ok');
       const refused = await client.fetch(`${otherBase}/b`);
       assert.equal(refused.status, 403, 'not an open proxy');
       assert.ok(!hits.some((h) => h.startsWith('other')));
+      assert.deepEqual(hits, ['/a']);
 
-      // The gateway restarts with a new key: the client's next request fails to decrypt (400), it refetches and retries.
-      await gw.close();
-      const gw2 = await startOhttpGateway({ targets: [base], keyFile: join(dir, 'k2'), port: Number(new URL(gw.url).port) });
-      try {
-        assert.equal(await (await client.fetch(`${base}/c`)).text(), 'ok');
-        assert.deepEqual(hits, ['/a', '/c']);
-      } finally {
-        await gw2.close();
-      }
-
-      // Installed as the global fetch: an origin with no gateway is refused in 'require' mode, sent direct in 'prefer'.
-      const noGateway = createServer((_, res) => res.end('direct'));
-      await new Promise<void>((r) => noGateway.listen(0, '127.0.0.1', r));
-      const ngBase = `http://127.0.0.1:${(noGateway.address() as { port: number }).port}`;
+      // Installed as the global fetch. An origin with a gateway but no pinned key: 'require' sends nothing;
+      // 'prefer' uses the key the relay hands out, and says it is unauthenticated.
       const events: string[] = [];
       let inst = installOhttp({ relay: relay.url, mode: 'require', onEvent: (e) => events.push(`${e.route} ${e.reason ?? ''}`) });
       try {
-        await assert.rejects(fetch(`${ngBase}/x`), /no OHTTP gateway/);
+        await assert.rejects(fetch(`${base}/x`), /no pinned OHTTP key/);
+        assert.deepEqual(hits, ['/a'], 'nothing reached it');
+        assert.equal(inst.client.stats.keyFetches, 0, 'not even its key was asked for');
+      } finally {
+        inst.uninstall();
+      }
+      assert.match(events[0]!, /^direct refused: no pinned OHTTP key/);
+      events.length = 0;
+      inst = installOhttp({ relay: relay.url, mode: 'prefer', gateways: { [base]: gw.gateway }, onEvent: (e) => events.push(`${e.route} ${e.reason ?? ''}`) });
+      try {
+        assert.equal(await (await fetch(`${base}/y`)).text(), 'ok');
+        assert.equal(inst.client.stats.unauthenticated, 1);
+        assert.match(events[0]!, /^ohttp unauthenticated key/);
+      } finally {
+        inst.uninstall();
+      }
+
+      // An origin with no gateway at all: refused under 'require', direct under 'prefer'.
+      const noGateway = createServer((_, res) => res.end('direct'));
+      await new Promise<void>((r) => noGateway.listen(0, '127.0.0.1', r));
+      const ngBase = `http://127.0.0.1:${(noGateway.address() as { port: number }).port}`;
+      inst = installOhttp({ relay: relay.url, mode: 'require' });
+      try {
+        await assert.rejects(fetch(`${ngBase}/x`), /no pinned OHTTP key/);
       } finally {
         inst.uninstall();
       }
@@ -183,13 +195,12 @@ describe('Oblivious HTTP (offline)', () => {
       } finally {
         inst.uninstall();
       }
-      assert.match(events[0]!, /^direct refused/);
       noGateway.close();
     } finally {
       await relay.close();
+      await gw.close();
       target.close();
       other.close();
-      await rm(dir, { recursive: true, force: true });
     }
   });
 });
@@ -204,7 +215,7 @@ describe('Oblivious HTTP end to end (needs a local test mint)', { skip: mintUp ?
     const ks = await startKeyServer({ outDir: creatorDir(root, creator.slug), mintUrl: MINT, port: creator.keyServerPort, locked: { privkey: creator.lockSk }, stateFile: ':memory:' });
     const mintGw = await startOhttpGateway({ targets: [MINT] });
     const relay = await startOhttpRelay();
-    let inst: ReturnType<typeof installOhttp> | undefined;
+    let np: ReturnType<typeof setupNetworkPrivacy> | undefined;
     try {
       const pub = await publishVideo(creator, {
         generate: { source: 'testsrc2=size=160x90:rate=10', seconds: 8 }, title: 'Private viewing', summary: '', hashtags: ['test'],
@@ -215,9 +226,15 @@ describe('Oblivious HTTP end to end (needs a local test mint)', { skip: mintUp ?
       assert.ok(check.ok);
       const m = check.manifest;
 
-      // From here on this process is the viewer: every request to the mint, key server and mirror goes through the relay.
-      const routes = new Map<string, string>();
-      inst = installOhttp({ relay: relay.url, gateways: { [new URL(MINT).origin]: mintGw.gateway }, mode: 'require', onEvent: (e) => routes.set(e.origin, e.route) });
+      // From here on this process is the viewer, as the app sets it up: the site pins the mint's gateway key
+      // (config.json); the key server's and mirror's come from the creator's signed video event.
+      np = setupNetworkPrivacy({ relay: relay.url, gateways: { [new URL(MINT).origin]: mintGw.gateway }, keys: { [mintGw.gateway]: await mintGw.pins() } });
+      const announced = (await pool.query([{ kinds: [KIND.video], authors: [pubkeyOf(creator.nostrSk)] }])).events[0]!;
+      assert.ok(announced.tags.some((t) => t[0] === 'ohttp' && t[1] === new URL(ks.url).origin), 'the video event pins the key server\'s gateway key');
+      assert.ok(announced.tags.some((t) => t[0] === 'ohttp' && t[1] === new URL(mirror.url).origin), 'and the mirror\'s');
+      np.learn(announced);
+      np.focus(announced.pubkey);
+      const inst = { client: np.client! };
       const wallet = await ViewerWallet.open(MINT);
       await wallet.topUp(20);
       const s = new KeySession(m, manifestUrl, wallet, { budget: 10, mode: 'online', onEvent: () => {}, sources: (i) => [`${mirror.url}/${m.segments[i]!.cipherSha256}`] });
@@ -225,11 +242,13 @@ describe('Oblivious HTTP end to end (needs a local test mint)', { skip: mintUp ?
       assert.equal(s.keys.size, m.segments.length, 'every key bought and checked against the manifest');
       assert.equal(ks.stats.keysSold, m.segments.length);
       assert.equal(inst.client.stats.direct, 0, 'nothing went direct');
-      for (const o of [new URL(MINT).origin, new URL(ks.url).origin, new URL(mirror.url).origin]) assert.equal(routes.get(o), 'ohttp', `${o} reached through the relay`);
+      for (const o of [new URL(MINT).origin, new URL(ks.url).origin, new URL(mirror.url).origin]) assert.equal(np.routes.get(o)?.route, 'ohttp', `${o} reached through the relay`);
+      assert.equal(inst.client.stats.unauthenticated, 0, 'every request with a pinned key');
+      assert.equal(inst.client.stats.pinned, inst.client.stats.viaRelay);
       assert.ok(mintGw.stats.requests > 0, 'the mint saw only its gateway');
       assert.ok(inst.client.stats.bytesDown > [...s.ciphers.values()].reduce((t, b) => t + b.byteLength, 0), 'segments came through the relay');
     } finally {
-      inst?.uninstall();
+      np?.uninstall();
       await relay.close();
       await mintGw.close();
       await ks.close();

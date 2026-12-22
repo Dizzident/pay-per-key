@@ -152,10 +152,12 @@ const seenSeeders = new Map<string, SeedOffer>();
 const relayName = (url: string) => config.relays.find((r) => r.url === url)?.name ?? url;
 const mirrorName = (url: string) => config.mirrors.find((m) => origin(m.url) === origin(url))?.name ?? (seenSeeders.has(origin(url)) ? `seeder ${seenSeeders.get(origin(url))!.name ?? short(npubEncode(seenSeeders.get(origin(url))!.seller), 14)}` : origin(url));
 const enabledRelays = () => config.relays.map((r) => r.url).filter((u) => !settings.disabledRelays.has(u));
-let pool = new RelayPool(enabledRelays());
+// Every signed record read may pin OHTTP gateway keys for the servers it names (GAPS V1).
+const newPool = () => Object.assign(new RelayPool(enabledRelays()), { onVerified: privacy.learn });
+let pool = newPool();
 function resetPool() {
   pool.close();
-  pool = new RelayPool(enabledRelays());
+  pool = newPool();
   videos.clear();
 }
 
@@ -500,6 +502,7 @@ async function watch(pk: string, d: string) {
   discover.watched(v); // kept only if the viewer keeps a history, and only in this browser
   // An old link to a creator's retired key opens the successor's announcement (GAPS D5).
   pk = v.pubkey;
+  privacy.focus(pk); // where signed records disagree about a server's OHTTP key, this creator's count
   await loadProfiles([pk]);
   const moved = identities.note(pk);
 

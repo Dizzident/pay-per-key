@@ -26,7 +26,8 @@ import { bytesToHex } from '../lib/iso.ts';
 import { CURATORS, DEMO, SITES, type SiteId } from '../tube/demo-content.ts';
 import { loadOrCreateCurator, publishList } from '../tube/curator.ts';
 import { POW, RelayPool, pubkeyOf } from '../tube/nostr.ts';
-import { creatorDir, entrustKeys, listCreators, loadOrCreateCreator, publishProfile, publishVideo } from '../tube/publish.ts';
+import { creatorDir, entrustKeys, listCreators, loadOrCreateCreator, publishProfile, publishVideo, refreshOhttpPins } from '../tube/publish.ts';
+import { fetchGatewayPins, type PinnedKey } from '../lib/ohttp.ts';
 import { startReleaseAgent } from '../tube/release-agent.ts';
 import { startWatchtower } from '../tube/watchtower.ts';
 import type { SignedManifest } from '../lib/manifest.ts';
@@ -93,7 +94,7 @@ async function service(name: string, script: string, args: string[], ready: stri
   }
   throw new Error(`${name} did not start`);
 }
-let ohttp: { relay: string; gateways: Record<string, string> } | undefined;
+let ohttp: { relay: string; gateways: Record<string, string>; keys: Record<string, PinnedKey[]> } | undefined;
 if (!a['no-ohttp']) {
   await mkdir(join(root, 'ohttp'), { recursive: true });
   const relayUrl = 'http://127.0.0.1:7501';
@@ -104,7 +105,10 @@ if (!a['no-ohttp']) {
     await service(`OHTTP gateway for ${m}`, './ohttp-gateway.ts', ['--target', m, '--port', String(port), '--key-file', join(root, 'ohttp', `mint-gateway-${i + 1}.key`)], `http://127.0.0.1:${port}/.well-known/ohttp-gateway`);
     gateways[new URL(m).origin] = `http://127.0.0.1:${port}/.well-known/ohttp-gateway`;
   }
-  ohttp = { relay: relayUrl, gateways };
+  // The mint gateways' keys, pinned for the wallet page (sites pin theirs, and their mirrors', in config.json).
+  const keys: Record<string, PinnedKey[]> = {};
+  for (const g of Object.values(gateways)) keys[g] = await fetchGatewayPins(g);
+  ohttp = { relay: relayUrl, gateways, keys };
 }
 process.on('exit', () => children.forEach((c) => c.kill()));
 // Open relays ask NIP-13 proof of work for what anyone can post free: comments and wanted notes (GAPS D2, D8).
@@ -289,6 +293,19 @@ if (!(await readFile(marker).then(() => true, () => false))) {
   }
   pool.close();
   await writeFile(doneFile, JSON.stringify([...done]));
+}
+
+// Pin every server's current OHTTP gateway keys in the creators' signed records
+// (GAPS V1): records made before keys were pinned, or since a key server,
+// mirror or release agent rotated its key, are re-signed. Viewers encrypt to
+// these keys only, so the relay cannot swap in its own.
+if (ohttp) {
+  const pool = new RelayPool(allRelays.map((r) => r.url));
+  for (const c of await listCreators(root)) {
+    const n = await refreshOhttpPins(root, c, pool).catch((e: Error) => (console.error(`could not refresh ${c.name}'s OHTTP pins: ${e.message}`), 0));
+    if (n) say(`${c.name}: re-signed ${n} record(s) with the current OHTTP gateway keys of its servers`);
+  }
+  pool.close();
 }
 
 console.log(`
