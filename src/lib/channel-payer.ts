@@ -412,9 +412,15 @@ export class ChannelPayer {
     });
   }
 
-  /** Open channels of a scope (a viewing), by id. */
+  /** Open channels of a scope (a viewing), by id, oldest first. */
   openIn(scope: string): string[] {
     return this.channels.filter((c) => c.scope === scope && c.state === 'open' && c.status === 'open').map((c) => c.channel_id);
+  }
+
+  /** What is left of an open channel for items not bought yet (capacity less used); 0 if it is full or not open. */
+  valueLeft(channelId: string): number {
+    const c = this.channels.find((x) => x.channel_id === channelId && x.state === 'open' && x.status === 'open');
+    return c ? Math.max(0, c.params.capacity - this.used(c)) : 0;
   }
 
   /**

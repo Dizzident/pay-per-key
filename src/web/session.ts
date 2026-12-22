@@ -305,10 +305,15 @@ export class KeySession {
     throw new Error(tampered ? 'mirror served tampered data (nothing paid)' : `no mirror could serve segment ${index} (nothing paid)`);
   }
 
-  /** This viewing's open channels (to the key server and to seeders), with the payer holding each. */
-  viewingChannels(): { channelId: string; payer: ChannelPayer }[] {
-    const out: { channelId: string; payer: ChannelPayer }[] = [];
-    for (const p of new Set([this.opts.channels, this.opts.seedPayer])) if (p) for (const id of p.openIn(this.scope)) out.push({ channelId: id, payer: p });
+  /**
+   * This viewing's open channels (to the key server and to seeders), oldest
+   * first for each payer, with the payer holding each and what is left in it
+   * for items not bought yet (0: full; it stays open until its receiver
+   * closes it).
+   */
+  viewingChannels(): { channelId: string; payer: ChannelPayer; left: number }[] {
+    const out: { channelId: string; payer: ChannelPayer; left: number }[] = [];
+    for (const p of new Set([this.opts.channels, this.opts.seedPayer])) if (p) for (const id of p.openIn(this.scope)) out.push({ channelId: id, payer: p, left: p.valueLeft(id) });
     return out;
   }
 
