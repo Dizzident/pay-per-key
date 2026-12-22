@@ -413,7 +413,7 @@ export async function startSeeder(o: SeederOptions) {
 
   const storage = o.storage
     ? await startStorage({
-        ...o.storage, dir: join(o.dir, 'storage'), unit, mintUrl: o.mintUrl, pay: (h, p, item, price) => receiver.pay(h, p, item, price), log: (m) => log(`${o.name}: ${m}`),
+        ...o.storage, dir: join(o.dir, 'storage'), unit, mintUrl: o.mintUrl, pay: async (h, p, item, price) => (await receiver.pay(h, p, item, price)).error, log: (m) => log(`${o.name}: ${m}`),
         // Endowment periods are claimed into the seeder's wallet, like channel earnings.
         endowment: { wallet: collector, deposit: (proofs) => vw.add(proofs) },
       })
@@ -501,17 +501,20 @@ export async function startSeeder(o: SeederOptions) {
           return send(402, `payment required: ${price} ${unit} per segment, by payment channel`, { 'X-PPK-Channels': '/channel/info', 'X-PPK-Price': `${price} ${unit}` });
         }
         let charge = price;
-        let err = await receiver.pay(header, path, sha, charge);
-        if (err?.startsWith('balance must cover') && Date.now() < previous.until && previous.price < price) {
+        let paid = await receiver.pay(header, path, sha, charge);
+        if (paid.error?.startsWith('balance must cover') && Date.now() < previous.until && previous.price < price) {
           charge = previous.price; // paid at the price it last saw advertised
-          err = await receiver.pay(header, path, sha, charge);
+          paid = await receiver.pay(header, path, sha, charge);
         }
-        if (err) return send(400, err);
-        stats.segmentsSold++;
+        if (paid.error !== undefined) return send(400, paid.error);
         stats.bytesServed += bytes.length;
-        v.sales++;
-        v.earned += charge;
-        v.lastUseful = v.lastSale = Date.now();
+        // An exact retry of the latest payment (its answer was lost) gets the bytes again, and is not a sale.
+        if (!paid.retry) {
+          stats.segmentsSold++;
+          v.sales++;
+          v.earned += charge;
+          v.lastUseful = v.lastSale = Date.now();
+        }
         return send(200, bytes, { 'Content-Type': 'video/mp2t', 'Content-Length': String(bytes.length) });
       }
       if (path === '/') return send(200, `${o.name}: paid seeder (${price} ${unit} per segment)\n`, { 'Content-Type': 'text/plain' });

@@ -491,16 +491,22 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     );
 
     const channelHeader = req.headers['x-ppk-channel'];
+    /** An exact retry of the latest channel payment (its answer was lost): the key again, but no sale, no commission, no referral. */
+    let retry = false;
     if (typeof channelHeader === 'string' && receivers.size) {
       // Channel payment: one signature, checked offline; no mint call. The channel's own mint's receiver takes it.
       const chRecv = receiverFor(parsePaymentHeader(channelHeader)?.channel_id ?? '') ?? receiver!;
-      const err = await chRecv.pay(channelHeader, path, `${m[1]}/${index}`, seg.price);
-      if (err) {
+      const paid = await chRecv.pay(channelHeader, path, `${m[1]}/${index}`, seg.price);
+      if (paid.error !== undefined) {
         stats.rejected++;
-        return send(400, err);
+        return send(400, paid.error);
       }
-      stats.keysSold++;
-      log(`sold key ${m[1]!.slice(0, 8)}…/${index} for ${seg.price} ${unit} by channel signature (offline)`);
+      retry = paid.retry;
+      if (retry) log(`served key ${m[1]!.slice(0, 8)}…/${index} again: an exact retry of the latest channel payment (not sold again)`);
+      else {
+        stats.keysSold++;
+        log(`sold key ${m[1]!.slice(0, 8)}…/${index} for ${seg.price} ${unit} by channel signature (offline)`);
+      }
     } else {
       const tokenHeader = req.headers['x-cashu'];
       const token = Array.isArray(tokenHeader) ? tokenHeader[0] : tokenHeader;
@@ -566,12 +572,14 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     }
 
     // Referral commission: credited only if the creator's terms for this video
-    // allow it for this site, and never more than the creator's maximum.
+    // allow it for this site, and never more than the creator's maximum. Only
+    // on a sale: a retry pays nothing, so it credits nothing and names no
+    // channel referrer.
     const extra: Record<string, string> = {};
     const referrer = String(req.headers['x-ppk-referrer'] ?? '');
     const asked = Number(req.headers['x-ppk-commission'] ?? 0);
     const terms = content.terms.commission;
-    if (/^[0-9a-f]{64}$/.test(referrer) && asked > 0 && terms && terms.max > 0 && (!terms.sites?.length || terms.sites.includes(referrer))) {
+    if (!retry && /^[0-9a-f]{64}$/.test(referrer) && asked > 0 && terms && terms.max > 0 && (!terms.sites?.length || terms.sites.includes(referrer))) {
       const percent = Math.min(asked, terms.max);
       const msat = Math.floor((seg.price * 1000 * percent) / 100);
       creditReferrer(referrer, msat);
