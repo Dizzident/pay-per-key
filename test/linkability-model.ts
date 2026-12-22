@@ -341,13 +341,15 @@ export function shape(evs: Ev[], tag: string, to: Observer): string[] {
 // ------------------------------------------------------------------ devices and scenarios
 
 /**
- * A device's channel store. `ever`: every channel it has stored, even one
- * since forgotten (e.g. given away at pagehide): what an observer can derive
- * from a channel does not go away when the viewer deletes it.
+ * A device's channel store: one localStorage entry. `ever`: every channel it
+ * has stored, even one since forgotten (e.g. given away at pagehide): what an
+ * observer can derive from a channel does not go away when the viewer
+ * deletes it. Read at once (`read`), as localStorage is.
  */
 export const memoryStore = (): ProofStore & { data?: string; ever: Map<string, StoredChannel> } => {
   const s: ProofStore & { data?: string; ever: Map<string, StoredChannel> } = {
     ever: new Map(),
+    read: () => s.data ?? null,
     load: async () => s.data ?? null,
     save: async (d) => {
       s.data = d;

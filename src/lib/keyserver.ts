@@ -171,7 +171,10 @@ function lockExpiry(secret: string): number {
   return Math.floor(Date.now() / 1000) + 7 * 86_400;
 }
 
-/** NIP-98-style HTTP auth: a fresh signed event naming the URL path and method. */
+/** How far an auth event's time may be from ours (seconds). */
+const AUTH_WINDOW = 120;
+
+/** NIP-98-style HTTP auth: a fresh signed event naming the URL path and method (the caller accepts each event once). */
 function httpAuth(header: string | undefined, method: string, path: string): NostrEvent | string {
   if (!header?.startsWith('Nostr ')) return 'missing Nostr authorization';
   let ev: NostrEvent;
@@ -182,7 +185,7 @@ function httpAuth(header: string | undefined, method: string, path: string): Nos
   }
   const tag = (n: string) => ev.tags.find((t) => t[0] === n)?.[1];
   if (ev.kind !== 27235 || !verifyEvent(ev)) return 'invalid authorization event';
-  if (Math.abs(Date.now() / 1000 - ev.created_at) > 120) return 'authorization too old';
+  if (Math.abs(Date.now() / 1000 - ev.created_at) > AUTH_WINDOW) return 'authorization too old';
   if (tag('method') !== method) return 'authorization is for another method';
   try {
     if (new URL(tag('u') ?? '').pathname !== path) return 'authorization is for another URL';
@@ -252,6 +255,8 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
    * is gone) credits the site its share of that too. Kept until the close.
    */
   const channelReferral = db.table<{ referrer: string; percent: number }>('channel-referral');
+  /** Auth events already accepted (by id), kept until they are too old to be accepted anyway: each is good for one claim. */
+  const authSeen = db.table<1>('auth-seen');
   const lockedPubkey = opts.locked ? secpPublicKey(opts.locked.privkey) : undefined;
   /** Secrets of locked proofs already accepted, kept until their lock expires (after that they are refused anyway). */
   const seen = {
@@ -491,16 +496,22 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     );
 
     const channelHeader = req.headers['x-ppk-channel'];
+    /** An exact retry of the latest channel payment (its answer was lost): the key again, but no sale, no commission, no referral. */
+    let retry = false;
     if (typeof channelHeader === 'string' && receivers.size) {
       // Channel payment: one signature, checked offline; no mint call. The channel's own mint's receiver takes it.
       const chRecv = receiverFor(parsePaymentHeader(channelHeader)?.channel_id ?? '') ?? receiver!;
-      const err = await chRecv.pay(channelHeader, path, `${m[1]}/${index}`, seg.price);
-      if (err) {
+      const paid = await chRecv.pay(channelHeader, path, `${m[1]}/${index}`, seg.price);
+      if (paid.error !== undefined) {
         stats.rejected++;
-        return send(400, err);
+        return send(400, paid.error);
       }
-      stats.keysSold++;
-      log(`sold key ${m[1]!.slice(0, 8)}…/${index} for ${seg.price} ${unit} by channel signature (offline)`);
+      retry = paid.retry;
+      if (retry) log(`served key ${m[1]!.slice(0, 8)}…/${index} again: an exact retry of the latest channel payment (not sold again)`);
+      else {
+        stats.keysSold++;
+        log(`sold key ${m[1]!.slice(0, 8)}…/${index} for ${seg.price} ${unit} by channel signature (offline)`);
+      }
     } else {
       const tokenHeader = req.headers['x-cashu'];
       const token = Array.isArray(tokenHeader) ? tokenHeader[0] : tokenHeader;
@@ -566,12 +577,14 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     }
 
     // Referral commission: credited only if the creator's terms for this video
-    // allow it for this site, and never more than the creator's maximum.
+    // allow it for this site, and never more than the creator's maximum. Only
+    // on a sale: a retry pays nothing, so it credits nothing and names no
+    // channel referrer.
     const extra: Record<string, string> = {};
     const referrer = String(req.headers['x-ppk-referrer'] ?? '');
     const asked = Number(req.headers['x-ppk-commission'] ?? 0);
     const terms = content.terms.commission;
-    if (/^[0-9a-f]{64}$/.test(referrer) && asked > 0 && terms && terms.max > 0 && (!terms.sites?.length || terms.sites.includes(referrer))) {
+    if (!retry && /^[0-9a-f]{64}$/.test(referrer) && asked > 0 && terms && terms.max > 0 && (!terms.sites?.length || terms.sites.includes(referrer))) {
       const percent = Math.min(asked, terms.max);
       const msat = Math.floor((seg.price * 1000 * percent) / 100);
       creditReferrer(referrer, msat);
@@ -587,46 +600,67 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     return send(200, keyBytes, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', ...extra });
   }
 
+  /** Claims run one at a time per site: each reads what is owed after the last one has debited it. */
+  const claiming = new Map<string, Promise<void>>();
+  function oneClaimAtATime(site: string, fn: () => Promise<void>): Promise<void> {
+    const p = (claiming.get(site) ?? Promise.resolve()).then(fn, fn);
+    claiming.set(site, p);
+    const done = () => void (claiming.get(site) === p && claiming.delete(site));
+    p.then(done, done);
+    return p;
+  }
+
   /**
    * A site collects what it is owed. It proves it is the site (a signed event
-   * from its Nostr key) and names a key to lock the payout to, so the payout
-   * is useless to anyone who intercepts it. The creator pays the swap fees.
+   * from its Nostr key, accepted once) and names a key to lock the payout to,
+   * so the payout is useless to anyone who intercepts it. The creator pays the
+   * swap fees. A site's claims run one at a time, and the payout is debited
+   * from the record as it is when the payout is made, so a credit that lands
+   * during the claim (the surplus of a channel it closes, say) is kept.
    */
   async function claim(req: IncomingMessage, send: (s: number, b: string, h?: Record<string, string>) => void) {
     const json = { 'Content-Type': 'application/json' };
     const auth = httpAuth(req.headers.authorization, 'POST', '/referrals/claim');
     if (typeof auth === 'string') return send(401, JSON.stringify({ error: auth }), json);
+    if (authSeen.has(auth.id)) return send(401, JSON.stringify({ error: 'authorization already used' }), json);
+    authSeen.put(auth.id, 1, auth.created_at + AUTH_WINDOW + 60);
     const payout = auth.tags.find((t) => t[0] === 'payout')?.[1] ?? '';
     if (!/^0[23][0-9a-f]{64}$/.test(payout)) return send(400, JSON.stringify({ error: 'payout must be a compressed secp256k1 public key' }), json);
-    const r = referralNow(auth.pubkey);
-    const sats = Math.floor(r.owedMsat / 1000);
-    if (sats < 1) return send(200, JSON.stringify({ paid: 0, owedMsat: r.owedMsat }), json);
-    await flush();
-    // Paid from the primary mint (the one sites are told about). Channel
-    // income is only cash once a channel closes. If we are short, close idle
-    // channels (largest first) to raise it; otherwise the commission stays
-    // owed until the next close.
-    await receiver?.closeIdle(() => primary.balance > sats, (opts.channels?.idleSec ?? 20) * 1000);
-    try {
-      const lock = new P2PKBuilder().addLockPubkey(payout).toOptions();
-      const token = await primary.payOut(sats, {
-        lock,
-        also: (t) => {
-          r.owedMsat -= sats * 1000;
-          r.paid += sats;
-          // The payout is kept with the debt: if this answer never reaches the
-          // site, GET /referrals/<site> shows it again (only the site can spend it).
-          r.lastPayout = t;
-          referrals.put(auth.pubkey, r);
-        },
-      });
-      if (!token) throw new Error(`the purse holds ${primary.balance} ${unit}`);
-      stats.commissionPaid += sats;
-      log(`paid ${sats} ${unit} commission to site ${auth.pubkey.slice(0, 8)}, locked to its payout key`);
-      return send(200, JSON.stringify({ paid: sats, token, owedMsat: r.owedMsat }), json);
-    } catch (e) {
-      return send(503, JSON.stringify({ error: `cannot pay out yet: ${(e as Error).message}`, owedMsat: r.owedMsat }), json);
-    }
+    const site = auth.pubkey;
+    return oneClaimAtATime(site, async () => {
+      const sats = Math.floor(referralNow(site).owedMsat / 1000);
+      if (sats < 1) return send(200, JSON.stringify({ paid: 0, owedMsat: referralNow(site).owedMsat }), json);
+      await flush();
+      // Paid from the primary mint (the one sites are told about). Channel
+      // income is only cash once a channel closes. If we are short, close idle
+      // channels (largest first) to raise it; otherwise the commission stays
+      // owed until the next close.
+      await receiver?.closeIdle(() => primary.balance > sats, (opts.channels?.idleSec ?? 20) * 1000);
+      let owedMsat: number | undefined;
+      try {
+        const lock = new P2PKBuilder().addLockPubkey(payout).toOptions();
+        const token = await primary.payOut(sats, {
+          lock,
+          also: (t) => {
+            // Read again here, in the payout's transaction: credits made since the claim began stay owed.
+            const r = referralNow(site);
+            r.owedMsat -= sats * 1000;
+            r.paid += sats;
+            // The payout is kept with the debt: if this answer never reaches the
+            // site, GET /referrals/<site> shows it again (only the site can spend it).
+            r.lastPayout = t;
+            referrals.put(site, r);
+            owedMsat = r.owedMsat;
+          },
+        });
+        if (!token) throw new Error(`the purse holds ${primary.balance} ${unit}`);
+        stats.commissionPaid += sats;
+        log(`paid ${sats} ${unit} commission to site ${site.slice(0, 8)}, locked to its payout key`);
+        return send(200, JSON.stringify({ paid: sats, token, owedMsat: owedMsat ?? referralNow(site).owedMsat }), json);
+      } catch (e) {
+        return send(503, JSON.stringify({ error: `cannot pay out yet: ${(e as Error).message}`, owedMsat: referralNow(site).owedMsat }), json);
+      }
+    });
   }
 
   const server = createServer((req, res) => {

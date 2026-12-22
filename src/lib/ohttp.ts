@@ -51,6 +51,22 @@ export type OhttpMode = 'require' | 'prefer' | 'off';
 /** A request made ready in advance, to send in one synchronous call (as a page goes, where nothing async can run). Its answer is not read. */
 export interface Prepared {
   send(): void;
+  /**
+   * Bytes of the body it sends: keepalive requests in flight from one page
+   * share a 64 KiB budget for their bodies (Fetch standard), and a request
+   * past it fails without a word. Undefined: not known.
+   */
+  size?: number;
+}
+
+/** Bytes of a request body, where they can be counted without reading it (undefined otherwise). */
+export function bodySize(body: BodyInit | null | undefined): number | undefined {
+  if (body === undefined || body === null) return 0;
+  if (typeof body === 'string') return new TextEncoder().encode(body).byteLength;
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return body.byteLength;
+  if (typeof Blob !== 'undefined' && body instanceof Blob) return body.size;
+  if (body instanceof URLSearchParams) return new TextEncoder().encode(body.toString()).byteLength;
+  return undefined;
 }
 
 // ------------------------------------------------------------ pinned keys
@@ -473,6 +489,7 @@ export class OhttpClient {
     const url = `${this.relay}/relay?gateway=${encodeURIComponent(gateway)}`;
     let sent = false;
     return {
+      size: (outer.body as ArrayBuffer).byteLength,
       send: () => {
         if (sent) return;
         sent = true;
@@ -579,7 +596,7 @@ export function installOhttp(opts: OhttpOptions): { client: OhttpClient; prepare
    */
   const prepare = async (url: string, init?: RequestInit): Promise<Prepared | undefined> => {
     const origin = originOf(url);
-    const plain: Prepared = { send: () => void original(url, { ...init, keepalive: true, credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' }).then((r) => void r.body?.cancel(), () => undefined) };
+    const plain: Prepared = { size: bodySize(init?.body), send: () => void original(url, { ...init, keepalive: true, credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' }).then((r) => void r.body?.cancel(), () => undefined) };
     if (mode === 'off' || direct.has(origin)) return plain;
     const keys = await client.keysFor(client.gatewayFor(origin));
     if ('clients' in keys) return client.prepare(url, init);

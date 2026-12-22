@@ -45,7 +45,7 @@ const open = (w: string) =>
   ViewerWallet.open(config.mint, {
     unit,
     walletOptions: seedOptions(w, counters),
-    store: { load: async () => localStorage.getItem(`${P}proofs`), save: async (d) => localStorage.setItem(`${P}proofs`, d) },
+    store: { load: async () => localStorage.getItem(`${P}proofs`), save: async (d) => localStorage.setItem(`${P}proofs`, d), read: () => localStorage.getItem(`${P}proofs`) },
   });
 let wallet = await open(words);
 
