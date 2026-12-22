@@ -210,7 +210,7 @@ Key servers scale out too:
 
 ## What this costs, and what is left
 
-- **Purchases on one channel are linkable (V2).** The creator sees one pseudonym buy a series of keys. A channel per viewing, the app's default, links nothing beyond one viewing: see "Linkability" below. Longer channels (one per creator and day) save mint load and link every viewing on them.
+- **Purchases on one channel are linkable (V2).** The creator sees one pseudonym buy a series of keys. A channel per viewing links nothing beyond one viewing by the identifiers the test checks, with the exceptions an independent review found: see "Linkability" below. The app's default stays `online`. Longer channels (one per creator and day) save mint load and link every viewing on them.
 - **The creator must close in time (T2).** After expiry the viewer can take back everything, including what it paid. The key server closes channels 5 minutes before expiry, and the test "takes everything back after expiry" shows what happens if it doesn't.
 
   A **watchtower** (`src/tube/watchtower.ts`) now covers a key server that is down. With the `channels.watchtower` option, the key server hands the tower, for each channel whose balance went up and that has been idle for `idleSec` (default 60 s) or is within `nearSec` (default 10 min) of its deadline, the close itself: a complete `/v1/swap` request at the latest balance with both signatures (`SpilmanReceiver.closeSwapRequest`), signed with the creator's tower-account key, to submit at expiry − `leadSec` (default 120 s, after the key server's own close). The tower's fee for a new channel is paid from the key server's purse; with no float, the channel is not watched. The tower can only make the mint pay both parties their deterministic outputs, each locked to its owner. When the key server comes back, it finds the funding spent and recovers its outputs from the mint (NUT-09), and the viewer does the same (test `a watchtower closes the channels of a key server that died`). A rerandomized close is the same to the tower (it posts the swap, `rerandomize: true` included); the key server then reads the mint's `R` for the spent funding (NUT-07) and restores its outputs at the derived points (tested in `test/spilman-rerandomized.test.ts`). A blocked ordinary channel cannot be closed by the tower either.
@@ -220,7 +220,7 @@ Key servers scale out too:
 - **The draft is followed exactly, in both its modes (E5).** See "NUT-XX: what is exact" below. Still missing: its planned V3 extension.
 - **Checking is CPU-bound in JavaScript (E2).** Use a native library in production, and let viewers sign ahead.
 
-## Linkability: a channel per viewing links nothing more than a token per key
+## Linkability: a channel per viewing, against a token per key
 
 Privacy comes first: the app's default payment mode may change only to one shown to link nothing more than `online` (a fresh bearer token per key). `test/linkability.test.ts` is that test. It runs real viewings against the local mint through the app's own purchase code (`KeySession`, `ChannelPayer`), records every request each observer receives (body, headers, its own answers, time), and links two requests when they share an identifier the observer can see or compute:
 
@@ -235,7 +235,7 @@ The ground truth is the activity each request was made for: viewing A, viewing B
 |---|---|---|---|---|
 | `online`: a token per key | none | none | none | (none used) |
 | a channel per creator, reused (as V2 describes) | **A–B** | none | **A–B** | none |
-| **a channel per viewing** (default) | none | none | none | none |
+| **a channel per viewing** | none | none | none | none |
 | a channel per viewing, tab closed mid-viewing | none | none | none | none (one upload: the final balance) |
 | control: that viewing's change taken back later | **A–later** | none | **A–later** | none |
 
@@ -257,6 +257,21 @@ What the test does not count, and is the same or smaller than `online`:
 - **Amounts.** The mint sees a channel's size at funding and the split at close: the creator's part (what this viewing paid) and the viewer's change. With tokens it sees, swap by swap, a price-sized payment and the wallet's change. Both are standard denominations; neither links two viewings by an identifier. A viewer who signs ahead (`ahead` other than 1) pays in larger steps than others and stands out to the key server.
 - **Within a viewing**, a channel links purchases by its id, where tokens linked them by timing and content id. The baseline counts the viewing as linked either way.
 - **The rerandomized close** (`rerandomize: true`, V3) tells the mint the swap is a channel close; an ordinary close tells it too (a 2-of-2 `SIG_ALL` swap). Neither links viewings (the 3341 run above).
+
+
+### Independent review (2026-12-22): not yet good enough to be the default
+
+A separate review of the claim above (not by the code's author) confirmed every identifier link the test checks, and its fix of two leaks that helped every mode (NUT-07 on swept change; DLEQ in `online` tokens). It found channel-only links the test does not model:
+
+1. **Clock skew** (key server; worse than `online`). `setup_timestamp` is the viewer's own clock to the second, so a device whose clock is off by, say, 23 s is tagged across every viewing at every creator, and colluding key servers can join them. `online` sends no viewer timestamp. Fix: take the time from the offer, or round it coarsely.
+2. **Keyset choice** (key server + mint; worse than `online`). The viewer takes the offer's `keyset_id`, and the sweep puts its change into that keyset, so a key server on a mint with several active keysets can mark a viewing's change and recognise it when spent. Fix: sweep and refund into the wallet's own keyset, and refuse offers in any other.
+3. **Leftover channels** (key server, key server + mint). Closing the tab or reloading, probably the commonest way a viewing ends, leaves the channel open, and a key server can force the same by refusing or ignoring a close. The money then comes back only when the viewer clicks "Close all", which links that viewing to that moment, and all such viewings to each other (one burst). `online` never forces a choice between money and privacy.
+4. **Denominations** (key server + mint; weak). Together they can identify the viewer's funding swap and its change, and the denominations of that change can bridge to the next funding.
+5. **Amounts within one viewing** (mint). The funding (rest of the video × price) points to candidate videos, and the close shows what the viewing paid; `online` needs timing to learn as much. Halving the funding when the wallet is short shows a low balance.
+6. **`ahead` and budget** (key server; opt-in). With `ahead` above 1, signatures reveal the viewer's budget, a persistent setting.
+7. **Still-carried DLEQ** in locked-mode and release-agent tokens (one viewing only; low).
+
+Not modelled by the test: timestamps, keyset ids, amounts, timing, an anonymity set of many viewers, dishonest key servers or mints, and the paths it never runs (seeders, multi-mint, release agents, sponsorship ending mid-viewing, halving, several leftovers, refunds after expiry). The default goes back to `online` until 1–3 are fixed and the test covers them.
 
 ## NUT-XX: what is exact
 

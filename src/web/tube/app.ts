@@ -130,7 +130,7 @@ const settings = {
   disabledMirrors: new Set(store.get<string[]>('disabledMirrors', [])),
   subs: new Set(store.get<string[]>('subs', [])),
   // A channel per viewing: links nothing more than per-segment tokens (test/linkability.test.ts) at ~4 mint swaps per video instead of 2 per key.
-  mode: store.get<'online' | 'locked' | 'channel'>('mode', 'channel'),
+  mode: store.get<'online' | 'locked' | 'channel'>('mode', 'online'), // privacy first: channels stay opt-in until shown to link nothing more (GAPS V2)
   budget: store.get<number>('budget', 40),
   /** Channel mode: keys prepaid per signature (1, 8, or 0 for the whole video). */
   ahead: store.get<number>('ahead', 1),
@@ -1038,7 +1038,7 @@ function network() {
     h('h2', {}, 'Paying'),
     mode('online', 'Per segment', '(a fresh ecash token for each key)'),
     mode('locked', 'Prepaid batch', '(one swap up front, locked to the creator; fewer fees, but unused keys stay locked for an hour)'),
-    mode('channel', 'Payment channel', '(a new channel for each video: one swap to open, a signature per key and no mint call, closed when you leave the video; links nothing more than per-segment tokens)'),
+    mode('channel', 'Payment channel', '(a new channel for each video: one swap to open, a signature per key and no mint call, closed when you leave the video. Far fewer mint operations, but a few links per-segment tokens do not allow: see GAPS V2)'),
     ...(channels?.list().length
       ? [
           h('h3', {}, 'Payment channels'),

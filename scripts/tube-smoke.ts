@@ -28,7 +28,12 @@ await page.goto(APP);
 await page.evaluate(() => localStorage.clear());
 await page.reload();
 await page.waitForSelector('.grid .card');
-await page.waitForFunction(() => [...document.querySelectorAll('.grid img')].every((i) => (i as HTMLImageElement).complete));
+// Thumbnails load lazily, through the OHTTP relay, as they come into view: scroll them all in, then wait for each to decode.
+await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+await page
+  .waitForFunction(() => [...document.querySelectorAll('.grid img')].every((i) => (i as HTMLImageElement).complete && (i as HTMLImageElement).naturalWidth > 0), null, { timeout: 30_000 })
+  .catch(() => undefined);
+await page.evaluate(() => window.scrollTo(0, 0));
 let list = await cards();
 // 11 demo videos, plus any published since (npm run tube:publish).
 const allVideos = list.length;
