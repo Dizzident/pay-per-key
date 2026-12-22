@@ -155,7 +155,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
   });
   const storage = await startStorage({
     ...o.storage, dir: join(o.dir, 'storage'), unit, mintUrl: o.mintUrl,
-    pay: (h, p, item, price) => receiver.pay(h, p, item, price), log: (m) => log(`${o.name}: ${m}`),
+    pay: async (h, p, item, price) => (await receiver.pay(h, p, item, price)).error, log: (m) => log(`${o.name}: ${m}`),
   });
   const pieceFile = (sha: string) => join(o.dir, 'storage', 'pieces', sha);
 
@@ -307,9 +307,10 @@ export async function startSearchNode(o: SearchNodeOptions) {
       const header = req.headers['x-ppk-channel'];
       if (typeof header !== 'string') return send(402, 'pay by channel', { 'X-PPK-Channels': '/channel/info' });
       const amount = Number(fee[1]);
-      const err = await receiver.pay(header, path, `relay-fee/${fee[2]}`, amount);
-      if (err) return send(400, err);
-      stats.relayEarned += amount;
+      const paid = await receiver.pay(header, path, `relay-fee/${fee[2]}`, amount);
+      if (paid.error) return send(400, paid.error);
+      // An exact retry is served again, not paid again (docs/CHANNELS.md, "Retries are safe").
+      if (!paid.retry) stats.relayEarned += amount;
       return send(200, JSON.stringify({ paid: amount }), json);
     }
     const m = /^\/dsearch\/([0-9a-f]{64})\/(manifest|lookup|docs|shard\/([td])\/(\d+)|pack\/(\d+))$/.exec(path);
