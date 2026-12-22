@@ -107,7 +107,16 @@ What the numbers say:
 - **The relay carries all the video.** At 4 ms of CPU per MB, one core relays about 250 MB/s. The 18% overhead on small videos is the 1 KiB padding floor on key and mint messages. Large segments are padded by at most 12% (Padmé); here 1.9% in total.
 - **A relay elsewhere on the internet adds its hop to every request.** With 25 ms between relay and gateway (`--hop 25`, 7 runs, load average 3) at 50 ms latency, each request through the relay took about 28 ms more: the first key came 197 ms later (514 ms against 317 ms for Game of Life, 499 against 308 for the short video), and a segment fetched, paid and checked 110 ms later (405 against 287 ms). Per-segment payment makes four requests a segment (the segment, the 402, a swap at the mint, the paid request), so a payment channel that skips the 402 and the mint (CHANNELS.md) would halve that. The relay's CPU was the same: 1.6 ms per request, 3.3 ms per MB.
 
-**Decision (2026-12-21): OHTTP is the default** (Network & wallet → Network privacy → Required), for key purchases, segments, seeders, release agents and the mint. Under the rule that privacy comes first, a first frame later by one round trip, and a few milliseconds a request, are an acceptable price for no server seeing the viewer's address. **Off** remains for viewers who want the speed. Browser figures (`PPK_BENCH_OHTTP=off|require` with `scripts/bench-player.ts` against the demo; it now also reports the relay's requests, bytes and CPU) have not been run yet.
+**Decision (2026-12-21): OHTTP is the default** (Network & wallet → Network privacy → Required), for key purchases, segments, seeders, release agents and the mint. Under the rule that privacy comes first, a first frame later by one round trip, and a few milliseconds a request, are an acceptable price for no server seeing the viewer's address. **Off** remains for viewers who want the speed. In the browser (`PPK_BENCH_OHTTP=off|require PPK_BENCH_MODES=online tsx scripts/bench-player.ts --runs 3`, Brave headless against the demo, Game of Life, medians of 3):
+
+| latency per request | | first frame | segment fetched, paid and checked |
+|---|---|---|---|
+| 0 ms | direct | 277 ms | 90 ms |
+| 0 ms | OHTTP | 289 ms | 100 ms |
+| 50 ms | direct | 512 ms | 225 ms |
+| 50 ms | OHTTP | 630 ms (one run 1,039 ms) | 229 ms |
+
+For one viewing the relay carried 37 requests and 14.8 MB, using 45–61 ms of CPU. The browser made no request to a key server, mirror, seeder or the mint except through the relay, and since 2026-12-22 that includes thumbnails. Before that, the app loaded them as plain `<img>` requests, so mirrors saw the viewer's address with every thumbnail, and on For you or search results the set of thumbnails reflects what the viewer is shown. They are now fetched through the same wrapper and shown from a blob URL, still lazily. Nostr relays are still contacted directly over WebSocket (GAPS V1).
 
 Timing mitigation measured (`--paced --batch 3`): buying keys three at a time turns one key request every 4 s into two bursts (keys 1–3 at 0.7–2.0 s, keys 4–5 at 8.8–10.3 s). The first frame is unchanged, since key 0 is still bought alone. The cost is up to two unwatched keys when a viewer stops. It is not the default (see TUBE.md).
 

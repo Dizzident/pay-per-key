@@ -216,17 +216,48 @@ function avatar(pk: string, size = 36) {
   return h('span', { class: 'avatar', style: `width:${size}px;height:${size}px;background:hsl(${hue} 55% 38%);font-size:${size * 0.38}px` }, initials);
 }
 
-/** An <img> that falls through its candidate URLs (skipping mirrors the viewer switched off). */
+/**
+ * An <img> that falls through its candidate URLs (skipping mirrors the viewer
+ * switched off). Fetched with the page's fetch, which goes through the OHTTP
+ * relay (network-privacy.ts), not as a plain image request: otherwise the
+ * mirror would see the viewer's address with every thumbnail, and on For you
+ * or search results the set of thumbnails shows what the viewer is shown.
+ * Loaded only when it comes into view, like loading="lazy".
+ */
+const thumbObserver = typeof IntersectionObserver === 'function'
+  ? new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        if (!e.isIntersecting) continue;
+        thumbObserver?.unobserve(e.target);
+        (e.target as HTMLImageElement & { load?: () => void }).load?.();
+      }
+    }, { rootMargin: '200px' })
+  : undefined;
 function thumb(v: VideoInfo) {
   const urls = v.thumbnails.map(safeUrl).filter((u): u is string => !!u && !settings.disabledMirrors.has(origin(u)));
-  const img = h('img', { alt: '', loading: 'lazy' });
-  let i = 0;
-  const next = () => {
-    if (i < urls.length) img.src = urls[i++]!;
-    else img.replaceWith(h('div', { class: 'nothumb' }, 'no preview'));
+  const img = h('img', { alt: '' }) as HTMLImageElement & { load?: () => void };
+  const give = () => img.replaceWith(h('div', { class: 'nothumb' }, 'no preview'));
+  img.load = async () => {
+    for (const url of urls) {
+      try {
+        const r = await fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer' });
+        const type = r.headers.get('content-type') ?? '';
+        if (!r.ok || (type && !type.startsWith('image/'))) continue;
+        const blob = await r.blob();
+        const src = URL.createObjectURL(blob.type.startsWith('image/') ? blob : new Blob([blob], { type: 'image/jpeg' }));
+        img.onload = () => URL.revokeObjectURL(src);
+        img.onerror = () => URL.revokeObjectURL(src);
+        img.src = src;
+        return;
+      } catch {
+        // next mirror (unreachable, or no OHTTP gateway while OHTTP is required)
+      }
+    }
+    give();
   };
-  img.onerror = next;
-  next();
+  if (!urls.length) queueMicrotask(give);
+  else if (thumbObserver) thumbObserver.observe(img);
+  else void img.load();
   return img;
 }
 
