@@ -100,29 +100,45 @@ test('key server: credits commission only within the creator’s terms, pays out
   const ks = await startKeyServer({ outDir: out, mintUrl: MINT, referralEpochSec: 4 });
   try {
     const pkg = await packageContent({ generateSeconds: 8, title: 'c', segmentSeconds: 4, pricePerSegment: 5, unit: 'sat', keyServer: ks.url, mints: [MINT], creator: generateCreatorKeys(), outDir: out });
-    const siteSk = newSk();
-    const sitePk = pubkeyOf(siteSk);
-    await writeFile(join(pkg.privateDir, 'terms.json'), JSON.stringify({ commission: { max: 10, sites: [sitePk] } }));
     const viewer = await ViewerWallet.open(MINT);
-    await viewer.topUp(40);
+    await viewer.topUp(100);
     const buy = async (i: number, headers: Record<string, string>) => {
       const { token } = await viewer.pay(5);
       return fetch(`${ks.url}/content/${pkg.contentId}/key/${i}`, { headers: { 'X-Cashu': token, ...headers } });
     };
-    // Start just after an epoch boundary, so the buys below fall in one epoch.
-    await new Promise((r) => setTimeout(r, 4000 - (Date.now() % 4000) + 50));
-    // Asks 50%: gets the creator's maximum, 10% of 5 sat = 500 msat.
-    let res = await buy(0, { 'X-PPK-Referrer': sitePk, 'X-PPK-Commission': '50' });
-    assert.equal(res.status, 200);
-    assert.equal(res.headers.get('X-PPK-Commission-Credited'), '500');
-    // A site the creator did not list gets nothing.
-    res = await buy(1, { 'X-PPK-Referrer': pubkeyOf(newSk()), 'X-PPK-Commission': '10' });
-    assert.equal(res.headers.get('X-PPK-Commission-Credited'), null);
-    // Again for the listed site: 1000 msat owed in total.
-    res = await buy(0, { 'X-PPK-Referrer': sitePk, 'X-PPK-Commission': '10' });
-    assert.equal(res.headers.get('X-PPK-Commission-Credited'), '500');
-    assert.deepEqual(await (await fetch(`${ks.url}/referrals/${sitePk}`)).json(), { owedMsat: 0, paid: 0 }, 'not visible during the epoch it was earned in');
-    await new Promise((r) => setTimeout(r, 4000 - (Date.now() % 4000) + 50));
+    const EPOCH_MS = 4000;
+    const epochOf = (ms: number) => Math.floor(ms / EPOCH_MS);
+    // The three buys and the look at what is owed must all fall in one epoch. Under load
+    // (each buy is a mint swap) they can straddle a boundary: then try again, with a new
+    // site, so nothing credited in the failed attempt counts. Every attempt asserts the same.
+    let siteSk = '';
+    let sitePk = '';
+    for (let attempt = 1; ; attempt++) {
+      siteSk = newSk();
+      sitePk = pubkeyOf(siteSk);
+      await writeFile(join(pkg.privateDir, 'terms.json'), JSON.stringify({ commission: { max: 10, sites: [sitePk] } }));
+      // Start just after an epoch boundary.
+      await new Promise((r) => setTimeout(r, EPOCH_MS - (Date.now() % EPOCH_MS) + 50));
+      const epoch = epochOf(Date.now());
+      // Asks 50%: gets the creator's maximum, 10% of 5 sat = 500 msat.
+      let res = await buy(0, { 'X-PPK-Referrer': sitePk, 'X-PPK-Commission': '50' });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('X-PPK-Commission-Credited'), '500');
+      // A site the creator did not list gets nothing.
+      res = await buy(1, { 'X-PPK-Referrer': pubkeyOf(newSk()), 'X-PPK-Commission': '10' });
+      assert.equal(res.headers.get('X-PPK-Commission-Credited'), null);
+      // Again for the listed site: 1000 msat owed in total.
+      res = await buy(0, { 'X-PPK-Referrer': sitePk, 'X-PPK-Commission': '10' });
+      assert.equal(res.headers.get('X-PPK-Commission-Credited'), '500');
+      const seen = await (await fetch(`${ks.url}/referrals/${sitePk}`)).json();
+      // Answered within the epoch the credits were earned in (same machine, same clock): the check is valid.
+      if (epochOf(Date.now()) === epoch) {
+        assert.deepEqual(seen, { owedMsat: 0, paid: 0 }, 'not visible during the epoch it was earned in');
+        break;
+      }
+      assert.ok(attempt < 5, `the buys straddled an epoch boundary ${attempt} times in a row`);
+    }
+    await new Promise((r) => setTimeout(r, EPOCH_MS - (Date.now() % EPOCH_MS) + 50));
     assert.deepEqual(await (await fetch(`${ks.url}/referrals/${sitePk}`)).json(), { owedMsat: 1000, paid: 0 }, 'visible from the next epoch');
 
     const payout = newSecpKey();
