@@ -10,6 +10,8 @@
  */
 import { rm, mkdir, writeFile, readFile, readdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { extname } from 'node:path';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -48,6 +50,8 @@ const { values: a } = parseArgs({
     fresh: { type: 'boolean', default: false },
     /** Segments per second each mirror serves before answering "busy" (default: unlimited). */
     'mirror-capacity': { type: 'string' },
+    /** Run without the OHTTP relay and the mint's gateway (GAPS V1): every server then sees viewers' addresses. */
+    'no-ohttp': { type: 'boolean', default: false },
   },
 });
 const capacity = a['mirror-capacity'] ? { perSecond: Number(a['mirror-capacity']), replicationPerSecond: Math.max(1, Math.ceil(Number(a['mirror-capacity']) / 2)) } : {};
@@ -72,6 +76,37 @@ for (const s of SITES) sitePk.set(s.id, (await loadSiteIdentity(join(root, 'site
 const censored = creators.filter((c) => c.demo.censored).map((c) => pubkeyOf(c.creator.nostrSk));
 
 const say = (m: string) => console.log(m);
+
+// Network privacy (GAPS V1, D9): an Oblivious HTTP relay run by an independent
+// operator, in its own process, and a gateway in front of each mint, run by
+// the mint's operator (Nutshell serves none itself). Key servers, mirrors and
+// seeders serve their own gateways. Viewers' requests reach them through the
+// relay, so none of them sees a viewer's address, and the relay sees no request.
+const children: ChildProcess[] = [];
+async function service(name: string, script: string, args: string[], ready: string) {
+  const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(new URL(script, import.meta.url)), ...args], { stdio: ['ignore', 'inherit', 'inherit'] });
+  children.push(child);
+  for (let i = 0; i < 100; i++) {
+    if (await fetch(ready).then((r) => r.ok, () => false)) return;
+    if (child.exitCode !== null) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`${name} did not start`);
+}
+let ohttp: { relay: string; gateways: Record<string, string> } | undefined;
+if (!a['no-ohttp']) {
+  await mkdir(join(root, 'ohttp'), { recursive: true });
+  const relayUrl = 'http://127.0.0.1:7501';
+  await service('OHTTP relay', './ohttp-relay.ts', ['--port', '7501'], `${relayUrl}/stats`);
+  const gateways: Record<string, string> = {};
+  for (const [i, m] of allMints.entries()) {
+    const port = 7502 + i;
+    await service(`OHTTP gateway for ${m}`, './ohttp-gateway.ts', ['--target', m, '--port', String(port), '--key-file', join(root, 'ohttp', `mint-gateway-${i + 1}.key`)], `http://127.0.0.1:${port}/.well-known/ohttp-gateway`);
+    gateways[new URL(m).origin] = `http://127.0.0.1:${port}/.well-known/ohttp-gateway`;
+  }
+  ohttp = { relay: relayUrl, gateways };
+}
+process.on('exit', () => children.forEach((c) => c.kill()));
 // Open relays ask NIP-13 proof of work for what anyone can post free: comments and wanted notes (GAPS D2, D8).
 const relayA = await startRelay({ name: 'Relay A', port: 7001, dataFile: join(root, 'relay-a.jsonl'), minPow: POW, log: say });
 const relayB = await startRelay({ name: 'Relay B', port: 7002, dataFile: join(root, 'relay-b.jsonl'), blockedAuthors: censored, minPow: POW, log: say });
@@ -148,7 +183,7 @@ setInterval(() => void startKeyServers(), 5000).unref();
 // The sites. The app is the same static files for each, branded by its policy.
 const { tube, vault } = await buildWeb();
 // The viewer's wallet on its own origin (V5): sites ask it for money; it never runs their code.
-await writeFile(join(vault, 'config.json'), JSON.stringify({ mint }));
+await writeFile(join(vault, 'config.json'), JSON.stringify({ mint, ...(ohttp ? { ohttp } : {}) }));
 const vaultServer = createServer(async (req, res) => {
   const path = new URL(req.url ?? '/', 'http://x').pathname.replace(/^\/$/, '/index.html');
   const types: Record<string, string> = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.map': 'application/json' };
@@ -172,6 +207,7 @@ for (const s of SITES) {
     mint,
     viewerMints: allMints,
     vault: vaultUrl,
+    ohttp,
     claimEveryMs: 15_000,
     log: say,
   });
@@ -260,6 +296,7 @@ Network up:
   general relays ${generalRelays.map((r) => `${r.url} (${r.name}: ${r.note})`).join('\n                 ')}
   mirrors        ${mirrors.map((m) => `${m.url} (${m.name}: ${m.note})`).join('\n                 ')}
   mint           ${mint}
+  OHTTP          ${ohttp ? `relay ${ohttp.relay} (an independent operator: sees addresses, not requests); mint gateway${allMints.length > 1 ? 's' : ''} ${Object.values(ohttp.gateways).join(', ')}` : 'off (--no-ohttp): servers see viewers\' addresses'}
 
 Sites (same open network, different rules):
 ${sites.map((s) => `  ${s.url}/  ${s.spec.policy(creatorPk).name}${s.relayUrl ? ` (relay ${s.relayUrl})` : ''}  policy: ${s.policyFile}`).join('\n')}
@@ -302,6 +339,7 @@ const shutdown = async () => {
   for (const x of releaseAgents) await x.close();
   for (const ks of running.values()) await ks.close();
   vaultServer.close();
+  for (const c of children) c.kill();
   await Promise.all([relayA.close(), relayB.close(), mirrorA.close(), mirrorB.close(), ...sites.map((s) => s.close())]);
   process.exit(0);
 };

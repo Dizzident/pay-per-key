@@ -42,6 +42,7 @@ import { POW_COMMENT_HINT, commentPow, powFor, progressText, signWithWork, split
 import { cheapestFor, plan, videoValue } from '../../lib/backup-math.ts';
 import { TubeMints, authorsFor, followCreators, forSiteRules, identities } from './resilience.ts';
 import { discovery } from './discover-ui.ts';
+import { networkPrivacyPanel, setupNetworkPrivacy, type OhttpConfig } from '../network-privacy.ts';
 
 // ------------------------------------------------------------------ helpers
 
@@ -95,8 +96,13 @@ interface Config {
   site: SitePolicy;
   /** The viewer's wallet on its own origin (V5): this page then holds only what the viewer gives it. */
   vault?: string;
+  /** The OHTTP relay this site suggests (GAPS V1): key servers, mirrors, seeders and the mint never see the viewer's address. */
+  ohttp?: OhttpConfig;
 }
 const config = (await (await fetch('config.json')).json()) as Config;
+// Before any request to a third party: from here on, fetch() to other origins goes through the relay.
+// Direct: the wallet's origin, and the Nostr relays' (their WebSockets reach them directly anyway).
+const privacy = setupNetworkPrivacy(config.ohttp, [...(config.vault ? [config.vault] : []), ...config.relays.map((r) => r.url.replace(/^ws/, 'http'))], [...(config.mints ?? [config.mint]), ...config.mirrors.map((m) => m.url)]);
 const site = config.site;
 document.title = site.name;
 document.documentElement.style.setProperty('--accent', site.accent);
@@ -954,6 +960,7 @@ function network() {
   show(
     h('h1', {}, 'Network & wallet'),
     h('p', { class: 'muted' }, 'Untick a server to see what happens without it. In this demo, Relay B and Mirror A have both dropped Rosa Quill: her videos still play, because the same signed data is available elsewhere.'),
+    networkPrivacyPanel(privacy),
     h('h2', {}, 'Relays (where announcements are found)'),
     h('table', { class: 'net' }, h('tbody', {}, relayRows)),
     h('h2', {}, 'Mirrors (where encrypted video is stored)'),

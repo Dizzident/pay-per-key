@@ -87,7 +87,7 @@ These times include fetching the segment, the 402 challenge, a mint swap for the
 
 ## 5. Privacy as built
 
-- **Key server:** learns which segment of which content was bought, and when. It does not learn who bought it: the ecash is a bearer token, and the mint's blind signatures stop it linking the top-up to the spend. The IP address is still visible; use Tor or Oblivious HTTP to hide it.
+- **Key server:** learns which segment of which content was bought, and when. It does not learn who bought it: the ecash is a bearer token, and the mint's blind signatures stop it linking the top-up to the spend. In ppk·tube the IP address is hidden too: requests go through an Oblivious HTTP relay (TUBE.md, "Network privacy").
 - **Mirror:** sees who downloads the encrypted blobs, but can't read them.
 - **Mint:** sees swaps but can't link them to the viewer. It does custody the funds.
 - **Linkability:** all segments of one viewing are linked to each other, by timing and by key-server session. That is inherent to streaming.

@@ -30,7 +30,8 @@ page.on('request', (r) => {
 });
 
 await page.goto(APP);
-await page.evaluate(() => localStorage.clear());
+// Direct requests (no OHTTP relay), so the segment URLs fetched are visible here.
+await page.evaluate(() => (localStorage.clear(), localStorage.setItem('tube:ohttp', JSON.stringify('off'))));
 await page.reload();
 await page.click('#topup');
 await page.waitForFunction(() => Number(document.querySelector('#balance')?.textContent) >= 100, null, { timeout: 30_000 });

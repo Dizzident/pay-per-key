@@ -13,6 +13,7 @@ import { startStorage } from './storage.ts';
 import { StateDb, deterministicWallet } from '../lib/state-db.ts';
 import { Wallet } from '@cashu/cashu-ts';
 import { DemandBook } from './demand.ts';
+import { attachOhttpGateway } from '../lib/ohttp-gateway.ts';
 
 export interface SeederOptions {
   name: string;
@@ -22,6 +23,8 @@ export interface SeederOptions {
   host?: string;
   /** Nostr key that signs this seeder's offers. */
   nostrSk: string;
+  /** Serve an Oblivious HTTP gateway (RFC 9458) so viewers buy segments through a relay without showing their address. Default true. */
+  ohttp?: boolean;
   /** secp256k1 key channels to this seeder are locked to. */
   channelSk: string;
   mintUrl: string;
@@ -514,6 +517,7 @@ export async function startSeeder(o: SeederOptions) {
   });
   await new Promise<void>((r) => server.listen(o.port ?? 0, o.host ?? '127.0.0.1', r));
   base = `http://${o.host ?? '127.0.0.1'}:${(server.address() as { port: number }).port}`;
+  if (o.ohttp !== false) await attachOhttpGateway(server, { keyFile: join(o.dir, 'ohttp-gateway.key') });
   log(`${o.name}: on ${base}${o.seedOnDemand === false ? '' : `, seeding videos in demand at ${o.price} ${unit} per segment`}${o.storage ? `, storing pieces at ${o.storage.pricePerGBMonth} ${unit} per GB-month (at least 1 per ${o.storage.periodSec} s period)` : ''}`);
   await announceStorage();
 

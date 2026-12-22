@@ -399,6 +399,85 @@ Platforms recommend by watching everyone. Here nothing is watched: recommendatio
 - `test/sites.test.ts`: commission is invisible during the epoch it was earned in and visible from the next.
 - `scripts/discovery-privacy-check.ts` (a static copy of the app and its own relay, not the demo; `npm run build:web` first): the real For you page sends byte-identical requests for a viewer with a history, a subscription and a followed list and for a new viewer, no frame names the watched video or the followed list, the two pages differ, the watched video isn't recommended again; local search finds results and sends no query; with relay search on, the relay gets the NIP-50 query.
 
+## Network privacy: Oblivious HTTP
+
+Payments are anonymous, but until this change every key server, mirror, seeder and the mint saw the viewer's IP address and the timing of each request, so each learned what an address watched (GAPS V1, D9). Now the app sends those requests through an **Oblivious HTTP relay** ([RFC 9458](https://www.rfc-editor.org/rfc/rfc9458.html)):
+
+```
+viewer ──(encrypted to the gateway)──▶ relay ──▶ gateway ──▶ key server / mirror / seeder / mint
+         sees: nothing new               sees: your address,     sees: the request,
+                                         which gateway, sizes,   never your address
+                                         timing; not the request
+```
+
+- Each request is encapsulated with HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180.html)) to the target's gateway, as Binary HTTP ([RFC 9292](https://www.rfc-editor.org/rfc/rfc9292.html)), and the answer comes back encrypted to the viewer. The relay passes bytes and nothing else: no client headers, no address, no `Forwarded`.
+- **Key servers, Blossom mirrors, seeders and release agents serve their own gateway** at `/.well-known/ohttp-gateway` (on by default; `ohttp: false` turns it off). The gateway forwards to the server itself over loopback, so the server's handlers see a request from 127.0.0.1 with the viewer's request headers and no address.
+- **The mint gets a standalone gateway**, because Nutshell has none. It must be run by the mint's operator: whoever runs a gateway reads the requests.
+- **The relay must be a different party from every gateway.** A relay that is also a gateway, or colludes with one, sees the address and the request together, and the privacy is void. In the demo the relay is its own process on :7501, standing for an independent operator; the mint's gateway is on :7502.
+- **Payments stay unlinkable**: fresh ecash per key (the default `online` mode), so nothing in the requests ties two viewings together.
+
+Standard parts only: [ohttp-ts](https://github.com/thibmeu/ohttp-ts) 1.0.0 (RFC 9458, checked against the RFC's and ohttp-js's test vectors, with chunked OHTTP if it is ever needed) over panva's [hpke](https://github.com/panva/hpke) 1.1.10 (RFC 9180 on WebCrypto, no dependencies), with the suite of RFC 9458's examples: X25519, HKDF-SHA256, AES-128-GCM. Neither has install scripts. Code: `src/lib/ohttp.ts` (client, and `installOhttp`), `src/lib/ohttp-gateway.ts`, `src/lib/ohttp-relay.ts`, `src/web/network-privacy.ts`.
+
+### In the app
+
+`setupNetworkPrivacy` wraps the page's `fetch` once, before anything else is fetched. From then on every request to another origin goes through the relay: the key session, the channel payer, cashu-ts (the mint) and the release-agent client use it without knowing. The site's own origin, the relay, the wallet's origin and the Nostr relays (reached over WebSocket anyway) go direct. The wallet page (the vault) does the same for its mint requests.
+
+**Network & wallet → Network privacy** has three settings:
+- **Required** (the default): a server with no gateway is not contacted at all.
+- **Preferred**: a server with no gateway is contacted directly, and the table says so.
+- **Off**: everything direct.
+
+The browser smokes that intercept segment or key-server URLs (`abr-smoke`, `release-smoke`, `seed-smoke`) switch it off, since the relay hides those URLs from the browser's network log too.
+
+**Key configurations** are fetched through the relay (`GET /keys?gateway=…`), which caches them for every client. The gateway never sees the viewer's address, and it cannot hand one viewer a key of its own to recognise them by later, because the relay serves everyone the same copy. A gateway that changes its key answers 400, and the client fetches the new one and retries once. The mint's and the site's mirrors' keys are fetched when the page loads; a key server's on first contact, which costs one round trip on the first frame.
+
+**Segments go through the relay too.** A 4.4 MB segment is one buffered OHTTP message (limit 16 MiB). Chunked OHTTP would let the first bytes through sooner, but the player checks each segment's hash before using any of it, so there is nothing to gain.
+
+### What each party still learns
+
+| Party | Sees | Does not see |
+|---|---|---|
+| The viewer's network, ISP | The relay's address, and traffic volume | Which servers, what is watched |
+| **Relay** | The viewer's address; which gateway each request goes to (with one gateway per key server, *which creator's key server*); each message's padded size; timing | Content ids, segment numbers, ecash tokens, keys, segment bytes |
+| **Key server** (via its gateway) | Content id, which keys, timing: one viewing's pattern (start, pauses, seeks, where it stopped) | The address; anything linking two viewings except timing |
+| **Mirror, seeder** | Which blobs, timing; a seeder's channel links one viewer's purchases from it (D9) | The address |
+| **Mint** (via its gateway) | Each swap, and its timing next to the key server redeeming that token a moment later: "someone paid key server K, at these times" | The address; which video |
+| **Nostr relays** | The address (WebSocket), and the subscriptions: some are per video (seed offers `#d`, release terms, comments) | — not covered: see below |
+| **The site** | The address (the viewer loaded it); for sponsored videos, which video (`/api/sponsor`) | — |
+
+What is left:
+
+1. **The relay can often tell which video from sizes.** Encrypted segments are public, so anyone can list every video's segment sizes. ohttp-ts pads every message with Padmé (at most 12% more, 1 KiB floor), which hides exact lengths but not a sequence. `scripts/size-fingerprint.ts` on the demo's 12 videos (66 segments, 30.7 MB):
+
+   | padding | bandwidth | videos sharing a fingerprint (median, smallest), after 1 / 3 / all segments |
+   |---|---|---|
+   | none | 0% | 1, 1 / 1, 1 / 1, 1 |
+   | Padmé, 1 KiB floor (now) | +1% | 1, 1 / 1, 1 / 1, 1 |
+   | next power of two | +51% | 6, 1 / 3, 1 / 1, 1 |
+   | multiple of 1 MiB | +163% | 11, 1 / 11, 1 / 2, 1 |
+   | every segment as large as the video's largest | +44% | 2, 1 / 2, 1 / 1, 1 |
+   | every segment the size of the largest anywhere (4.4 MB) | +833% | 12, 12 / 12, 12 / 2, 1 |
+
+   A relay that bothers to compare can identify the video in every case, and cheap padding doesn't change that; even constant-size segments leave the length. The fix is not padding but keeping one relay from seeing a whole viewing (spreading requests over several relays) or constant-rate cover traffic. Neither is built. Without OHTTP, the mirror sees the same thing plus the address with no effort.
+2. **The relay knows which key server, mirror and seeder an address uses.** A creator's key server names the creator. A second hop (a forwarding gateway that knows the target but not the address) would hide it; not built.
+3. **Timing at the gateway.** The key server still sees one anonymous viewing's pattern. Buying keys in batches blurs it: measured with keys bought 3 at a time (`scripts/bench-ohttp.ts --paced --batch 3`), the key server saw two bursts (keys 1–3, then 4–5) instead of one key every 4 seconds; where a viewer stopped is then known to within 12 s instead of 4 s. The cost is up to 2 unwatched keys paid when a viewer stops early, and the first frame is unchanged. Not made the default: it costs viewers money, and it hides little while each request still carries the content id.
+4. **The mint's view of timing.** In `online` mode each key is a swap at the viewer's mint, redeemed by the key server moments later; the mint can match the two by timing. It learns that some anonymous payer is buying from K, not who or what.
+5. **Nostr relays and thumbnails are not covered.** The relays see the address over WebSocket, and watching a video subscribes to that video's seed offers, release terms and comments. Thumbnails and avatars are `<img>` loads from mirrors. Both need app changes (broader subscriptions; images fetched through the relay as blobs) and are left open.
+6. **Key configurations are not authenticated.** A relay could hand out its own key instead of the gateway's and read everything (an active attack, and the collusion RFC 9458 rules out). Publishing each gateway's key in a record the viewer already checks (the creator's signed video event or manifest, a seeder's signed offer) would close it, and would also save the first-contact round trip.
+7. **Someone has to pay the relay.** It carries every byte of video: 14.8 MB for the 24-second Game of Life clip. At scale relays need paying, which the per-byte channels already used for seeders could do.
+
+### Cost (`scripts/bench-ohttp.ts`; PERFORMANCE.md has the table)
+
+At 50 ms latency per request, the first key comes 59–74 ms later than direct (about one round trip: the key server's gateway key on first contact), and each later request 2–8 ms later. The relay used 0.6–2 ms of CPU per request (4 ms per MB of large segments). It carried 1.9% more bytes than the segments themselves with 1.5–4.4 MB segments, and 18% more with 72 KB ones, where the 1 KiB key and mint messages count. That is the price of hiding the address from every server, so **OHTTP is the default** (Required), with Off for those who don't want it.
+
+### Tests
+
+`test/ohttp.test.ts`:
+- **No address or identifying header reaches the gateway.** The viewer connects from its own address (127.0.0.5) and adds a browser's identifying headers (cookie, user agent, language, origin, referrer, `X-Forwarded-For`). The test inspects what the gateway received from the relay and what the server's handler finally got: neither the address nor any of those values. The relay did see the address, which shows the test is real.
+- **The relay cannot read anything.** The bytes the relay handled contain no token, content id, path, header name, key or segment byte. Messages are padded to at least 1 KiB, and a request altered by one bit is refused (400).
+- **Gateways are not open proxies:** a request for another origin gets 403. A gateway restarted with a new key is picked up after one 400. In Required mode a server with no gateway is never contacted; in Preferred it is contacted directly.
+- **End to end against the test mint** (skipped if it is down): with the wrapper installed for the whole process, a viewer tops up, buys every key of a video with fresh ecash and fetches every segment. The mint, the key server and the mirror are reached only through the relay, and nothing goes direct.
+
 ## Limitations
 
 ### Of the pay-per-key model itself
@@ -420,8 +499,8 @@ Platforms recommend by watching everyone. Here nothing is watched: recommendatio
 5. **You pay before you get the key.** If a key server takes the money and sends a bad key, the viewer loses one segment's price and stops. The HTLC experiment (Phase 3) shows a fully trustless exchange is possible, but the demo doesn't use it.
 6. **Prepaid batches lock money.** Keys you don't use stay locked to the creator for an hour before you can reclaim them. A channel returns the unspent part when you leave the video.
 7. **Metadata still leaks.**
-   - Key servers and mirrors see IP addresses, timing, and which segments were fetched. They learn what is watched, though not by whom.
-   - Use Tor or Oblivious HTTP to hide the IP address.
+   - Key servers, mirrors, seeders and the mint no longer see the viewer's address: requests go through an Oblivious HTTP relay ([Network privacy](#network-privacy-oblivious-http)). They still see timing and which segments were fetched, and the relay sees the address and, from sizes, can often tell which video.
+   - Nostr relays still see the address, and the subscriptions a video page makes.
    - The browser wallet lives in localStorage: clearing site data loses the money, and a cross-site-scripting bug could steal it.
 8. **The media pipeline is basic.** One quality level, no adaptive bitrate, no live streaming, and 4-second price granularity.
 
@@ -536,6 +615,7 @@ PPK_HEADED=1 npx tsx scripts/tube-smoke.ts   # watch the scripted walk-through i
 PPK_HEADED=1 npx tsx scripts/sites-smoke.ts  # the three sites: curation, sponsorship, commission
 npm run tube:demo -- --fresh --extra-mints http://127.0.0.1:3339   # creators accept two mints; viewers keep money at both
 npm run tube:rotate -- --name "Ada Lattice"   # move a creator to a new key with its recovery key (restart the demo after)
+npm run tube:demo -- --no-ohttp   # without the OHTTP relay: every server sees viewers' addresses
 ```
 
 | Port | What |
@@ -545,5 +625,7 @@ npm run tube:rotate -- --name "Ada Lattice"   # move a creator to a new key with
 | 7201+ | One key server per creator |
 | 7011, 7012 | GameHub's and Calm Corner's relays (they accept or refuse announcements) |
 | 8090, 8091, 8092 | The sites: Commons, GameHub, Calm Corner |
+| 7501 | The OHTTP relay (its own process: an independent operator) |
+| 7502+ | The mint's OHTTP gateway (one per mint; run by the mint's operator) |
 
 The Network & wallet page lets you switch relays and mirrors off to see what each one contributes.

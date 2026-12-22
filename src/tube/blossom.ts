@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { verifyEvent } from 'nostr-tools/pure';
+import { attachOhttpGateway } from '../lib/ohttp-gateway.ts';
 import { KIND, now, tagValue, tagValues, type BlobDescriptor, type NostrEvent } from './nostr.ts';
 
 export interface BlossomOptions {
@@ -26,6 +27,8 @@ export interface BlossomOptions {
    * the header; abusing it only competes with seeders, inside this quota.
    */
   replicationPerSecond?: number;
+  /** Serve an Oblivious HTTP gateway (RFC 9458) so viewers fetch through a relay without showing their address. Default true. */
+  ohttp?: boolean;
   log?: (msg: string) => void;
 }
 
@@ -199,5 +202,7 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
 
   await new Promise<void>((r) => server.listen(opts.port ?? 0, opts.host ?? '127.0.0.1', r));
   base = `http://${opts.host ?? '127.0.0.1'}:${(server.address() as { port: number }).port}`;
+  // Its key sits beside the blobs (the name never matches a blob path, so it is not served).
+  if (opts.ohttp !== false) await attachOhttpGateway(server, { keyFile: join(opts.dir, 'ohttp-gateway.key') });
   return { server, url: base, stats, close: () => new Promise<void>((r) => server.close(() => r())) };
 }

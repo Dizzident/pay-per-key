@@ -10,6 +10,7 @@ import { parsePaymentHeader } from './channel-wire.ts';
 import { StateDb } from './state-db.ts';
 import { MintPurse, type PurseMoveResult } from './mint-purse.ts';
 import { normalizeMint } from './multi-mint.ts';
+import { attachOhttpGateway } from './ohttp-gateway.ts';
 import { Readable } from 'node:stream';
 import type { SignedManifest } from './manifest.ts';
 
@@ -100,6 +101,13 @@ export interface KeyServerOptions {
    * 0 shows credits at once.
    */
   referralEpochSec?: number;
+  /**
+   * Serve an Oblivious HTTP gateway (RFC 9458) at /.well-known/ohttp-gateway,
+   * so viewers can buy keys through a relay without this server seeing their
+   * address (lib/ohttp-gateway.ts). Default true; its key is kept in
+   * `<outDir>/private/ohttp-gateway.key`.
+   */
+  ohttp?: boolean;
   /** TEST ONLY: fail right after the mint answers a redemption, before saving (a crash at the worst moment). */
   crashAfterMintOnce?: boolean;
   /** TEST ONLY: serve a wrong key for segments >= this index, to exercise the viewer's defences. */
@@ -585,6 +593,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
   await new Promise<void>((r) => server.listen(opts.port ?? 0, host, r));
   const addr = server.address();
   const url = `http://${host}:${typeof addr === 'object' && addr ? addr.port : opts.port}`;
+  if (opts.ohttp !== false) await attachOhttpGateway(server, { keyFile: stateFile === ':memory:' ? undefined : join(dirname(stateFile), 'ohttp-gateway.key') });
   return {
     server,
     url,

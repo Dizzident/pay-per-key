@@ -32,6 +32,8 @@ export interface SiteOptions {
   dir: string;
   /** URL of the viewer wallet on its own origin (V5), offered to the app. */
   vault?: string;
+  /** The OHTTP relay viewers are told to use, and gateways for targets that run none (the mint): GAPS V1. */
+  ohttp?: { relay: string; gateways?: Record<string, string> };
   /** Policy to start from if <dir>/policy.json does not exist yet (pubkey is filled in). */
   initialPolicy: Omit<SitePolicy, 'pubkey'>;
   appDir: string;
@@ -268,7 +270,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     try {
       const path = decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname);
       if (path === '/config.json') {
-        return json(200, { mint: o.mint, ...(o.viewerMints?.length ? { mints: o.viewerMints } : {}), relays, mirrors: o.mirrors, site: await policyNow(), ...(o.vault ? { vault: o.vault } : {}) });
+        return json(200, { mint: o.mint, ...(o.viewerMints?.length ? { mints: o.viewerMints } : {}), relays, mirrors: o.mirrors, site: await policyNow(), ...(o.vault ? { vault: o.vault } : {}), ...(o.ohttp ? { ohttp: o.ohttp } : {}) });
       }
       if (path === '/api/sponsor' && req.method === 'POST') {
         const body = (await readJson(req)) as { address?: string; index?: number };

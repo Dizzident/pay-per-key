@@ -43,6 +43,6 @@ Encrypted content is public. Only the keys cost money.
 ## Limits we accept
 
 - **Anything a viewer can watch, a viewer can copy.** No cryptography prevents that. Low prices make paying easier than hunting for leaked keys.
-- **The key server knows which segment was bought, but not by whom.** Use Tor or Oblivious HTTP to hide the IP address as well.
+- **The key server knows which segment was bought, but not by whom.** Oblivious HTTP hides the IP address as well: ppk·tube sends requests through a relay that sees the address but not the request (TUBE.md, "Network privacy").
 - **Ecash mints are custodial.** A mint can't trace spending, but it could steal funds or shut down. Spread the risk with multiple mints and small balances.
 - **Regulation.** From July 2027, EU anti-money-laundering rules restrict regulated providers from handling anonymous accounts and privacy coins. Self-custody wallet-to-wallet transfers fall outside those rules.

@@ -31,7 +31,8 @@ let blocked = 0;
 await page.route(/\/content\/[0-9a-f]{32}\/key\/\d+$/, (r) => (blocked++, r.abort('connectionrefused')));
 
 await page.goto(APP);
-await page.evaluate(() => localStorage.clear());
+// Direct requests (no OHTTP relay): this censor blocks key-server URLs, which the relay would hide from it.
+await page.evaluate(() => (localStorage.clear(), localStorage.setItem('tube:ohttp', JSON.stringify('off'))));
 await page.reload();
 await page.click('#topup');
 await page.waitForFunction(() => Number(document.querySelector('#balance')?.textContent) >= 100, null, { timeout: 30_000 });

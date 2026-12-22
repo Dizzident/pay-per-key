@@ -16,6 +16,7 @@
  */
 import { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import { isMnemonic, kvCounters, newMnemonic, restoreFromSeed, seedOptions } from '../../lib/seed-wallet.ts';
+import { setupNetworkPrivacy, type OhttpConfig } from '../network-privacy.ts';
 
 type Child = Node | string | number | null | undefined | false;
 function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<string, unknown> = {}, ...children: (Child | Child[])[]): HTMLElementTagNameMap[K] {
@@ -31,7 +32,9 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<string, 
   return el;
 }
 
-const config = (await (await fetch('config.json')).json()) as { mint: string; unit?: string };
+const config = (await (await fetch('config.json')).json()) as { mint: string; unit?: string; ohttp?: OhttpConfig };
+// The mint sees top-ups and allowances through the OHTTP relay, not from this address (GAPS V1).
+setupNetworkPrivacy(config.ohttp);
 const unit = config.unit ?? 'sat';
 const kv = { get: (k: string) => localStorage.getItem(k), set: (k: string, v: string) => localStorage.setItem(k, v) };
 const P = `vault:${config.mint}:`;

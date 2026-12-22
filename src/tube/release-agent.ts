@@ -20,6 +20,7 @@ import { StateDb, deterministicWallet } from '../lib/state-db.ts';
 import { secpPublicKey } from '../lib/locked.ts';
 import { checkSharePayment, type ReleaseTerms } from '../lib/release.ts';
 import { parseKeyRelease } from './nostr.ts';
+import { attachOhttpGateway } from '../lib/ohttp-gateway.ts';
 
 export interface ReleaseAgentOptions {
   name: string;
@@ -36,6 +37,8 @@ export interface ReleaseAgentOptions {
   minLockSeconds?: number;
   /** Redeem fees and drop spent or expired owed proofs this often. Default 30 s. */
   flushMs?: number;
+  /** Serve an Oblivious HTTP gateway (RFC 9458) so viewers buy shares through a relay without showing their address. Default true. */
+  ohttp?: boolean;
   /** TEST ONLY: hand out a wrong share. */
   cheat?: boolean;
   log?: (msg: string) => void;
@@ -203,6 +206,7 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
   await new Promise<void>((r) => server.listen(o.port ?? 0, o.host ?? '127.0.0.1', r));
   const addr = server.address() as { port: number };
   const url = `http://${o.host ?? '127.0.0.1'}:${addr.port}`;
+  if (o.ohttp !== false) await attachOhttpGateway(server, { keyFile: join(o.dir, 'ohttp-gateway.key') });
   log(`release agent ${o.name} at ${url}, ${o.fee} ${unit} a share`);
   return {
     url,

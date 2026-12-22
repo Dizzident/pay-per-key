@@ -74,6 +74,43 @@ Changes:
 
 With no added latency, every mode shows a first frame in 230–350 ms. A channel segment takes 20–33 ms and an online-mode segment 75–81 ms, because each key waits for the key server's mint swap.
 
+## Network privacy (OHTTP)
+
+`tsx scripts/bench-ohttp.ts --runs 9 --latency 0,50` measures what the Oblivious HTTP relay costs the player (docs/TUBE.md, "Network privacy"). It runs its own network rather than the demo: a Blossom mirror and a key server with their gateways, a gateway in front of the test mint, and the relay in a separate process, so its CPU is counted on its own. The viewer is the browser's `KeySession` in a Node worker thread, paying per segment with fresh ecash (the default mode), with a delay added to each of its requests. Direct and OHTTP runs alternate, so both see the same machine load (the machine was shared with other work; load average 6–11). Medians of 9 runs:
+
+| | Game of Life (6 segments, 1.5–4.4 MB) | | "Why I publish…" (5 segments, 72 KB) | |
+|---|---|---|---|---|
+| | direct | OHTTP | direct | OHTTP |
+| **0 ms latency** | | | | |
+| first key after the click | 72 ms | 90 ms | 61 ms | 73 ms |
+| key server's 402 | 0.5 ms | 3.9 ms | 0.5 ms | 2.7 ms |
+| paid key request (waits for the key server's swap) | 47 ms | 48 ms | 50 ms | 49 ms |
+| segment request | 0.9 ms | 8.0 ms | 0.7 ms | 3.3 ms |
+| segment fetched, paid and checked | 96 ms | 108 ms | 92 ms | 95 ms |
+| **50 ms latency** | | | | |
+| first key after the click | 320 ms | 394 ms | 318 ms | 377 ms |
+| key server's 402 | 51 ms | 55 ms | 51 ms | 54 ms |
+| segment request | 52 ms | 59 ms | 51 ms | 54 ms |
+| segment fetched, paid and checked | 295 ms | 314 ms | 291 ms | 301 ms |
+| **The relay, per viewing** | | | | |
+| requests | | 30 | | 26 |
+| bytes (both ways) | | 14.8 MB, 1.9% over the segments | | 0.43 MB, 18% over |
+| CPU | | 59 ms: 2.0 ms per request, 4.0 ms per MB | | 16–22 ms: 0.6–0.9 ms per request |
+
+"First key" runs from the click to the first key checked: the manifest, the key server's terms, segment 0 fetched and checked, a swap at the mint, the paid request. It is the browser player's first frame without the decoder.
+
+What the numbers say:
+
+- **At 50 ms, OHTTP adds 59–74 ms to the first frame.** Most of it is one round trip: the key server's gateway key, fetched through the relay on first contact. The mint's and mirrors' keys are fetched when the page loads. Pinning gateway keys in the signed video event would remove that round trip.
+- **Each later request costs 2–8 ms more:** HPKE (an X25519 exchange per request), Binary HTTP, AES-GCM over the body, and two more HTTP hops. A 4.4 MB segment costs the most: about 8 ms.
+- **The paid key request costs the same either way.** It waits about 45 ms for the key server's own swap at the mint.
+- **The relay carries all the video.** At 4 ms of CPU per MB, one core relays about 250 MB/s. The 18% overhead on small videos is the 1 KiB padding floor on key and mint messages. Large segments are padded by at most 12% (Padmé); here 1.9% in total.
+- **With 25 ms more between relay and gateway** (`--hop 25`, a relay elsewhere on the internet), each request through the relay costs that much more. A run under heavy machine load (load average 25) gave a first key of 854 ms against 549 ms direct; that load makes it too noisy to quote further.
+
+**Decision (2026-12-21): OHTTP is the default** (Network & wallet → Network privacy → Required), for key purchases, segments, seeders, release agents and the mint. Under the rule that privacy comes first, a first frame later by one round trip, and a few milliseconds a request, are an acceptable price for no server seeing the viewer's address. **Off** remains for viewers who want the speed. Browser figures (`PPK_BENCH_OHTTP=off|require` with `scripts/bench-player.ts` against the demo; it now also reports the relay's requests, bytes and CPU) have not been run yet.
+
+Timing mitigation measured (`--paced --batch 3`): buying keys three at a time turns one key request every 4 s into two bursts (keys 1–3 at 0.7–2.0 s, keys 4–5 at 8.8–10.3 s). The first frame is unchanged, since key 0 is still bought alone. The cost is up to two unwatched keys when a viewer stops. It is not the default (see TUBE.md).
+
 ## Home page
 
 `tsx scripts/bench-home.ts`: time until the demo site lists all 11 videos, over 2 relay connections and 8 subscription messages.

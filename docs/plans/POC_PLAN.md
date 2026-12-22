@@ -177,6 +177,16 @@ Goal: recommendations, curators and search with no server learning a viewer's hi
   Tests: `test/discovery.test.ts`, `test/sites.test.ts` (epochs); `scripts/discovery-privacy-check.ts` (the real app's frames, in a browser, against its own relay).
   **Decision:** history is off by default, following the project's rule that defaults stay the most private; recommendations still work from subscriptions, lists and public popularity. **Still open:** the watch page tells relays which video was opened (its comments, offers and release terms); "ask for everything" does not scale; no in-app commission claim for lists published from the browser.
 
+## Phase 13: Network privacy with Oblivious HTTP (V1, D9) ✅ COMPLETED (2026-12-21)
+- ✅ **Library chosen:** ohttp-ts 1.0.0 (RFC 9458, Binary HTTP RFC 9292, chunked OHTTP draft; tested against the RFC's and ohttp-js's vectors; actively maintained) over panva's hpke 1.1.10 (RFC 9180 on WebCrypto, no dependencies; about 945,000 downloads a month). No install scripts. Rejected: ohttp-js (last release 2023, pinned old noble versions) and hand-rolled HPKE.
+- ✅ **Gateways** (`src/lib/ohttp-gateway.ts`) on key servers, Blossom mirrors, seeders and release agents (`ohttp`, default on; the key kept beside each server's state), forwarding to the server itself over loopback; a standalone gateway for the mint (`src/cli/ohttp-gateway.ts`), which must be the mint operator's.
+- ✅ **Relay** (`src/lib/ohttp-relay.ts`, `src/cli/ohttp-relay.ts`): forwards encapsulated bytes and nothing else, serves gateways' key configurations from a shared cache, keeps no logs, and reports totals at `/stats`. The demo runs it as its own process on :7501, standing for an independent operator (`--no-ohttp` turns it off).
+- ✅ **Client** (`src/lib/ohttp.ts`, `src/web/network-privacy.ts`): wraps the page's `fetch`, so key purchases, segments, channels, the mint (cashu-ts) and release agents all go through the relay; settings Required (default), Preferred, Off. The vault does the same. `app.ts` gained one setup call and one panel.
+- ✅ **Measured** (`scripts/bench-ohttp.ts`, PERFORMANCE.md): +59–74 ms on the first frame at 50 ms latency, +2–8 ms per request, relay 4 ms of CPU per MB. **Decision:** OHTTP on by default.
+- ✅ **What is left, measured:** the relay can identify videos from padded sizes (`scripts/size-fingerprint.ts`: cheap padding doesn't help); batching keys blurs the key server's timing view (`--paced --batch 3`), not made default.
+- ✅ Tests: `test/ohttp.test.ts` (what the gateway and the server receive; what the relay handles; open-proxy refusal, key rotation, Required/Preferred; end to end on the test mint).
+**Not built (each would need asking first):** a second hop, so the relay doesn't learn which key server; gateway keys pinned in signed records; Nostr subscriptions and thumbnails through the relay; spreading one viewing over several relays, or cover traffic, against size fingerprinting.
+
 ## Later / open
 - The channel draft's V3 extension (MuSig2 cooperative close).
 - Watchtower: close expiring channels for offline creators (separate channel and payout keys first).
