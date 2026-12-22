@@ -28,11 +28,14 @@ describe('retries and referral claims (needs the test mint)', { skip: !mintUp &&
   let root: string;
   let ks: Awaited<ReturnType<typeof startKeyServer>>;
   let video: PackageResult;
+  /** 10 sat a key: 1 sat of commission at 10%. */
+  let video10: PackageResult;
   before(async () => {
     root = await mkdtemp(join(tmpdir(), 'ppk-retry-'));
     ks = await startKeyServer({ outDir: root, mintUrl: MINT, stateFile: ':memory:', referralEpochSec: 0, channels: { privkey: newSecpKey().sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000 } });
     video = await packageContent({ generateSeconds: 16, segmentSeconds: 4, unit: 'sat', keyServer: ks.url, mints: [MINT], creator: generateCreatorKeys(), outDir: root, pricePerSegment: 1, title: 'retry' });
-    await writeFile(join(root, 'private', video.contentId, 'terms.json'), JSON.stringify({ commission: { max: 10 } }));
+    video10 = await packageContent({ generateSeconds: 4, segmentSeconds: 4, unit: 'sat', keyServer: ks.url, mints: [MINT], creator: generateCreatorKeys(), outDir: root, pricePerSegment: 10, title: 'retry 10' });
+    for (const v of [video, video10]) await writeFile(join(root, 'private', v.contentId, 'terms.json'), JSON.stringify({ commission: { max: 10 } }));
   });
   after(async () => {
     await ks.close();
@@ -84,5 +87,45 @@ describe('retries and referral claims (needs the test mint)', { skip: !mintUp &&
     const { code: _, ...bare } = parsePaymentHeader(b.header)!;
     assert.equal((await get(1, encodePaymentHeader(bare))).status, 400, 'without the code');
     assert.equal(ks.stats.keysSold, sold);
+  });
+
+  /** A signed claim (NIP-98 style), with its own payout key: each call makes a new event. */
+  const claimWith = (siteSk: string) => {
+    const url = `${ks.url}/referrals/claim`;
+    const auth = sign({ kind: 27235, content: '', tags: [['u', url], ['method', 'POST'], ['payout', newSecpKey().pk]] }, siteSk);
+    const header = { Authorization: `Nostr ${Buffer.from(JSON.stringify(auth)).toString('base64')}` };
+    return { send: () => fetch(url, { method: 'POST', headers: header }).then(async (r) => ({ status: r.status, ...((await r.json()) as { paid?: number; error?: string }) })) };
+  };
+  /** One 10-sat key bought with a token through `site` at 10%: 1 sat owed to it, and 10 sat in the purse. */
+  const owe = async (site: string) => {
+    const wallet = await ViewerWallet.open(MINT);
+    await wallet.topUp(15);
+    const { token } = await wallet.pay(10);
+    const res = await fetch(`${ks.url}/content/${video10.contentId}/key/0`, { headers: { 'X-Cashu': token, 'X-PPK-Referrer': site, 'X-PPK-Commission': '10' } });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('X-PPK-Commission-Credited'), '1000');
+  };
+
+  it("a site's claims run one at a time: two different signed claims sent together pay the debt once", async () => {
+    const siteSk = newSk();
+    const site = pubkeyOf(siteSk);
+    await owe(site); // 10% of 10 sat: 1 sat owed
+    const paid = ks.stats.commissionPaid;
+    const answers = await Promise.all([claimWith(siteSk).send(), claimWith(siteSk).send()]);
+    assert.deepEqual(answers.map((a) => a.status), [200, 200], 'both accepted (two events)');
+    assert.equal(answers.reduce((t, a) => t + (a.paid ?? 0), 0), 1, 'paid once');
+    assert.equal(ks.stats.commissionPaid - paid, 1);
+  });
+
+  it('a claim event is accepted once, even after its claim is done', async () => {
+    const siteSk = newSk();
+    const site = pubkeyOf(siteSk);
+    await owe(site);
+    const c = claimWith(siteSk);
+    assert.equal((await c.send()).paid, 1);
+    await owe(site); // owed again
+    const again = await c.send();
+    assert.deepEqual([again.status, again.error], [401, 'authorization already used']);
+    assert.equal((await claimWith(siteSk).send()).paid, 1, 'a new event claims it');
   });
 });

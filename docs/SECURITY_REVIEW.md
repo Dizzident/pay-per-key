@@ -120,12 +120,15 @@ The key server is the creator's online component. It is listed apart from the cr
   - Apply a different curation policy than it publishes (GAPS T3, docs/GAPS.md:34).
   - Buy each key once and reuse it for every viewer (GAPS C2, docs/GAPS.md:41).
   - Hand a viewer a wrong key. The viewer catches this (src/web/session.ts:350).
-  - Claim commission. It can only receive what the creator's terms allow (src/lib/keyserver.ts:504-506).
+  - Claim commission. It can only receive what the creator's terms allow (src/lib/keyserver.ts:587-590), on keys actually sold: a retried channel payment is served again but counts no sale and credits nothing (src/lib/channel-receiver.ts, `payNow`; audit 2026-12-22 F1, F2).
+  - Send its claim more than once, or several claims at once. Each auth event is accepted once, and a site's claims run one at a time (src/lib/keyserver.ts:605-630; audit F3).
 - **What stops it:**
   - Sponsored keys are checked against the manifest (src/web/session.ts:350).
-  - Commission is capped by the creator's terms and limited to the sites the creator lists (src/lib/keyserver.ts:503-506).
-  - A claim needs a NIP-98-style signed event from the site's key (src/lib/keyserver.ts:157-175, :527).
-  - Payouts are locked to the payout key named in that event (src/lib/keyserver.ts:529-541).
+  - Commission is capped by the creator's terms and limited to the sites the creator lists (src/lib/keyserver.ts:587).
+  - Commission is credited only on a sale. A retry is the latest channel payment repeated exactly (balance, signature, and its request code), and credits nothing, names no channel referrer and counts no sale. A header nobody signed is refused (audit F1, F2).
+  - A claim needs a NIP-98-style signed event from the site's key (src/lib/keyserver.ts:178-197, :623). Each event is accepted once, until it is too old to be accepted anyway (`auth-seen`).
+  - A site's claims run one at a time. The payout is debited from the record as it stands in the payout's own transaction, so a credit made during the claim (for example the surplus of an idle channel the claim closes to raise cash) stays owed (audit F3, F4).
+  - Payouts are locked to the payout key named in that event (src/lib/keyserver.ts:641-659).
   - Sponsorship abuse is limited per IP and video and by a daily budget (src/tube/site-server.ts:179-184; GAPS E3 says this is easy to evade).
 - **What it learns:** in sponsored viewing, the viewer's IP and every segment watched (src/tube/site-server.ts:276, :181). The creator's key server sees the site's channel, not the viewer.
 
