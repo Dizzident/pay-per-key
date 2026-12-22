@@ -56,11 +56,10 @@ export class IndexFunder {
     const failed: Placement[] = [];
     for (const p of this.placements.filter((x) => x.state === 'ok')) {
       const [sha, size, chunkRoot] = m.packs[p.pack]!;
-      const r: string = 'ok'; // First cut: paid every period, not checked yet.
-      void challengeHost; void chunkRoot; void size;
+      const r = await challengeHost(p.node, { sha256: sha, root: chunkRoot, size }, undefined, this.o.samples ?? 16);
       if (r !== 'ok') {
         p.state = 'failed';
-        p.why = HOST_CHECK_WHY[r as 'failed'];
+        p.why = HOST_CHECK_WHY[r];
         failed.push(p);
         this.o.log?.(`${p.node}: pack ${p.pack} ${p.why}; not paid`);
         continue;

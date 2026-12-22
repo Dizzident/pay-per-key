@@ -241,8 +241,12 @@ export async function startSearchNode(o: SearchNodeOptions) {
     }
     const fee = purse.wallet.getFeesForProofs(proofs).toNumber();
     if (sum(proofs) - fee < price) return (stats.refused++, [400, `insufficient: ${price} ${unit} after the mint's fee of ${fee}`]);
-    // First cut: accepted offline (no mint round trip), like locked proofs; redeemed later.
-    stats.earned += price;
+    try {
+      stats.earned += await purse.receive(token);
+    } catch (e) {
+      stats.refused++;
+      return [400, `payment rejected: ${(e as Error).message}`];
+    }
     return undefined;
   }
 
@@ -418,8 +422,10 @@ export async function startSearchNode(o: SearchNodeOptions) {
 
 /** Pad a shard to the index's shard size: through OHTTP the relay sees only sizes, and every shard then looks alike. */
 function pad(b: Uint8Array, to: number): Uint8Array {
-  void to; // First cut: not padded yet.
-  return b;
+  if (b.length >= to) return b;
+  const out = new Uint8Array(to);
+  out.set(b);
+  return out;
 }
 
 /** The smallest size a lookup or document answer is padded to. */
@@ -429,7 +435,9 @@ export const ANSWER_FLOOR = 16 * 1024;
  * two of at least ANSWER_FLOOR: the relay learns only which size class.
  */
 export function padJson(text: string): string {
-  return text; // First cut: not padded yet.
+  let to = ANSWER_FLOOR;
+  while (to < text.length) to *= 2;
+  return text + ' '.repeat(to - text.length);
 }
 
 function reencode(e: Entry): Uint8Array {

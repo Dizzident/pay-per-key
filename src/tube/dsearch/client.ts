@@ -99,15 +99,15 @@ export interface SearchResult {
 const TOKEN_PAD = 1536;
 const BODY_PAD = 2048;
 /** Shard and pack numbers are written with a fixed width, for the same reason. */
-const num = (n: number) => String(n);
+const num = (n: number) => String(n).padStart(7, '0');
 
 const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
 /** A node's answer checked: a record of a shard, proven against the shard's root in the signed manifest. */
 function provenRecord(ref: ShardRef, p: RecordProof | undefined): Uint8Array | undefined {
   if (!p || typeof p.rec !== 'string' || !Array.isArray(p.path)) return undefined;
-  // First cut: the node's records are taken as they come (no proof checked yet).
-  return unb64(p.rec);
+  const rec = unb64(p.rec);
+  return verifyRecord(ref[1], ref[2], p.index, rec, p.path) ? rec : undefined;
 }
 
 export class DSearchClient {
@@ -151,8 +151,9 @@ export class DSearchClient {
     }
     // Every request of a kind the same size (the relay sees sizes, and the viewer's address):
     // the token padded to TOKEN_PAD, a body to a multiple of BODY_PAD.
-    void tokenLength; // First cut: no padding yet.
-    const body = init.body;
+    headers.set('X-PPK-Pad', 'x'.repeat(Math.max(1, TOKEN_PAD - tokenLength)));
+    let body = init.body;
+    if (typeof body === 'string') body = body + ' '.repeat(Math.ceil(Math.max(1, body.length) / BODY_PAD) * BODY_PAD - body.length);
     this.stats.requests++;
     this.stats.bytesUp += typeof body === 'string' ? body.length : 0;
     const res = await this.f(`${node.url}${path}`, { ...init, body, headers });
@@ -221,7 +222,7 @@ export class DSearchClient {
       const e = decodeEntry(rec);
       return e.term === term ? e : undefined;
     }
-    if (ref[2] >= 0) return null; // First cut: a node saying "no entry" is believed.
+    if (ref[2] === 0) return null; // an empty shard
     const before = a.before && provenRecord(ref, a.before);
     const after = a.after && provenRecord(ref, a.after);
     if (a.before && !before) return undefined;
@@ -252,7 +253,6 @@ export class DSearchClient {
    * entries), so the index is refused.
    */
   private checkPublisher(docs: Map<number, DocRecord>, entries: Map<string, Entry | null>) {
-    if (docs.size >= 0) return; // First cut: not checked yet.
     const m = this.manifest!;
     for (const [no, d] of docs) {
       if (!verifyEvent(d.e)) throw new IntegrityError('publisher', `document ${no} is not a validly signed event`);

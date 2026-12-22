@@ -136,22 +136,46 @@ describe('distributed search: what each mode reveals, and to whom (needs a local
     assert.deepEqual(a.relay.map((r) => [r.up, r.down]), none.relay.map((r) => [r.up, r.down]), 'and the relay sees the same sizes');
   });
 
-  it('the relay, which knows the address, cannot tell which shard or which words from the sizes it sees', async () => {
-    for (const mode of ['bucket', 'query'] as Mode[]) {
-      const sizes = (s: Seen) => [...new Set(s.relay.map((r) => `${r.up}/${r.down}`))].sort();
-      const a = await viewer(mode, ['fractal']);
-      const b = await viewer(mode, ['piano lesson']);
-      const c = await viewer(mode, ['#retro speedrun']);
-      assert.deepEqual(sizes(a), sizes(b), `${mode}: request and answer sizes`);
-      assert.deepEqual(sizes(a), sizes(c), `${mode}: request and answer sizes`);
+  it('the relay, which knows the address, cannot tell which shard was fetched, or which words were sent, from the sizes it sees', async () => {
+    const shape = (s: Seen) => [...new Set(s.relay.map((r) => `${r.up}/${r.down}`))].sort();
+    // 'bucket': every term shard answer one size, every document shard another; every request one size.
+    const a = await viewer('bucket', ['fractal']);
+    const b = await viewer('bucket', ['piano lesson']);
+    const c = await viewer('bucket', ['#retro speedrun']);
+    assert.deepEqual(shape(a), shape(b));
+    assert.deepEqual(shape(a), shape(c));
+    // 'query': requests of one size whatever the words; answers padded to a power of two (at least 16 KiB),
+    // so the relay learns the size class of the answer at most.
+    const sizes = new Set<number>();
+    const ups = new Set<number>();
+    for (const q of ['fractal', 'piano lesson', '#retro speedrun', 'x', 'nothinglikethis']) {
+      const s = await viewer('query', [q]);
+      const asks = s.relay.slice(2); // after the manifest and the node's info page (the same for everyone)
+      for (const r of asks) sizes.add(r.down), ups.add(r.up);
     }
+    assert.equal(ups.size, 1, `one request size for every query: ${[...ups]}`);
+    const classes = [...new Set([...sizes].map((d) => Math.round(Math.log2(d))))];
+    assert.ok(classes.length <= 2 && classes.every((k) => k >= 14), `answers in at most two power-of-two classes from 16 KiB: ${[...sizes]}`);
   });
 
-  for (const mode of ['bucket', 'query'] as Mode[]) {
-    it(`'${mode}' reveals more than on-device search: it must be opt-in`, async () => {
-      const a = await viewer(mode, ['fractal']);
-      const b = await viewer(mode, ['piano lesson']);
-      assert.deepEqual(a.node.map((r) => r.what), b.node.map((r) => r.what), 'the node sees the same requests for different searches');
-    });
-  }
+  it("'bucket' reveals which shards hold the words and the results, and nothing else: as its label says, so it stays opt-in", async () => {
+    const q = 'drifting across';
+    const a = await viewer('bucket', [q]);
+    const b = await viewer('bucket', ['piano lesson']);
+    assert.notDeepEqual(a.node.map((r) => r.what), b.node.map((r) => r.what), 'different searches, different requests: more than on-device search reveals');
+    const S = index.manifest.termShards.length;
+    const asked = a.node.map((r) => /\/shard\/t\/(\d+)/.exec(r.what)?.[1]).filter(Boolean).map(Number);
+    assert.deepEqual(new Set(asked), new Set(parseQuery(q).lookups.map((w) => shardOf(w, S))), 'exactly the shards of its words');
+    for (const w of words([q])) assert.ok(!a.node.some((r) => r.text.includes(w)), `"${w}" itself never reaches the node`);
+    assert.ok(a.node.every((r) => r.what.startsWith('GET ')), 'nothing but shard (and manifest) downloads');
+    assert.match(REVEALS.bucket, /shards/);
+    assert.match(REVEALS.bucket, /Not your address/);
+  });
+
+  it("'query' reveals the words to the node: as its label says, so it stays opt-in", async () => {
+    const a = await viewer('query', ['piano lesson']);
+    assert.ok(a.node.some((r) => r.text.includes('piano') && r.text.includes('lesson')), 'the node reads the words');
+    assert.match(REVEALS.query, /search words/);
+    assert.match(REVEALS.query, /Not your address/);
+  });
 });
