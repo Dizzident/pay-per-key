@@ -570,11 +570,16 @@ export type Ending = 'end' | 'left' | 'given';
  * exactly that many keys' worth (else the rest of the video, at most that).
  * `roundUp` (catalogue only, not built): a channel closed below its capacity
  * is paid up to the next power of two keys ('pow2') or in full ('full').
+ * `sweepLater` (catalogue only, not built): the key server sweeps its part
+ * of a close at some later moment, not at once, so the mint cannot tie the
+ * sweep (which shows the key server's part exactly) to the close by timing;
+ * the close alone shows only the sum of both parts, split into outputs.
  */
 export interface Sizing {
   segments: number;
   fixed: boolean;
   roundUp?: 'pow2' | 'full';
+  sweepLater?: boolean;
 }
 
 /** The value of a token paying `price` with its redemption fee (cashu-ts `send` with `includeFees`). */
@@ -586,11 +591,11 @@ export function tokenTotal(price: number, rules: AmountRules): number {
 }
 
 /** What the mint sees of a channel's close at `balance` (its funding, the inputs' sum, and the commitment outputs), and of the key server's sweep of its part. */
-export function closeAmounts(capacity: number, balance: number, rules: AmountRules): string[] {
+export function closeAmounts(capacity: number, balance: number, rules: AmountRules, sweepLater = false): string[] {
   const F = rules.minimumFundingAmount(capacity);
   const receiver = rules.inverseValue(balance);
   const outs = [...rules.select(receiver), ...rules.select(rules.valueAfterFees(F) - receiver)];
-  return [`close ${F} -> ${sorted(outs).join(',')}`, `sweep ${receiver}`];
+  return [`close ${F} -> ${sorted(outs).join(',')}`, ...(sweepLater ? [] : [`sweep ${receiver}`])];
 }
 
 /** The balance a channel is closed at: what was bought, unless paid up (`roundUp`). */
@@ -615,7 +620,7 @@ export function viewingObservation(mode: 'online' | 'channel', v: Video, keys: n
   const close = (c: number, b: number) => {
     const k = `${c}/${b}`;
     let s = cache.get(k);
-    if (s === undefined) cache.set(k, (s = closeAmounts(c, b, rules)));
+    if (s === undefined) cache.set(k, (s = closeAmounts(c, b, rules, sizing.sweepLater)));
     return s;
   };
   const S = sizing.segments;
@@ -626,7 +631,8 @@ export function viewingObservation(mode: 'online' | 'channel', v: Video, keys: n
   const balance = end === 'given' ? capacity : closedAt(bought, capacity, v.price, sizing.roundUp);
   const last = close(capacity, balance);
   const fullUnits = close(S * v.price, S * v.price);
-  return { units: full ? [...fullUnits, ...last] : last, key: `${S * v.price}x${full}|${capacity}/${balance}`, extra: (balance - bought) / v.price, full, fullUnits, last };
+  // Grouped by timing, the viewing's closes (and sweeps) together: what each close shows, how many of the full ones.
+  return { units: full ? [...fullUnits, ...last] : last, key: `${fullUnits.join(';')}x${full}|${last.join(';')}`, extra: (balance - bought) / v.price, full, fullUnits, last };
 }
 
 /** The same, as the sorted list `viewingAmounts` gives for a recorded viewing. */

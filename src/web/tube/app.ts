@@ -133,7 +133,7 @@ const settings = {
   // A channel per viewing: links nothing more than per-segment tokens (test/linkability.test.ts) at ~4 mint swaps per video instead of 2 per key.
   mode: store.get<'online' | 'locked' | 'channel'>('mode', 'online'), // privacy first: channels stay opt-in until shown to link nothing more (GAPS V2)
   budget: store.get<number>('budget', 40),
-  /** Channel mode: keys prepaid per signature (1, 8, or 0 for the whole video). */
+  /** Channel mode: keys prepaid per signature (1, 8, or 0 for a whole channel). */
   ahead: store.get<number>('ahead', 1),
   /** Buy encrypted bytes from paid seeders when no free mirror can serve them. */
   seeders: store.get<boolean>('seeders', true),
@@ -1062,7 +1062,7 @@ function network() {
     mode(
       'channel',
       'Payment channel',
-      `(a new channel for each video, of up to ${CHANNEL_SEGMENTS} keys: one swap to open each, a signature per key and no mint call, closed when you leave the video, change back. Closing the tab mid-video gives what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, to the creator: taking it back later would tell the creator and the mint that the viewer of that video is back. Far fewer mint operations, but a few links per-segment tokens do not allow: see GAPS V2)`,
+      `(a new channel for each video, of ${CHANNEL_SEGMENTS} keys: one swap to open each, a signature per key and no mint call, closed when you leave the video, change back. Closing the tab mid-video gives what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, to the creator: taking it back later would tell the creator and the mint that the viewer of that video is back. Far fewer mint operations, but a few links per-segment tokens do not allow: see GAPS V2)`,
     ),
     ...(channels?.list().length
       ? [
@@ -1110,7 +1110,7 @@ function network() {
           [
             [1, 'one key (4 s): you risk the least'],
             [8, 'about 30 seconds: 8× fewer signatures'],
-            [0, 'the whole video: one signature'],
+            [0, `a whole channel (${CHANNEL_SEGMENTS} keys, about a minute): one signature`],
           ] as const
         ).map(([val, label]) => h('option', { value: String(val), ...(settings.ahead === val ? { selected: '' } : {}) }, label)),
       ),

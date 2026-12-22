@@ -21,7 +21,7 @@ import { verifyManifest, type Manifest, type SignedManifest } from '../src/lib/m
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
 import { splitKeys, type ReleaseTerms } from '../src/lib/release.ts';
-import { KeySession, type SessionOptions } from '../src/web/session.ts';
+import { CHANNEL_SEGMENTS, KeySession, type SessionOptions } from '../src/web/session.ts';
 import { startBlossom } from '../src/tube/blossom.ts';
 import { RelayPool, keyReleaseEvent } from '../src/tube/nostr.ts';
 import { creatorDir, loadOrCreateCreator, publishProfile, publishVideo } from '../src/tube/publish.ts';
@@ -247,7 +247,7 @@ describe('linkability with release agents, two mints, and a sponsor (needs local
     const me = await device('me', MINT);
     const a = await watch(me, 'A', videos[0]!, 4, { sponsor: sponsor(videos[0]!) });
     assert.equal(a.sponsored, 2);
-    assert.equal(me.payer().list()[0]?.capacity, 2, 'the channel opened when the sponsor declined, for the rest of the video');
+    assert.equal(me.payer().list()[0]?.capacity, CHANNEL_SEGMENTS, 'the channel opened when the sponsor declined: 16 keys, as any channel');
     await watch(me, 'B', videos[1]!, 4);
     await spendAll([me]);
     const { r } = await analyse('sponsor ends', [...crowd, me, site], ['ks', 'mint', 'ks+mint']);

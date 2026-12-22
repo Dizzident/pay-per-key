@@ -13,11 +13,16 @@ import { buyKeyFromAgents, prepayAgent, releaseKeyPrice, type AgentPurse, type R
 type Cipher = { index: number; level: number; bytes: ArrayBuffer };
 
 /**
- * A channel's capacity: the rest of the video, at most CHANNEL_SEGMENTS
- * items. It depends on the video alone, never on the viewer's budget or
- * balance, so it tells the receiver and the mint nothing about the viewer
- * (the budget is enforced key by key instead; what is not used comes back
- * at the close). ChannelPayer halves it if the wallet cannot cover it.
+ * A channel's capacity: always CHANNEL_SEGMENTS items at the price, however
+ * much of the video is left. Its funding (seen by the mint) and its capacity
+ * (signed in the give-away) then say nothing about the video's length or
+ * how far into it the viewer is, and nothing about the viewer's budget or
+ * balance (the budget is enforced key by key; what is not used comes back
+ * at the close). It was "the rest of the video, at most 16" until
+ * 2026-12-22: that narrowed a viewing cut short to fewer videos than online
+ * mode does (test/linkability.test.ts, "amounts (a)"). A wallet that cannot
+ * fund a whole channel pays that viewing per key (ChannelPayer), as an
+ * online viewer does; it opens no smaller channel.
  *
  * 16: a viewing cut short gives what is left in its channel to the creator
  * (give-away.ts), so this is the most a closed tab costs, in keys. Smaller
@@ -26,7 +31,7 @@ type Cipher = { index: number; level: number; bytes: ArrayBuffer };
  * rebuffering compared with 64 (scripts/bench-channel-size.ts, CHANNELS.md).
  */
 export const CHANNEL_SEGMENTS = 16;
-export const channelCapacity = (remaining: number, price: number, max = CHANNEL_SEGMENTS) => Math.max(1, Math.min(remaining, max)) * price;
+export const channelCapacity = (price: number, max = CHANNEL_SEGMENTS) => max * price;
 
 /** Every source was busy (none refused or tampered): worth waiting and trying again. */
 class BusyError extends Error {}
@@ -54,7 +59,7 @@ export interface SessionOptions {
   mode: 'online' | 'locked' | 'channel';
   /** Channel state (mode 'channel'); falls back to per-segment tokens if the key server offers no channels. */
   channels?: ChannelPayer;
-  /** Keys to prepay with each channel signature (1: sign every key; 0: the whole rest of the video at once). */
+  /** Keys to prepay with each channel signature (1: sign every key; 0: a whole channel, 16 keys, at once). */
   aheadSegments?: number;
   /**
    * Channels used by this session pay for nothing else (ChannelWant.scope).
@@ -272,10 +277,8 @@ export class KeySession {
             continue;
           }
         }
-        // Lock only what the rest of the video needs: a viewer may move between
-        // seeders, and each channel's unused money is tied up until it closes.
-        const remaining = this.manifest.segments.length - index;
-        const capacity = channelCapacity(remaining, sd.price, this.opts.channelSegments);
+        // The same size as any channel (its unused money is tied up until it closes).
+        const capacity = channelCapacity(sd.price, this.opts.channelSegments);
         const { res, opened } = await payer!.buy(sd.url, url, sd.price, { capacity, lifetime: 3600, scope: this.scope });
         if (opened) this.seederChannels.add(sd.url);
         if (!res.ok) {
@@ -434,8 +437,7 @@ export class KeySession {
       const ref = this.opts.referral;
       const refHeaders: Record<string, string> = ref && ref.percent > 0 ? { 'X-PPK-Referrer': ref.pubkey, 'X-PPK-Commission': String(ref.percent) } : {};
       const price = known.price;
-      const remaining = this.manifest.segments.length - index;
-      const capacity = channelCapacity(remaining, price, this.opts.channelSegments);
+      const capacity = channelCapacity(price, this.opts.channelSegments);
       let r: Awaited<ReturnType<NonNullable<SessionOptions['channels']>['buy']>> | undefined;
       try {
         r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope }, refHeaders);
@@ -471,8 +473,7 @@ export class KeySession {
 
     // 3a. A payment channel: one signature, no mint call (one swap the first time, to open it).
     if (this.opts.mode === 'channel' && this.opts.channels && !this.channelRefused && challenge.headers.get('X-PPK-Channels')) {
-      const remaining = this.manifest.segments.length - index;
-      const capacity = channelCapacity(remaining, price, this.opts.channelSegments);
+      const capacity = channelCapacity(price, this.opts.channelSegments);
       let res: Response | undefined;
       try {
         const r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope }, refHeaders);

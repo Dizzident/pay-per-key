@@ -1,6 +1,8 @@
 import type { Proof } from '@cashu/cashu-ts';
 import {
+  AmountRules,
   SpilmanSender,
+  keysetAmounts,
   keysetInfoFromWallet,
   normalizeMint,
   type CloseNotice,
@@ -108,6 +110,14 @@ const MAX_CLOCK_GAP = 3600;
 export class ChannelRefused extends Error {}
 
 /**
+ * The wallet cannot fund a whole channel (ChannelWant.capacity). Found
+ * before any request to the receiver, so it learns nothing: the viewing pays
+ * per key, as an online viewer does. A smaller channel ("halving", until
+ * 2026-12-22) would show the receiver and the mint a low balance.
+ */
+export class ShortOfFunds extends ChannelRefused {}
+
+/**
  * The viewer's side of payment channels (NUT-XX Spilman channels, see
  * src/lib/spilman): at most one open channel per receiver, opened on first
  * use, paid by signing ever larger balances, and settled (closed, change
@@ -202,11 +212,20 @@ export class ChannelPayer {
   }
 
   /** Define, fund and announce a new channel to `keyServer`. */
+  /** What funding a channel of `capacity` takes in this wallet's keyset (no limit on one output's amount). */
+  private fundingFor(capacity: number) {
+    const k = keysetInfoFromWallet(this.wallet.wallet, this.wallet.wallet.keysetId);
+    return new AmountRules(keysetAmounts(k.keys), 0, k.input_fee_ppk).minimumFundingAmount(capacity);
+  }
+
   private async open(keyServer: string, price: number, want: ChannelWant): Promise<Stored> {
+    const w = this.wallet;
+    // Short of a whole channel: say so before asking the receiver anything (see ShortOfFunds).
+    const wanted = Math.max(want.capacity, price);
+    if (!w.canSend(this.fundingFor(wanted))) throw new ShortOfFunds(`insufficient balance for a channel of ${wanted} ${w.unit}: paying per key`);
     // A receiver taking several mints answers for the one named; others ignore the query (and the mint check below catches it).
     const offer = (await fetch(`${keyServer}/channel/info?mint=${encodeURIComponent(this.wallet.mintUrl)}`).then((r) => (r.ok ? r.json() : undefined), () => undefined)) as ChannelOffer | undefined;
     if (!offer?.receiver_pubkey) throw new Error('this key server does not take channel payments');
-    const w = this.wallet;
     if (normalizeMint(offer.mint) !== normalizeMint(w.mintUrl) || offer.unit !== w.unit) throw new Error('the key server takes another mint or unit');
     // The keyset this wallet pays tokens in, never one the receiver picks: a channel in a
     // keyset few wallets use would mark its change wherever it is spent.
@@ -235,14 +254,10 @@ export class ChannelPayer {
         },
         { persist: () => this.save() },
       );
-    let capacity = Math.min(Math.max(want.capacity, price), offer.max_capacity);
-    let sender = await create(capacity);
-    // Short of cash: halve the capacity until the wallet covers it (down to one item). Halving, not
-    // "what the wallet holds", so the size shows the receiver and the mint little about the balance.
-    while (!w.canSend(sender.state.params.funding_token_amount) && capacity > price) {
-      capacity = Math.max(price, Math.floor(capacity / 2));
-      sender = await create(capacity);
-    }
+    // The receiver's limits are the same for every viewer: a smaller maximum, or a limit on one output's
+    // amount (which can raise the funding), may leave this wallet short after all; it pays per key then.
+    const sender = await create(Math.min(wanted, offer.max_capacity));
+    if (!w.canSend(sender.state.params.funding_token_amount)) throw new ShortOfFunds(`insufficient balance for this key server's channel: paying per key`);
     // Kept (with its key) before any money moves: if the funding swap's answer
     // is lost, settle() restores the funding from the mint and refunds it.
     const s = Object.assign(sender.state, { keyServer, used: 0, state: 'open' as const, ...(want.scope !== undefined && { scope: want.scope }) }) as Stored;
@@ -291,6 +306,7 @@ export class ChannelPayer {
         // Only this scope's (or unscoped ones): another viewing's left-over channel stays put, as on load.
         const freed = await this.settleNow(undefined, { except: keyServer, ...(want.scope !== undefined ? { scope: want.scope } : { includeScoped: false }) });
         if (freed.returned === 0) throw e;
+        // Still short: ShortOfFunds again, and the viewing pays per key.
         s = await this.open(keyServer, price, want);
       }
       opened = { capacity: s.params.capacity };
