@@ -9,6 +9,8 @@ import { packageContent } from '../lib/packager.ts';
 import { KIND, RelayPool, keyReleaseEvent, newestVersions, pubkeyOf, sign, uploadBlob, videoEvent, type NostrEvent } from './nostr.ts';
 import { migrateEvent, migrationKeyEvent, nutzapInfoEvent, onBehalfOf } from './identity.ts';
 import { newCreatorSecret, newRecoveryKey, nostrKeyFromWords } from './creator-keys.ts';
+import { PIN_TAG, defaultGateway, fetchGatewayPins, pinScope, pinTags } from '../lib/ohttp.ts';
+import { gatewayPins } from '../lib/ohttp-gateway.ts';
 
 /**
  * A creator's identity and secrets. The Nostr key is who they are to viewers
@@ -92,6 +94,67 @@ export const keyServerUrl = (c: Creator, host = '127.0.0.1') => `http://${host}:
 
 type Log = (msg: string) => void;
 
+/** Where a creator's key server keeps its OHTTP gateway keys (beside its state, lib/keyserver.ts). */
+export const keyServerGatewayKeyFile = (root: string, c: Creator) => join(creatorDir(root, c.slug), 'private', 'ohttp-gateway.key');
+
+/**
+ * `ohttp` tags pinning the gateway keys of the servers a record names (GAPS
+ * V1): viewers encrypt to these keys and no others, so a relay cannot swap in
+ * its own. Each server's gateway is asked directly (the creator chose these
+ * servers); its own key server, if it is not running, by its key file. A
+ * server with no gateway is left unpinned: while OHTTP is required, viewers
+ * do not contact it.
+ */
+export async function ohttpPinTags(origins: string[], own?: { root: string; creator: Creator }): Promise<string[][]> {
+  const tags: string[][] = [];
+  const ownOrigin = own && new URL(keyServerUrl(own.creator)).origin;
+  for (const origin of new Set(origins.map((u) => URL.canParse(u) ? new URL(u).origin : '').filter(Boolean))) {
+    let pins = await fetchGatewayPins(defaultGateway(origin)).catch(() => undefined);
+    if (!pins && own && origin === ownOrigin) {
+      const file = keyServerGatewayKeyFile(own.root, own.creator);
+      await mkdir(join(file, '..'), { recursive: true, mode: 0o700 });
+      pins = await gatewayPins(file);
+    }
+    if (pins?.length) tags.push(...pinTags(origin, pins));
+  }
+  return tags;
+}
+
+/**
+ * A record's tags with its `ohttp` pins replaced by fresh ones for the
+ * servers it names. A server that cannot be asked now keeps its unexpired
+ * pins (an outage should not unpin it).
+ */
+async function withFreshPins(kind: number, tags: string[][], own?: { root: string; creator: Creator }): Promise<string[][]> {
+  const kept = tags.filter((t) => t[0] !== PIN_TAG);
+  const fresh = await ohttpPinTags(pinScope({ kind, tags: kept }), own);
+  const answered = new Set(fresh.map((t) => t[1]));
+  const old = tags.filter((t) => t[0] === PIN_TAG && !answered.has(t[1]) && Number(t[3]) > Date.now() / 1000);
+  return [...kept, ...fresh, ...old];
+}
+
+/**
+ * Re-sign the creator's records whose pinned gateway keys are out of date
+ * (a key server, mirror or release agent rotated its key, or records from
+ * before keys were pinned): video events, the server list and release terms.
+ * Run after starting the creator's servers, and after any of them rotates.
+ */
+export async function refreshOhttpPins(root: string, c: Creator, relays: RelayPool, log: Log = () => {}): Promise<number> {
+  const me = pubkeyOf(c.nostrSk);
+  const res = await relays.query([{ kinds: [KIND.video, KIND.blossomServers, KIND.keyRelease], authors: [me] }]);
+  const key = (tags: string[][]) => JSON.stringify(tags.filter((t) => t[0] === PIN_TAG).map((t) => t.slice(1, 3)).sort());
+  let n = 0;
+  for (const ev of newestVersions(res.events)) {
+    const tags = await withFreshPins(ev.kind, ev.tags, { root, creator: c });
+    if (key(tags) === key(ev.tags)) continue;
+    // Newer than the record it replaces, even within the same second (relays keep the newest).
+    const created_at = Math.max(Math.floor(Date.now() / 1000), ev.created_at + 1);
+    reportPublish(log, `${c.name}: kind ${ev.kind} with current OHTTP keys`, await relays.publish(sign({ kind: ev.kind, content: ev.content, tags, created_at }, c.nostrSk)));
+    n++;
+  }
+  return n;
+}
+
 async function writeRecovery(root: string, slug: string, r: { words: string; pubkey: string }) {
   const note = 'COLD RECOVERY KEY. Write these words down, keep them offline, and delete this file. They can do one thing: move this creator to a new key if the main one is lost or stolen (npm run tube:rotate).';
   await writeFile(recoveryFile(root, slug), JSON.stringify({ note, words: r.words, pubkey: r.pubkey }, null, 2), { mode: 0o600 });
@@ -104,7 +167,7 @@ async function writeRecovery(root: string, slug: string, r: { words: string; pub
  */
 export async function publishProfile(c: Creator, relays: RelayPool, blossoms: string[], log: Log = () => {}, opts: { mints?: string[]; unit?: string } = {}) {
   const profile = sign({ kind: KIND.profile, content: JSON.stringify({ name: c.name, about: c.about }), tags: behalf(c) }, c.nostrSk);
-  const servers = sign({ kind: KIND.blossomServers, content: '', tags: [...blossoms.map((b) => ['server', b]), ...behalf(c)] }, c.nostrSk);
+  const servers = sign({ kind: KIND.blossomServers, content: '', tags: [...blossoms.map((b) => ['server', b]), ...behalf(c), ...(await ohttpPinTags(blossoms))] }, c.nostrSk);
   const events = [profile, servers];
   if (opts.mints?.length) events.push(nutzapInfoEvent({ mints: opts.mints, unit: opts.unit, p2pkPubkey: secpPublicKey(c.lockSk), identity: identityOf(c) }, c.nostrSk));
   if (c.migration) events.push(c.migration);
@@ -243,7 +306,8 @@ export async function publishVideo(c: Creator, o: PublishVideoOptions): Promise<
       commission: terms.commission,
       hls: playlists.entry && { sha256: playlists.entry.sha256, urls: okMirrors.map((b) => `${b}/${playlists.entry!.sha256}.m3u8`) },
     });
-  const ev = sign({ ...template, tags: [...template.tags, ...behalf(c)] }, c.nostrSk);
+  // The gateway keys of the key server and mirrors it names, so viewers' requests to them cannot be read by the relay.
+  const ev = sign({ ...template, tags: [...(await withFreshPins(template.kind, template.tags, { root: o.root, creator: c })), ...behalf(c)] }, c.nostrSk);
   const relays = await o.relays.publish(ev);
   reportPublish(log, `"${o.title}"`, relays);
   return { contentId: m.contentId, address: `${KIND.video}:${pubkeyOf(c.nostrSk)}:${m.contentId}`, manifestSha256, uploads, relays };
@@ -269,7 +333,7 @@ export async function entrustKeys(
     }),
   );
   const terms: ReleaseTerms = { contentId: o.contentId, threshold: o.threshold, agents, sharePrice: o.sharePrice, creatorPubkey: secpPublicKey(c.lockSk), mint: o.mint, unit: o.unit ?? 'sat' };
-  const ev = keyReleaseEvent(terms, c.nostrSk, behalf(c));
+  const ev = keyReleaseEvent(terms, c.nostrSk, [...behalf(c), ...(await ohttpPinTags(agents.map((a) => a.url)))]);
   const shares = await splitKeys(keys, agents.length, o.threshold);
   const author = pubkeyOf(c.nostrSk);
   for (const [i, a] of agents.entries()) {

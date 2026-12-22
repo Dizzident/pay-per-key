@@ -110,13 +110,35 @@ With no added latency, every mode shows a first frame in 230–350 ms. A channel
 
 What the numbers say:
 
-- **At 50 ms, OHTTP adds 59–74 ms to the first frame.** Most of it is one round trip: the key server's gateway key, fetched through the relay on first contact. The mint's and mirrors' keys are fetched when the page loads. Pinning gateway keys in the signed video event would remove that round trip.
+- **At 50 ms, OHTTP added 59–74 ms to the first frame.** Most of it was one round trip: the key server's gateway key, fetched through the relay on first contact (the mint's and mirrors' were fetched when the page loaded). Gateway keys are now pinned in the signed records the app has already read, and that round trip is gone: see "Pinned gateway keys" below.
 - **Each later request costs 2–8 ms more:** HPKE (an X25519 exchange per request), Binary HTTP, AES-GCM over the body, and two more HTTP hops. A 4.4 MB segment costs the most: about 8 ms.
 - **The paid key request costs the same either way.** It waits about 45 ms for the key server's own swap at the mint.
 - **The relay carries all the video.** At 4 ms of CPU per MB, one core relays about 250 MB/s. The 18% overhead on small videos is the 1 KiB padding floor on key and mint messages. Large segments are padded by at most 12% (Padmé); here 1.9% in total.
 - **A relay elsewhere on the internet adds its hop to every request.** With 25 ms between relay and gateway (`--hop 25`, 7 runs, load average 3) at 50 ms latency, each request through the relay took about 28 ms more: the first key came 197 ms later (514 ms against 317 ms for Game of Life, 499 against 308 for the short video), and a segment fetched, paid and checked 110 ms later (405 against 287 ms). Per-segment payment makes four requests a segment (the segment, the 402, a swap at the mint, the paid request), so a payment channel that skips the 402 and the mint (CHANNELS.md) would halve that. The relay's CPU was the same: 1.6 ms per request, 3.3 ms per MB.
 
-**Decision (2026-12-21): OHTTP is the default** (Network & wallet → Network privacy → Required), for key purchases, segments, seeders, release agents and the mint. Under the rule that privacy comes first, a first frame later by one round trip, and a few milliseconds a request, are an acceptable price for no server seeing the viewer's address. **Off** remains for viewers who want the speed. In the browser (`PPK_BENCH_OHTTP=off|require PPK_BENCH_MODES=online tsx scripts/bench-player.ts --runs 3`, Brave headless against the demo, Game of Life, medians of 3):
+### Pinned gateway keys
+
+Gateway keys used to come from the relay, unauthenticated; they are now pinned in signed records (TUBE.md, "Network privacy"), so the client fetches no key before its first request. It still asks the relay for each gateway's keys once, alongside that request, to check them for consistency. `tsx scripts/bench-ohttp.ts --runs 9 --latency 0,50 --only direct,fetched,pinned,pinned-first` compares the three ways through the relay with direct, interleaved, on a quiet machine (load average 1–3). "Fetched" is the old behaviour; "pinned" is the default; "pinned-first" makes the first request to each gateway wait for its consistency check. First key after the click, medians of 9:
+
+| | Game of Life | "Why I publish…" |
+|---|---|---|
+| **0 ms latency** | | |
+| direct | 69 ms | 61 ms |
+| OHTTP, keys fetched through the relay (before) | 84 ms | 67 ms |
+| OHTTP, keys pinned (now) | 85 ms | 67 ms |
+| OHTTP, keys pinned, first request waits for the check | 86 ms | 67 ms |
+| **50 ms latency** | | |
+| direct | 321 ms | 316 ms |
+| OHTTP, keys fetched through the relay (before) | 389 ms (+68) | 379 ms (+63) |
+| OHTTP, keys pinned (now) | **337 ms (+16)** | **324 ms (+8)** |
+| OHTTP, keys pinned, first request waits for the check | 391 ms (+70) | 376 ms (+60) |
+
+- **Pinning removes 52–55 ms from the first frame at 50 ms latency**: what OHTTP adds falls from 63–68 ms to 8–16 ms. On a local network there is no round trip to save.
+- **Waiting for the consistency check costs the round trip back**, so the check runs alongside the first request (the default; TUBE.md says why that is safe enough).
+- **Later requests cost the same** whichever way the keys came: a segment fetched, paid and checked took 307 against 309 ms (Game of Life) and 293 against 297 ms at 50 ms, against 295 and 290 ms direct.
+- **The relay does the same work**: 30 and 26 requests per viewing, 3 key-configuration requests (now consistency checks), 1.1–1.25 ms of CPU per request and 2.2–2.5 ms per MB of large segments in every mode.
+
+**Decision (2026-12-21): OHTTP is the default** (Network & wallet → Network privacy → Required), for key purchases, segments, seeders, release agents and the mint. Under the rule that privacy comes first, a first frame later by one round trip (8–16 ms at 50 ms latency since keys are pinned), and a few milliseconds a request, are an acceptable price for no server seeing the viewer's address. **Off** remains for viewers who want the speed. In the browser (`PPK_BENCH_OHTTP=off|require PPK_BENCH_MODES=online tsx scripts/bench-player.ts --runs 3`, Brave headless against the demo, Game of Life, medians of 3):
 
 | latency per request | | first frame | segment fetched, paid and checked |
 |---|---|---|---|

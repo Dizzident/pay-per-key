@@ -17,8 +17,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { randomBytes } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { BHttpDecoder, BHttpEncoder } from 'bhttp-ts';
-import { KeyConfig, MediaType, OHTTPServer, isOHTTPError, padmeWithFloor, type KeyConfigWithPrivate } from 'ohttp-ts';
-import { GATEWAY_PATH, OHTTP_MAX_MESSAGE, OHTTP_SUITE, directFetch } from './ohttp.ts';
+import { KeyConfig, MediaType, OHTTPServer, isOHTTPError, padmeWithFloor } from 'ohttp-ts';
+import { GATEWAY_PATH, OHTTP_MAX_MESSAGE, OHTTP_SUITE, directFetch, pinOf, type PinnedKey } from './ohttp.ts';
 
 /** Largest encapsulated request taken (viewer requests are small: a token, a channel payment). */
 const MAX_REQUEST = 1024 * 1024;
@@ -36,28 +36,91 @@ export interface GatewayStats {
 
 export interface GatewayOptions {
   /**
-   * Where the gateway's private key is kept (a 32-byte seed, mode 0600), so
-   * clients' cached configurations stay valid across restarts. Without it a
-   * new key is made at each start.
+   * Where the gateway's private keys are kept (JSON: each key's seed, id and
+   * expiry; mode 0600), so the keys pinned in signed records stay valid across
+   * restarts. Without it a new key is made at each start.
    */
   keyFile?: string;
-  /** Key identifier in the configuration (0–255). */
-  keyId?: number;
   /** TEST ONLY: called with each outer request as the gateway received it (from the relay), and each inner request it decrypted. */
   inspect?: (outer: { headers: IncomingMessage['headers']; remoteAddress?: string }, inner: Request) => void;
 }
 
-async function gatewayKey(o: GatewayOptions): Promise<KeyConfigWithPrivate> {
-  let seed: Uint8Array | undefined;
-  if (o.keyFile) {
-    seed = await readFile(o.keyFile).then((b) => new Uint8Array(b), () => undefined);
-    if (!seed || seed.length !== 32) {
-      seed = new Uint8Array(randomBytes(32));
-      await writeFile(o.keyFile, seed, { mode: 0o600 });
+/** How long a gateway key is valid, and how long before its end a successor is made (so pins can be republished in time). */
+export const KEY_LIFETIME_DAYS = 90;
+export const KEY_RENEW_DAYS = 30;
+
+interface StoredKey {
+  id: number;
+  /** 32 random bytes, hex: the private key is derived from them (RFC 9180 §7.1.3 DeriveKeyPair). */
+  seed: string;
+  /** Unix seconds. */
+  expires: number;
+}
+
+const nowSec = () => Math.floor(Date.now() / 1000);
+
+/**
+ * The gateway's keys from its key file: unexpired ones, plus a new one when
+ * none is valid for more than KEY_RENEW_DAYS (written back). A file from
+ * before keys expired (32 raw bytes) becomes key 1, valid KEY_LIFETIME_DAYS.
+ */
+export async function loadGatewayKeys(keyFile: string | undefined, o: { renew?: boolean } = {}): Promise<StoredKey[]> {
+  let keys: StoredKey[] = [];
+  let dirty = false;
+  if (keyFile) {
+    const raw = await readFile(keyFile).catch(() => undefined);
+    if (raw?.length === 32) {
+      keys = [{ id: 1, seed: raw.toString('hex'), expires: nowSec() + KEY_LIFETIME_DAYS * 86_400 }];
+      dirty = true;
+    } else if (raw) {
+      try {
+        keys = (JSON.parse(raw.toString('utf8')) as { keys: StoredKey[] }).keys.filter((k) => Number.isInteger(k.id) && /^[0-9a-f]{64}$/.test(k.seed));
+      } catch {}
     }
   }
-  // DeriveKeyPair (RFC 9180 §7.1.3) from 32 random bytes: the seed is the private key, so it is kept like one.
-  return seed ? KeyConfig.derive(OHTTP_SUITE, seed, o.keyId ?? 1) : KeyConfig.generate(OHTTP_SUITE, o.keyId ?? 1);
+  const live = keys.filter((k) => k.expires > nowSec());
+  if (live.length !== keys.length) dirty = true;
+  keys = live;
+  const latest = Math.max(0, ...keys.map((k) => k.expires));
+  if (!keys.length || (o.renew !== false && latest - nowSec() < KEY_RENEW_DAYS * 86_400)) {
+    const used = new Set(keys.map((k) => k.id));
+    let id = ((keys.at(-1)?.id ?? 0) % 255) + 1;
+    while (used.has(id)) id = (id % 255) + 1;
+    keys.push({ id, seed: randomBytes(32).toString('hex'), expires: nowSec() + KEY_LIFETIME_DAYS * 86_400 });
+    dirty = true;
+  }
+  if (keyFile && dirty) await writeFile(keyFile, JSON.stringify({ keys }, null, 2), { mode: 0o600 });
+  return keys;
+}
+
+/**
+ * Make a new key now (key rotation). The old ones stay valid until
+ * `retireAfterDays` from now at most, so records pinning them can be
+ * republished meanwhile; then the gateway drops them.
+ */
+export async function rotateGatewayKey(keyFile: string, o: { retireAfterDays?: number } = {}): Promise<StoredKey[]> {
+  const keys = await loadGatewayKeys(keyFile, { renew: false });
+  const until = nowSec() + (o.retireAfterDays ?? 7) * 86_400;
+  const used = new Set(keys.map((k) => k.id));
+  let id = ((keys.at(-1)?.id ?? 0) % 255) + 1;
+  while (used.has(id)) id = (id % 255) + 1;
+  const next = [...keys.map((k) => ({ ...k, expires: Math.min(k.expires, until) })), { id, seed: randomBytes(32).toString('hex'), expires: nowSec() + KEY_LIFETIME_DAYS * 86_400 }];
+  await writeFile(keyFile, JSON.stringify({ keys: next }, null, 2), { mode: 0o600 });
+  return next;
+}
+
+const configsOf = (keys: StoredKey[]) => Promise.all(keys.map((k) => KeyConfig.derive(OHTTP_SUITE, Buffer.from(k.seed, 'hex'), k.id)));
+
+/**
+ * The public keys of the gateway using this key file, as pins: what the
+ * operator puts in the records it signs (a creator's video events for its key
+ * server). Makes the file if there is none yet (the server, started later,
+ * then uses the same keys).
+ */
+export async function gatewayPins(keyFile: string): Promise<PinnedKey[]> {
+  const keys = await loadGatewayKeys(keyFile, { renew: false });
+  const configs = await configsOf(keys);
+  return configs.map((c, i) => pinOf(c, keys[i]!.expires));
 }
 
 const readBody = (req: IncomingMessage, max: number) =>
@@ -80,9 +143,28 @@ const readBody = (req: IncomingMessage, max: number) =>
  * request may go (a URL to fetch) or undefined to refuse it (403, encrypted).
  */
 export async function ohttpGateway(o: GatewayOptions & { route: (url: URL) => string | undefined }) {
-  const keyConfig = await gatewayKey(o);
-  const gateway = new OHTTPServer([keyConfig], { maxMessageSize: OHTTP_MAX_MESSAGE });
-  const keys = KeyConfig.serializeMultiple([keyConfig]);
+  // The current keys; looked at again each minute (one expires, or the file gained a successor).
+  let current!: { keys: StoredKey[]; server: OHTTPServer; body: Uint8Array; expiresHeader: string; pins: PinnedKey[]; at: number };
+  let ephemeral: StoredKey[] | undefined; // no key file: one key for the process's life
+  const load = async () => {
+    const keys = o.keyFile ? await loadGatewayKeys(o.keyFile) : (ephemeral ??= await loadGatewayKeys(undefined));
+    const configs = await configsOf(keys);
+    current = {
+      keys,
+      server: new OHTTPServer(configs, { maxMessageSize: OHTTP_MAX_MESSAGE }),
+      body: KeyConfig.serializeMultiple(configs),
+      // Not standard: lets whoever pins these keys (a creator, a site) say until when.
+      expiresHeader: keys.map((k) => `${k.id}=${k.expires}`).join(', '),
+      pins: configs.map((c, i) => pinOf(c, keys[i]!.expires)),
+      at: Date.now(),
+    };
+  };
+  await load();
+  let reloading: Promise<void> | undefined;
+  const fresh = async () => {
+    if (Date.now() - current.at > 60_000 || current.keys.some((k) => k.expires <= nowSec())) await (reloading ??= load().finally(() => (reloading = undefined)));
+    return current;
+  };
   const stats: GatewayStats = { requests: 0, refused: 0, bytesIn: 0, bytesOut: 0 };
   const encoder = new BHttpEncoder();
   const decoder = new BHttpDecoder();
@@ -92,7 +174,8 @@ export async function ohttpGateway(o: GatewayOptions & { route: (url: URL) => st
     const path = new URL(req.url ?? '/', 'http://x').pathname;
     if (path !== GATEWAY_PATH) return false;
     if (req.method === 'GET' || req.method === 'HEAD') {
-      res.writeHead(200, { 'Content-Type': MediaType.KEYS, 'Content-Length': String(keys.length), 'Cache-Control': 'public, max-age=3600' });
+      const { body: keys, expiresHeader } = await fresh();
+      res.writeHead(200, { 'Content-Type': MediaType.KEYS, 'Content-Length': String(keys.length), 'Cache-Control': 'public, max-age=3600', 'OHTTP-Key-Expires': expiresHeader });
       res.end(req.method === 'HEAD' ? undefined : keys);
       return true;
     }
@@ -106,7 +189,7 @@ export async function ohttpGateway(o: GatewayOptions & { route: (url: URL) => st
     if (!body) return plain(413);
     let inner;
     try {
-      inner = await gateway.decapsulate(body);
+      inner = await (await fresh()).server.decapsulate(body);
     } catch (e) {
       if (isOHTTPError(e)) return plain(400); // unknown key or undecryptable: the client refetches the configuration
       throw e;
@@ -148,7 +231,14 @@ export async function ohttpGateway(o: GatewayOptions & { route: (url: URL) => st
     return reply(new Response(request.method === 'HEAD' ? null : await answer.arrayBuffer(), { status: answer.status, statusText: answer.statusText, headers: back }));
   }
 
-  return { handle, keys, stats };
+  return {
+    handle,
+    stats,
+    /** The keys it serves now, as pins (for the records its operator signs). */
+    pins: async () => (await fresh()).pins,
+    /** Read the key file again now (after rotateGatewayKey). */
+    reload: load,
+  };
 }
 
 /**
@@ -183,7 +273,7 @@ export async function attachOhttpGateway(server: Server, o: GatewayOptions & { o
  * mint): forwards only to `targets` (origins). Its operator reads every
  * request, so it must be the target's operator, never the relay's.
  */
-export async function startOhttpGateway(o: GatewayOptions & { targets: string[]; port?: number; host?: string }): Promise<{ server: Server; url: string; gateway: string; stats: GatewayStats; close: () => Promise<void> }> {
+export async function startOhttpGateway(o: GatewayOptions & { targets: string[]; port?: number; host?: string }): Promise<{ server: Server; url: string; gateway: string; stats: GatewayStats; pins: () => Promise<PinnedKey[]>; reload: () => Promise<void>; close: () => Promise<void> }> {
   const targets = new Set(o.targets.map((t) => new URL(t).origin));
   const gw = await ohttpGateway({ ...o, route: (url) => (targets.has(url.origin) ? url.href : undefined) });
   const server = createServer((req, res) => {
@@ -198,5 +288,5 @@ export async function startOhttpGateway(o: GatewayOptions & { targets: string[];
   });
   await new Promise<void>((r) => server.listen(o.port ?? 0, o.host ?? '127.0.0.1', r));
   const url = `http://${o.host ?? '127.0.0.1'}:${(server.address() as { port: number }).port}`;
-  return { server, url, gateway: url + GATEWAY_PATH, stats: gw.stats, close: () => new Promise<void>((r) => server.close(() => r())) };
+  return { server, url, gateway: url + GATEWAY_PATH, stats: gw.stats, pins: gw.pins, reload: gw.reload, close: () => new Promise<void>((r) => server.close(() => r())) };
 }

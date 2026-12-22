@@ -140,6 +140,8 @@ export class RelayPool {
   private sockets = new Map<string, Promise<WebSocket>>();
   private listeners = new Map<string, Map<string, Listener>>();
   private counter = 0;
+  /** Told of every event that passed its signature check (the app takes the OHTTP keys records pin, GAPS V1). */
+  onVerified?: (ev: NostrEvent) => void;
 
   constructor(
     public urls: string[],
@@ -226,6 +228,7 @@ export class RelayPool {
             if (msg[0] !== 'EVENT') return;
             const ev = msg[2] as NostrEvent;
             if (!filters.some((f) => matchFilter({ ...f, search: undefined }, ev)) || !verifyEvent(ev)) return;
+            if (!byId.has(ev.id)) this.onVerified?.(ev);
             byId.set(ev.id, ev);
             seenOn.set(ev.id, [...(seenOn.get(ev.id) ?? []), url]);
           });
@@ -282,7 +285,10 @@ export class RelayPool {
           const off = this.listen(url, sub, (msg) => {
             if (msg[0] !== 'EVENT') return;
             const ev = msg[2] as NostrEvent;
-            if (filters.some((f) => matchFilter(f, ev)) && verifyEvent(ev)) onEvent(ev, url);
+            if (filters.some((f) => matchFilter(f, ev)) && verifyEvent(ev)) {
+              this.onVerified?.(ev);
+              onEvent(ev, url);
+            }
           });
           ws.send(JSON.stringify(['REQ', sub, ...filters]));
           offs.push(() => {
@@ -555,7 +561,7 @@ export interface SeedOffer {
   expires: number;
 }
 
-export function seedOfferEvent(o: Omit<SeedOffer, 'seller'>, sk: string): NostrEvent {
+export function seedOfferEvent(o: Omit<SeedOffer, 'seller'>, sk: string, extraTags: string[][] = []): NostrEvent {
   return sign(
     {
       kind: KIND.seedOffer,
@@ -568,6 +574,7 @@ export function seedOfferEvent(o: Omit<SeedOffer, 'seller'>, sk: string): NostrE
         ['mint', o.mint],
         ...(o.name ? [['name', o.name]] : []),
         ['expiration', String(o.expires)], // NIP-40: the offer lapses unless refreshed
+        ...extraTags,
       ],
     },
     sk,
@@ -621,7 +628,7 @@ export interface StorageOffer {
   maxBytes: number;
 }
 
-export function storageOfferEvent(o: Omit<StorageOffer, 'host'>, sk: string): NostrEvent {
+export function storageOfferEvent(o: Omit<StorageOffer, 'host'>, sk: string, extraTags: string[][] = []): NostrEvent {
   return sign(
     {
       kind: KIND.storageOffer,
@@ -633,6 +640,7 @@ export function storageOfferEvent(o: Omit<StorageOffer, 'host'>, sk: string): No
         ['period', String(o.periodSec)],
         ['max', String(o.maxBytes)],
         ...(o.name ? [['name', o.name]] : []),
+        ...extraTags,
       ],
     },
     sk,

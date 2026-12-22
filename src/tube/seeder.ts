@@ -14,6 +14,7 @@ import { StateDb, deterministicWallet } from '../lib/state-db.ts';
 import { Wallet } from '@cashu/cashu-ts';
 import { DemandBook } from './demand.ts';
 import { attachOhttpGateway } from '../lib/ohttp-gateway.ts';
+import { pinTags } from '../lib/ohttp.ts';
 
 export interface SeederOptions {
   name: string;
@@ -298,9 +299,13 @@ export async function startSeeder(o: SeederOptions) {
     throw new Error(`no source served ${sha.slice(0, 8)} in time`);
   }
 
+  /** The seeder's OHTTP gateway keys, pinned in its signed offers: viewers encrypt to these and no others (GAPS V1). */
+  let gateway: Awaited<ReturnType<typeof attachOhttpGateway>> | undefined;
+  const ohttpTags = async () => (gateway ? pinTags(base, await gateway.pins()) : []);
+
   async function publishOffer(v: Seeded, until: number) {
     v.offeredUntil = until;
-    await o.relays.publish(seedOfferEvent({ name: o.name, manifestSha256: v.manifestSha256, url: base, price, unit, mint: o.mintUrl, expires: until }, o.nostrSk));
+    await o.relays.publish(seedOfferEvent({ name: o.name, manifestSha256: v.manifestSha256, url: base, price, unit, mint: o.mintUrl, expires: until }, o.nostrSk, await ohttpTags()));
   }
 
   async function seed(manifestSha: string, sources: string[], onDemand = false) {
@@ -423,7 +428,7 @@ export async function startSeeder(o: SeederOptions) {
     lastStorageOffer = Date.now();
     announcedPrice = p;
     const maxBytes = o.storage.maxBytes ?? 512 * 1024 * 1024;
-    await o.relays.publish(storageOfferEvent({ name: o.name, url: base, pricePerGBMonth: p, unit, mint: o.mintUrl, periodSec: o.storage.periodSec, maxBytes }, o.nostrSk)).catch(() => undefined);
+    await o.relays.publish(storageOfferEvent({ name: o.name, url: base, pricePerGBMonth: p, unit, mint: o.mintUrl, periodSec: o.storage.periodSec, maxBytes }, o.nostrSk, await ohttpTags())).catch(() => undefined);
   };
   // Requests for bids: quote for one piece, as the price would be with it stored.
   const stopBids = storage
@@ -517,7 +522,7 @@ export async function startSeeder(o: SeederOptions) {
   });
   await new Promise<void>((r) => server.listen(o.port ?? 0, o.host ?? '127.0.0.1', r));
   base = `http://${o.host ?? '127.0.0.1'}:${(server.address() as { port: number }).port}`;
-  if (o.ohttp !== false) await attachOhttpGateway(server, { keyFile: join(o.dir, 'ohttp-gateway.key') });
+  if (o.ohttp !== false) gateway = await attachOhttpGateway(server, { keyFile: join(o.dir, 'ohttp-gateway.key') });
   log(`${o.name}: on ${base}${o.seedOnDemand === false ? '' : `, seeding videos in demand at ${o.price} ${unit} per segment`}${o.storage ? `, storing pieces at ${o.storage.pricePerGBMonth} ${unit} per GB-month (at least 1 per ${o.storage.periodSec} s period)` : ''}`);
   await announceStorage();
 

@@ -5,12 +5,18 @@
  * before the app makes any request to a third party; the app's own code is
  * unchanged.
  */
-import { installOhttp, type OhttpClient, type OhttpMode } from '../lib/ohttp.ts';
+import { verifyEvent, type Event as NostrEvent } from 'nostr-tools/pure';
+import { defaultGateway, installOhttp, pinScope, pinsFromTags, type OhttpClient, type OhttpMode, type PinnedKey } from '../lib/ohttp.ts';
 
-/** What a site's config.json says about OHTTP: the relay it suggests, and gateways for targets that run none themselves (the mint). */
+/**
+ * What a site's config.json says about OHTTP: the relay it suggests, gateways
+ * for targets that run none themselves (the mint), and the keys of the
+ * gateways it vouches for (its mirrors, the mint's), by gateway URL.
+ */
 export interface OhttpConfig {
   relay: string;
   gateways?: Record<string, string>;
+  keys?: Record<string, PinnedKey[]>;
 }
 
 const KEY = 'tube:ohttp';
@@ -32,6 +38,12 @@ export interface NetworkPrivacy {
   client?: OhttpClient;
   /** How each origin has been reached so far. */
   routes: Map<string, { route: 'ohttp' | 'direct'; reason?: string }>;
+  /** Take the gateway keys a signed record pins (any record: those that pin nothing are ignored). */
+  learn: (ev: NostrEvent) => void;
+  /** Where signed records disagree about a server's keys, this signer's count (the creator of the video being watched). */
+  focus: (pubkey: string | undefined) => void;
+  /** Restore the plain fetch. */
+  uninstall: () => void;
 }
 
 /**
@@ -41,16 +53,27 @@ export interface NetworkPrivacy {
  * the site's mirrors), through the relay.
  */
 export function setupNetworkPrivacy(config: OhttpConfig | undefined, direct: string[] = [], warm: string[] = []): NetworkPrivacy {
-  const np: NetworkPrivacy = { config, mode: config ? ohttpMode() : 'off', routes: new Map() };
+  const np: NetworkPrivacy = { config, mode: config ? ohttpMode() : 'off', routes: new Map(), learn: () => {}, focus: () => {}, uninstall: () => {} };
   if (!config || np.mode === 'off') return np;
-  np.client = installOhttp({
+  const inst = installOhttp({
     relay: config.relay,
     gateways: config.gateways,
+    keys: config.keys,
     mode: np.mode,
     direct,
     warm,
     onEvent: (e) => np.routes.set(e.origin, { route: e.route, reason: e.reason }),
-  }).client;
+  });
+  const client = (np.client = inst.client);
+  const seen = new Set<string>();
+  np.learn = (ev) => {
+    if (seen.has(ev.id) || !ev.tags.some((t) => t[0] === 'ohttp') || !verifyEvent(ev)) return;
+    seen.add(ev.id);
+    // Pins only for the event's own servers, at their own gateway (a record cannot send a server's requests elsewhere).
+    for (const [origin, keys] of pinsFromTags(ev.tags, pinScope(ev))) client.pin(defaultGateway(origin), keys, ev.pubkey);
+  };
+  np.focus = (pubkey) => client.focus(pubkey);
+  np.uninstall = inst.uninstall;
   return np;
 }
 
@@ -71,7 +94,7 @@ export function networkPrivacyPanel(np: NetworkPrivacy): HTMLElement {
   box.append(
     el(
       'p',
-      `Requests to key servers, mirrors, seeders and the mint go through the relay at ${np.config.relay}, encrypted to each server's gateway. The relay sees your address and which server you talk to, but not what you ask for; the server sees what you ask for, but not your address. Payments are already unlinkable ecash.`,
+      `Requests to key servers, mirrors, seeders and the mint go through the relay at ${np.config.relay}, encrypted to each server's gateway. The relay sees your address and which server you talk to, but not what you ask for; the server sees what you ask for, but not your address. Each gateway's key comes from a record you can check (the creator's or seeder's signed note, or this site's settings), never from the relay. Payments are already unlinkable ecash.`,
       { class: 'small' },
     ),
   );
@@ -87,8 +110,8 @@ export function networkPrivacyPanel(np: NetworkPrivacy): HTMLElement {
     return l;
   };
   box.append(
-    choice('require', 'Required', '(default: a server with no gateway is not contacted)'),
-    choice('prefer', 'Preferred', '(a server with no gateway is contacted directly, and sees your address)'),
+    choice('require', 'Required', '(default: a server whose gateway key is not pinned in a signed record is not contacted)'),
+    choice('prefer', 'Preferred', '(such a server is reached with the key the relay gives, which a dishonest relay could swap, or else directly)'),
     choice('off', 'Off', '(every server sees your address; a little faster)'),
   );
   if (np.routes.size) {
@@ -96,7 +119,12 @@ export function networkPrivacyPanel(np: NetworkPrivacy): HTMLElement {
     const body = el('tbody');
     for (const [origin, r] of np.routes) {
       const tr = el('tr');
-      tr.append(el('td', origin, { class: 'small mono' }), el('td', r.route === 'ohttp' ? 'through the relay' : (r.reason ?? 'direct'), { class: 'small' }));
+      const g = np.client?.state(np.client.gatewayFor(origin));
+      const key =
+        g?.key === 'pinned'
+          ? `key pinned by ${g.from.map((f) => (f === 'site' ? 'this site' : `${f.slice(0, 8)}…`)).join(', ')}; ${g.check === 'ok' ? 'the same key everyone gets' : g.check === 'failed' ? `REFUSED: ${g.reason}` : 'consistency check pending'}`
+          : (g?.reason ?? '');
+      tr.append(el('td', origin, { class: 'small mono' }), el('td', r.route === 'ohttp' ? `through the relay (${key})` : (r.reason ?? 'direct'), { class: 'small' }));
       body.append(tr);
     }
     table.append(body);

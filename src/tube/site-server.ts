@@ -16,6 +16,7 @@ import { bytesToHex, sha256Hex } from '../lib/iso.ts';
 import { fileStore } from '../lib/file-store.ts';
 import { newSecpKey, secpPublicKey } from '../lib/locked.ts';
 import { verifyManifest, type Manifest, type SignedManifest } from '../lib/manifest.ts';
+import { defaultGateway, fetchGatewayPins, type PinnedKey } from '../lib/ohttp.ts';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { ChannelPayer } from '../lib/channel-payer.ts';
 import { KIND, parseVideo, pubkeyOf, sign, tagValue, type VideoInfo } from './nostr.ts';
@@ -32,7 +33,12 @@ export interface SiteOptions {
   dir: string;
   /** URL of the viewer wallet on its own origin (V5), offered to the app. */
   vault?: string;
-  /** The OHTTP relay viewers are told to use, and gateways for targets that run none (the mint): GAPS V1. */
+  /**
+   * The OHTTP relay viewers are told to use, and gateways for targets that run
+   * none (the mint): GAPS V1. The site pins the keys of its mirrors' gateways
+   * and of these in config.json (it reads them itself, directly, and again
+   * every 10 minutes), and viewers use no others for them.
+   */
   ohttp?: { relay: string; gateways?: Record<string, string> };
   /** Policy to start from if <dir>/policy.json does not exist yet (pubkey is filled in). */
   initialPolicy: Omit<SitePolicy, 'pubkey'>;
@@ -91,6 +97,18 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     await writeFile(policyFile, JSON.stringify({ ...o.initialPolicy, pubkey }, null, 2));
   }
   let policy = JSON.parse(await readFile(policyFile, 'utf8')) as SitePolicy;
+  // The gateway keys this site vouches for: its mirrors' and the configured gateways' (the mint's).
+  const ohttpKeys: Record<string, PinnedKey[]> = {};
+  const readOhttpKeys = async () => {
+    if (!o.ohttp) return;
+    for (const g of new Set([...o.mirrors.map((m) => defaultGateway(new URL(m.url).origin)), ...Object.values(o.ohttp.gateways ?? {})])) {
+      const pins = await fetchGatewayPins(g).catch(() => undefined);
+      if (pins?.length) ohttpKeys[g] = pins;
+    }
+  };
+  await readOhttpKeys();
+  const keysTimer = setInterval(() => void readOhttpKeys(), 600_000);
+  keysTimer.unref();
   const policyNow = async () => {
     try {
       policy = { ...(JSON.parse(await readFile(policyFile, 'utf8')) as SitePolicy), pubkey };
@@ -270,7 +288,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     try {
       const path = decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname);
       if (path === '/config.json') {
-        return json(200, { mint: o.mint, ...(o.viewerMints?.length ? { mints: o.viewerMints } : {}), relays, mirrors: o.mirrors, site: await policyNow(), ...(o.vault ? { vault: o.vault } : {}), ...(o.ohttp ? { ohttp: o.ohttp } : {}) });
+        return json(200, { mint: o.mint, ...(o.viewerMints?.length ? { mints: o.viewerMints } : {}), relays, mirrors: o.mirrors, site: await policyNow(), ...(o.vault ? { vault: o.vault } : {}), ...(o.ohttp ? { ohttp: { ...o.ohttp, keys: ohttpKeys } } : {}) });
       }
       if (path === '/api/sponsor' && req.method === 'POST') {
         const body = (await readJson(req)) as { address?: string; index?: number };
@@ -312,6 +330,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     close: async () => {
       clearInterval(claimTimer);
       clearInterval(channelTimer);
+      clearInterval(keysTimer);
       await relay?.close();
       await new Promise<void>((r) => server.close(() => r()));
     },

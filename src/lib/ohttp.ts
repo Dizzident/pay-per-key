@@ -13,6 +13,10 @@
  * Standard parts only: ohttp-ts (RFC 9458 and Binary HTTP, RFC 9292) over
  * panva's hpke (RFC 9180, WebCrypto). Works in the browser and in Node.
  *
+ * The gateways' keys are pinned in records the viewer already verifies
+ * (PinnedKey, below), never taken from the relay on trust: a relay that could
+ * hand out its own key would read everything.
+ *
  * `installOhttp` wraps the global fetch, so every request the app, cashu-ts,
  * the channel payer or the key session makes to a third party is routed
  * through the relay without each of them knowing about it. Same-origin
@@ -44,29 +48,167 @@ export const defaultGateway = (origin: string) => `${origin}${GATEWAY_PATH}`;
 
 export type OhttpMode = 'require' | 'prefer' | 'off';
 
+// ------------------------------------------------------------ pinned keys
+
+/**
+ * One gateway key configuration, pinned by a record the client already
+ * verifies: `config` is its RFC 9458 §3.1 encoding (base64url, 41 bytes for
+ * X25519), valid until `expires` (unix seconds).
+ *
+ * RFC 9458 §3: "the key configuration MUST be authenticated and have
+ * integrity protection", and leaves how to the application. A key fetched
+ * through the relay is neither: the relay could hand out a key of its own,
+ * decrypt every request, re-encrypt it to the gateway and see the address and
+ * the request together. So the keys a viewer uses come from signed records:
+ * the creator's video event (its key server and mirrors), its server list
+ * (kind 10063), its release terms (release agents), a seeder's signed offer,
+ * and the site's config.json (its mirrors and the mint's gateway).
+ */
+export interface PinnedKey {
+  config: string;
+  expires: number;
+}
+
+/** Tag name in signed Nostr records: ["ohttp", <origin>, <key config, base64url>, <expires, unix seconds>]. */
+export const PIN_TAG = 'ohttp';
+/**
+ * The most keys one gateway may have valid at once, pinned or served. Two
+ * cover a rotation; more would let a gateway split its users into groups by
+ * key (RFC 9458 §7: each active configuration partitions the anonymity set).
+ */
+export const MAX_KEYS = 3;
+
+const b64urlEncode = (b: Uint8Array) => btoa(Array.from(b, (c) => String.fromCharCode(c)).join('')).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const b64urlDecode = (s: string) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+const now = () => Math.floor(Date.now() / 1000);
+const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+/** A key configuration as a pin (its RFC 9458 encoding). */
+export const pinOf = (config: ReturnType<typeof KeyConfig.parse>, expires: number): PinnedKey => ({ config: b64urlEncode(KeyConfig.serialize(config)), expires });
+
+/** `ohttp` tags pinning a server's gateway keys, for a record its operator signs. */
+export function pinTags(origin: string, pins: PinnedKey[]): string[][] {
+  const o = new URL(origin).origin;
+  return pins
+    .filter((p) => p.expires > now())
+    .sort((a, b) => b.expires - a.expires)
+    .slice(0, MAX_KEYS)
+    .map((p) => [PIN_TAG, o, p.config, String(p.expires)]);
+}
+
+/**
+ * The pins a signed record makes, for the origins it names and no others (a
+ * video event may pin its own key server's gateway, not the mint's): by
+ * origin, unexpired, well-formed, at most MAX_KEYS each.
+ */
+export function pinsFromTags(tags: string[][], origins: Iterable<string>): Map<string, PinnedKey[]> {
+  const named = new Set([...origins].map(originOf).filter(Boolean));
+  const out = new Map<string, PinnedKey[]>();
+  for (const t of tags) {
+    if (t[0] !== PIN_TAG || t.length < 4) continue;
+    const origin = originOf(t[1]!);
+    const expires = Number(t[3]);
+    if (!named.has(origin) || !/^[A-Za-z0-9_-]{8,200}$/.test(t[2]!) || !Number.isInteger(expires) || expires <= now()) continue;
+    const list = out.get(origin) ?? [];
+    if (list.length < MAX_KEYS && !list.some((p) => p.config === t[2])) list.push({ config: t[2]!, expires });
+    out.set(origin, list);
+  }
+  return out;
+}
+
+/**
+ * The origins a signed Nostr record may pin gateway keys for: the servers it
+ * names, which its signer runs or chose. Any other `ohttp` tag is ignored.
+ */
+export function pinScope(ev: { kind: number; tags: string[][] }): string[] {
+  const values = (name: string) => ev.tags.filter((t) => t[0] === name).map((t) => t[1] ?? '');
+  switch (ev.kind) {
+    case 34235: // NIP-71 video (the creator): its key server, and the mirrors in its imeta tags
+      return [
+        ...values('ppk-keyserver'),
+        ...ev.tags
+          .filter((t) => t[0] === 'imeta')
+          .flatMap((t) => t.slice(1))
+          .filter((f) => /^(url|fallback|image) /.test(f))
+          .map((f) => f.slice(f.indexOf(' ') + 1)),
+      ];
+    case 10063: // BUD-03 server list (the creator): its mirrors
+      return values('server');
+    case 30065: // seed offer (the seeder): its own server
+    case 10066: // storage offer (the host): its own server
+      return values('url');
+    case 30068: // release terms (the creator): the release agents it chose
+      return values('r');
+    default:
+      return [];
+  }
+}
+
+/**
+ * The keys a gateway serves (application/ohttp-keys, RFC 9540 §6), as pins:
+ * what a creator, seeder or site reads from a server it runs or chose, to
+ * sign. The expiry comes from the gateway's OHTTP-Key-Expires header (ours,
+ * not standard: `keyId=unix seconds, …`), else `defaultDays` from now.
+ */
+export async function fetchGatewayPins(gateway: string, f: typeof fetch = directFetch, defaultDays = 7): Promise<PinnedKey[]> {
+  const res = await f(gateway, { headers: { Accept: MediaType.KEYS }, signal: AbortSignal.timeout(10_000) });
+  if (!res.ok || res.headers.get('content-type') !== MediaType.KEYS) {
+    void res.body?.cancel();
+    throw new Error(`${gateway}: no key configuration (${res.status})`);
+  }
+  const expiry = new Map((res.headers.get('ohttp-key-expires') ?? '').split(',').map((kv) => kv.trim().split('=').map(Number) as [number, number]));
+  return KeyConfig.parseMultiple(new Uint8Array(await res.arrayBuffer()))
+    .map((k) => pinOf(k, expiry.get(k.keyId) || now() + defaultDays * 86_400))
+    .filter((p) => p.expires > now());
+}
+
+// ------------------------------------------------------------ the client
+
 export interface OhttpOptions {
   /** The relay's base URL (it serves POST /relay?gateway=… and GET /keys?gateway=…). */
   relay: string;
   /** Gateways for origins that do not run their own (e.g. the mint: its operator's standalone gateway). */
   gateways?: Record<string, string>;
   /**
-   * 'require': a third-party request with no gateway fails (nothing leaks).
-   * 'prefer': it goes direct, and `onEvent` says so. 'off': everything goes direct.
+   * Keys pinned by whoever configured this client (the site's config.json),
+   * by gateway URL. They take precedence over pins learned from signed records.
+   */
+  keys?: Record<string, PinnedKey[]>;
+  /**
+   * A gateway with no pinned key: 'refuse' (default: nothing is sent to it), or
+   * 'relay': use the key the relay hands out, unauthenticated (a malicious
+   * relay can read those requests; 'prefer' mode, where the alternative is a
+   * direct request).
+   */
+  unpinned?: 'refuse' | 'relay';
+  /**
+   * Key consistency (RFC 9540 §7.1): check a pinned key against the copy the
+   * relay's shared cache gets from the gateway (the "shared proxy with key
+   * confirmation" of draft-ietf-privacypass-key-consistency). 'background'
+   * (default): the first request does not wait; a mismatch stops further use
+   * of that gateway. 'first': the first request to a gateway waits for the
+   * check. 'off': no check.
+   */
+  check?: 'background' | 'first' | 'off';
+  /**
+   * 'require': a third-party request with no pinned key fails (nothing leaks).
+   * 'prefer': it goes through the relay with the relay's (unauthenticated)
+   * key, else direct, and `onEvent` says so. 'off': everything goes direct.
    */
   mode?: OhttpMode;
   /** Origins always fetched directly (they already know the viewer's address: the site itself). */
   direct?: string[];
   /** The underlying fetch (default: the global one at install time). */
   fetch?: typeof fetch;
-  /** Told once per origin how its requests are routed. */
+  /** Told once per origin how its requests are routed, and when a gateway's pinned key fails the consistency check. */
   onEvent?: (e: { origin: string; route: 'ohttp' | 'direct'; reason?: string }) => void;
   /**
-   * Origins whose gateway configuration is fetched at once (through the
-   * relay), so the first real request does not wait for it: the mint and the
-   * site's mirrors, known when the page loads.
+   * Origins to get ready at once: their pinned keys are checked now (or, for
+   * unpinned ones in 'prefer' mode, their keys fetched), so the first real
+   * request does not wait.
    */
   warm?: string[];
-  /** How long a gateway's key configuration is trusted before it is fetched again (default 1 hour). */
+  /** How long a key fetched through the relay, or a consistency check, holds (default 1 hour). */
   keysTtlMs?: number;
 }
 
@@ -77,7 +219,20 @@ export interface OhttpStats {
   /** Encapsulated bytes sent to and received from the relay. */
   bytesUp: number;
   bytesDown: number;
+  /** Key configurations fetched through the relay (unpinned gateways, and consistency checks). */
   keyFetches: number;
+  /** Requests sent with a pinned key, and with an unauthenticated one. */
+  pinned: number;
+  unauthenticated: number;
+}
+
+/** How a gateway's key was chosen, for the network panel. */
+export interface GatewayState {
+  key: 'pinned' | 'relay' | 'none';
+  /** Whose pins were used: 'site', or the pubkeys of the records' signers. */
+  from: string[];
+  check: 'pending' | 'ok' | 'failed' | 'unknown' | 'off';
+  reason?: string;
 }
 
 const originOf = (u: string) => {
@@ -88,22 +243,32 @@ const originOf = (u: string) => {
   }
 };
 
+type Config = ReturnType<typeof KeyConfig.parse>;
+/** A consistency check: the keys the relay's shared cache has for a gateway, and the verdict. */
+type Check = { result: Promise<'ok' | 'failed' | 'unknown'>; done?: 'ok' | 'failed' | 'unknown'; at: number; why?: string; served: Set<string> };
+
 /**
- * Sends requests through an OHTTP relay. The gateway's key configuration is
- * fetched through the relay too (GET /keys), so the gateway never sees the
- * viewer's address, and every viewer of that relay gets the same cached
- * configuration (the gateway cannot hand one viewer a key of its own to
- * recognise them by).
+ * Sends requests through an OHTTP relay, encrypted to keys pinned by signed
+ * records. The relay can refuse or delay a request, never read it.
  */
 export class OhttpClient {
-  readonly stats: OhttpStats = { viaRelay: 0, direct: 0, bytesUp: 0, bytesDown: 0, keyFetches: 0 };
+  readonly stats: OhttpStats = { viaRelay: 0, direct: 0, bytesUp: 0, bytesDown: 0, keyFetches: 0, pinned: 0, unauthenticated: 0 };
   readonly relay: string;
   private readonly f: typeof fetch;
-  private readonly configs = new Map<string, Promise<{ client?: OHTTPClient; expires: number }>>();
+  /** Pins by gateway, then by who made them ('site', or a signer's pubkey). */
+  private readonly claims = new Map<string, Map<string, PinnedKey[]>>();
+  private focused?: string;
+  /** Keys the relay handed out for unpinned gateways ('prefer' mode only). */
+  private readonly fetched = new Map<string, Promise<{ client?: OHTTPClient; expires: number }>>();
+  /** Consistency checks, by gateway and pinned keys. */
+  private readonly checks = new Map<string, Check>();
+  private readonly clients = new Map<string, OHTTPClient>();
+  private readonly failed = new Map<string, string>();
 
   constructor(private readonly opts: OhttpOptions) {
     this.relay = opts.relay.replace(/\/$/, '');
     this.f = opts.fetch ?? directFetch;
+    for (const [gateway, keys] of Object.entries(opts.keys ?? {})) this.pin(gateway, keys, 'site');
   }
 
   /** The gateway that serves this origin (configured, else the origin's own). */
@@ -111,30 +276,167 @@ export class OhttpClient {
     return this.opts.gateways?.[origin] ?? defaultGateway(origin);
   }
 
-  /** The gateway's client, or undefined if it has no OHTTP key configuration (asked through the relay; cached). */
-  async clientFor(gateway: string, refresh = false): Promise<OHTTPClient | undefined> {
-    const cached = this.configs.get(gateway);
+  /**
+   * Pin keys for a gateway, as `from` (a signer's pubkey, or 'site') vouches.
+   * A signer's pins add up across its records (a rotation overlaps), keeping
+   * the MAX_KEYS that expire last.
+   */
+  pin(gateway: string, keys: PinnedKey[], from: string) {
+    const byFrom = this.claims.get(gateway) ?? new Map<string, PinnedKey[]>();
+    const all = [...(byFrom.get(from) ?? []), ...keys.filter((k) => !(byFrom.get(from) ?? []).some((x) => x.config === k.config))];
+    byFrom.set(
+      from,
+      all
+        .filter((k) => k.expires > now())
+        .sort((a, b) => b.expires - a.expires)
+        .slice(0, MAX_KEYS),
+    );
+    this.claims.set(gateway, byFrom);
+  }
+
+  /**
+   * Whose pins win where signers disagree: the creator of the video being
+   * watched. Without it, disagreeing pins leave only the keys they all name.
+   */
+  focus(from: string | undefined) {
+    this.focused = from;
+  }
+
+  /**
+   * The pinned keys a gateway may be sent to, best first: the site's if it
+   * pins this gateway; else the focused signer's; else the keys every signer
+   * that pins it agrees on. A signer cannot add a key for a server other
+   * signers pin differently, only take it out of use (and then only where its
+   * record was read and nobody with precedence pins it).
+   */
+  pinned(gateway: string): { keys: PinnedKey[]; from: string[]; conflict?: boolean } {
+    const byFrom = this.claims.get(gateway);
+    if (!byFrom) return { keys: [], from: [] };
+    const valid = (ks: PinnedKey[]) => ks.filter((k) => k.expires > now()).sort((a, b) => b.expires - a.expires);
+    for (const who of ['site', this.focused]) {
+      const ks = who ? byFrom.get(who) : undefined;
+      if (ks && valid(ks).length) return { keys: valid(ks), from: [who!] };
+    }
+    const claims = [...byFrom].map(([who, ks]) => [who, valid(ks)] as const).filter(([, ks]) => ks.length);
+    if (!claims.length) return { keys: [], from: [] };
+    const common = claims[0]![1].filter((k) => claims.every(([, ks]) => ks.some((x) => x.config === k.config)));
+    return { keys: common, from: claims.map(([who]) => who), conflict: !common.length };
+  }
+
+  /** What the network panel shows for a gateway. */
+  state(gateway: string): GatewayState {
+    const p = this.pinned(gateway);
+    const failed = this.failed.get(gateway);
+    if (p.keys.length) {
+      const c = this.checks.get(`${gateway} ${p.keys.map((k) => k.config).join(' ')}`);
+      return { key: 'pinned', from: p.from, check: this.opts.check === 'off' ? 'off' : failed ? 'failed' : (c?.done ?? 'pending'), reason: failed ?? c?.why };
+    }
+    if (this.fetched.has(gateway)) return { key: 'relay', from: [], check: 'off', reason: 'unauthenticated: the key came from the relay' };
+    return { key: 'none', from: p.from, check: 'off', reason: p.conflict ? 'signed records pin different keys' : 'no pinned key' };
+  }
+
+  private clientOf(config: string): OHTTPClient | undefined {
+    let c = this.clients.get(config);
+    if (!c) {
+      try {
+        c = new OHTTPClient(OHTTP_SUITE, KeyConfig.select(OHTTP_SUITE, [KeyConfig.parse(b64urlDecode(config))]), { maxMessageSize: OHTTP_MAX_MESSAGE });
+      } catch {
+        return undefined; // not a configuration this client can use
+      }
+      this.clients.set(config, c);
+    }
+    return c;
+  }
+
+  /** A key the relay hands out (unauthenticated), cached. */
+  private async relayKey(gateway: string, refresh = false): Promise<OHTTPClient | undefined> {
+    const cached = this.fetched.get(gateway);
     if (cached && !refresh) {
       const got = await cached;
       if (got.expires > Date.now()) return got.client;
     }
-    const p = (async () => {
-      this.stats.keyFetches++;
-      const res = await this.f(`${this.relay}/keys?gateway=${encodeURIComponent(gateway)}`, { credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' });
-      if (!res.ok) {
-        void res.body?.cancel();
-        throw new Error(`no key configuration (${res.status})`);
-      }
-      const config = KeyConfig.select(OHTTP_SUITE, KeyConfig.parseMultiple(new Uint8Array(await res.arrayBuffer())));
-      return { client: new OHTTPClient(OHTTP_SUITE, config, { maxMessageSize: OHTTP_MAX_MESSAGE }), expires: Date.now() + (this.opts.keysTtlMs ?? 3_600_000) };
-    })().catch(() => ({ client: undefined, expires: Date.now() + 30_000 })); // none: asked again in 30 s (the gateway may come up)
-    this.configs.set(gateway, p);
+    const p = this.relayKeys(gateway)
+      .then((configs) => ({ client: new OHTTPClient(OHTTP_SUITE, KeyConfig.select(OHTTP_SUITE, configs), { maxMessageSize: OHTTP_MAX_MESSAGE }), expires: Date.now() + (this.opts.keysTtlMs ?? 3_600_000) }))
+      .catch(() => ({ client: undefined, expires: Date.now() + 30_000 })); // none: asked again in 30 s (the gateway may come up)
+    this.fetched.set(gateway, p);
     return (await p).client;
   }
 
-  /** Does this origin's gateway answer (through the relay)? */
+  /** The gateway's key configurations as the relay's shared cache has them. */
+  private async relayKeys(gateway: string): Promise<Config[]> {
+    this.stats.keyFetches++;
+    const res = await this.f(`${this.relay}/keys?gateway=${encodeURIComponent(gateway)}`, { credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' });
+    if (!res.ok) {
+      void res.body?.cancel();
+      throw new Error(`no key configuration (${res.status})`);
+    }
+    return KeyConfig.parseMultiple(new Uint8Array(await res.arrayBuffer()));
+  }
+
+  /**
+   * Key consistency: does the gateway give everyone (the relay's shared
+   * cache) a key this viewer was given in a signed record? 'failed' if it
+   * serves none of the pinned keys, or more than MAX_KEYS (enough to sort
+   * users into groups); 'unknown' if it cannot be asked now (asked again
+   * after 30 s). The pinned keys it does serve are used first: during a
+   * rotation the relay's cache may not have the newest key yet.
+   */
+  private consistent(gateway: string, pins: PinnedKey[]) {
+    const id = `${gateway} ${pins.map((k) => k.config).join(' ')}`;
+    const prev = this.checks.get(id);
+    if (prev && Date.now() - prev.at < (prev.done === 'unknown' ? 30_000 : (this.opts.keysTtlMs ?? 3_600_000))) return prev;
+    const entry: Check = { at: Date.now(), served: new Set(), result: Promise.resolve('unknown' as const) };
+    entry.result = this.relayKeys(gateway).then(
+      (served) => {
+        for (const k of served) entry.served.add(b64urlEncode(KeyConfig.serialize(k)));
+        const why =
+          served.length > MAX_KEYS
+            ? `the gateway serves ${served.length} keys (at most ${MAX_KEYS}): enough to tell users apart`
+            : !pins.some((k) => entry.served.has(k.config))
+              ? 'the key pinned for you is not one the gateway gives everyone (through the relay)'
+              : undefined;
+        entry.why = why;
+        entry.done = why ? 'failed' : 'ok';
+        if (why) {
+          this.failed.set(gateway, why);
+          this.opts.onEvent?.({ origin: originOf(gateway), route: 'direct', reason: `refused: ${why}` });
+        }
+        return entry.done;
+      },
+      () => (entry.done = 'unknown'),
+    );
+    this.checks.set(id, entry);
+    return entry;
+  }
+
+  /**
+   * The keys to try for a gateway, best first, or why there are none. Pinned
+   * keys are checked for consistency (in the background, unless check is
+   * 'first'); a gateway whose check failed is not used again.
+   */
+  async keysFor(gateway: string): Promise<{ clients: OHTTPClient[]; pinned: boolean } | { reason: string }> {
+    const failed = this.failed.get(gateway);
+    if (failed) return { reason: failed };
+    const p = this.pinned(gateway);
+    let keys = p.keys;
+    if (keys.length && (this.opts.check ?? 'background') !== 'off') {
+      const c = this.consistent(gateway, keys);
+      if (this.opts.check === 'first' && (await c.result) === 'failed') return { reason: this.failed.get(gateway)! };
+      if (c.done === 'ok') keys = [...keys.filter((k) => c.served.has(k.config)), ...keys.filter((k) => !c.served.has(k.config))];
+    }
+    const clients = keys.map((k) => this.clientOf(k.config)).filter((c): c is OHTTPClient => !!c);
+    if (clients.length) return { clients, pinned: true };
+    if (this.opts.unpinned === 'relay') {
+      const c = await this.relayKey(gateway);
+      if (c) return { clients: [c], pinned: false };
+      return { reason: 'no OHTTP gateway' };
+    }
+    return { reason: p.conflict ? 'no pinned OHTTP key (signed records disagree)' : 'no pinned OHTTP key' };
+  }
+
+  /** Can this origin be reached through the relay? (a pinned key, or in 'relay' mode a fetched one) */
   async supports(origin: string): Promise<boolean> {
-    return !!(await this.clientFor(this.gatewayFor(origin)));
+    return 'clients' in (await this.keysFor(this.gatewayFor(origin)));
   }
 
   /**
@@ -144,28 +446,40 @@ export class OhttpClient {
    */
   async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const req = new Request(input, init);
-    const gateway = this.gatewayFor(new URL(req.url).origin);
+    const origin = new URL(req.url).origin;
+    const gateway = this.gatewayFor(origin);
     const headers = new Headers(req.headers);
     for (const h of STRIP) headers.delete(h);
     const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : await req.arrayBuffer();
     const inner = () => new Request(req.url, { method: req.method, headers, body });
+    const keys = await this.keysFor(gateway);
+    if (!('clients' in keys)) throw new TypeError(`${origin}: ${keys.reason} (OHTTP: nothing sent)`);
+    let { clients } = keys;
     for (let attempt = 0; ; attempt++) {
-      const client = await this.clientFor(gateway, attempt > 0);
-      if (!client) throw new TypeError(`no OHTTP gateway for ${new URL(req.url).origin}`);
+      const client = clients[0]!;
       const { init: outer, context } = await client.encapsulateRequest(inner());
       const sent = (outer.body as ArrayBuffer).byteLength;
       const res = await this.f(`${this.relay}/relay?gateway=${encodeURIComponent(gateway)}`, { ...outer, signal: init?.signal ?? (input instanceof Request ? input.signal : undefined), cache: 'no-store' });
       this.stats.viaRelay++;
       this.stats.bytesUp += sent;
-      // A gateway that rotated its key cannot read the request (400): fetch the new configuration once and retry.
-      if (res.status === 400 && attempt === 0) {
+      if (keys.pinned) this.stats.pinned++;
+      else this.stats.unauthenticated++;
+      // The gateway cannot read the request (400): a pinned key it no longer has (try the next pinned one),
+      // or, unpinned, a key it rotated (ask the relay again, once). Never a key from the relay in place of a pinned one.
+      if (res.status === 400 && attempt === 0 && (keys.pinned ? clients.length > 1 : true)) {
         void res.body?.cancel();
+        if (keys.pinned) clients = clients.slice(1);
+        else {
+          const fresh = await this.relayKey(gateway, true);
+          if (!fresh) throw new TypeError(`${origin}: no OHTTP gateway`);
+          clients = [fresh];
+        }
         continue;
       }
       if (res.status !== 200 || !res.headers.get('content-type')?.startsWith(MediaType.RESPONSE)) {
         void res.body?.cancel();
         // Like a network error: the caller's "unreachable" handling applies.
-        throw new TypeError(`OHTTP relay or gateway answered ${res.status}`);
+        throw new TypeError(`OHTTP relay or gateway answered ${res.status}${res.status === 400 && keys.pinned ? ' (the gateway does not have the pinned key)' : ''}`);
       }
       const bytes = await res.arrayBuffer();
       this.stats.bytesDown += bytes.byteLength;
@@ -176,21 +490,27 @@ export class OhttpClient {
 
 /**
  * Route this context's fetch() through OHTTP: requests to other origins go
- * through the relay when their gateway answers; the page's own origin, the
- * relay and `direct` origins go direct. Returns the client (for its stats)
- * and a function that restores the original fetch.
+ * through the relay, encrypted to their gateway's pinned key; the page's own
+ * origin, the relay and `direct` origins go direct. Returns the client (to
+ * pin keys learned later, and for its stats) and a function that restores the
+ * original fetch.
+ *
+ * An origin with no pinned key: 'require' refuses it (nothing is sent, to
+ * anyone); 'prefer' uses the key the relay hands out (unauthenticated: only a
+ * malicious relay could read it, where a direct request shows it to the
+ * server and the address to both), else goes direct.
  */
 export function installOhttp(opts: OhttpOptions): { client: OhttpClient; uninstall: () => void } {
   const original = opts.fetch ?? globalThis.fetch.bind(globalThis);
   const previous = globalThis.fetch;
-  const client = new OhttpClient({ ...opts, fetch: original });
   const mode = opts.mode ?? 'require';
+  const client = new OhttpClient({ ...opts, fetch: original, unpinned: opts.unpinned ?? (mode === 'prefer' ? 'relay' : 'refuse') });
   const self = typeof location !== 'undefined' ? location.origin : '';
   const direct = new Set([self, originOf(opts.relay), ...(opts.direct ?? []).map(originOf)].filter(Boolean));
   const told = new Set<string>();
   const tell = (origin: string, route: 'ohttp' | 'direct', reason?: string) => {
-    if (told.has(origin)) return;
-    told.add(origin);
+    if (told.has(`${origin} ${route} ${reason}`)) return;
+    told.add(`${origin} ${route} ${reason}`);
     opts.onEvent?.({ origin, route, reason });
   };
   const wrapped = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -200,19 +520,20 @@ export function installOhttp(opts: OhttpOptions): { client: OhttpClient; uninsta
       client.stats.direct++;
       return original(input, init);
     }
-    if (await client.supports(origin)) {
-      tell(origin, 'ohttp');
+    const keys = await client.keysFor(client.gatewayFor(origin));
+    if ('clients' in keys) {
+      tell(origin, 'ohttp', keys.pinned ? undefined : 'unauthenticated key (from the relay): a malicious relay could read these requests');
       return client.fetch(input, init);
     }
     if (mode === 'require') {
-      tell(origin, 'direct', 'refused: no OHTTP gateway, and direct requests would show your address');
-      throw new TypeError(`${origin} has no OHTTP gateway (Network privacy: OHTTP required)`);
+      tell(origin, 'direct', `refused: ${keys.reason}, and a direct request would show your address`);
+      throw new TypeError(`${origin}: ${keys.reason} (Network privacy: OHTTP required)`);
     }
-    tell(origin, 'direct', 'no OHTTP gateway: sent directly, so it sees your address');
+    tell(origin, 'direct', `${keys.reason}: sent directly, so it sees your address`);
     client.stats.direct++;
     return original(input, init);
   };
   globalThis.fetch = wrapped as typeof fetch;
-  if (mode !== 'off') for (const w of opts.warm ?? []) if (originOf(w) && !direct.has(originOf(w))) void client.supports(originOf(w));
+  if (mode !== 'off') for (const w of opts.warm ?? []) if (originOf(w) && !direct.has(originOf(w))) void client.keysFor(client.gatewayFor(originOf(w)));
   return { client, uninstall: () => void (globalThis.fetch = previous) };
 }

@@ -18,10 +18,17 @@
  *   - each segment fetched, paid and checked (the player's own figure);
  *   - the relay's CPU and bytes per run, read from its /stats.
  *
+ * Three ways through the relay are compared with direct: gateway keys
+ * fetched through the relay on first contact ("fetched", unauthenticated, as
+ * before GAPS V1's pinning), pinned in the signed records read before the
+ * click ("pinned", the default; the consistency check runs alongside), and
+ * pinned with the first request to each gateway waiting for its check
+ * ("pinned-first").
+ *
  * Usage: tsx scripts/bench-ohttp.ts [--runs 5] [--latency 0,50] [--hop 0] [--batch 1] [--paced]
  *   --hop: extra ms on the relay-to-gateway hop (the browser emulation adds latency only to the viewer's own requests)
  *   --batch: buy each key with the next ones (n keys per burst), to blur the timing the key server sees
- *   --only direct|ohttp, --video <part of a title>: run less
+ *   --only direct,fetched,pinned,pinned-first (default: the first three), --video <part of a title>: run less
  *   --paced: ask for keys when a player keeping 8 s buffered would, and print when the key server saw them
  * Needs the test mint (npm run mint:start) and ffmpeg.
  */
@@ -36,8 +43,9 @@ import type { Manifest, SignedManifest } from '../src/lib/manifest.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
 
-type Job = { manifestUrl: string; mint: string; mintGateway: string; relay?: string; latency: number; batch: number; paced: boolean };
-type RunResult = { firstKeyMs: number; keyReqMs: number[]; paidReqMs: number[]; segReqMs: number[]; segMs: number[]; keyTimes: number[]; viaRelay: number; bytesDown: number; direct: number; keys: number; spent: number };
+type Via = 'direct' | 'fetched' | 'pinned' | 'pinned-first';
+type Job = { manifestUrl: string; mint: string; mintGateway: string; relay?: string; via: Via; keys: Record<string, { config: string; expires: number }[]>; latency: number; batch: number; paced: boolean };
+type RunResult = { firstKeyMs: number; keyReqMs: number[]; paidReqMs: number[]; segReqMs: number[]; segMs: number[]; keyTimes: number[]; viaRelay: number; bytesDown: number; direct: number; keyFetches: number; keys: number; spent: number };
 
 if (!isMainThread) {
   // ------------------------------------------------------------ the viewer (worker thread)
@@ -50,7 +58,19 @@ if (!isMainThread) {
   // Emulated latency on every request this viewer makes (like the browser's network emulation).
   const slow: typeof fetch = job.latency ? async (i, init) => (await new Promise((r) => setTimeout(r, job.latency)), native(i, init)) : native;
   globalThis.fetch = slow;
-  const ohttp = job.relay ? installOhttp({ relay: job.relay, gateways: { [new URL(job.mint).origin]: job.mintGateway }, mode: 'require', fetch: slow, warm: [job.mint, job.manifestUrl] }) : undefined;
+  // 'fetched': gateway keys from the relay on first contact (unauthenticated: before GAPS V1's pinning);
+  // 'pinned': from the signed records read before the click (no key fetch; consistency checked in the background);
+  // 'pinned-first': pinned, and the first request to each gateway waits for its consistency check.
+  const ohttp = job.relay
+    ? installOhttp({
+        relay: job.relay,
+        gateways: { [new URL(job.mint).origin]: job.mintGateway },
+        mode: 'require',
+        fetch: slow,
+        warm: [job.mint, job.manifestUrl],
+        ...(job.via === 'fetched' ? { unpinned: 'relay' as const } : { keys: job.keys, check: job.via === 'pinned-first' ? ('first' as const) : ('background' as const) }),
+      })
+    : undefined;
   // Outermost: time requests as the app makes them (through the relay or not).
   const routed = globalThis.fetch;
   const keyReqMs: number[] = [];
@@ -73,7 +93,7 @@ if (!isMainThread) {
   const wallet = await ViewerWallet.open(job.mint);
   await wallet.topUp(30);
   keyReqMs.length = paidReqMs.length = segReqMs.length = 0;
-  const before = { ...(ohttp?.client.stats ?? { viaRelay: 0, bytesDown: 0, direct: 0 }) };
+  const before = { ...(ohttp?.client.stats ?? { viaRelay: 0, bytesDown: 0, direct: 0, keyFetches: 0 }) };
 
   t0 = performance.now();
   const signed = (await (await fetch(job.manifestUrl)).json()) as SignedManifest;
@@ -102,12 +122,13 @@ if (!isMainThread) {
     const batch = job.batch > 1 && (i - 1) % job.batch === 0 ? Array.from({ length: Math.min(job.batch, m.segments.length - i) }, (_, k) => s.buyKey(i + k)) : [s.buyKey(i)];
     await Promise.all(batch);
   }
-  const after = ohttp?.client.stats ?? { viaRelay: 0, bytesDown: 0, direct: 0 };
-  const r: RunResult = { firstKeyMs, keyReqMs, paidReqMs, segReqMs, segMs, keyTimes, viaRelay: after.viaRelay - before.viaRelay, bytesDown: after.bytesDown - before.bytesDown, direct: after.direct - before.direct, keys: s.keys.size, spent: s.spent };
+  const after = ohttp?.client.stats ?? { viaRelay: 0, bytesDown: 0, direct: 0, keyFetches: 0 };
+  const r: RunResult = { firstKeyMs, keyReqMs, paidReqMs, segReqMs, segMs, keyTimes, viaRelay: after.viaRelay - before.viaRelay, bytesDown: after.bytesDown - before.bytesDown, direct: after.direct - before.direct, keyFetches: after.keyFetches, keys: s.keys.size, spent: s.spent };
   parentPort!.postMessage(r);
 } else {
   // ------------------------------------------------------------ the network (main thread)
   const { values: a } = parseArgs({ options: { runs: { type: 'string', default: '5' }, latency: { type: 'string', default: '0,50' }, hop: { type: 'string', default: '0' }, batch: { type: 'string', default: '1' }, paced: { type: 'boolean', default: false }, only: { type: 'string' }, video: { type: 'string' }, root: { type: 'string', default: 'out/bench-ohttp' } } });
+  const { defaultGateway, fetchGatewayPins } = await import('../src/lib/ohttp.ts');
   if (!(await fetch(`${MINT}/v1/info`).then((r) => r.ok, () => false))) {
     console.error(`No mint at ${MINT}: npm run mint:start`);
     process.exit(1);
@@ -169,14 +190,16 @@ if (!isMainThread) {
     const sizes = await Promise.all(manifest.segments.map(async (sg) => Number((await fetch(`${mirror.url}/${sg.cipherSha256}`, { method: 'HEAD' })).headers.get('content-length'))));
     console.log(`\n"${v.title}": ${manifest.segments.length} segments of ${Math.min(...sizes) / 1000 | 0}–${Math.max(...sizes) / 1000 | 0} kB`);
     for (const latency of a.latency!.split(',').map(Number)) {
-      const vias = (a.only ? [a.only] : ['direct', 'ohttp']) as ('direct' | 'ohttp')[];
+      const vias = (a.only ? a.only.split(',') : ['direct', 'fetched', 'pinned']) as Via[];
+      // What the signed records pin (the video event: key server and mirror; the site: the mint's gateway).
+      const keys = Object.fromEntries(await Promise.all([defaultGateway(new URL(ks.url).origin), defaultGateway(new URL(mirror.url).origin), mintGw.gateway].map(async (g) => [g, await fetchGatewayPins(g)] as const)));
       const rs = new Map(vias.map((v) => [v, [] as RunResult[]]));
-      const relayRuns: { cpu: number; bytes: number; requests: number }[] = [];
+      const relayRuns = new Map(vias.map((v) => [v, [] as { cpu: number; bytes: number; requests: number; keyFetches: number }[]]));
       // Interleaved (direct, OHTTP, direct, …) so both see the same machine load.
       for (let i = 0; i < runs; i++) {
         for (const via of vias) {
           const r0 = await relayStats();
-          const job: Job = { manifestUrl: `${mirror.url}/${v.manifestSha256}.json`, mint: MINT, mintGateway: mintGw.gateway, relay: via === 'ohttp' ? relayUrl : undefined, latency, batch, paced: a.paced! };
+          const job: Job = { manifestUrl: `${mirror.url}/${v.manifestSha256}.json`, mint: MINT, mintGateway: mintGw.gateway, relay: via === 'direct' ? undefined : relayUrl, via, keys, latency, batch, paced: a.paced! };
           const r = await new Promise<RunResult>((resolve, reject) => {
             const w = new Worker(fileURLToPath(import.meta.url), { workerData: job });
             w.once('message', resolve);
@@ -184,20 +207,21 @@ if (!isMainThread) {
           });
           const r1 = await relayStats();
           rs.get(via)!.push(r);
-          if (via === 'ohttp') relayRuns.push({ cpu: r1.cpuUserMs + r1.cpuSystemMs - r0.cpuUserMs - r0.cpuSystemMs, bytes: r1.bytesIn + r1.bytesOut - r0.bytesIn - r0.bytesOut, requests: r1.requests - r0.requests });
+          if (via !== 'direct') relayRuns.get(via)!.push({ cpu: r1.cpuUserMs + r1.cpuSystemMs - r0.cpuUserMs - r0.cpuSystemMs, bytes: r1.bytesIn + r1.bytesOut - r0.bytesIn - r0.bytesOut, requests: r1.requests - r0.requests });
         }
       }
       const segBytes = sizes.reduce((t, x) => t + x, 0);
       for (const via of vias) {
         const xs = rs.get(via)!;
-        const relayCpu = med(relayRuns.map((x) => x.cpu));
-        const relayBytes = med(relayRuns.map((x) => x.bytes));
-        const relayReqs = med(relayRuns.map((x) => x.requests));
+        const rr = relayRuns.get(via)!;
+        const relayCpu = med(rr.map((x) => x.cpu));
+        const relayBytes = med(rr.map((x) => x.bytes));
+        const relayReqs = med(rr.map((x) => x.requests));
         console.log(
-          `  ${String(latency).padStart(3)} ms ${via.padEnd(6)}: first key ${med(xs.map((r) => r.firstKeyMs)).toFixed(0)} ms (runs ${xs.map((r) => r.firstKeyMs.toFixed(0)).join(', ')}); ` +
+          `  ${String(latency).padStart(3)} ms ${via.padEnd(12)}: first key ${med(xs.map((r) => r.firstKeyMs)).toFixed(0)} ms (runs ${xs.map((r) => r.firstKeyMs.toFixed(0)).join(', ')}); ` +
             `key: 402 ${med(xs.flatMap((r) => r.keyReqMs)).toFixed(1)} ms, paid ${med(xs.flatMap((r) => r.paidReqMs)).toFixed(1)} ms; segment request ${med(xs.flatMap((r) => r.segReqMs)).toFixed(1)} ms, segment fetched+paid+checked ${med(xs.flatMap((r) => r.segMs)).toFixed(0)} ms` +
-            (via === 'ohttp'
-              ? `; relay: ${relayReqs} requests, ${(relayBytes / 1e6).toFixed(2)} MB (${((relayBytes / segBytes - 1) * 100).toFixed(1)}% over the segments' bytes), CPU ${relayCpu.toFixed(0)} ms per viewing (${(relayCpu / Math.max(1, relayReqs)).toFixed(2)} ms per request, ${(relayCpu / (relayBytes / 1e6) || 0).toFixed(1)} ms per MB)`
+            (via !== 'direct'
+              ? `; key fetches ${med(xs.map((r) => r.keyFetches))}; relay: ${relayReqs} requests, ${(relayBytes / 1e6).toFixed(2)} MB (${((relayBytes / segBytes - 1) * 100).toFixed(1)}% over the segments' bytes), CPU ${relayCpu.toFixed(0)} ms per viewing (${(relayCpu / Math.max(1, relayReqs)).toFixed(2)} ms per request, ${(relayCpu / (relayBytes / 1e6) || 0).toFixed(1)} ms per MB)`
               : ''),
         );
         if (a.paced) console.log(`      key requests at (ms after the click): ${xs[0]!.keyTimes.join(', ')}`);
