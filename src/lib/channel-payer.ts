@@ -397,6 +397,38 @@ export class ChannelPayer {
     });
   }
 
+  /** Open channels of a scope (a viewing), by id. */
+  openIn(scope: string): string[] {
+    return this.channels.filter((c) => c.scope === scope && c.state === 'open' && c.status === 'open').map((c) => c.channel_id);
+  }
+
+  /**
+   * The request that gives a channel away (docs/CHANNELS.md, "Leftover
+   * channels"): the payer's close request with a final balance of the whole
+   * capacity, which the receiver takes as a payment and closes at. Built now,
+   * sent later (at pagehide, through OHTTP: web/give-away.ts); changes nothing.
+   */
+  giveAwayRequest(channelId: string): [url: string, init: RequestInit] {
+    const c = this.channels.find((x) => x.channel_id === channelId && x.state === 'open' && x.status === 'open');
+    if (!c) throw new Error(`no open channel ${channelId.slice(0, 8)}`);
+    const body: CloseRequest = { sig: signCloseRequest(c.channel_id, c.sender_secret_key), final: this.sender(c).signBalance(c.params.capacity) };
+    return [`${c.keyServer}/channel/${c.channel_id}/close`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }];
+  }
+
+  /**
+   * Forget a channel given away: its keys, its funding, everything. It is
+   * never paid from, settled, recovered or counted as left over again, and
+   * the device keeps nothing that ties it to that viewing. Synchronous up to
+   * the store's save (localStorage: written before this returns).
+   */
+  forget(channelId: string) {
+    const i = this.channels.findIndex((c) => c.channel_id === channelId);
+    if (i < 0) return;
+    this.channels.splice(i, 1);
+    this.senders.delete(channelId);
+    void this.save();
+  }
+
   /** Value waiting in scoped channels left by interrupted viewings (not settled on load). */
   get leftOver() {
     return this.channels.filter((s) => s.state !== 'closed' && s.scope !== undefined).reduce((t, s) => t + s.params.capacity - this.used(s), 0);

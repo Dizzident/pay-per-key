@@ -18,8 +18,14 @@ type Cipher = { index: number; level: number; bytes: ArrayBuffer };
  * balance, so it tells the receiver and the mint nothing about the viewer
  * (the budget is enforced key by key instead; what is not used comes back
  * at the close). ChannelPayer halves it if the wallet cannot cover it.
+ *
+ * 16: a viewing cut short gives what is left in its channel to the creator
+ * (give-away.ts), so this is the most a closed tab costs, in keys. Smaller
+ * channels mean a channel opening (one mint swap) every 16 keys of a long
+ * video; measured against a slow mint through OHTTP, that adds no
+ * rebuffering compared with 64 (scripts/bench-channel-size.ts, CHANNELS.md).
  */
-export const CHANNEL_SEGMENTS = 64;
+export const CHANNEL_SEGMENTS = 16;
 export const channelCapacity = (remaining: number, price: number, max = CHANNEL_SEGMENTS) => Math.max(1, Math.min(remaining, max)) * price;
 
 /** Every source was busy (none refused or tampered): worth waiting and trying again. */
@@ -297,6 +303,13 @@ export class KeySession {
     if (busy) this.opts.onEvent({ type: 'busy', index });
     if ((busy || freeBusy) && !tampered) throw new BusyError(`every source for segment ${index} is busy`);
     throw new Error(tampered ? 'mirror served tampered data (nothing paid)' : `no mirror could serve segment ${index} (nothing paid)`);
+  }
+
+  /** This viewing's open channels (to the key server and to seeders), with the payer holding each. */
+  viewingChannels(): { channelId: string; payer: ChannelPayer }[] {
+    const out: { channelId: string; payer: ChannelPayer }[] = [];
+    for (const p of new Set([this.opts.channels, this.opts.seedPayer])) if (p) for (const id of p.openIn(this.scope)) out.push({ channelId: id, payer: p });
+    return out;
   }
 
   /**

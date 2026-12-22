@@ -15,7 +15,7 @@ import { bytesToHex, sha256Hex } from '../../lib/iso.ts';
 import { hlsMaster, hlsPlaylist, levelCount, segmentAt, verifyManifest, type Manifest, type SignedManifest } from '../../lib/manifest.ts';
 import { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import { ChannelPayer } from '../../lib/channel-payer.ts';
-import { KeySession, type SessionEvent } from '../session.ts';
+import { CHANNEL_SEGMENTS, KeySession, type SessionEvent } from '../session.ts';
 import { payingLoader } from '../paying-loader.ts';
 import { vaultRequest } from '../vault-client.ts';
 import {
@@ -43,6 +43,7 @@ import { cheapestFor, plan, videoValue } from '../../lib/backup-math.ts';
 import { TubeMints, authorsFor, followCreators, forSiteRules, identities } from './resilience.ts';
 import { discovery } from './discover-ui.ts';
 import { networkPrivacyPanel, setupNetworkPrivacy, type OhttpConfig } from '../network-privacy.ts';
+import { GiveAway } from '../give-away.ts';
 
 // ------------------------------------------------------------------ helpers
 
@@ -646,7 +647,10 @@ async function watch(pk: string, d: string) {
       .map((b) => `${b}/${segmentAt(m, level, i)!.cipherSha256}`);
 
   for (let i = 0; i < m.segments.length; i++) strip.append(h('i', { class: 'cell pending', title: `segment ${i}: not bought` }));
+  /** A viewing cut short gives what is left in its channels to the creator (give-away.ts): made ready as it plays, sent as the page goes. */
+  let giveAway: GiveAway | undefined;
   const onEvent = (e: SessionEvent) => {
+    if (e.type === 'channel' || (e.type === 'segment' && e.state === 'verified')) void giveAway?.arm();
     if (e.type === 'segment') {
       const cell = strip.children[e.index] as HTMLElement | undefined;
       if (cell) {
@@ -748,6 +752,13 @@ async function watch(pk: string, d: string) {
       : undefined,
   });
   const s = session;
+  giveAway = new GiveAway(s, privacy.prepare);
+  // pagehide: the tab closes or the page is left. freeze (Chromium): a hidden page is about to be
+  // frozen, and may then be discarded with no pagehide. Not visibilitychange: a tab switch is not leaving.
+  const leave = () => void giveAway?.fire();
+  const stay = () => (removeEventListener('pagehide', leave), document.removeEventListener('freeze', leave));
+  addEventListener('pagehide', leave);
+  document.addEventListener('freeze', leave);
 
   // One playlist per quality level (all with the same key URIs), under a master playlist when there is more than one.
   const blobUrl = (text: string) => URL.createObjectURL(new Blob([text], { type: 'application/vnd.apple.mpegurl' }));
@@ -837,9 +848,11 @@ async function watch(pk: string, d: string) {
     if (s.commissionMsat) parts.push(`${fmtMsat(s.commissionMsat)} commission credited to ${site.name}`);
     status.textContent = `Finished: ${parts.join(', ')}.`;
     // Every channel of this viewing, whatever offers are current (one dropped since may still hold a channel).
+    stay(); // finished: its change comes back, nothing is given away
     void settleViewing(s, (msg) => addLog(msg, 'ok')).then(refreshLedger);
   };
   cleanup = () => {
+    stay();
     stopOffers();
     if (!video.ended) void settleViewing(s);
     clearInterval(adTimer);
@@ -1043,7 +1056,11 @@ function network() {
     h('h2', {}, 'Paying'),
     mode('online', 'Per segment', '(a fresh ecash token for each key)'),
     mode('locked', 'Prepaid batch', '(one swap up front, locked to the creator; fewer fees, but unused keys stay locked for an hour)'),
-    mode('channel', 'Payment channel', '(a new channel for each video: one swap to open, a signature per key and no mint call, closed when you leave the video. Far fewer mint operations, but a few links per-segment tokens do not allow: see GAPS V2)'),
+    mode(
+      'channel',
+      'Payment channel',
+      `(a new channel for each video, of up to ${CHANNEL_SEGMENTS} keys: one swap to open each, a signature per key and no mint call, closed when you leave the video, change back. Closing the tab mid-video gives what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, to the creator: taking it back later would tell the creator and the mint that the viewer of that video is back. Far fewer mint operations, but a few links per-segment tokens do not allow: see GAPS V2)`,
+    ),
     ...(channels?.list().length
       ? [
           h('h3', {}, 'Payment channels'),
@@ -1060,7 +1077,11 @@ function network() {
           ),
           h('button', { class: 'secondary', onclick: async () => (await channels?.settle(), refreshBalance(), network()) }, 'Close all and take the change back'),
           channels.leftOver
-            ? h('p', { class: 'muted small' }, `${channels.leftOver} sat wait in channels of videos you left by closing the tab. They are not taken back by themselves: doing so tells the mint and those creators that the viewer of those videos is back now.`)
+            ? h(
+                'p',
+                { class: 'muted small' },
+                `${channels.leftOver} sat wait in channels of videos left without giving the rest to the creator (the page crashed or was killed, or closing the tab came as a channel was opening). They are not taken back by themselves: "Close all" does, and tells the mint and those creators that the viewer of those videos is back now, and that they are one viewer.`,
+              )
             : null,
         ]
       : []),

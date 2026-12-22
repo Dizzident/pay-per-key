@@ -561,6 +561,19 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       }
       if (typeof body.sig !== 'string' || !verifyCloseRequest(id, body.sig, rec.params.sender_pubkey))
         return send(401, JSON.stringify({ error: 'close must be signed by the payer' }), json), true;
+      // A final balance above the latest one: the payer gives us the rest of the channel
+      // (a viewing cut short, docs/CHANNELS.md "Leftover channels"). Taken as a payment, then closed at it.
+      const f = body.final;
+      if (f && f.channel_id === id && rec.status === 'open' && !u.closed && Number.isSafeInteger(f.balance) && f.balance > rec.balance && f.balance <= rec.params.capacity) {
+        try {
+          await rcv.receivePaymentChecked(f, o.wallet);
+          o.stats.channelSignatures++;
+          o.log(`channel ${id.slice(0, 8)}: the payer gave the rest (${f.balance} ${o.unit} in all, ${u.consumed} used)`);
+        } catch (e) {
+          o.stats.rejected++;
+          return send(400, JSON.stringify({ error: errorText(e) }), json), true;
+        }
+      }
       try {
         const closed = await closeChannel(id, 'asked by the payer', body.final);
         return send(200, JSON.stringify(closed), json), true;

@@ -130,7 +130,7 @@ A viewer can sign for more than one key at a time: 30 seconds' worth, or the who
 
 Each such request carries a short code (an HMAC over the key's URL and the balance, keyed by the secret only the two parties share). A copied header therefore can't spend the viewer's credit on other keys.
 
-If the viewer leaves early, it closes cooperatively with a second signature for what it actually used. The key server accepts any balance down to the keys it sold, so unused credit comes back. A closed tab leaves its channel open (see "Leftover channels").
+If the viewer leaves early, it closes cooperatively with a second signature for what it actually used. The key server accepts any balance down to the keys it sold, so unused credit comes back. A closed tab instead gives the rest of its channel, at most 16 keys' worth, to the creator (see "Leftover channels").
 
 | Prepaid per signature | Viewer's risk if the key server takes the credit and stops serving | Key-server CPU at a billion viewers' peak (native) |
 |---|---|---|
@@ -188,7 +188,7 @@ All runs were local, on 2026-12-21, against three Nutshell 0.22.1 test mints. Th
 
 **In the browser** (`scripts/channel-smoke.ts`, 15 checks, against the running demo):
 - **A viewer on Commons** watched Kit Fox's 32-second video: 8 keys at 2 sat, all paid by signature. That was one channel open, then a close when the video ended. Total 19 sat for 16 sat of keys.
-- **Prepaying the whole video:** one signature covered all 4 keys of a video (8 sat). The viewer left after 2 keys and paid 4 sat plus fees. Closing the tab instead got the unused credit back on the next visit.
+- **Prepaying the whole video:** one signature covered all 4 keys of a video (8 sat). The viewer left after 2 keys and paid 4 sat plus fees. Closing the tab instead gave the rest of the channel to the creator at pagehide (the next visit has nothing to take back); a channel left by a crash is taken back only by the viewer's "Close all".
 - **GameHub** paid for Pete's video from a 200-sat channel it keeps with Pete: 12 sat out of the channel, no fee per key. Before channels, the same viewing cost GameHub about 24 sat.
 
 ## At a billion viewers
@@ -218,7 +218,7 @@ Key servers scale out too:
   A **watchtower** (`src/tube/watchtower.ts`) now covers a key server that is down. With the `channels.watchtower` option, the key server hands the tower, for each channel whose balance went up and that has been idle for `idleSec` (default 60 s) or is within `nearSec` (default 10 min) of its deadline, the close itself: a complete `/v1/swap` request at the latest balance with both signatures (`SpilmanReceiver.closeSwapRequest`), signed with the creator's tower-account key, to submit at expiry − `leadSec` (default 120 s, after the key server's own close). The tower's fee for a new channel is paid from the key server's purse; with no float, the channel is not watched. The tower can only make the mint pay both parties their deterministic outputs, each locked to its owner. When the key server comes back, it finds the funding spent and recovers its outputs from the mint (NUT-09), and the viewer does the same (test `a watchtower closes the channels of a key server that died`). A rerandomized close is the same to the tower (it posts the swap, `rerandomize: true` included); the key server then reads the mint's `R` for the spent funding (NUT-07) and restores its outputs at the derived points (tested in `test/spilman-rerandomized.test.ts`). A blocked ordinary channel cannot be closed by the tower either.
 - **Earnings arrive at close.** Money in open channels isn't spendable yet, so commission payouts to sites (Phase 6) wait for a close. The key server closes idle channels when a site claims. If a viewer's or site's channel is closed under them, their next purchase opens a new one and the old change is collected (tested).
 - **State must survive restarts (E1, fixed in Phase 10).** Losing the latest signature loses the creator's money; losing the record of used funding lets one funding back two channels; losing how much prepaid credit was used lets it be spent twice. Each channel is now one row in SQLite (`src/lib/state-db.ts`), written durably before the key goes out (about 28 µs on an NVMe disk). A close the mint executed but the server never recorded is recovered from the mint (NUT-09), and the server's own wallet uses deterministic secrets (NUT-13), so a crash between the mint's answer and saving the proofs loses nothing (`test/persistence.test.ts`).
-- **Money waits in channels.** A viewer's capacity is locked until close: at the end of the video, or, for a viewing cut short by closing the tab, until the viewer chooses to take its change back (see Linkability). A site keeps 200 sat per creator it sponsors.
+- **Money waits in channels.** A viewer's capacity (at most 16 keys' worth) is locked until close, at the end of the video. A viewing cut short by closing the tab gives it to the creator (see "Leftover channels"); only one the give-away did not reach (a crash) waits until the viewer chooses to take its change back. A site keeps 200 sat per creator it sponsors.
 - **The draft is followed exactly, in both its modes (E5).** See "NUT-XX: what is exact" below. Still missing: its planned V3 extension.
 - **Checking is CPU-bound in JavaScript (E2).** Use a native library in production, and let viewers sign ahead.
 
@@ -245,6 +245,7 @@ Results (the same on the 3338 mint and, rerandomized, on 3341; keyset games on a
 | **a channel per viewing**, settled at its end | none | none | none |
 | a channel per viewing, clock 23 s fast | none (was **A–B**, both views and the mint: fixed) | none | none |
 | a channel per viewing, tab closed mid-viewing, change left | none | none | none |
+| **two viewings cut short, the rest of each channel given to the creator at pagehide**, then a later visit | none | none | none |
 | halving (wallet short of the channel's size) | none | none | none |
 | `locked`, and `locked` with a clock 23 s fast | none (was **A–B** with the fast clock: fixed) | none | none |
 | a key server offering one viewer a rare keyset | none (the offer is refused; that viewing pays per key) | none | none |
@@ -261,10 +262,10 @@ The watchtower links nothing in any row. Every scenario ends by spending everyth
 What a channel per viewing takes:
 
 - **A fresh channel for each viewing, never reused.** `KeySession` gives each viewing its own scope (`ChannelWant.scope`): its channels to the key server and to seeders pay for nothing else, and the end of the viewing (`KeySession.settleChannels`) settles every one of them, a seeder's included even if its offer has since been dropped.
-- **Its size depends on the video alone**: the rest of the video, at most 64 keys (`channelCapacity` in session.ts), not the viewer's budget, which would set viewers apart; the budget is enforced key by key, and what is unused comes back at the close. A wallet that cannot cover it halves the size (coarse steps) until it can.
+- **Its size depends on the video alone**: the rest of the video, at most 16 keys (`CHANNEL_SEGMENTS`, `channelCapacity` in session.ts; a longer video opens the next channel as one runs out), not the viewer's budget, which would set viewers apart; the budget is enforced key by key, and what is unused comes back at the close. A wallet that cannot cover it halves the size (coarse steps) until it can.
 - **No clock of the viewer's.** The offer carries the key server's time (`now`); the channel's `setup_timestamp` is that, and its expiry counts from it. An offer without it is refused (`ChannelRefused`), as is one more than an hour from the device's clock. Locked proofs take their locktime from the key server's `Date` header (exposed to the page by CORS), and release-agent proofs round theirs up to the hour (`lockUntil` in locked.ts).
 - **The wallet's own keyset.** The offer lists every keyset the key server accepts (`keyset_ids`: all the mint's active ones in its unit); the viewer funds in the keyset its wallet pays tokens in, and refuses an offer without it. Sweeps and refunds go into the wallet's keyset too, not the channel's (`outputKeysetId`). A refused offer costs nothing: that viewing pays per key.
-- **Closed at the end of the viewing**: when the video ends, or when the viewer leaves it in the app. The next viewing's funding waits for that settle (`ChannelPayer` runs them in order), so nothing of A happens after B has begun.
+- **Closed at the end of the viewing**: when the video ends, or when the viewer leaves it in the app. The next viewing's funding waits for that settle (`ChannelPayer` runs them in order), so nothing of A happens after B has begun. **A viewing cut short** (the tab closed) gives the rest of its channels to their receivers as the page goes, and the device forgets them ("Leftover channels", below).
 - **The change comes back without a trace.** The sweep's outputs are fresh and are never shown to the mint before they are spent (no NUT-07 on them). Proofs restored after a crash are swapped for fresh ones instead (`ViewerWallet.adopt`).
 - **The watchtower never sees the pace.** It gets a channel's close only once the channel is idle (default 60 s) or its deadline is near (10 min): for a per-viewing channel closed while the viewer is there, never.
 
@@ -275,20 +276,54 @@ What the test does not count:
 - **Amounts.** The mint sees a channel's funding and the split at close; with tokens it sees, swap by swap, a price-sized payment and the wallet's change. Both are standard denominations; neither links two viewings by an identifier. But the funding (rest of the video × price) points to candidate videos, halving shows a low balance, and together the key server and the mint can follow change denominations from one funding to the next (review items 4 and 5).
 - **Timing** beyond one activity, and the network: out of scope (OHTTP or Tor for the network).
 
-### Leftover channels: the options (the user decides)
+### Leftover channels: decided (2026-12-22): smaller channels, and the rest given to the creator at pagehide
 
-A viewing cut short (tab closed, reload, crash), probably the commonest end, leaves its channel open; so does a key server that ignores or refuses the close. Its unused money stays in the channel. Today the app leaves it there until the viewer clicks "Close all and take the change back". Every way of getting it back shows someone that this viewing's viewer is present at that moment, because the viewer's part of a close sits in commitment outputs the key server can compute (they are derived from the channel secret it shares), and a refund spends funding proofs it knows. Measured (each a scenario in `test/linkability.test.ts`; mint requests per recovery from the same run):
+A viewing cut short (tab closed, reload, crash), probably the commonest end, used to leave its channel open with its unused money in it, and every way of taking that money back shows someone that the viewer of that viewing is present at that moment (the options, measured, are below). The user chose: **smaller channels, and what is left given to the creator when the tab closes.** Nothing is taken back, so nothing links.
+
+**What the app does** (`src/web/give-away.ts`):
+
+- **A channel holds at most 16 keys** (`CHANNEL_SEGMENTS`, was 64). That is the most a closed tab costs: the unused part of the viewing's last channel, at most 16 keys' worth. Every viewer uses the same size; a longer video opens the next channel as one runs out.
+- **While the video plays**, after each payment, the give-away of any new channel of the viewing is made ready: the payer's close request (`POST /channel/<id>/close`) with a final balance of the channel's **whole capacity**, already encapsulated for the OHTTP relay (`OhttpClient.prepare`, routed exactly as the app's other requests to that server: through the relay; directly only where the viewer turned OHTTP off; not at all where OHTTP is required and the server has no gateway). A page that is going cannot wait for an encapsulation, so it is done in advance.
+- **At `pagehide`** (and Chromium's `freeze`: a hidden page about to be frozen, after which it may be discarded with no `pagehide`), each ready channel of the viewing is forgotten (its keys and funding leave storage first) and its request is sent in one synchronous call: `fetch` with `keepalive`, `credentials: 'omit'`, no referrer. Its answer is lost with the page. Not `visibilitychange`: switching tabs is not leaving, and would give away the channel of a viewing that goes on.
+- **The key server takes the final balance as a payment** (a balance above the latest signed one is checked like any payment) **and closes at it**, as at any close: the creator gets the whole capacity, split as usual.
+- **The viewer keeps nothing** of a channel given away: never paid from, settled, recovered, or counted as left over again, and no record on the device that ties it to the viewing.
+- **"Close all and take the change back"** stays, as the viewer's explicit choice, for channels the give-away did not reach: a page that crashed or was killed without `pagehide`, or one closed while a channel was opening (before its give-away was ready). Its note says that taking them back tells the mint and those creators that the viewer of those videos is back, and that they are one viewer. The channel-mode label says that closing the tab mid-video gives up to 16 keys' worth to the creator.
+
+**What it links** (`test/linkability.test.ts`, "viewings cut short, their channels given to the creator at pagehide", plain and rerandomized): two viewings cut short and given away, then a later visit (page load, "Close all", a third viewing): **no link** for the key server, the mint, both together, or the watchtower; the same as a per-viewing channel that ended normally. Nothing about A or B is sent after the give-away; the key server closes each at its full capacity; nothing is uploaded to the tower; "Close all" finds nothing. The model keeps every channel the device ever stored, so what an observer can derive from a forgotten channel still counts.
+
+**Measured** (`scripts/bench-channel-size.ts`, 2026-12-22): a full viewing of 64 four-second segments at 1 sat, in channel mode, through the app's `KeySession` and `ChannelPayer` and an OHTTP relay and gateways, against the 3338 test mint behind a proxy that holds every mint request 150–300 ms (the viewer's and the key server's); a player model that keeps 8 s buffered (as `maxBufferLength: 8` in the app) and plays in real time; 3 runs, the sizes side by side:
+
+| keys per channel | first frame (median) | rebuffers | stall time | channels per viewing | mint requests per viewing (viewer + key server) | most left in a closed tab | each key, median / slowest |
+|---|---|---|---|---|---|---|---|
+| **16** | 366 ms | **0** (all runs) | 0 ms | 4 | 4 + 26 | 15 sat (up to 16 while a channel opens) | 13 / 456 ms |
+| 32 | 419 ms | 0 | 0 ms | 2 | 2 + 18 | 31 sat | 12 / 411 ms |
+| 64 | 380 ms | 0 | 0 ms | 1 | 1 + 14 | 63 sat | 11 / 388 ms |
+
+The slowest key is one that opens a channel (a funding swap at the slow mint, through the relay): under half a second, against 8 s of buffer, so opening a channel every 16 keys adds no rebuffering. No early opening of the next channel was needed (it would leave two channels open, and so up to 32 keys' worth). First-frame differences are within run-to-run noise (366–470 ms for 16). With a far slower mint, every request held 1–2 s (`--delay 1000-2000`, one run), still no rebuffering at 16: the slowest key took 2.1 s (1.5 s at 64), within the 8 s buffer; the first frame (one funding swap either way) took 2.1 s at 16 and 1.4 s at 64, a difference of the random delay, not of the size.
+
+The cost is mint load: 4 channels instead of 1 for a 64-key viewing, so 12 swaps and 8 read-only restores instead of 3 and 2 (`scripts/measure-viewing.ts`; about 171 swaps an hour of viewing instead of 45, against about 1,500 in `online`). See PERFORMANCE.md.
+
+**What is left:**
+
+- **A give-away that never arrives** (the keepalive request dropped, the relay or the key server down at that moment, or the gateway's key rotated since the request was encapsulated): the viewer has forgotten the channel all the same. The key server closes it before expiry at the last balance it holds, as for any idle channel, and the viewer's change stays unclaimed at the mint. The viewer loses at most the same 16 keys' worth; the creator gets less. Nothing is sent later, so nothing links. The page cannot learn whether it arrived without staying, so it does not try.
+- **A page restored from the back-forward cache** after `pagehide`, or thawed after `freeze`, has given its channel away; the viewing goes on with a new channel (in the same viewing: no new link). The cost is again at most 16 keys' worth.
+- **A crash, or a mobile browser killing a hidden page without `freeze`** (Safari has no `freeze`): no give-away; the channel waits for "Close all" (which links, and says so) or for the key server's close before expiry.
+
+#### The options considered
+
+
+A viewing cut short (tab closed, reload, crash), probably the commonest end, leaves its channel open; so does a key server that ignores or refuses the close. Its unused money stays in the channel. Before the decision below, the app left it there until the viewer clicked "Close all and take the change back". Every way of getting it back shows someone that this viewing's viewer is present at that moment, because the viewer's part of a close sits in commitment outputs the key server can compute (they are derived from the channel secret it shares), and a refund spends funding proofs it knows. Measured (each a scenario in `test/linkability.test.ts`; mint requests per recovery from the same run):
 
 | option | key server | mint | key server + mint | cost |
 |---|---|---|---|---|
-| **Leave it** (today, unless the viewer clicks) | none | none | none | the leftover, at most 64 keys' worth (`channelCapacity`); the key server closes it before expiry and is paid |
-| **"Close all"** (today's button) | each leftover–that moment, **and all of them to each other** (one burst) | none | the same | 2 swaps per leftover (viewer's sweep, key server's close; its sweep too) |
+| **Leave it** (before, unless the viewer clicked) | none | none | none | the leftover, at most 64 keys' worth (`channelCapacity`); the key server closes it before expiry and is paid |
+| **"Close all"** (the button) | each leftover–that moment, **and all of them to each other** (one burst) | none | the same | 2 swaps per leftover (viewer's sweep, key server's close; its sweep too) |
 | **One at a time, at separate random moments** | each leftover–its own moment only | none | the same | as above, spread out; the app must be open (or running in the background) at those moments, and the moment must carry nothing else: no other activity on the same connection in the same minutes, so OHTTP or Tor |
 | **Close at pagehide** (`fetch` with `keepalive`, answer lost), then **recover from the mint** later (NUT-09 restore, sweep) | none: the close comes at the end of the viewing, like a finished one | the recovery–the close it executed (the restore asks for that close's outputs); the close is A's only by timing | A–recovery | 1 restore + 1 sweep per leftover, later; a key server that ignores the close forces the refund row |
 | **The key server closes it itself** (before expiry, as it does), recovered from the mint later | none | the recovery–that close | A–recovery | the same; the viewer waits for the key server's close (up to the channel's lifetime, 1 h) |
 | **Refund after expiry** (nobody closed it) | none | none | A–refund (it spends funding proofs the key server knows) | 1 swap; waits for expiry |
 | **Settle at pagehide in a service worker** (the page hands the settle to a worker that outlives it) | none, when it completes: the same as a viewing that ended (the per-viewing row) | none | none | a service worker in the app (none today); browsers stop workers after seconds to minutes and never run them after a crash or power loss, so some leftovers remain for another option |
-| **Give it away at pagehide**: sign the whole capacity over to the creator with `keepalive` | none | none | none | the leftover, to the creator rather than stuck; nothing to recover; an ignored close leaves it to the key server anyway |
+| **Give it away at pagehide**: sign the whole capacity over to the creator with `keepalive` (**chosen**, with smaller channels) | none | none | none | the leftover, to the creator rather than stuck; nothing to recover; an ignored close leaves it to the key server anyway |
 | **Smaller channels** (e.g. 16 keys instead of 64), with any option above | — | — | — | at most 16 keys' worth left over; 4× the channel swaps on a full 64-key viewing (about 16 swaps against 4, still far fewer than `online`'s ~107) |
 | **Shorter channel lifetimes** | — | — | — | the key server must close sooner, so a leftover resolves sooner; the links are those of the key-server-closes row |
 | **NUT-XX V3 cooperative close into fresh outputs** (planned in the draft, not yet specified) | — | — | none, if the close notice reaches the viewer without asking anyone (say, encrypted on a public feed every viewer reads in full) | the viewer's part goes into outputs only the viewer knows, so spending it later shows the key server nothing; needs MuSig2 and the V3 spec; until the notice arrives, the change is not spendable |
@@ -301,14 +336,14 @@ A separate review of the claim above (not by the code's author) confirmed every 
 
 1. **Clock skew** (key server; worse than `online`). **Fixed.** The test, extracting decimal timestamps, found it: a device 23 s fast was linked A–B by the key server, by the mint (the locktime in the close), and by both; in `locked` mode too (the locktime in each token). The channel's time now comes from the offer; locked proofs count from the key server's `Date` header; release-agent proofs round to the hour.
 2. **Keyset choice** (key server + mint; worse than `online`). **Fixed.** On a mint with two active keysets, a key server offering one viewer the other keyset had that viewer fund in it (Nutshell then refused the swap, since a swap's outputs must share a keyset, so the viewing failed instead of being marked); and sweeps went into the channel's keyset. Now the viewer funds, sweeps and refunds in its wallet's keyset and refuses any other offer.
-3. **Leftover channels** (key server, key server + mint). **Open: options above, for the user.** "Close all" links every leftover to the others (the test now shows A–B).
+3. **Leftover channels** (key server, key server + mint). **Decided and built** (2026-12-22, above): channels of at most 16 keys, and a viewing cut short gives the rest to the creator at pagehide, linking nothing (tested). "Close all" still links every leftover to the others (the test shows A–B); it now applies only to channels the give-away did not reach, and says so.
 4. **Denominations** (key server + mint; weak). Open, not modelled.
 5. **Amounts within one viewing** (mint). Open, not modelled; halving sets a viewer apart (anonymity-set test).
 6. **`ahead` and budget** (key server; opt-in). **Fixed**: signing ahead no longer stops at the budget, so its steps no longer show it (the budget is still kept key by key; credit signed past it comes back at the close). Signing ahead at all still sets a viewer apart: its label says so.
 7. **Still-carried DLEQ** in locked-mode and release-agent tokens. **Kept, on purpose** (see above): needed for offline acceptance, and linking only within the viewing (tested).
 8. (Also from the review) **A seeder's channel left open** when its offer was dropped mid-viewing: the app settled only the seeders it still listed. **Fixed** (`KeySession.settleChannels` settles the viewing's scope).
 
-The default stays `online` until the user decides about leftovers.
+The default stays `online`. Leftovers are decided; review items 4 and 5 are open, and changing the default is a separate decision.
 
 ## NUT-XX: what is exact
 

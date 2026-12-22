@@ -48,6 +48,11 @@ export const defaultGateway = (origin: string) => `${origin}${GATEWAY_PATH}`;
 
 export type OhttpMode = 'require' | 'prefer' | 'off';
 
+/** A request made ready in advance, to send in one synchronous call (as a page goes, where nothing async can run). Its answer is not read. */
+export interface Prepared {
+  send(): void;
+}
+
 // ------------------------------------------------------------ pinned keys
 
 /**
@@ -447,6 +452,36 @@ export class OhttpClient {
    * URL, the caller's own headers (never cookies or forwarding headers) and
    * body; the outer one carries no credentials or referrer.
    */
+  /**
+   * Encapsulate a request now, to send later through the relay in one
+   * synchronous call: for a page that is going (pagehide), where nothing
+   * async can run. Sent with keepalive and no credentials or referrer; its
+   * answer is not read. One encapsulation, sent at most once. A gateway that
+   * has rotated its key by then cannot read it (the request is lost).
+   */
+  async prepare(input: RequestInfo | URL, init?: RequestInit): Promise<Prepared> {
+    const req = new Request(input, init);
+    const origin = new URL(req.url).origin;
+    const gateway = this.gatewayFor(origin);
+    const headers = new Headers(req.headers);
+    for (const h of STRIP) headers.delete(h);
+    const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : await req.arrayBuffer();
+    const keys = await this.keysFor(gateway);
+    if (!('clients' in keys)) throw new TypeError(`${origin}: ${keys.reason} (OHTTP: nothing prepared)`);
+    const { init: outer } = await keys.clients[0]!.encapsulateRequest(new Request(req.url, { method: req.method, headers, body }));
+    const url = `${this.relay}/relay?gateway=${encodeURIComponent(gateway)}`;
+    let sent = false;
+    return {
+      send: () => {
+        if (sent) return;
+        sent = true;
+        this.stats.viaRelay++;
+        this.stats.bytesUp += (outer.body as ArrayBuffer).byteLength;
+        void this.f(url, { ...outer, keepalive: true, credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' }).then((r) => void r.body?.cancel(), () => undefined);
+      },
+    };
+  }
+
   async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const req = new Request(input, init);
     const origin = new URL(req.url).origin;
@@ -503,7 +538,7 @@ export class OhttpClient {
  * malicious relay could read it, where a direct request shows it to the
  * server and the address to both), else goes direct.
  */
-export function installOhttp(opts: OhttpOptions): { client: OhttpClient; uninstall: () => void } {
+export function installOhttp(opts: OhttpOptions): { client: OhttpClient; prepare: (url: string, init?: RequestInit) => Promise<Prepared | undefined>; uninstall: () => void } {
   const original = opts.fetch ?? globalThis.fetch.bind(globalThis);
   const previous = globalThis.fetch;
   const mode = opts.mode ?? 'require';
@@ -536,7 +571,20 @@ export function installOhttp(opts: OhttpOptions): { client: OhttpClient; uninsta
     client.stats.direct++;
     return original(input, init);
   };
+  /**
+   * A request made ready to send later in one synchronous call (OhttpClient.prepare),
+   * routed as `fetch` routes it: through the relay, or directly where `fetch` would
+   * go direct. Undefined where `fetch` would refuse (OHTTP required, no key): nothing goes out.
+   */
+  const prepare = async (url: string, init?: RequestInit): Promise<Prepared | undefined> => {
+    const origin = originOf(url);
+    const plain: Prepared = { send: () => void original(url, { ...init, keepalive: true, credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' }).then((r) => void r.body?.cancel(), () => undefined) };
+    if (mode === 'off' || direct.has(origin)) return plain;
+    const keys = await client.keysFor(client.gatewayFor(origin));
+    if ('clients' in keys) return client.prepare(url, init);
+    return mode === 'require' ? undefined : plain;
+  };
   globalThis.fetch = wrapped as typeof fetch;
   if (mode !== 'off') for (const w of opts.warm ?? []) if (originOf(w) && !direct.has(originOf(w))) void client.keysFor(client.gatewayFor(originOf(w)));
-  return { client, uninstall: () => void (globalThis.fetch = previous) };
+  return { client, prepare, uninstall: () => void (globalThis.fetch = previous) };
 }

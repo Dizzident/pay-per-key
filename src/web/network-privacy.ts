@@ -6,7 +6,8 @@
  * unchanged.
  */
 import { verifyEvent, type Event as NostrEvent } from 'nostr-tools/pure';
-import { defaultGateway, installOhttp, pinScope, pinsFromTags, type OhttpClient, type OhttpMode, type PinnedKey } from '../lib/ohttp.ts';
+import { defaultGateway, installOhttp, pinScope, pinsFromTags, type OhttpClient, type OhttpMode, type PinnedKey, type Prepared } from '../lib/ohttp.ts';
+import { directPrepare } from './give-away.ts';
 
 /**
  * What a site's config.json says about OHTTP: the relay it suggests, gateways
@@ -42,6 +43,8 @@ export interface NetworkPrivacy {
   learn: (ev: NostrEvent) => void;
   /** Where signed records disagree about a server's keys, this signer's count (the creator of the video being watched). */
   focus: (pubkey: string | undefined) => void;
+  /** A request made ready to send as the page goes (one synchronous call), routed as fetch routes it (give-away.ts). */
+  prepare: (url: string, init: RequestInit) => Promise<Prepared | undefined>;
   /** Restore the plain fetch. */
   uninstall: () => void;
 }
@@ -53,7 +56,7 @@ export interface NetworkPrivacy {
  * the site's mirrors), through the relay.
  */
 export function setupNetworkPrivacy(config: OhttpConfig | undefined, direct: string[] = [], warm: string[] = []): NetworkPrivacy {
-  const np: NetworkPrivacy = { config, mode: config ? ohttpMode() : 'off', routes: new Map(), learn: () => {}, focus: () => {}, uninstall: () => {} };
+  const np: NetworkPrivacy = { config, mode: config ? ohttpMode() : 'off', routes: new Map(), learn: () => {}, focus: () => {}, prepare: directPrepare, uninstall: () => {} };
   if (!config || np.mode === 'off') return np;
   const inst = installOhttp({
     relay: config.relay,
@@ -73,6 +76,7 @@ export function setupNetworkPrivacy(config: OhttpConfig | undefined, direct: str
     for (const [origin, keys] of pinsFromTags(ev.tags, pinScope(ev))) client.pin(defaultGateway(origin), keys, ev.pubkey);
   };
   np.focus = (pubkey) => client.focus(pubkey);
+  np.prepare = inst.prepare;
   np.uninstall = inst.uninstall;
   return np;
 }

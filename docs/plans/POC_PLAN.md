@@ -206,12 +206,19 @@ Goal: recommendations, curators and search with no server learning a viewer's hi
   - a pending melt's change was lost after a crash.
 
   Melts now run outside the lock, the key server settles moves every 30 s, and a move records its change outputs' exact NUT-13 counters.
-- ✅ **Mint capacity** (docs/PERFORMANCE.md, `scripts/bench-mint.ts`): one Nutshell process on SQLite serves about 200 concurrent viewers in `online` mode, or about 5,000 with channels. It is CPU-bound, and above about 100 swaps/s SQLite lock errors appear.
+- ✅ **Mint capacity** (docs/PERFORMANCE.md, `scripts/bench-mint.ts`): one Nutshell process on SQLite serves about 200 concurrent viewers in `online` mode, or about 5,000 with channels (a channel per creator; about 1,700 with the app's channels per viewing of at most 16 keys, Phase 15). It is CPU-bound, and above about 100 swaps/s SQLite lock errors appear.
 - ✅ **Real network conditions** (docs/PERFORMANCE.md, `scripts/bench-network.ts`): kernel netem (latency, rate, loss) in an unprivileged network namespace. The single-video player now has every quality level, as ppk·tube has.
 - ✅ **Security review packet** (docs/SECURITY_REVIEW.md). Three of its observations were confirmed and fixed:
   - a proof listed twice in one locked payment counted twice;
   - locked proofs without a locktime could be replayed once their record expired;
   - a move's crash recovery could re-add outputs the purse had handed out.
+
+## Phase 15: Leftover channels (V2) ✅ COMPLETED (2026-12-22)
+The user's choice among the measured options (docs/CHANNELS.md, "Leftover channels"): smaller channels, and the rest given to the creator when the tab closes. The default payment mode stays `online`.
+- ✅ **Measured first** (`scripts/bench-channel-size.ts`): full 64-key viewings in channel mode at 16, 32 and 64 keys per channel, through OHTTP, against a mint 150–300 ms away, with a player keeping 8 s buffered: no rebuffering at any size (the slowest key, one opening a channel, under 0.5 s); 4 + 26 mint requests per viewing at 16 against 1 + 14 at 64. **Chosen: 16** (`CHANNEL_SEGMENTS`).
+- ✅ **Fail first:** `test/linkability.test.ts` (two viewings cut short and given away, then a later visit: no link for any observer, the same as a finished per-viewing channel; the key server closes each at full capacity; the device keeps nothing of them) and `test/channel-giveaway.test.ts` (at most 16 keys per channel; the give-away encapsulated for the OHTTP relay in advance and sent in one synchronous call with keepalive and no credentials). Both failed on the code before.
+- ✅ **Built:** `src/web/give-away.ts` (made ready after each payment, sent at `pagehide` and Chromium's `freeze`, the channel forgotten), `OhttpClient.prepare` and `installOhttp`'s `prepare` (routed as `fetch` routes), `ChannelPayer.giveAwayRequest` / `forget`, and the receiver taking a final balance above the latest as a payment before closing. "Close all" stays for channels the give-away did not reach, and says it links them; the channel-mode label says a closed tab gives up to 16 keys' worth to the creator.
+- **Not built:** giving away on `visibilitychange` (a tab switch would give away a viewing that goes on); learning whether a give-away arrived (the page is gone; asking later would link).
 
 ## Later / open
 - The channel draft's V3 extension (MuSig2 cooperative close).

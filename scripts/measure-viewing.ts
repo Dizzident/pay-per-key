@@ -18,7 +18,7 @@ import { startSeeder } from '../src/lib/seeder.ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { ChannelPayer } from '../src/lib/channel-payer.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
-import { KeySession } from '../src/web/session.ts';
+import { CHANNEL_SEGMENTS, KeySession } from '../src/web/session.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
 const { values: a } = parseArgs({ options: { segments: { type: 'string', default: '64' }, viewings: { type: 'string', default: '3' } } });
@@ -61,7 +61,7 @@ for (const mode of ['online', 'channel'] as const) {
   const per = (k: string) => (counts.get(k) ?? 0) / V;
   const swaps = per('viewer swap') + per('key server swap');
   const reads = per('viewer restore') + per('key server restore') + per('viewer checkstate') + per('key server checkstate');
-  const perHour = mode === 'online' ? (swaps / n) * HOUR : swaps * Math.ceil(HOUR / Math.min(n, 64));
+  const perHour = mode === 'online' ? (swaps / n) * HOUR : (swaps / Math.ceil(n / CHANNEL_SEGMENTS)) * Math.ceil(HOUR / CHANNEL_SEGMENTS); // per channel, times the channels of an hour
   rows.push(
     `${mode.padEnd(8)} per viewing of ${n} keys: swaps ${swaps.toFixed(1)} (viewer ${per('viewer swap').toFixed(1)}, key server ${per('key server swap').toFixed(1)}), ` +
       `read-only ${reads.toFixed(1)} (restore ${(per('viewer restore') + per('key server restore')).toFixed(1)}, checkstate ${(per('viewer checkstate') + per('key server checkstate')).toFixed(1)}); ` +

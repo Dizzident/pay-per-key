@@ -2,6 +2,8 @@
  * Browser walk-through of payment channels in ppk·tube:
  *   1. On Commons, a viewer switches to channel payments, watches a video:
  *      one mint swap to open, a signature per key, change back on close.
+ *      Leaving mid-video gives the rest of the channel to the creator; only
+ *      a crash leaves one for "Close all".
  *   2. On GameHub, a viewer with an empty wallet watches a sponsored video;
  *      the site pays the creator through its own channel instead of a token per key.
  * Needs `npm run tube:demo` (and the test mint) running.
@@ -114,17 +116,49 @@ async function watch(page: Page, title: string) {
   expect(ch.params.capacity === total * 2 && ch.balance === ch.params.capacity, `one signature prepaid the whole video (${ch.balance} sat for ${total} keys)`);
   expect(ch.state === 'closed' && ch.used < ch.balance, `left after ${ch.used / 2} keys; the channel closed`);
   expect(start - end <= ch.used + 4, `paid ${start - end} sat: the ${ch.used} sat used plus fees, not the ${ch.balance} sat prepaid`);
-  // Closing the tab instead. The next visit does NOT take the leftover back by
-  // itself (that would link the abandoned viewing to this visit, GAPS V2); the
-  // viewer can, knowingly, from Network & wallet.
-  await page.locator('.grid .card', { hasText: 'Zone plate' }).click();
-  await page.waitForSelector('.checks li:has-text("signature is valid")', { timeout: 15_000 });
-  await page.waitForSelector('video[data-ready]', { timeout: 60_000 }); // the player is ready: play now works
-  await page.evaluate(() => void document.querySelector('video')!.play().catch(() => {}));
-  await page.waitForFunction(() => document.querySelectorAll('.strip .cell.verified').length >= 1, null, { timeout: 30_000 });
-  const beforeClose = parseInt(await page.locator('#balance').innerText());
+  // Leaving the page mid-video instead (closing the tab, or going elsewhere): the rest of the
+  // channel goes to the creator at pagehide (CHANNELS.md, "Leftover channels"), and the device
+  // forgets it. Nothing is left to take back, so the next visit links nothing.
+  type Saved = { channel_id: string; keyServer: string; scope?: string; state: string; params: { capacity: number } }[];
+  const channelsIn = (p: Page) => p.evaluate(() => JSON.parse(Object.entries(localStorage).find(([k]) => k.startsWith('tube-channels:'))?.[1] ?? '[]')) as Promise<Saved>;
+  const playSome = async (p: Page) => {
+    await p.locator('.grid .card', { hasText: 'Zone plate' }).click();
+    await p.waitForSelector('.checks li:has-text("signature is valid")', { timeout: 15_000 });
+    await p.waitForSelector('video[data-ready]', { timeout: 60_000 }); // the player is ready: play now works
+    await p.evaluate(() => void document.querySelector('video')!.play().catch(() => {}));
+    await p.waitForFunction(() => document.querySelectorAll('.strip .cell.verified').length >= 1, null, { timeout: 30_000 });
+    await p.waitForTimeout(500); // the give-away is made ready after each payment (encapsulated for the relay)
+  };
+  await page.goto(COMMONS);
+  await page.waitForSelector('.grid .card');
+  await playSome(page);
+  const open = (await channelsIn(page)).filter((c) => c.state === 'open');
+  const beforeLeave = parseInt(await page.locator('#balance').innerText());
+  await page.goto('about:blank'); // pagehide
+  await page.goto(COMMONS);
+  await page.waitForSelector('.grid .card');
+  await page.waitForTimeout(4000); // time for any automatic settling to have happened
+  const left = await channelsIn(page);
+  expect(open.length === 1 && !left.some((c) => c.channel_id === open[0]!.channel_id), `leaving mid-video gave the channel away: the device keeps nothing of it (${open.length} open before, ${left.filter((c) => c.state === 'open').length} open after)`);
+  const status = open[0] ? await page.evaluate(([u, id]) => fetch(`${u}/channel/${id}`).then((r) => r.json()).catch(() => undefined), [open[0].keyServer, open[0].channel_id] as const) as { closed?: { balance: number } | null; capacity?: number } | undefined : undefined;
+  expect(!!status?.closed && status.closed.balance === status.capacity, `the key server closed it at its whole capacity: ${status?.closed?.balance} of ${status?.capacity} sat to the creator`);
+  const afterLeave = parseInt(await page.locator('#balance').innerText());
+  expect(afterLeave === beforeLeave, `nothing comes back, so nothing is asked for (${beforeLeave} -> ${afterLeave} sat)`);
+  await page.goto(`${COMMONS}#/network`);
+  await page.waitForSelector('label.radio');
+  const label = await page.locator('label.radio', { hasText: 'Payment channel' }).innerText();
+  expect(/Closing the tab mid-video gives what is left in its channel, up to 16 keys' worth, to the creator/.test(label), `the channel-mode label says what a closed tab costs: …${label.match(/Closing the tab[^.]*/)?.[0] ?? label.slice(0, 60)}…`);
+  expect((await page.locator('p', { hasText: 'sat wait in channels' }).count()) === 0, 'no leftover waits to be taken back');
+
+  // A crash (no pagehide) leaves the channel. The next visit does NOT take it back by itself
+  // (that would link the viewing to this visit, GAPS V2); the viewer can, knowingly.
+  await page.goto(COMMONS);
+  await page.waitForSelector('.grid .card');
+  await playSome(page);
+  const beforeCrash = parseInt(await page.locator('#balance').innerText());
   const storage = await page.evaluate(() => JSON.stringify(localStorage));
-  await page.close();
+  await (await page.context().newCDPSession(page)).send('Page.crash').catch(() => {});
+  await page.close().catch(() => {});
   const again = await newPage();
   await again.goto(COMMONS);
   await again.evaluate((s) => Object.entries(JSON.parse(s) as Record<string, string>).forEach(([k, v]) => localStorage.setItem(k, v)), storage);
@@ -132,16 +166,16 @@ async function watch(page: Page, title: string) {
   await again.waitForSelector('.grid .card');
   await again.waitForTimeout(4000); // time for any automatic settling to have happened
   const stayed = parseInt(await again.locator('#balance').innerText());
-  expect(stayed === beforeClose, `after closing the tab mid-video, the next visit does not take the leftover back by itself (${beforeClose} -> ${stayed} sat)`);
+  expect(stayed === beforeCrash, `after a crash mid-video, the next visit does not take the leftover back by itself (${beforeCrash} -> ${stayed} sat)`);
   await again.goto(`${COMMONS}#/network`);
-  const note = again.locator('p', { hasText: 'closing the tab' });
+  const note = again.locator('p', { hasText: 'sat wait in channels' });
   await note.waitFor({ timeout: 15_000 });
-  expect(/\d+ sat wait in channels/.test(await note.innerText()), `Network & wallet says what is waiting and what taking it back reveals: ${(await note.innerText()).slice(0, 60)}…`);
+  expect(/one viewer/.test(await note.innerText()), `Network & wallet says what is waiting and what taking it back reveals: ${(await note.innerText()).slice(0, 80)}…`);
   await again.click('button:has-text("Close all and take the change back")');
   const back = await again
-    .waitForFunction((b) => parseInt(document.querySelector('#balance')?.textContent ?? '0') > b, beforeClose, { timeout: 30_000 })
+    .waitForFunction((b) => parseInt(document.querySelector('#balance')?.textContent ?? '0') > b, beforeCrash, { timeout: 30_000 })
     .then(() => again.locator('#balance').innerText().then((t) => parseInt(t)), () => stayed);
-  expect(back > beforeClose, `the viewer's click took the unused credit back (${beforeClose} -> ${back} sat)`);
+  expect(back > beforeCrash, `the viewer's click took the unused credit back (${beforeCrash} -> ${back} sat)`);
   await again.close();
 }
 
