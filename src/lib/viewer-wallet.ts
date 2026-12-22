@@ -3,14 +3,52 @@ import {
   MeltQuoteState,
   MintQuoteState,
   deserializeProofs,
+  getDecodedToken,
   getEncodedToken,
+  getTokenMetadata,
   serializeProofs,
   type OutputDataLike,
+  type OutputType,
   type P2PKOptions,
   type Proof,
 } from '@cashu/cashu-ts';
 
 const total = (proofs: Proof[]) => proofs.reduce((sum, p) => sum + p.amount.toNumber(), 0);
+
+/**
+ * The largest proof a top-up (or a token received) makes, if the mint has
+ * that amount. A proof's amount is visible when it is made and when it is
+ * spent; one few wallets hold (a single 4,096 from a 4,096-sat top-up) can
+ * be followed from the top-up to the viewing that spends it, and its change
+ * (2,048, 1,024, ...) on to the next (test/linkability.test.ts, "amounts (b),
+ * (c)"). Capped, every wallet holds the same few amounts. 64: above one
+ * 16-key channel's funding at 1–3 sat a key, so a channel is funded from
+ * one or a few such proofs.
+ */
+export const STANDARD_PROOF_CAP = 64;
+/** At most this many outputs in one mint request: a top-up so large that it would need more raises the cap (to a power of two) for that top-up. */
+export const MAX_STANDARD_OUTPUTS = 500;
+
+/**
+ * `amount` as proofs of at most `cap` (the largest amount the mint has at or
+ * under it), the rest split into powers of two, largest first.
+ */
+export function standardDenominations(amount: number, mintAmounts: number[], cap = STANDARD_PROOF_CAP, maxOutputs = MAX_STANDARD_OUTPUTS): number[] {
+  const desc = [...new Set(mintAmounts)].sort((a, b) => b - a);
+  let top = desc.find((a) => a <= cap) ?? desc[desc.length - 1]!;
+  // Too many outputs: raise the cap, as little as it takes.
+  while (Math.floor(amount / top) > maxOutputs && desc.some((a) => a > top)) top = desc.filter((a) => a > top).pop()!;
+  const out: number[] = [];
+  let rest = amount;
+  for (let n = Math.floor(rest / top); n > 0; n--) out.push(top);
+  rest -= out.length * top;
+  for (const a of desc) while (a <= rest && a < top) {
+    out.push(a);
+    rest -= a;
+  }
+  if (rest !== 0) throw new Error(`cannot split ${amount} into the mint's amounts`);
+  return out;
+}
 
 /** A Lightning payment (NUT-05 melt) whose outcome the mint has not told us yet: its proofs are held aside, not spendable, not lost. */
 interface PendingMelt {
@@ -72,9 +110,46 @@ export class ViewerWallet {
     return total(this.proofs);
   }
 
-  /** Could the wallet send `amount` now, its input fees included? (Offline.) */
+  /** New proofs for `amount` from outside the wallet (a top-up, a token received): standard amounts (standardDenominations), the wallet's usual secrets. */
+  private standardOutputs(amount: number) {
+    const mintAmounts = Object.keys(this.wallet.getKeyset().keys).map(Number);
+    return { ...this.wallet.defaultOutputType(), denominations: standardDenominations(amount, mintAmounts) } as OutputType;
+  }
+
+  /**
+   * Which proofs a swap paying `amount` spends: the smallest single proof that
+   * covers it with its fee; else the largest ones, as few as cover it. The
+   * mint sees the inputs' amounts together: several small proofs spent at
+   * once (8 and 16, say, left from one top-up's odd amount) can show which
+   * top-up they came from, where one proof, or several of the cap
+   * (STANDARD_PROOF_CAP, which every wallet holds), shows little
+   * (test/linkability.test.ts, "amounts (b), (c)"). The library spends from
+   * these (it may use fewer); the others are not offered.
+   */
+  private inputsFor(amount: number): Proof[] | undefined {
+    const fee = (ps: Proof[]) => this.wallet.getFeesForProofs(ps).toNumber();
+    const asc = [...this.proofs].sort((a, b) => a.amount.toNumber() - b.amount.toNumber());
+    const one = asc.find((p) => p.amount.toNumber() - fee([p]) >= amount);
+    if (one) return [one];
+    const out: Proof[] = [];
+    let sum = 0;
+    for (const p of asc.reverse()) {
+      out.push(p);
+      sum += p.amount.toNumber();
+      if (sum - fee(out) >= amount) return out;
+    }
+    return undefined;
+  }
+
+  /**
+   * Could the wallet send `amount` now, its input fees included? (Offline.)
+   * Not the library's selection (cashu-ts 4.15): with many proofs of one
+   * amount and one proof of exactly `amount`, it often finds none, because
+   * its improvement step swaps in the exact proof before counting that
+   * proof's fee (seen with 312 proofs of 64 and one of 32, asked for 32).
+   */
   canSend(amount: number): boolean {
-    return amount <= this.balance && this.wallet.selectProofsToSend(this.proofs, amount, true).send.length > 0;
+    return amount <= this.balance && this.inputsFor(amount) !== undefined;
   }
 
   private queue: Promise<unknown> = Promise.resolve();
@@ -126,7 +201,7 @@ export class ViewerWallet {
       await new Promise((r) => setTimeout(r, 500));
     }
     return this.serial(async () => {
-      const minted = await this.wallet.mintProofsBolt11(amount, quote);
+      const minted = await this.wallet.mintProofsBolt11(amount, quote, undefined, this.standardOutputs(amount));
       this.proofs.push(...minted);
       await this.save();
       return this.balance;
@@ -259,8 +334,11 @@ export class ViewerWallet {
   sendToOutputs(amount: number, outputs: OutputDataLike[]): Promise<Proof[]> {
     return this.serial(async () => {
       if (amount > this.balance) throw new Error(`insufficient balance: have ${this.balance}, need ${amount}`);
-      const { keep, send } = await this.wallet.ops.send(amount, this.proofs).asCustom(outputs).run();
-      this.proofs = keep;
+      const offered = this.inputsFor(amount) ?? this.proofs;
+      const { keep, send } = await this.wallet.ops.send(amount, offered).asCustom(outputs).run();
+      // `keep` is what is left of the proofs offered; the rest were never offered.
+      const was = new Set(offered.map((p) => p.secret));
+      this.proofs = [...this.proofs.filter((p) => !was.has(p.secret)), ...keep];
       await this.save();
       return send;
     });
@@ -303,7 +381,10 @@ export class ViewerWallet {
   /** Take in a token (e.g. a commission payout), unlocking it with `privkey` if it is P2PK-locked to us. */
   receive(token: string, privkey?: string): Promise<number> {
     return this.serial(async () => {
-      const got = await this.wallet.receive(token, privkey ? { privkey } : undefined);
+      const amount = getTokenMetadata(token).amount.toNumber();
+      // The fee the swap takes comes out of the outputs: split what is left.
+      const fee = this.wallet.getFeesForProofs(getDecodedToken(token, this.wallet.keyChain.getAllKeysetIds()).proofs).toNumber();
+      const got = await this.wallet.receive(token, privkey ? { privkey } : undefined, this.standardOutputs(amount - fee));
       this.proofs.push(...got);
       await this.save();
       return total(got);
