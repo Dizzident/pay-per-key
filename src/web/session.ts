@@ -4,7 +4,7 @@ import { bytesToHex, hexToBytes } from '../lib/iso.ts';
 /** SHA-256 with the browser's native WebCrypto (5x faster than JS on megabyte segments, off the main thread). */
 const sha256Hex = async (data: ArrayBuffer | Uint8Array): Promise<string> => bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', data as BufferSource)));
 import { prepayLocked, spendFromPurse, type PrepaidPurse } from '../lib/locked.ts';
-import { levelCount, segmentAt, type Manifest } from '../lib/manifest.ts';
+import { levelCount, segmentAt, type Manifest, type SegmentEntry } from '../lib/manifest.ts';
 import type { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { ChannelRefused, ShortOfFunds, ViewingEnded, type ChannelPayer } from '../lib/channel-payer.ts';
 import { holdViewing } from '../lib/viewing-lock.ts';
@@ -63,6 +63,12 @@ export type SessionEvent =
   | { type: 'stopped'; reason: string };
 
 export interface SessionOptions {
+  /**
+   * A live stream (lib/live.ts): its segments arrive while it plays (extend()),
+   * and how many are left is unknown, so the budget alone bounds what is
+   * reserved or prepaid.
+   */
+  live?: boolean;
   budget: number;
   mode: 'online' | 'locked' | 'channel';
   /** Channel state (mode 'channel'); falls back to per-segment tokens if the key server offers no channels. */
@@ -198,6 +204,18 @@ export class KeySession {
   /** Unspent money waiting in channels (returned when they close). */
   get inChannels() {
     return this.opts.channels?.lockedRemaining ?? 0;
+  }
+
+  /** Segments from `index` to the end: unknown for a live stream. */
+  private left(index: number) {
+    return this.opts.live ? Number.POSITIVE_INFINITY : this.manifest.segments.length - index;
+  }
+
+  /** A live stream's next segment, its entry checked (lib/live.ts): known from here on, as if it had been in the manifest. */
+  extend(seg: SegmentEntry) {
+    if (!this.opts.live) throw new Error('only a live stream grows');
+    this.manifest.segments[seg.index] = seg;
+    this.urlIndex.set(this.segmentUrl(seg.index, 0), { index: seg.index, level: 0 });
   }
 
   /** The URL the HLS playlist uses for a segment (requests for it are answered by fetchCipher). */
@@ -384,7 +402,7 @@ export class KeySession {
    * wallet can fund every channel that takes (ChannelWant.total, review R9).
    */
   private viewingTotal(index: number, price: number) {
-    const keys = Math.min(this.manifest.segments.length - index, Math.floor(Math.max(0, this.opts.budget - this.spent) / price));
+    const keys = Math.min(this.left(index), Math.floor(Math.max(0, this.opts.budget - this.spent) / price));
     return Math.max(1, keys) * price;
   }
 
@@ -582,7 +600,7 @@ export class KeySession {
     let token: string | undefined;
     if (this.opts.mode === 'locked' && pr.nut10?.kind === 'P2PK') {
       if (!this.purse || this.purse.creatorPubkey !== pr.nut10.data || this.purse.proofs.length === 0) {
-        const remaining = this.manifest.segments.length - index;
+        const remaining = this.left(index);
         const affordable = Math.floor((this.opts.budget - this.spent) / Math.max(price, 1));
         const count = Math.max(1, Math.min(remaining, affordable));
         // The locktime counts from the key server's clock (its Date header), not this device's.
@@ -624,7 +642,7 @@ export class KeySession {
         purseFor: async (agent) => {
           let p = purses.get(agent.pubkey);
           if (!p || !p.creatorPart.length) {
-            const remaining = this.manifest.segments.length - index;
+            const remaining = this.left(index);
             const affordable = Math.floor((this.opts.budget - this.spent) / Math.max(1, price));
             const count = Math.max(1, Math.min(remaining, affordable, 20));
             purses.set(agent.pubkey, (p = await prepayAgent(this.wallet, t, agent, count)));

@@ -22,20 +22,37 @@ type LoaderCtor = new (config: HlsConfig) => Loader<LoaderContext>;
  * An hls.js loader that routes AES-128 key requests through the KeySession
  * (which answers HTTP 402s by paying) and serves segments through the session,
  * which fetches them from any mirror and checks them against the signed
- * manifest. Everything else (the playlist) uses the default loader.
+ * manifest. Everything else (the playlist) uses the default loader, unless
+ * `playlists` answers for its URL: a live stream's playlist, written from the
+ * entries checked so far each time hls.js reloads it (lib/live.ts).
  */
-export function payingLoader(session: KeySession): LoaderCtor {
+export function payingLoader(session: KeySession, playlists?: (url: string) => string | undefined): LoaderCtor {
   const Base = Hls.DefaultConfig.loader as unknown as LoaderCtor;
   return class PayingLoader extends Base {
     /** Bumped on every load() and abort(), so a late result from an older request is ignored. */
     private generation = 0;
     /** Our own (non-network) request in flight, so abort() can report back like the default loader does. */
     private pending?: { context: LoaderContext; stats: LoaderStats; callbacks: LoaderCallbacks<LoaderContext> };
+    /** A live playlist answered on the next tick: aborting cancels it. */
+    private abortPlaylist?: () => void;
 
     override load(context: LoaderContext, config: LoaderConfiguration, callbacks: LoaderCallbacks<LoaderContext>): void {
       const generation = ++this.generation;
       const keyIndex = context.type === 'key' ? session.indexForKeyUrl(context.url) : undefined;
       const segIndex = context.type === 'media-fragment' ? session.indexForSegmentUrl(context.url) : undefined;
+      const playlist = (context.type === 'manifest' || context.type === 'level') && playlists ? playlists(context.url) : undefined;
+      if (playlist !== undefined) {
+        this.context = context;
+        const stats = (this.stats = freshStats());
+        const t = setTimeout(() => {
+          stats.loading.first = stats.loading.end = performance.now();
+          stats.loaded = stats.total = playlist.length;
+          callbacks.onSuccess({ url: context.url, data: playlist }, stats, context, null);
+        }, 0);
+        this.pending = undefined;
+        this.abortPlaylist = () => clearTimeout(t);
+        return;
+      }
       debug(`load ${context.type} ${context.url.split('/').slice(-2).join('/')} -> ${keyIndex !== undefined ? 'buy key' : segIndex !== undefined ? 'verified mirrors' : 'network'}`);
       if (keyIndex === undefined && segIndex === undefined) return super.load(context, config, callbacks);
 
@@ -68,6 +85,8 @@ export function payingLoader(session: KeySession): LoaderCtor {
     override abort(): void {
       debug(`abort ${this.context?.type} ${this.context?.url.split('/').pop()}`);
       this.generation++;
+      this.abortPlaylist?.();
+      this.abortPlaylist = undefined;
       const p = this.pending;
       this.pending = undefined;
       if (!p) return super.abort();

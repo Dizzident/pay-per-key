@@ -48,7 +48,7 @@ Live is an opt-in mode, and what it links is labelled. Where live needs a looser
 - `npm run tube:live -- --name … --title … [--seconds N | --input file]`.
 - Site relays carry live announcements under the same rules as videos.
 
-### Phase 3: watching
+### Phase 3: watching ✅ COMPLETED (2026-12-23)
 - The app lists live streams (LIVE first) and opens them.
 - Polls the window, checks each entry, grows the session and the playlist.
 - hls.js plays it as a live stream.
@@ -75,3 +75,9 @@ Live is an opt-in mode, and what it links is labelled. Where live needs a looser
   - The NIP-53 announcement (kind 30311) has no `streaming` tag, since a stock NIP-53 client could not play the stream without paying. It goes out once the first segment is on the mirrors, and is marked ended at the end.
   - Site relays judge streams as they judge videos; privacy-relay pins cover streams.
   - The test goes live on a real relay, mirror and key server.
+- 2026-12-23, Phase 3:
+  - The app lists streams under "Live now" and opens them at `#/live/<pk>/<id>`. The watch page is shared with videos: the start record stands for the manifest, the window is polled, and each entry is checked and added to the session (`KeySession.extend`). The playlist is written afresh on each reload by the paying loader. Settling at the last key waits for the end record; there is no sponsorship.
+  - `test/live-session.test.ts` pays for a stream by channel through the real session.
+  - `scripts/live-smoke.ts` passes 16 checks. Measured: the viewer plays 3 s after the announcement, joins mid-stream near the newest segment, buys keys while the stream is made, and gets the change back at the end; the player runs about 10 s behind the newest segment.
+  - The video smokes still pass: tube 17 of 17, channel 27 of 27.
+  - **Found:** a stream longer than 16 keys opens a channel per 16 keys, about 4 sat of fees each (2 channels for 18 keys in the smoke).

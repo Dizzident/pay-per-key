@@ -51,6 +51,8 @@ main { padding: 16px 24px 60px; min-width: 0; }
 .nothumb { display: grid; place-items: center; height: 100%; color: var(--muted); }
 .dur, .price { position: absolute; bottom: 6px; background: rgba(0,0,0,.8); color: #fff; font-size: 12px; font-weight: 600; padding: 1px 6px; border-radius: 4px; }
 .dur { right: 6px; } .price { left: 6px; color: #ffd27a; }
+.dur.live { background: #d0021b; letter-spacing: .05em; }
+.live-now { margin: 8px 0 20px; } .live-now h2 { font-size: 18px; margin: 0 0 8px; }
 .price.free { color: #7dffb5; }
 .freebadge { color: var(--ok); }
 .player { position: relative; }
