@@ -5,14 +5,16 @@
  * - S1: turning it off stops every check and forgets every channel kept for
  *   one, in this tab and in what the tabs share;
  * - F7 (the audit's G3): with several tabs, checks of two viewings never
- *   come within 10 minutes of each other, and they still happen.
+ *   come within 10 minutes of each other, and they still happen;
+ * - RS1 (the re-audit): without Web Locks, the tabs cannot keep their
+ *   checks apart, so none runs at all.
  */
 import { describe, it, before, after, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { scheduleChecks, checkLaterOff } from '../src/web/give-away.ts';
+import { scheduleChecks, checkLaterOff, checksPossible, sharedChecks } from '../src/web/give-away.ts';
 import { ChannelPayer } from '../src/lib/channel-payer.ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { startKeyServer } from '../src/lib/keyserver.ts';
@@ -94,6 +96,27 @@ describe('"Check later": the setting, and several tabs', () => {
     } finally {
       mock.timers.reset();
     }
+  });
+
+  it('RS1: without Web Locks (a page not in a secure context), no check runs, in one tab or several', async () => {
+    const real = Object.getOwnPropertyDescriptor(globalThis, 'navigator')!;
+    Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true, writable: true });
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    try {
+      assert.equal(checksPossible(), false);
+      const checks: { id: string; at: number }[] = [];
+      const stops = [tab(['A', 'B', 'C'], checks), tab(['A', 'B', 'C'], checks)];
+      await run(12);
+      stops.forEach((s) => s());
+      assert.deepEqual(checks, [], 'nothing checked in 12 hours');
+      let ran = false;
+      assert.equal(await sharedChecks('ppk-check-later-rs1').tryLock(async () => (ran = true)), undefined);
+      assert.equal(ran, false, 'nothing runs under the stand-in lock either');
+    } finally {
+      mock.timers.reset();
+      Object.defineProperty(globalThis, 'navigator', real);
+    }
+    assert.equal(checksPossible(), true, 'Node 24 has Web Locks: the other tests here run with them');
   });
 });
 

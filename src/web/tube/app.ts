@@ -43,7 +43,7 @@ import { cheapestFor, plan, videoValue } from '../../lib/backup-math.ts';
 import { TubeMints, authorsFor, followCreators, forSiteRules, identities } from './resilience.ts';
 import { discovery } from './discover-ui.ts';
 import { networkPrivacyPanel, setupNetworkPrivacy, type OhttpConfig } from '../network-privacy.ts';
-import { GiveAway, checkLaterOff, scheduleChecks } from '../give-away.ts';
+import { GiveAway, checkLaterOff, checksPossible, scheduleChecks } from '../give-away.ts';
 
 // ------------------------------------------------------------------ helpers
 
@@ -141,6 +141,14 @@ const settings = {
   checkGiven: store.get<boolean>('checkGiven', false),
 };
 /**
+ * "Check later" needs Web Locks to keep the tabs' checks apart (sharedChecks):
+ * where this page has none (not a secure context), it is off whatever is
+ * stored, nothing is kept for a check and none runs (audit RS1).
+ */
+const checkable = checksPossible();
+/** The setting as stored now (another tab may have changed it), and only where checks can run. */
+const checkOn = () => checkable && store.get<boolean>('checkGiven', false);
+/**
  * The opt-in check, turned on or off. Off: every channel kept for a check is
  * forgotten (in every tab's storage), and nothing more is checked or sent.
  * Once more a moment later: a tab closing at the very moment it went off may
@@ -154,7 +162,7 @@ function setCheckGiven(on: boolean) {
 function forgetKept() {
   const all = () => (tubeMints ? [...tubeMints.payers.values()] : []);
   void checkLaterOff(all()).catch(() => undefined);
-  setTimeout(() => void (store.get<boolean>('checkGiven', false) || checkLaterOff(all()).catch(() => undefined)), 3000);
+  setTimeout(() => void (checkOn() || checkLaterOff(all()).catch(() => undefined)), 3000);
 }
 
 function saveSettings() {
@@ -773,7 +781,7 @@ async function watch(pk: string, d: string) {
   });
   const s = session;
   // The setting as stored now: another tab may have turned it off since this page loaded.
-  giveAway = new GiveAway(s, privacy.prepare, { keep: () => store.get<boolean>('checkGiven', false) });
+  giveAway = new GiveAway(s, privacy.prepare, { keep: checkOn });
   // pagehide: the tab closes or the page is left. freeze (Chromium): a hidden page is about to be
   // frozen, and may then be discarded with no pagehide. Not visibilitychange: a tab switch is not leaving.
   const leave = () => void giveAway?.fire();
@@ -1110,12 +1118,12 @@ function network() {
     h(
       'label',
       { class: 'radio' },
-      h('input', { type: 'checkbox', checked: settings.checkGiven, onchange: (e: Event) => setCheckGiven((e.target as HTMLInputElement).checked) }),
+      h('input', { type: 'checkbox', checked: checkable && settings.checkGiven, disabled: !checkable, onchange: (e: Event) => setCheckGiven((e.target as HTMLInputElement).checked) }),
       ' Check later that money left in a closed tab reached the creator ',
       h(
         'span',
         { class: 'muted small' },
-        `(off by default. When you close a tab mid-video, what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, goes to the creator; if that message is lost on the way, the change stays at the mint and is lost to you. With this on, this device keeps a record of each video you left that way until its check, which comes at a random moment over an hour after you left, alone, and asks the mint about that channel: if change was left, it comes back. Each check tells the mint, and the creator if the two compare notes, that the viewer of that video is back at that moment. It does not link two videos to each other. Turning this off forgets at once, on this device, every video kept for a check, and nothing more is checked or sent about them; a check already under way finishes.)`,
+        `(off by default. When you close a tab mid-video, what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, goes to the creator; if that message is lost on the way, the change stays at the mint and is lost to you. With this on, this device keeps a record of each video you left that way until its check, which comes at a random moment over an hour after you left, alone, and asks the mint about that channel: if change was left, it comes back. Each check tells the mint, and the creator if the two compare notes, that the viewer of that video is back at that moment. It does not link two videos to each other. Turning this off forgets at once, on this device, every video kept for a check, and nothing more is checked or sent about them; a check already under way finishes. ${checkable ? 'It needs' : 'Not available on this page: it needs'} Web Locks, which browsers give only to secure pages (https or localhost), to keep the checks of two tabs apart; where a page has none, no check runs at all and nothing is kept for one, since two tabs checking at the same moment would link their videos.)`,
       ),
     ),
     h(
@@ -1422,9 +1430,10 @@ await openWallet();
 // checks apart through a Web Lock and localStorage (sharedChecks).
 const allPayers = () => (tubeMints ? [...tubeMints.payers.values()] : []);
 // Off: any record kept for a check is forgotten (at load, and at each of the scheduler's ticks).
-if (!store.get<boolean>('checkGiven', false)) void checkLaterOff(allPayers()).catch(() => undefined);
+if (!checkOn()) void checkLaterOff(allPayers()).catch(() => undefined);
+// Without Web Locks, nothing is scheduled at all (scheduleChecks; audit RS1).
 scheduleChecks(allPayers, {
-  enabled: () => store.get<boolean>('checkGiven', false),
+  enabled: checkOn,
   off: () => void checkLaterOff(allPayers()).catch(() => undefined),
   busy: () => {
     const v = document.querySelector('video');
@@ -1436,6 +1445,6 @@ scheduleChecks(allPayers, {
 addEventListener('storage', (e) => {
   if (e.key !== 'tube:checkGiven') return;
   settings.checkGiven = store.get<boolean>('checkGiven', false);
-  if (!settings.checkGiven) forgetKept();
+  if (!checkOn()) forgetKept();
 });
 await route();

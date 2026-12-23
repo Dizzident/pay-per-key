@@ -193,34 +193,36 @@ export interface CheckCoordination {
   clear(): void;
 }
 
-/** Coordination within one JavaScript realm (Node, or a page without Web Locks or localStorage), by key. */
-const local = new Map<string, { held: boolean; state: CheckState }>();
+/** Web Locks: shared by the tabs and workers of an origin, in a secure context (and in Node 24). */
+const webLocks = (): LockManager | undefined => (typeof navigator === 'undefined' ? undefined : navigator.locks);
+
+/**
+ * Can checks run here? Only with Web Locks (see sharedChecks). Browsers
+ * give them only to pages in a secure context (https, or localhost).
+ */
+export const checksPossible = () => !!webLocks();
+
+/** The CheckState within one JavaScript realm (Node, or a page without localStorage), by key. */
+const local = new Map<string, { state: CheckState }>();
 
 /**
  * The coordination of all tabs of this origin: a Web Lock
  * (`navigator.locks`, shared by the origin's tabs and workers) and one
- * localStorage entry. Where either is missing, its stand-in is shared by
- * everything in this realm only (in Node: the process). A page served
- * without Web Locks (not a secure context) keeps its checks apart by the
- * shared time alone, with a short race between two tabs that check at the
- * same moment.
+ * localStorage entry (where it is missing, a stand-in shared by this realm
+ * only; in Node, the process).
+ *
+ * Without Web Locks (a page not in a secure context), nothing can keep two
+ * tabs' checks apart: the shared time alone leaves a race in which two tabs
+ * check at the same moment, and two checks together link their viewings.
+ * So no check runs there at all: the lock is never taken (audit RS1).
  */
 export function sharedChecks(key = 'ppk-check-later'): CheckCoordination {
-  const mem = local.get(key) ?? { held: false, state: { last: 0, inFlight: [] } };
+  const mem = local.get(key) ?? { state: { last: 0, inFlight: [] } };
   local.set(key, mem);
   const ls = typeof localStorage === 'undefined' ? undefined : localStorage;
-  const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
+  const locks = webLocks();
   return {
-    tryLock: async <T>(fn: () => Promise<T>) => {
-      if (locks) return locks.request(key, { ifAvailable: true }, async (lock) => (lock ? fn() : undefined));
-      if (mem.held) return undefined;
-      mem.held = true;
-      try {
-        return await fn();
-      } finally {
-        mem.held = false;
-      }
-    },
+    tryLock: async <T>(fn: () => Promise<T>) => (locks ? locks.request(key, { ifAvailable: true }, async (lock) => (lock ? fn() : undefined)) : undefined),
     read: () => {
       if (!ls) return structuredClone(mem.state);
       try {
@@ -253,11 +255,15 @@ export function sharedChecks(key = 'ppk-check-later'): CheckCoordination {
  * nothing is checked (and nothing is sent), and `off` runs at each tick: the
  * app forgets there any record kept for a check that a tab closing at the
  * moment the setting went off wrote all the same (audit RS2).
+ *
+ * Without Web Locks (checksPossible), and no other `shared`, nothing is
+ * scheduled at all: no check runs (audit RS1).
  */
 export function scheduleChecks(
   payers: () => ChannelPayer[],
   o: { busy: () => boolean; enabled?: () => boolean; off?: () => void; done?: (returned: number) => void; shared?: CheckCoordination },
 ): () => void {
+  if (!o.shared && !checksPossible()) return () => {};
   const shared = o.shared ?? sharedChecks();
   const on = () => !o.enabled || o.enabled();
   let timer: ReturnType<typeof setTimeout> | undefined;
