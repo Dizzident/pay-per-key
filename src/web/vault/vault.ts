@@ -166,11 +166,15 @@ async function restore() {
     app.prepend(h('p', { class: 'bad' }, 'Those are not 12 valid words (the last word is a checksum).'));
     return;
   }
-  words = w.trim().toLowerCase().split(/\s+/).join(' ');
-  localStorage.setItem(`${P}words`, words);
+  const next = w.trim().toLowerCase().split(/\s+/).join(' ');
   // Nothing is cleared (round 10, F2): what the words derive is rebuilt from the mint, and everything else stays (a
   // top-up claimed on random outputs after a collision, a record of one left unfinished, proofs from other words).
-  wallet = await open(words);
+  // The same words: this wallet, not a second one on the same store.
+  if (next !== words) {
+    words = next;
+    localStorage.setItem(`${P}words`, words);
+    wallet = await open(words);
+  }
   const found = await wallet.restoreFromWords(counters);
   note = `Restored ${found} ${unit} from the words.`;
   render();

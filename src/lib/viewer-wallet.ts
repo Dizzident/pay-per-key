@@ -758,8 +758,17 @@ export class ViewerWallet {
     // Only those still recorded (another tab may have taken one back since), as this tab's copy of storage has them.
     const e = this.store?.entries;
     if (e) for (const id of [...this.interrupted.keys()]) if (e.get(id) === null) this.interrupted.delete(id);
-    // A swap's inputs; a top-up has none: what it asked the mint to sign.
-    return [...this.interrupted.values()].reduce((t, x) => t + (total(x.inputs) || x.rec.outputs.reduce((u, o) => u + Number(o.blindedMessage.amount), 0)), 0);
+    // A swap's inputs; a top-up has none: what it asked the mint to sign, once per quote (two claims of one quote, kept
+    // after a keyset refusal, round 11 G1, are one top-up: only one of them can be signed).
+    const quotes = new Set<string>();
+    return [...this.interrupted.values()].reduce((t, x) => {
+      if (x.inputs.length) return t + total(x.inputs);
+      if (x.rec.quote !== undefined) {
+        if (quotes.has(x.rec.quote)) return t;
+        quotes.add(x.rec.quote);
+      }
+      return t + amountOf(x.rec);
+    }, 0);
   }
 
   /**
@@ -782,7 +791,9 @@ export class ViewerWallet {
             // A paid quote whose outputs never can be signed by its request: signed by another (D2), claimed now on
             // random outputs (E1); or on a keyset rotated out, claimed on the mint's keyset now (F1). Under a new record,
             // written before this one goes.
-            const got = await this.mintQuote(r.again.quote, r.again.amount, id.slice(2), r.again);
+            // After a collision this record is replaced at once; after a keyset refusal it stays until the new claim is
+            // signed (G1).
+            const got = await this.mintQuote(r.again.quote, r.again.amount, r.again.refresh ? { supersedes: id.slice(2), refresh: true } : { replaces: id.slice(2), random: r.again.random });
             this.interrupted.delete(id);
             back += total(got);
             return;
@@ -1391,8 +1402,14 @@ export class ViewerWallet {
    * `how`: claim on random outputs from the start, or load the keysets
    * again first. Fails with PaidNotReceived while a record keeps the quote.
    */
-  private async mintQuote(quote: string, amount: number, replaces?: string, how: { random?: boolean; refresh?: boolean } = {}): Promise<Proof[]> {
+  private async mintQuote(quote: string, amount: number, how: { replaces?: string; supersedes?: string; random?: boolean; refresh?: boolean } = {}): Promise<Proof[]> {
     let kept: string | undefined; // the record the last ClaimAgain kept, its lock held
+    let replaces = how.replaces;
+    // Records of earlier claims of this quote refused for their keyset: kept until a claim of it is signed (round 11,
+    // G1). A refusal may come from part of the mint only (one instance of several, or one still loading its keysets),
+    // so a copy of such a claim can still be carried out late; while no claim is signed, each record is settled by its
+    // own take-back. Once one is signed, the quote is issued, and a quote is issued once: the others never can be.
+    const supersedes: string[] = how.supersedes !== undefined ? [how.supersedes] : [];
     let random = how.random ?? false;
     try {
       const prepare = () => this.wallet.prepareMint('bolt11', amount, { quote }, undefined, this.standardOutputs(amount, random));
@@ -1405,6 +1422,7 @@ export class ViewerWallet {
           const r = await this.atMint([], preview.outputData, [], async () => ({ own: await this.wallet.completeMint(preview), others: [] }), quote, replaces, reuse);
           this.proofs.push(...r.own);
           await this.finish(r.op);
+          for (const op of supersedes) this.dropOp(op);
           return r.own;
         } catch (e) {
           if (!(e instanceof ClaimAgain)) throw e;
@@ -1413,18 +1431,28 @@ export class ViewerWallet {
           if (e.kind === 'same') {
             reuse = e.op;
             replaces = undefined;
-          } else {
-            if (e.kind === 'collided') random = true;
-            if (e.kind === 'keyset') await loadMint(this.wallet, true);
+          } else if (e.kind === 'collided') {
+            // Its outputs signed by another request already: never carried out now (11003), so replaced at once.
+            random = true;
             preview = await prepare();
             replaces = e.op;
+            reuse = undefined;
+          } else {
+            // Refused for its keyset: kept, its lock held, until a claim is signed (G1).
+            if (e.op !== undefined) supersedes.push(e.op);
+            kept = undefined;
+            await loadMint(this.wallet, true);
+            preview = await prepare();
+            replaces = undefined;
             reuse = undefined;
           }
         }
       }
     } catch (e) {
-      // A record this claim kept (ClaimAgain) and did not send again or replace (the last try; no room for the next): left.
+      // A record this claim kept (ClaimAgain) and did not send again or replace (the last try; no room for the next),
+      // and those kept until a claim is signed: left, each for its own take-back.
       if (kept !== undefined && this.ops.has(kept)) this.leaveOp(kept, []);
+      for (const op of supersedes) if (this.ops.has(op)) this.leaveOp(op, []);
       if (didNothing(e)) throw e;
       // Paid and recorded, not received: shown set aside now, for "Take it back" (not only from the next load). A
       // record kept in this tab (no room, E3) is shown once it is written.
@@ -1617,19 +1645,27 @@ export class ViewerWallet {
    * proofs they derive that the mint signed are replaced by those of them
    * it shows unspent (NUT-07). Nothing else is touched (round 10, F2):
    * records of operations left unfinished, proofs on random outputs (a
-   * claim after a collision, round 9 E1), proofs from other words. Returns
-   * the value the scan found unspent.
+   * claim after a collision, round 9 E1), proofs from other words. What a
+   * record sets aside (its inputs, its own outputs) is left to its
+   * take-back, even when the scan finds it unspent (round 11, G2): taken in
+   * here as well, it would be counted twice, and spent twice. Returns the
+   * value taken in.
    */
   restoreFromWords(counters: CounterSource): Promise<number> {
     if (!this.fromWords) return Promise.reject(new Error('this wallet has no words'));
     return this.serial(async () => {
       const { unspent, signed } = await scanSeed(this.wallet, counters, this.unit);
+      // Set aside by records, stored or kept in this tab only (as at load: ownSecrets).
+      const e = this.store?.entries;
+      const recs = [...(e ? readOps(e).values() : []), ...[...this.unwritten.values()].map((json) => JSON.parse(json) as OpRecord)];
+      const aside = new Set(recs.flatMap((rec) => [...rec.inputs, ...ownSecrets(rec)]));
       this.proofs = this.proofs.filter((p) => !signed.has(p.secret));
       this.held = this.held.filter((p) => !signed.has(p.secret));
       const have = new Set([...this.proofs, ...this.held].map((p) => p.secret));
-      this.proofs.push(...unspent.filter((p) => !have.has(p.secret)));
+      const add = unspent.filter((p) => !have.has(p.secret) && !aside.has(p.secret));
+      this.proofs.push(...add);
       await this.persist();
-      return total(unspent);
+      return total(add);
     });
   }
 

@@ -241,7 +241,12 @@ describe('audit: round 10 check, "Restore from words" and a record kept (needs t
     const v = await vaultRestore(loaded, store, words, counters);
     const shown = { balance: v.balance, setAside: v.interruptedBalance };
     const site = await ViewerWallet.open(MINT, { store: new Quota().store() });
-    const redeemed = await site.receive(await v.withdraw(64));
+    // Since round 11 the 64 are set aside only, not in the balance, so the vault has nothing to give: withdraw throws
+    // "insufficient balance" (team-lead, with the fix; on 0070e82 it gave the 64 the record also set aside).
+    const redeemed = await v.withdraw(64).then(
+      (t) => site.receive(t),
+      () => 0,
+    );
     const back = await v.takeBackInterrupted();
     const held = proofsOf(v);
     const states = await v.wallet.checkProofsStates(held);
