@@ -160,6 +160,14 @@ export class KeySession {
    * it is held, "Close all" in any tab leaves this viewing's channels alone.
    */
   private live?: Promise<() => void>;
+  /**
+   * The viewing is being settled (it ended, or the viewer left): no key is
+   * bought from here on. Set before its channels close, so a purchase that
+   * would have run after the close cannot open a new channel and leave it
+   * open with the viewer's money in it (found by the channel browser smoke
+   * at the merge, 2026-12-23).
+   */
+  private ending = false;
 
   constructor(
     readonly manifest: Manifest,
@@ -335,6 +343,9 @@ export class KeySession {
    */
   async settleChannels(): Promise<{ closed: number; returned: number; peers: string[] }> {
     const out = { closed: 0, returned: 0, peers: [] as string[] };
+    // No purchase starts from here on; one in flight finishes first (purchases are serialised), on its channel.
+    this.ending = true;
+    await this.queue;
     try {
       for (const p of new Set([this.opts.channels, this.opts.seedPayer]))
         if (p) {
@@ -425,6 +436,7 @@ export class KeySession {
 
   private async purchase(index: number): Promise<ArrayBuffer> {
     if (this.stopped) throw new Error(this.stopped);
+    if (this.ending) throw new Error('the viewing has ended');
     const seg = this.manifest.segments[index];
     if (!seg) throw new Error(`no segment ${index}`);
     const emit = (state: SegmentState, detail?: string, ms?: number) => this.opts.onEvent({ type: 'segment', index, state, detail, ms });
@@ -447,6 +459,8 @@ export class KeySession {
       return fail((e as Error).message);
     }
 
+    // Left while the segment was fetched: pay for nothing more.
+    if (this.ending) throw new Error('the viewing has ended');
     // 2a. A sponsoring site may buy the key for us. Its key is checked exactly
     // like one we bought, so a site cannot slip us anything else.
     emit('paying');
