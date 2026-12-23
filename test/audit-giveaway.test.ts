@@ -137,7 +137,10 @@ addEventListener('pagehide', () => void ga.fire());
       await p.waitForFunction(() => (window as unknown as { armed?: boolean }).armed, null, { timeout: 30_000 });
       await p.close({ runBeforeUnload: false }); // the tab is closed mid-video
       const last = `/channel/${(N - 1).toString(16).padStart(64, '0')}/close`;
-      for (let i = 0; i < 80 && !closes.includes(last); i++) await new Promise((r) => setTimeout(r, 100));
+      // Wait for every send to arrive, not the first: since F5 the newest channel's give-away goes first, so
+      // stopping at its arrival counted the others mid-flight (seen once under load: 8 of 31). On failure
+      // (the newest never sent, as on b9aa5a3) this waits the whole 15 s.
+      for (let i = 0; i < 150 && new Set(closes).size < N; i++) await new Promise((r) => setTimeout(r, 100));
       const got = { channelsReached: new Set(closes).size, lastChannelReached: closes.includes(last) };
       assert.deepEqual(got, { channelsReached: N, lastChannelReached: true }, `the newest channel (the one with money left) must be given away; the device has already forgotten it`);
     } finally {
