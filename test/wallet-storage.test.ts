@@ -15,8 +15,9 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { getDecodedToken, getEncodedToken, MintQuoteState, type Proof } from '@cashu/cashu-ts';
+import { getDecodedToken, getEncodedToken, getTokenMetadata, MintQuoteState, type Proof } from '@cashu/cashu-ts';
 import { ViewerWallet, StorageFull, type ProofStore } from '../src/lib/viewer-wallet.ts';
+import { kvCounters, newMnemonic, restoreFromSeed, seedOptions } from '../src/lib/seed-wallet.ts';
 import { Quota } from './quota-store.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
@@ -317,5 +318,123 @@ describe('a full storage and lost answers (audit Q2; needs the test mint)', { sk
     assert.equal(next.balance, w.balance);
     const states = await next.wallet.checkProofsStates((next as unknown as { proofs: Proof[] }).proofs);
     assert.ok(states.every((x) => x.state === 'UNSPENT'));
+  });
+});
+
+/**
+ * Whether the mint carried a request out (audit round 6, C1): a restore
+ * shows only that the request's outputs were signed. The mint is asked of
+ * the request itself (its inputs, NUT-07; a top-up's quote, NUT-04).
+ */
+describe('whether the mint carried a request out (audit round 6; needs the test mint)', { skip: !mintUp && `no mint at ${MINT}` }, () => {
+  const json = (status: number, body: unknown) => Promise.resolve(new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } }));
+  const proofsOf = (w: ViewerWallet) => (w as unknown as { proofs: Proof[] }).proofs;
+  /** A device's counter storage (the vault's localStorage). */
+  const kv = () => {
+    const m = new Map<string, string>();
+    return { get: (k: string) => m.get(k) ?? null, set: (k: string, v: string) => void m.set(k, v) };
+  };
+  /** The same 12 words on two devices, the second rebuilt from them (as the vault's restore): both issue the same next counters. */
+  async function twoCopies() {
+    const words = newMnemonic();
+    const one = await ViewerWallet.open(MINT, { store: quotaStore(), walletOptions: seedOptions(words, kvCounters(kv(), 'c:')) });
+    await one.topUp(100);
+    const c2 = kvCounters(kv(), 'c:');
+    const st = quotaStore();
+    const two = await ViewerWallet.open(MINT, { store: st, walletOptions: seedOptions(words, c2) });
+    await two.add(await restoreFromSeed(two.wallet, c2, 'sat'));
+    return { one, two, st, reload: () => ViewerWallet.open(MINT, { store: st, walletOptions: seedOptions(words, c2) }) };
+  }
+  async function token(amount: number) {
+    const payer = await ViewerWallet.open(MINT);
+    await payer.topUp(amount + 10);
+    const { token } = await payer.pay(amount);
+    return { token, proofs: getDecodedToken(token, payer.wallet.keyChain.getAllKeysetIds()).proofs, payer };
+  }
+
+  for (const code of [12002, 20003])
+    it(`a top-up the mint carried out, its answer lost and cashu-ts's retry (NUT-19) refused (${code}: the mint restarted with a new keyset, or minting turned off): its quote is issued, so it completes from the restore`, async () => {
+      const st = quotaStore();
+      const w = await ViewerWallet.open(MINT, { store: st });
+      let n = 0;
+      await withMint({ '/v1/mint/bolt11': async (go) => (++n === 1 ? (await go(), lost()) : json(400, { detail: 'refused on the retry', code })) }, () => w.topUp(64));
+      assert.equal(n, 2, 'the retry was refused');
+      assert.equal(w.balance, 64);
+      assert.deepEqual(records(st), []);
+      assert.equal((await ViewerWallet.open(MINT, { store: st })).balance, 64);
+    });
+
+  it('a payment the mint carried out, its answer lost and the retry refused (12002): its inputs are spent, so it completes from the restore', async () => {
+    const st = quotaStore();
+    const w = await ViewerWallet.open(MINT, { store: st });
+    await w.topUp(200);
+    let n = 0;
+    const { token } = await withMint({ '/v1/swap': async (go) => (++n === 1 ? (await go(), lost()) : json(400, { detail: 'keyset is inactive', code: 12002 })) }, () => w.pay(20));
+    assert.ok(sum(getDecodedToken(token, w.wallet.keyChain.getAllKeysetIds()).proofs) >= 20);
+    assert.deepEqual(records(st), []);
+    const next = await ViewerWallet.open(MINT, { store: st });
+    assert.equal(next.balance, w.balance);
+    const states = await next.wallet.checkProofsStates(proofsOf(next));
+    assert.ok(states.every((x) => x.state === 'UNSPENT'), 'no spent input held');
+  });
+
+  it('a wallet from words, its receive refused because another copy had those counters signed: nothing taken, and the next receive uses new counters and takes the token in', async () => {
+    const { one, two } = await twoCopies();
+    const t = await token(40);
+    const n = getTokenMetadata(t.token).amount.toNumber() - two.wallet.getFeesForProofs(t.proofs).toNumber();
+    await one.topUp(n);
+    const before = two.balance;
+    const held = new Set(proofsOf(two).map((p) => p.secret));
+    await assert.rejects(two.receive(t.token), /already signed/);
+    assert.equal(two.balance, before, 'nothing taken');
+    assert.ok((await t.payer.wallet.checkProofsStates(t.proofs)).every((x) => x.state === 'UNSPENT'), 'the token is still there to take');
+    assert.equal(await two.receive(t.token), n);
+    assert.equal(two.balance, before + n);
+    assert.ok((await t.payer.wallet.checkProofsStates(t.proofs)).every((x) => x.state === 'SPENT'));
+    const oneHas = new Set(proofsOf(one).map((p) => p.secret));
+    assert.deepEqual(proofsOf(two).filter((p) => !held.has(p.secret) && oneHas.has(p.secret)), [], 'what it gained is its own');
+  });
+
+  it('a wallet from words: a payment left behind, whose outputs another copy then had signed for other amounts, is taken back: its inputs come back', async () => {
+    const { one, reload, st, two } = await twoCopies();
+    // The payment never reaches the mint, which cannot be asked after: left behind.
+    await assert.rejects(withMint({ '/v1/swap': lost, '/v1/restore': lost }, () => two.pay(20)));
+    // The other copy has the same counters signed: 16 and 8, not what the payment asked.
+    await one.topUp(24);
+    const next = await reload();
+    const aside = next.interruptedBalance;
+    assert.ok(aside > 0, 'set aside');
+    assert.equal(await next.takeBackInterrupted(), aside, '"Take it back" returns its inputs');
+    assert.equal(next.interruptedBalance, 0);
+    assert.deepEqual(records(st), []);
+    assert.equal(next.balance, 100);
+  });
+
+  it('a wallet from words: a receive left behind, whose outputs another copy then had signed (the same amounts), is not taken as done: no proof the other copy holds', async () => {
+    const { one, reload, st, two } = await twoCopies();
+    const t = await token(40);
+    const n = getTokenMetadata(t.token).amount.toNumber() - two.wallet.getFeesForProofs(t.proofs).toNumber();
+    const held = new Set(proofsOf(two).map((p) => p.secret));
+    await assert.rejects(withMint({ '/v1/swap': lost, '/v1/restore': lost }, () => two.receive(t.token)));
+    await one.topUp(n);
+    const next = await reload();
+    assert.equal(next.interruptedBalance, n, 'set aside: what it asked the mint to sign');
+    assert.equal(await next.takeBackInterrupted(), 0, 'nothing comes back: the mint never took the token in');
+    assert.equal(next.interruptedBalance, 0);
+    assert.deepEqual(records(st), []);
+    assert.deepEqual(proofsOf(next).filter((p) => !held.has(p.secret)), [], 'no proof the other copy holds');
+    assert.ok((await t.payer.wallet.checkProofsStates(t.proofs)).every((x) => x.state === 'UNSPENT'), 'the token is still there to take');
+  });
+
+  it('a wallet with random secrets asks nothing more than the restore when a left-behind payment is taken back: no NUT-07 (only it ever held those blinded messages)', async () => {
+    const st = quotaStore();
+    const w = await ViewerWallet.open(MINT, { store: st });
+    await w.topUp(200);
+    await assert.rejects(withMint({ '/v1/swap': async (go) => (await go(), lost()), '/v1/restore': lost, '/v1/checkstate': lost }, () => w.pay(20)));
+    const next = await ViewerWallet.open(MINT, { store: st });
+    let nut07 = 0;
+    await withMint({ '/v1/checkstate': async (go) => (nut07++, go()) }, () => next.takeBackInterrupted());
+    assert.deepEqual(records(st), []);
+    assert.equal(nut07, 0);
   });
 });

@@ -23,6 +23,7 @@ import {
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import { checkedProof } from './spilman/channel.ts';
+import { SpilmanError } from './spilman/params.ts';
 import { holdLock, ifFree, lateWrites } from './viewing-lock.ts';
 
 const total = (proofs: Proof[]) => proofs.reduce((sum, p) => sum + p.amount.toNumber(), 0);
@@ -167,12 +168,15 @@ const meltEntry = (quote: string) => `m:${quote}`;
  * before the request, so a full storage stops the operation before the
  * mint acts; removed once its proofs are stored. One left behind by a page that went waits, its
  * inputs set aside, until the viewer takes it back (takeBackInterrupted).
+ * A top-up has no inputs: its quote, to ask the mint whether it was issued
+ * (carriedOut).
  */
 interface OpRecord {
   at: number;
   inputs: string[];
   outputs: SerializedOutputData[];
   others?: SerializedBlindedMessage[];
+  quote?: string;
 }
 const opEntry = (id: string) => `o:${id}`;
 /**
@@ -263,6 +267,10 @@ const asOutputData = (o: OutputDataLike) => (o instanceof OutputData ? o : Outpu
  * a proof for each of `own` it signed (undefined for the others), and how
  * many of all it signed (`probe`: blinded messages whose secrets we do not
  * hold). Shows the mint only blinded messages it saw in the operation.
+ * A signature that is not for this output as it was asked (another amount:
+ * a copy of the same words had the same blinded message signed for another
+ * amount, audit round 6, C1b) is counted signed, with no proof: that
+ * request was not this one.
  */
 async function restoreSigned(wallet: Wallet, own: OutputData[], probe: SerializedBlindedMessage[] = []): Promise<{ own: (Proof | undefined)[]; signed: number }> {
   const all = [...own.map((o) => o.blindedMessage), ...probe];
@@ -275,9 +283,41 @@ async function restoreSigned(wallet: Wallet, own: OutputData[], probe: Serialize
   for (const o of own) {
     const sig = byB.get(o.blindedMessage.B_);
     if (sig) await wallet.ensureOperableKeysets([sig.id]).catch(() => undefined);
-    proofs.push(sig ? checkedProof(o, sig, wallet.getKeyset(sig.id)) : undefined);
+    proofs.push(sig ? notOurs(() => checkedProof(o, sig, wallet.getKeyset(sig.id))) : undefined);
   }
   return { own: proofs, signed: byB.size };
+}
+const notOurs = <T>(f: () => T): T | undefined => {
+  try {
+    return f();
+  } catch (e) {
+    if (e instanceof SpilmanError && e.code === 'bad_signatures') return undefined;
+    throw e;
+  }
+};
+
+/**
+ * Whether the mint carried out an operation, asked of the operation itself:
+ * a swap's inputs (NUT-07: all spent; or one still unspent, so not carried
+ * out, a swap being all or nothing), a top-up's quote (NUT-04: issued; or
+ * still unpaid or paid, so not). Undefined while it cannot be told (pending,
+ * or nothing to ask). A restore (NUT-09) shows only that the operation's
+ * outputs were signed, not that this request was: a wallet whose secrets
+ * come from words (the vault) can send outputs another copy of the same
+ * words already had signed, and the mint refuses it (11003) and does nothing
+ * (audit round 6, C1). Shows the mint only what the operation showed it.
+ */
+async function carriedOut(wallet: Wallet, inputs: Pick<Proof, 'secret'>[], quote: string | undefined): Promise<boolean | undefined> {
+  if (inputs.length) {
+    const states = await wallet.checkProofsStates(inputs);
+    if (states.length !== inputs.length) return undefined;
+    if (states.some((st) => st.state === 'UNSPENT')) return false;
+    return states.every((st) => st.state === 'SPENT') ? true : undefined;
+  }
+  if (quote === undefined) return undefined;
+  const q = await wallet.checkMintQuoteBolt11(quote);
+  if (q.state === MintQuoteState.ISSUED) return true;
+  return q.state === MintQuoteState.PAID || q.state === MintQuoteState.UNPAID ? false : undefined;
 }
 
 /** Every operation written down in the store (OpRecord), by entry id. */
@@ -301,8 +341,14 @@ function readOps(e: Entries): Map<string, OpRecord> {
  * spent. Not signed: it never happened, and its inputs are still ours.
  * Undefined: another tab has settled it already. Throws if the mint does
  * not answer (it stays for later).
+ * `fromWords`: the wallet's secrets come from words, so outputs found
+ * signed may be another copy's (carriedOut asks the mint about the
+ * operation itself). A wallet with random secrets does not ask: only it
+ * ever held those blinded messages, so signed means carried out; and asking
+ * would show the mint, in the take-back, the inputs of an operation it may
+ * never have received, which it then sees spent later (a link it has not).
  */
-async function settleOp(wallet: Wallet, e: Entries, id: string): Promise<{ signed: Proof[] } | { unsigned: true } | undefined> {
+async function settleOp(wallet: Wallet, e: Entries, id: string, fromWords = false): Promise<{ signed: Proof[] } | { unsigned: true } | undefined> {
   // As it is stored now (its tab's lock is held by the caller), once the writes of the lock's last holder have arrived.
   await lateWrites();
   const raw = e.get(id);
@@ -314,10 +360,23 @@ async function settleOp(wallet: Wallet, e: Entries, id: string): Promise<{ signe
     rec.outputs.map((o) => OutputData.deserialize(o)),
     rec.others,
   );
-  if (!r.signed) {
+  const unsigned = () => {
     e.remove(room);
     e.remove(id);
-    return { unsigned: true };
+    return { unsigned: true as const };
+  };
+  if (!r.signed) return unsigned();
+  // Signed, all or some: by this operation only if the mint carried it out. Not carried out, it never can be now
+  // (its outputs are signed already: the mint would refuse it, 11003), so its inputs are still ours. A record from
+  // before quotes were recorded (a top-up's) has nothing to ask: as before, by the restore.
+  if (fromWords && (rec.inputs.length > 0 || rec.quote !== undefined)) {
+    const did = await carriedOut(
+      wallet,
+      rec.inputs.map((secret) => ({ secret })),
+      rec.quote,
+    );
+    if (did === false) return unsigned();
+    if (did === undefined) throw new Error('the mint cannot tell yet whether it carried the operation out');
   }
   if (r.own.some((p) => !p)) throw new Error('the mint signed only some of the outputs');
   if (e.get(id) !== raw) return undefined; // settled (or changed) by another tab meanwhile
@@ -437,6 +496,8 @@ export class ViewerWallet {
   private retryMs = RETRY_FIRST_MS;
   /** What the viewer should know about this wallet's storage now (a sentence); undefined when all is stored. */
   storageProblem?: string;
+  /** Secrets from words (NUT-13, the vault): another copy of the words may have outputs signed that this one sends (carriedOut). */
+  private fromWords = false;
   private readonly storageListeners = new Set<(problem: string | undefined) => void>();
 
   private constructor(
@@ -509,6 +570,7 @@ export class ViewerWallet {
         pending,
       );
       for (const [id, x] of interrupted) w.interrupted.set(id, x);
+      w.fromWords = opts.walletOptions?.bip39seed !== undefined;
       return w;
     }
     return new ViewerWallet(wallet, mintUrl, unit, deserializeProofs(list), opts.store, pending);
@@ -542,7 +604,7 @@ export class ViewerWallet {
       let back = 0;
       for (const [id, { inputs }] of [...this.interrupted]) {
         const settle = async () => {
-          const r = await settleOp(this.wallet, e, id);
+          const r = await settleOp(this.wallet, e, id, this.fromWords);
           this.interrupted.delete(id);
           const have = new Set(this.proofs.map((p) => p.secret));
           const add = (r && 'signed' in r ? r.signed : r ? inputs : []).filter((p) => !have.has(p.secret));
@@ -598,12 +660,12 @@ export class ViewerWallet {
    * the mint is never asked. Only for a store with `entries` (localStorage,
    * whose quota is small); a file store has no record (as before).
    */
-  private async beginOp(inputs: Proof[], own: OutputDataLike[], others: OutputDataLike[]): Promise<string | undefined> {
+  private async beginOp(inputs: Proof[], own: OutputDataLike[], others: OutputDataLike[], quote?: string): Promise<string | undefined> {
     const e = this.store?.entries;
     if (!e) return undefined;
     const id = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, '0')).join('');
     const release = await holdLock(OP_LOCK + id);
-    const rec: OpRecord = { at: Math.floor(Date.now() / 1000), inputs: inputs.map((p) => p.secret), outputs: own.map((o) => OutputData.serialize(o)), ...(others.length && { others: others.map((o) => o.blindedMessage) }) };
+    const rec: OpRecord = { at: Math.floor(Date.now() / 1000), inputs: inputs.map((p) => p.secret), outputs: own.map((o) => OutputData.serialize(o)), ...(others.length && { others: others.map((o) => o.blindedMessage) }), ...(quote !== undefined && { quote }) };
     const room = own.length ? '.'.repeat(ROOM_PER_PROOF * own.length) : undefined;
     try {
       e.set(opEntry(id), JSON.stringify(rec));
@@ -657,17 +719,27 @@ export class ViewerWallet {
    * One request that has the mint sign outputs (a swap, a mint), safe
    * against a full storage and a lost answer (audit Q2): written down first
    * (beginOp); if the answer is lost, the mint is asked whether it signed
-   * (NUT-09, the same blinded messages it just saw). `own` are the outputs
-   * that will be this wallet's, `others` the rest. Returns their proofs and
-   * the operation, to finish with `finish` once the wallet holds them.
+   * (NUT-09, the same blinded messages it just saw), and whether it carried
+   * out this request (carriedOut: the same inputs, or the quote). `own` are
+   * the outputs that will be this wallet's, `others` the rest; `quote` a
+   * top-up's. Returns their proofs and the operation, to finish with
+   * `finish` once the wallet holds them.
    */
-  private async atMint(inputs: Proof[], own: OutputDataLike[], others: OutputDataLike[], request: () => Promise<{ own: Proof[]; others: Proof[] }>): Promise<{ own: Proof[]; others: Proof[]; op?: string }> {
-    const op = await this.beginOp(inputs, own, others);
+  private async atMint(inputs: Proof[], own: OutputDataLike[], others: OutputDataLike[], request: () => Promise<{ own: Proof[]; others: Proof[] }>, quote?: string): Promise<{ own: Proof[]; others: Proof[]; op?: string }> {
+    const op = await this.beginOp(inputs, own, others, quote);
     let done: { own: Proof[]; others: Proof[]; op?: string };
     try {
       done = { ...(await request()), op };
     } catch (e) {
-      if (refused(e)) {
+      // Whether the mint carried this request out (carriedOut): asked once at most, only once it refused the request
+      // or has its outputs signed. With random secrets too: it shows the mint only the inputs or the quote this
+      // request has just shown it (audit round 6, C1).
+      let asked: Promise<boolean | undefined> | undefined;
+      const did = () => (asked ??= carriedOut(this.wallet, inputs, quote).catch(() => undefined));
+      // A refusal can meet what an earlier attempt of the same request did (cashu-ts sends it again, NUT-19): after a
+      // restart of the mint that rotated its keyset (12002, StaleKeysetError, comes before 20002), or a change of its
+      // settings (20003, 3xxxx). Unless its inputs are spent or its quote issued, the mint did nothing.
+      if (refused(e) && (await did()) !== true) {
         this.dropOp(op);
         throw e;
       }
@@ -685,7 +757,16 @@ export class ViewerWallet {
         markNothingDone(e);
         throw e;
       }
-      if (r.own.some((p) => !p)) {
+      // Signed, all or some: by this request only if its inputs are spent, or its quote issued (C1, C1b). If not,
+      // the mint did nothing with it, and never can now (its outputs are signed already: 11003). A wallet from
+      // words has its counters past these outputs already (reserved before the request): the next uses new ones.
+      const carried = await did();
+      if (carried === false) {
+        this.dropOp(op);
+        markNothingDone(e);
+        throw e;
+      }
+      if (carried === undefined || r.own.some((p) => !p)) {
         this.leaveOp(op, inputs);
         throw e;
       }
@@ -1011,7 +1092,7 @@ export class ViewerWallet {
     return this.serial(async () => {
       // Prepared, written down, then sent (audit Q2): a full storage stops it here, before the mint mints.
       const preview = await this.wallet.prepareMint('bolt11', amount, { quote }, undefined, this.standardOutputs(amount));
-      const r = await this.atMint([], preview.outputData, [], async () => ({ own: await this.wallet.completeMint(preview), others: [] }));
+      const r = await this.atMint([], preview.outputData, [], async () => ({ own: await this.wallet.completeMint(preview), others: [] }), quote);
       this.proofs.push(...r.own);
       await this.finish(r.op);
       return this.balance;
