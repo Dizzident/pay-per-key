@@ -81,3 +81,8 @@ Live is an opt-in mode, and what it links is labelled. Where live needs a looser
   - `scripts/live-smoke.ts` passes 16 checks. Measured: the viewer plays 3 s after the announcement, joins mid-stream near the newest segment, buys keys while the stream is made, and gets the change back at the end; the player runs about 10 s behind the newest segment.
   - The video smokes still pass: tube 17 of 17, channel 27 of 27.
   - **Found:** a stream longer than 16 keys opens a channel per 16 keys, about 4 sat of fees each (2 channels for 18 keys in the smoke).
+- 2026-12-23, Phase 4 (before review):
+  - Two live viewings were added to the linkability model, on both mints: one watched to its end between two videos, one left mid-stream with its channel given away. Neither links anything more than online payment.
+  - `docs/LIVE.md` covers the design, what live links party by party, the costs (a channel per 16 keys, the give-away at a closed tab), the measured numbers, and what is not done yet.
+  - Labels: the viewer's watch page has a live note, and `tube:live` tells the creator what live keeps online.
+  - **Fixed (found writing the docs):** opening a stream asked the relay for that creator's streams again, which would have told the relay which stream was opened. It now asks only when the stream is not already known from the listing, as for videos.

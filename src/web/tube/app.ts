@@ -656,8 +656,9 @@ async function watch(pk: string, d: string, live = false) {
   const known = () => (live ? lives : videos).get(address);
   let entry = known();
   show(h('p', { class: 'muted' }, 'Loading…'));
-  // A stream's status changes: always asked again.
-  if (!entry || live) {
+  // (Not asked again when known from the listing, as for a video: asking the relay for this creator now would tell
+  // it which stream was opened. Whether the stream has ended comes from its signed window.)
+  if (!entry) {
     await (live ? loadLive({ authors: [pk] }) : loadVideos({ authors: [pk] }));
     entry = known();
   }

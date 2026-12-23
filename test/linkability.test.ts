@@ -53,6 +53,8 @@ import { startWatchtower } from '../src/tube/watchtower.ts';
 import { AmountRules, SpilmanSender, keysetAmounts, keysetInfoFromWallet, outputKeysetId } from '../src/lib/spilman/index.ts';
 import { signCloseRequest, type ChannelOffer } from '../src/lib/channel-wire.ts';
 import type { Manifest } from '../src/lib/manifest.ts';
+import { startLive } from '../src/lib/live-packager.ts';
+import { liveManifest, liveSegment, verifyLiveEntry, verifyLiveStart, type LiveWindow } from '../src/lib/live.ts';
 import {
   amountFlow, amountShape, analyse, anonymitySets, catalogue, device, learnKeysets, mintLoad, observe, predictAmounts, shape, skews, state, summarise, tampers, viewingAmounts, why,
   type Device, type Ending, type Ev, type Sizing, type StoredChannel, type View,
@@ -113,6 +115,7 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
     let tower: Awaited<ReturnType<typeof startWatchtower>>;
     /** A site that refers viewers (10% commission): what it serves them, and what the key server tells it it is owed. */
     let site: { url: string; close: () => Promise<void> };
+    let creator: ReturnType<typeof generateCreatorKeys>;
     const SITE = 'a'.repeat(64);
     const accountSk = newSecpKey().sk;
     const ksTail: string[] = [];
@@ -135,7 +138,7 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
       ksCloser = await startKeyServer({ ...ksOpts, channels: { privkey: newSecpKey().sk, minLifetime: 1, closeMarginSec: 7200, checkMs: 3_600_000, checkOutputsMs: 3_600_000 } });
       ksShort = await startKeyServer({ ...ksOpts, channels: { privkey: newSecpKey().sk, minLifetime: 1, maxLifetime: 4, closeMarginSec: 0, checkMs: 3_600_000, checkOutputsMs: 3_600_000 } });
       files = await startSeeder({ roots: { '/content': join(root, 'public') } });
-      const keys = generateCreatorKeys();
+      const keys = (creator = generateCreatorKeys());
       const common = { segmentSeconds: 4, unit: 'sat', keyServer: ks.url, mints: [MINT], creator: keys, outDir: root, pricePerSegment: 1 };
       videos = [
         await packageContent({ ...common, generateSeconds: 16, title: 'A' }),
@@ -188,6 +191,48 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         if (o.settle && mode === 'channel') assert.equal((await d.payer().settle(v.signed.manifest.keyServer, { scope: s.scope })).closed, s.channelRefused ? 0 : 1, 'its channel closed and the change swept');
         return s;
       });
+    }
+
+    /**
+     * Watch a live stream as the app does (docs/LIVE.md): it starts (outside the viewer's activity), the
+     * viewer joins at its newest entries, buys each key as its segment is made and polls the key server's
+     * window for the next, through to the end record; `settle`: the channel is closed at the end. `keys`:
+     * the viewer leaves after that many (the page stays until the next reload, as a tab closed mid-stream).
+     */
+    async function watchLive(d: Device, tag: string, o: { keys?: number; settle?: boolean } = {}) {
+      const live = await startLive({ generateSeconds: 6, segmentSeconds: 1, title: 'L', pricePerSegment: 1, unit: 'sat', keyServer: ks.url, mints: [MINT], creator, outDir: root });
+      await live.firstSegment;
+      try {
+        return await d.run(tag, async () => {
+          const window = async (from?: number) => (await (await fetch(`${ks.url}/live/${live.streamId}${from === undefined ? '' : `?from=${from}`}`)).json()) as LiveWindow;
+          const w0 = await window();
+          const start = verifyLiveStart(w0.start, creator.publicKey);
+          assert.ok(start.ok);
+          const m = liveManifest(start.value);
+          for (const e of w0.entries) m.segments[e.body.index] = liveSegment(e.body, start.value);
+          let next = w0.entries.at(-1)!.body.index + 1;
+          const s = new KeySession(m, `${files.url}/content/${live.streamId}/start.json`, d.wallet, { live: true, budget: 100, mode: 'channel', channels: d.payer(), onEvent: () => undefined });
+          d.onPageGone(() => s.pageGone());
+          let bought = w0.entries[0]!.body.index;
+          let total: number | undefined;
+          for (;;) {
+            for (; bought < next && (o.keys === undefined || s.keys.size < o.keys); bought++) await s.buyKey(bought);
+            if ((total !== undefined && bought >= total) || (o.keys !== undefined && s.keys.size >= o.keys)) break;
+            await sleep(500);
+            const w = await window(next);
+            for (const e of w.entries) {
+              assert.ok(verifyLiveEntry(e, start.value).ok);
+              if (e.body.index === next) (s.extend(liveSegment(e.body, start.value)), next++);
+            }
+            if (w.end) total = w.end.body.segments;
+          }
+          if (o.settle) assert.equal((await d.payer().settle(ks.url, { scope: s.scope })).closed, 1, 'its channel closed and the change swept');
+          return s;
+        });
+      } finally {
+        live.stop();
+        await live.done;
+      }
     }
 
     interface ScenarioOpts {
@@ -296,6 +341,34 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         // And the viewer makes no request for a viewing once the next has begun.
         const bStart = Math.min(...evs.filter((e) => e.tag === 'B').map((e) => e.t));
         assert.equal(evs.filter((e) => e.by === 'viewer' && e.tag === 'A' && e.t > bStart).length, 0);
+      });
+
+      it('a live stream, watched while it is made and settled at its end, between two videos: links nothing more than online, for every observer', async () => {
+        const { r, events: evs } = await scenario('live, settled', async (me) => {
+          await watch(me, 'A', videos[0]!, { keys: 1, settle: true });
+          const s = await watchLive(me, 'L', { settle: true });
+          assert.ok(s.keys.size >= 2, `keys bought while it was made: ${s.keys.size}`);
+          await watch(me, 'B', videos[1]!, { settle: true });
+          assert.deepEqual(me.payer().list(), []);
+        });
+        assert.deepEqual(r, none);
+        // Polling the window is a request per half segment to the key server: nothing of the viewer's in it.
+        const polls = evs.filter((e) => e.tag === 'L' && /\/live\//.test(e.what));
+        assert.ok(polls.length >= 3, `the window was polled (${polls.length})`);
+        assert.equal(evs.filter((e) => e.by === 'viewer' && e.tag === 'L' && e.t > Math.min(...evs.filter((x) => x.tag === 'B').map((x) => x.t))).length, 0, 'nothing for the stream once the next viewing began');
+      });
+
+      it('a live stream left mid-stream (tab closed, its channel given away at pagehide), then a video: links nothing more than online', async () => {
+        const { r } = await scenario('live, cut short', async (me) => {
+          const s = await watchLive(me, 'L', { keys: 2 });
+          const ga = new GiveAway(s, directPrepare, { keep: () => false });
+          await ga.arm();
+          await me.run('L', async () => assert.equal(ga.fire(), 1, 'one channel given away'));
+          await until(() => state.events.filter((e) => e.tag === 'L' && e.what.endsWith('/close')).length >= 2, 30_000, () => `the give-away was not answered; key server log:\n${ksTail.join('\n')}`);
+          await me.reload();
+          await watch(me, 'B', videos[1]!, { settle: true });
+        });
+        assert.deepEqual(r, none);
       });
 
       it('a channel per viewing, from a device whose clock is 23 s fast: its timestamps do not tag it', async () => {

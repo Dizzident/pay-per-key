@@ -64,6 +64,10 @@ process.on('SIGINT', () => {
 });
 await live.announced;
 console.log(`live ${live.address}`);
+console.log(
+  'While live, this machine holds your signing key (each segment is signed as it is made), and your key server is online and sells each key as it is made. ' +
+    'Viewers who leave by closing the tab leave what is left in their channel to you. See docs/LIVE.md. Ctrl-C ends the stream.',
+);
 const { segments } = await live.done;
 pool.close();
 console.log(`ended ${live.address} after ${segments} segments`);
