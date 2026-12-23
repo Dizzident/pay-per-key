@@ -168,6 +168,20 @@ function coinsOf(body: string): Ev['coins'] {
   };
 }
 
+/**
+ * Why a fetch failed, for the log (the flake "could not pay through a channel: fetch failed"): the cause chain,
+ * and for a socket error its socket. Bytes already read on it mean a kept-alive connection reused.
+ */
+function failure(e: unknown): string {
+  const parts: string[] = [];
+  for (let c = e, i = 0; c instanceof Error && i < 5; c = c.cause, i++) {
+    const code = (c as { code?: unknown }).code;
+    const s = (c as { socket?: { localPort?: number; remotePort?: number; bytesWritten?: number; bytesRead?: number } }).socket;
+    parts.push(`${c.name}: ${c.message}${code ? ` [${String(code)}]` : ''}${s ? ` (socket :${s.localPort} to :${s.remotePort}, ${s.bytesWritten} bytes written and ${s.bytesRead} read on it)` : ''}`);
+  }
+  return parts.join(' <- ');
+}
+
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = String(input instanceof Request ? input.url : input);
@@ -177,7 +191,11 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (r) return r;
   }
   const d = state.recording ? dest.find((x) => url.startsWith(x.url)) : undefined;
-  let res = await realFetch(input, init);
+  let res = await realFetch(input, init).catch((e: unknown) => {
+    const to = dest.find((x) => url.startsWith(x.url))?.to ?? 'unobserved';
+    console.log(`    fetch failed: ${init?.method ?? 'GET'} ${url} (${to}${tag ? `, ${tag}` : ''}): ${failure(e)}`);
+    throw e;
+  });
   for (const t of tampers) if (t.after) res = await t.after(url, init, tag, res);
   if (!d) return res;
   const nowSec = Math.floor(trueNow() / 1000);

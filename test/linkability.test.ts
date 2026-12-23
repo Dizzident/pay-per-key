@@ -59,6 +59,15 @@ import {
 } from './linkability-model.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
+/**
+ * Promise.all that lets every one settle before it fails: a viewing that fails must not leave the others
+ * writing into the next test's log. Throws the first failure.
+ */
+async function settled<T extends readonly unknown[] | []>(ps: T): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+  const r = (await Promise.allSettled(ps)) as PromiseSettledResult<unknown>[];
+  for (const x of r) if (x.status === 'rejected') throw x.reason;
+  return r.map((x) => (x as PromiseFulfilledResult<unknown>).value) as { -readonly [K in keyof T]: Awaited<T[K]> };
+}
 /** A mint that does NUT-03 PR #463 rerandomized swaps (npm run mint:start:rr), for rerandomized channels. */
 const MINT_RR = process.env.PPK_MINT_RR ?? 'http://127.0.0.1:3341';
 /** A mint with two active keysets in one unit (npm run mint:start:2ks), for keyset games. */
@@ -558,7 +567,7 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
 
       it('amounts (c): a wallet too short for a full channel does not show it: it opens no smaller channel and pays per key, as an online viewer does', async () => {
         state.events = [];
-        const [short, on] = await Promise.all([device('short', MINT, { topUp: 10 }), device('on', MINT, { topUp: 10 })]);
+        const [short, on] = await settled([device('short', MINT, { topUp: 10 }), device('on', MINT, { topUp: 10 })]);
         await watch(short, 'A', videos[2]!, { keys: 3 });
         await watch(on, 'A', videos[2]!, { keys: 3, mode: 'online' });
         console.log(`    short wallet, channel mode: ${short.payer().list().map((c) => `a channel of ${c.capacity}`).join(', ') || 'no channel'}`);
@@ -597,8 +606,8 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         const kinds: Record<string, { skew?: number; ahead?: number; budget?: number; topUp?: number }> = {
           p1: {}, p2: {}, p3: {}, skewed: { skew: 23_000 }, aheadLow: { ahead: 3, budget: 5 }, aheadHigh: { ahead: 3, budget: 100 }, short: { topUp: 10 },
         };
-        const devs = await Promise.all(Object.entries(kinds).map(async ([name, k]) => ({ name, k, d: await device(name, MINT, { skew: k.skew, topUp: k.topUp ?? 60 }) })));
-        await Promise.all(devs.map(({ d, k }) => watch(d, 'A', v, { keys: 4, ahead: k.ahead, budget: k.budget, settle: true })));
+        const devs = await settled(Object.entries(kinds).map(async ([name, k]) => ({ name, k, d: await device(name, MINT, { skew: k.skew, topUp: k.topUp ?? 60 }) })));
+        await settled(devs.map(({ d, k }) => watch(d, 'A', v, { keys: 4, ahead: k.ahead, budget: k.budget, settle: true })));
         skews.clear();
         const shapes = (to: 'ks' | 'mint') => Object.fromEntries(devs.map(({ name }) => [name, shape(state.events, `${name}:A`, to)]));
         const ks = shapes('ks');
@@ -768,12 +777,12 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         for (const mode of ['channel', 'online'] as const)
           it(`amounts (b), (c), ${mode}: in a crowd of 16 wallets, a viewer's amounts neither follow its money from the top-up or one viewing to the next, nor show its wallet`, async () => {
             state.events = [];
-            const crowd = await Promise.all(CROWD_TOPUPS.map((t, i) => device(`c${i + 1}`, MINT, { topUp: t })));
+            const crowd = await settled(CROWD_TOPUPS.map((t, i) => device(`c${i + 1}`, MINT, { topUp: t })));
             // The device under test holds one large proof (topped up with 4,096 sat): a denomination few hold.
             const me = await device('me', MINT, { topUp: 4096 });
             const all = [...crowd, me];
             for (const [tag, v] of [['A', videos[2]!], ['B', videos[0]!]] as const)
-              await Promise.all(all.map((d) => watch(d, tag, v, { mode, settle: mode === 'channel' })));
+              await settled(all.map((d) => watch(d, tag, v, { mode, settle: mode === 'channel' })));
             const { events: evs } = await analyse(`amounts in a crowd, ${mode}`, all, []);
             const flow = amountFlow(evs);
             const tagOf = (d: Device, t: string) => (d.name === 'me' ? t : `${d.name}:${t}`);
