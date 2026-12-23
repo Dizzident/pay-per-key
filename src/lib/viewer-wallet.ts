@@ -1,7 +1,10 @@
 import {
   Wallet,
+  HttpResponseError,
   MeltQuoteState,
   MintQuoteState,
+  OutputData,
+  StaleKeysetError,
   deserializeProofs,
   getDecodedToken,
   getEncodedToken,
@@ -11,7 +14,13 @@ import {
   type OutputType,
   type P2PKOptions,
   type Proof,
+  type SerializedBlindedMessage,
+  type SerializedBlindedSignature,
+  type SerializedOutputData,
+  type SwapPreview,
 } from '@cashu/cashu-ts';
+import { checkedProof } from './spilman/channel.ts';
+import { holdLock, ifFree } from './viewing-lock.ts';
 
 const total = (proofs: Proof[]) => proofs.reduce((sum, p) => sum + p.amount.toNumber(), 0);
 
@@ -146,6 +155,115 @@ export function writeMerged(store: ProofStore, merge: (current: string | null) =
 const proofEntry = (secret: string) => `p:${secret}`;
 const meltEntry = (quote: string) => `m:${quote}`;
 
+/**
+ * A mint operation written down before the mint is asked (audit Q2): the
+ * outputs that will be this wallet's (secret and blinding factor, as
+ * cashu-ts serializes them), the blinded messages of the others (a payee's,
+ * a channel's: only to ask the mint whether it signed them), the inputs it
+ * spends, and room for its result. Written before the request, so a full
+ * storage stops the operation before the mint acts; removed once its
+ * proofs are stored. One left behind by a page that went is settled with
+ * the mint at the next load (recoverOps).
+ */
+interface OpRecord {
+  at: number;
+  inputs: string[];
+  outputs: SerializedOutputData[];
+  others?: SerializedBlindedMessage[];
+  /** Padding: the room the operation's proofs will take, let go of just before they are written (the rest of the record stays until they are). */
+  room?: string;
+}
+const opEntry = (id: string) => `o:${id}`;
+/** The Web Lock a tab holds while one of its operations is written down and not finished (lib/viewing-lock.ts). */
+const OP_LOCK = 'ppk-op:';
+/**
+ * Room kept per proof an operation will add: its entry's key (the store's
+ * key, `#p:` and the 64-character secret: about 110 characters) and value
+ * (about 370 with a DLEQ proof), with a margin for a longer mint URL.
+ */
+const ROOM_PER_PROOF = 700;
+/** Without Web Locks, a record is taken for its page's only after this long (seconds). */
+const ORPHAN_AFTER = 86_400;
+const RETRY_FIRST_MS = 5_000;
+const RETRY_MAX_MS = 60_000;
+
+/**
+ * There was no room on the device to write a payment down before it went
+ * to the mint (audit Q2): the mint was not asked, nothing was spent.
+ */
+export class StorageFull extends Error {
+  override name = 'StorageFull';
+}
+
+/** The mint refused the request (a swap or a mint is all or nothing): it did nothing. A gateway's 5xx may hide one it did. */
+const refused = (e: unknown) => (e instanceof HttpResponseError && e.status < 500) || e instanceof StaleKeysetError;
+
+const asOutputData = (o: OutputDataLike) => (o instanceof OutputData ? o : OutputData.deserialize(OutputData.serialize(o)));
+
+/**
+ * Which of these outputs the mint has signed (NUT-09 restore, read-only):
+ * a proof for each of `own` it signed (undefined for the others), and how
+ * many of all it signed (`probe`: blinded messages whose secrets we do not
+ * hold). Shows the mint only blinded messages it saw in the operation.
+ */
+async function restoreSigned(wallet: Wallet, own: OutputData[], probe: SerializedBlindedMessage[] = []): Promise<{ own: (Proof | undefined)[]; signed: number }> {
+  const all = [...own.map((o) => o.blindedMessage), ...probe];
+  const byB = new Map<string, SerializedBlindedSignature>();
+  for (let i = 0; i < all.length; i += 100) {
+    const res = await wallet.mint.restore({ outputs: all.slice(i, i + 100) });
+    res.outputs.forEach((o, j) => byB.set(o.B_, res.signatures[j]!));
+  }
+  const proofs: (Proof | undefined)[] = [];
+  for (const o of own) {
+    const sig = byB.get(o.blindedMessage.B_);
+    if (sig) await wallet.ensureOperableKeysets([sig.id]).catch(() => undefined);
+    proofs.push(sig ? checkedProof(o, sig, wallet.getKeyset(sig.id)) : undefined);
+  }
+  return { own: proofs, signed: byB.size };
+}
+
+/**
+ * Operations written down whose page went before they were finished
+ * (audit Q2): the mint says what happened. Signed: the operation happened,
+ * so its outputs are this wallet's (added as they are: the mint has seen
+ * only their blinded messages) and its inputs are spent. Not signed: it
+ * never happened, and its inputs are still ours. Only one whose lock is
+ * free (its page has gone); without Web Locks, only one a day old. The
+ * mint not answering leaves it for the next load.
+ */
+async function recoverOps(wallet: Wallet, e: Entries) {
+  const now = Math.floor(Date.now() / 1000);
+  for (const [id, data] of e.all()) {
+    if (!id.startsWith('o:')) continue;
+    let rec: OpRecord;
+    try {
+      rec = JSON.parse(data) as OpRecord;
+    } catch {
+      continue;
+    }
+    const settle = async () => {
+      if (e.get(id) === null) return; // another tab settled it
+      const r = await restoreSigned(
+        wallet,
+        rec.outputs.map((o) => OutputData.deserialize(o)),
+        rec.others,
+      );
+      if (r.signed) {
+        if (r.own.some((p) => !p)) throw new Error('the mint signed only some of the outputs');
+        // Its room is let go of, then its proofs written, then it goes: a crash in between leaves it to settle again.
+        e.set(id, JSON.stringify({ ...rec, room: undefined }));
+        const proofs = r.own as Proof[];
+        const one = serializeProofs(proofs);
+        proofs.forEach((p, i) => e.get(proofEntry(p.secret)) === null && e.set(proofEntry(p.secret), one[i]!));
+        for (const s of rec.inputs) e.remove(proofEntry(s));
+      }
+      e.remove(id);
+    };
+    const free = await ifFree(OP_LOCK + id.slice(2), () => settle().catch(() => undefined)).catch(() => undefined);
+    if (free === undefined && now - rec.at > ORPHAN_AFTER) await settle().catch(() => undefined);
+  }
+}
+
 /** A wallet's proofs and Lightning payments in flight, from its entries. */
 function readEntries(e: Entries): { list: string[]; pending: PendingMelt[] } {
   const list: string[] = [];
@@ -166,6 +284,17 @@ export class ViewerWallet {
   private baseProofs: Set<string>;
   private baseMelts: Set<string>;
   private readonly writes = { last: Promise.resolve() as Promise<unknown> };
+  /** The mint's answers not stored yet (storage full, audit Q2): kept aside in this tab, never spent, written as soon as there is room. */
+  private held: Proof[] = [];
+  /** This tab's operations written down (OpRecord): the record without and with its room, and its lock. */
+  private readonly ops = new Map<string, { bare: string; json: string; release?: () => void }>();
+  /** Operations done: their records go once their proofs are written. */
+  private readonly done = new Set<string>();
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private retryMs = RETRY_FIRST_MS;
+  /** What the viewer should know about this wallet's storage now (a sentence); undefined when all is stored. */
+  storageProblem?: string;
+  private readonly storageListeners = new Set<(problem: string | undefined) => void>();
 
   private constructor(
     readonly wallet: Wallet,
@@ -199,6 +328,7 @@ export class ViewerWallet {
       deserializeProofs(list).forEach((p, i) => e.get(proofEntry(p.secret)) === null && e.set(proofEntry(p.secret), one[i]!));
       for (const m of pending) if (e.get(meltEntry(m.quote)) === null) e.set(meltEntry(m.quote), JSON.stringify(m));
       if (saved) await opts.store.save('');
+      await recoverOps(wallet, e);
       ({ list, pending } = readEntries(e));
     }
     return new ViewerWallet(wallet, mintUrl, unit, deserializeProofs(list), opts.store, pending);
@@ -211,6 +341,209 @@ export class ViewerWallet {
 
   get balance(): number {
     return total(this.proofs);
+  }
+
+  /** Value the mint gave that is not stored yet (storage full): held in this tab, not spendable until it is written. */
+  get unsavedBalance(): number {
+    return total(this.held);
+  }
+
+  /** Everything this wallet holds is stored (nothing held in memory only). */
+  get allStored(): boolean {
+    return this.held.length === 0;
+  }
+
+  /** `cb` is told, in a sentence for the viewer, when storage fails, and with undefined once all is stored again. Returns the unsubscribe. */
+  onStorage(cb: (problem: string | undefined) => void): () => void {
+    this.storageListeners.add(cb);
+    return () => void this.storageListeners.delete(cb);
+  }
+
+  private report(problem: string | undefined) {
+    if (problem === this.storageProblem) return;
+    this.storageProblem = problem;
+    for (const cb of this.storageListeners) cb(problem);
+  }
+
+  /**
+   * Write an operation down before the mint is asked (OpRecord, audit Q2),
+   * with room for its result, and hold its lock. No room: StorageFull, and
+   * the mint is never asked. Only for a store with `entries` (localStorage,
+   * whose quota is small); a file store has no record (as before).
+   */
+  private async beginOp(inputs: Proof[], own: OutputDataLike[], others: OutputDataLike[]): Promise<string | undefined> {
+    const e = this.store?.entries;
+    if (!e) return undefined;
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, '0')).join('');
+    const release = await holdLock(OP_LOCK + id);
+    const rec: OpRecord = { at: Math.floor(Date.now() / 1000), inputs: inputs.map((p) => p.secret), outputs: own.map((o) => OutputData.serialize(o)), ...(others.length && { others: others.map((o) => o.blindedMessage) }) };
+    const bare = JSON.stringify(rec);
+    const json = own.length ? JSON.stringify({ ...rec, room: '.'.repeat(ROOM_PER_PROOF * own.length) }) : bare;
+    try {
+      e.set(opEntry(id), json);
+    } catch (err) {
+      release?.();
+      const problem = `This site's storage on this device is full, so payments stop before they reach the mint: nothing was spent. Free some room (closing other tabs of the site does not help; clearing other data of the site does). (${(err as Error).message})`;
+      this.report(problem);
+      throw new StorageFull(problem);
+    }
+    this.ops.set(id, { bare, json, release });
+    if (!this.held.length) this.report(undefined);
+    return id;
+  }
+
+  /** The mint did nothing: the record goes. */
+  private dropOp(op: string | undefined) {
+    if (!op) return;
+    try {
+      this.store?.entries?.remove(opEntry(op));
+    } catch {
+      /* left: the next load finds that the mint signed nothing */
+    }
+    this.ops.get(op)?.release?.();
+    this.ops.delete(op);
+  }
+
+  /**
+   * Whether the mint acted cannot be told now (it does not answer, even
+   * asked again): the record stays for the next load to settle with the
+   * mint (recoverOps), and its inputs are set aside here (not spent again,
+   * not removed from storage). Without a record (a file store), they stay
+   * spendable, as before.
+   */
+  private leaveOp(op: string | undefined, inputs: Proof[]) {
+    if (!op) return;
+    const gone = new Set(inputs.map((p) => p.secret));
+    this.proofs = this.proofs.filter((p) => !gone.has(p.secret));
+    for (const s of gone) this.baseProofs.delete(s);
+    this.ops.get(op)?.release?.();
+    this.ops.delete(op);
+  }
+
+  /**
+   * One request that has the mint sign outputs (a swap, a mint), safe
+   * against a full storage and a lost answer (audit Q2): written down first
+   * (beginOp); if the answer is lost, the mint is asked whether it signed
+   * (NUT-09, the same blinded messages it just saw). `own` are the outputs
+   * that will be this wallet's, `others` the rest. Returns their proofs and
+   * the operation, to finish with `finish` once the wallet holds them.
+   */
+  private async atMint(inputs: Proof[], own: OutputDataLike[], others: OutputDataLike[], request: () => Promise<{ own: Proof[]; others: Proof[] }>): Promise<{ own: Proof[]; others: Proof[]; op?: string }> {
+    const op = await this.beginOp(inputs, own, others);
+    try {
+      return { ...(await request()), op };
+    } catch (e) {
+      if (refused(e)) {
+        this.dropOp(op);
+        throw e;
+      }
+      let r: Awaited<ReturnType<typeof restoreSigned>>;
+      try {
+        r = await restoreSigned(this.wallet, [...own, ...others].map(asOutputData));
+      } catch {
+        this.leaveOp(op, inputs);
+        throw e;
+      }
+      if (!r.signed) {
+        this.dropOp(op);
+        throw e;
+      }
+      if (r.own.some((p) => !p)) {
+        this.leaveOp(op, inputs);
+        throw e;
+      }
+      const all = r.own as Proof[];
+      return { own: all.slice(0, own.length), others: all.slice(own.length), op };
+    }
+  }
+
+  /** A prepared swap (cashu-ts SwapPreview) through atMint: this wallet keeps the keep side (and the proofs it did not use); returns both sides' proofs. */
+  private async swap(preview: SwapPreview, privkey?: string): Promise<{ own: Proof[]; others: Proof[] }> {
+    const unused = new Set((preview.unselectedProofs ?? []).map((p) => p.secret));
+    const r = await this.atMint(preview.inputs, preview.keepOutputs ?? [], preview.sendOutputs ?? [], async () => {
+      const done = await this.wallet.completeSwap(preview, privkey);
+      return { own: done.keep.filter((p) => !unused.has(p.secret)), others: done.send };
+    });
+    const spent = new Set(preview.inputs.map((p) => p.secret));
+    this.proofs = [...this.proofs.filter((p) => !spent.has(p.secret)), ...r.own];
+    await this.finish(r.op);
+    return r;
+  }
+
+  /** An exact match among the proofs, offline (no swap: what cashu-ts's send tries first), or undefined. */
+  private offlineExact(amount: number, includeFees: boolean): { keep: Proof[]; send: Proof[] } | undefined {
+    try {
+      const r = this.wallet.sendOffline(amount, this.proofs, { includeFees, exactMatch: true });
+      const fee = includeFees ? this.wallet.getFeesForProofs(r.send).toNumber() : 0;
+      return r.send.length && total(r.send) === amount + fee ? r : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The operation is done and the wallet holds its result: write it (its record goes with it). */
+  private finish(op: string | undefined) {
+    if (op) this.done.add(op);
+    return this.persist();
+  }
+
+  /**
+   * Write after the mint has acted (audit Q2): its answer is never thrown
+   * away. If the write fails (storage full), what it would have written
+   * stays in this tab, aside (not spent), the viewer is told, and the write
+   * is tried again. The operations' records stay stored, so a page that
+   * goes first is settled with the mint at the next load.
+   */
+  private async persist(): Promise<void> {
+    try {
+      await this.save();
+    } catch (e) {
+      const unsaved = this.proofs.filter((p) => !this.baseProofs.has(p.secret));
+      this.proofs = this.proofs.filter((p) => this.baseProofs.has(p.secret));
+      this.held.push(...unsaved);
+      const after = this.store?.entries ? '; if this tab closes first, they are recovered from the mint at your next visit' : '';
+      this.report(`This site's storage on this device is full: ${total(this.held)} ${this.unit} the mint gave are kept in this tab only, not saved yet. They are saved as soon as there is room${after}. (${(e as Error).message})`);
+      this.scheduleRetry();
+      return;
+    }
+    this.retryMs = RETRY_FIRST_MS;
+    if (!this.held.length) this.report(undefined);
+  }
+
+  private scheduleRetry() {
+    if (this.retryTimer) return;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      void this.saveUnsaved().catch(() => undefined);
+    }, this.retryMs);
+    this.retryMs = Math.min(this.retryMs * 2, RETRY_MAX_MS);
+    (this.retryTimer as { unref?: () => void }).unref?.();
+  }
+
+  /**
+   * The page goes (a browser drops its locks with it): this tab's
+   * operations not finished are left to the next load (recoverOps), and
+   * nothing more is retried. For Node, where a test or script that models a
+   * page load has no page to lose (as KeySession.pageGone).
+   */
+  pageGone() {
+    for (const { release } of this.ops.values()) release?.();
+    this.ops.clear();
+    this.done.clear();
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+  }
+
+  /** Try now to write what is held in memory only (also tried on a timer). True if all is stored. */
+  saveUnsaved(): Promise<boolean> {
+    return this.serial(async () => {
+      if (this.held.length || this.done.size) {
+        this.proofs.push(...this.held);
+        this.held = [];
+        await this.persist();
+      }
+      return this.allStored;
+    });
   }
 
   /** New proofs for `amount` from outside the wallet (a top-up, a token received): standard amounts (standardDenominations), the wallet's usual secrets. */
@@ -309,13 +642,38 @@ export class ViewerWallet {
     const myMelts = new Set(this.pendingMelts.map((m) => m.quote));
     const added = this.proofs.filter((p) => !this.baseProofs.has(p.secret));
     const one = serializeProofs(added);
-    // What is added first: a crash between two writes leaves a spent proof listed (the mint refuses it), never change lost.
-    added.forEach((p, i) => e.set(proofEntry(p.secret), one[i]!));
-    for (const m of this.pendingMelts) if (!this.baseMelts.has(m.quote)) e.set(meltEntry(m.quote), JSON.stringify(m));
+    const done = [...this.done].filter((id) => this.ops.has(id));
+    const written: string[] = [];
+    try {
+      // The room the finished operations kept is let go of, their records stay until their proofs are written (Q2).
+      for (const id of done) e.set(opEntry(id), this.ops.get(id)!.bare);
+      // What is added first: a crash between two writes leaves a spent proof listed (the mint refuses it), never change lost.
+      added.forEach((p, i) => {
+        e.set(proofEntry(p.secret), one[i]!);
+        written.push(p.secret);
+      });
+      for (const m of this.pendingMelts) if (!this.baseMelts.has(m.quote)) e.set(meltEntry(m.quote), JSON.stringify(m));
+    } catch (err) {
+      // No room after all: back as it was (the records with their room), and the caller keeps the proofs in memory.
+      for (const s of written) e.remove(proofEntry(s));
+      for (const id of done)
+        try {
+          e.set(opEntry(id), this.ops.get(id)!.json);
+        } catch {
+          /* the record without its room is still there */
+        }
+      throw err;
+    }
+    for (const id of done) e.remove(opEntry(id));
     for (const s of this.baseProofs) if (!mine.has(s)) e.remove(proofEntry(s));
     for (const q of this.baseMelts) if (!myMelts.has(q)) e.remove(meltEntry(q));
     this.baseProofs = mine;
     this.baseMelts = myMelts;
+    for (const id of done) {
+      this.ops.get(id)?.release?.();
+      this.ops.delete(id);
+    }
+    this.done.clear();
   }
 
   private merged(current: string | null): Merged {
@@ -349,7 +707,9 @@ export class ViewerWallet {
   clear() {
     return this.serial(async () => {
       this.proofs = [];
+      this.held = [];
       await this.save();
+      this.report(undefined);
     });
   }
 
@@ -377,9 +737,11 @@ export class ViewerWallet {
       await new Promise((r) => setTimeout(r, 500));
     }
     return this.serial(async () => {
-      const minted = await this.wallet.mintProofsBolt11(amount, quote, undefined, this.standardOutputs(amount));
-      this.proofs.push(...minted);
-      await this.save();
+      // Prepared, written down, then sent (audit Q2): a full storage stops it here, before the mint mints.
+      const preview = await this.wallet.prepareMint('bolt11', amount, { quote }, undefined, this.standardOutputs(amount));
+      const r = await this.atMint([], preview.outputData, [], async () => ({ own: await this.wallet.completeMint(preview), others: [] }));
+      this.proofs.push(...r.own);
+      await this.finish(r.op);
       return this.balance;
     });
   }
@@ -415,7 +777,7 @@ export class ViewerWallet {
           if (!mine) return;
           this.pendingMelts.splice(this.pendingMelts.indexOf(held), 1);
           this.proofs.push(...back);
-          await this.save();
+          await this.persist();
         };
         if (o.r?.quote.state === MeltQuoteState.PAID) {
           await resolve(o.r.change);
@@ -463,7 +825,7 @@ export class ViewerWallet {
         if (q.state === MeltQuoteState.UNPAID) this.proofs.push(...deserializeProofs(m.proofs));
         resolved++;
       }
-      if (resolved) await this.save();
+      if (resolved) await this.persist();
       return resolved;
     });
   }
@@ -476,10 +838,7 @@ export class ViewerWallet {
   lockOut(amount: number, lock: P2PKOptions, denoms?: number[]): Promise<Proof[]> {
     return this.serial(async () => {
       if (amount > this.balance) throw new Error(`insufficient balance: have ${this.balance}, need ${amount}`);
-      const { keep, send } = await this.wallet.ops.send(amount, this.proofs).asP2PK(lock, denoms).run();
-      this.proofs = keep;
-      await this.save();
-      return send;
+      return (await this.swap(await this.wallet.ops.send(amount, this.proofs).asP2PK(lock, denoms).prepare())).others;
     });
   }
 
@@ -489,15 +848,12 @@ export class ViewerWallet {
       const want = amount ?? this.balance;
       if (want > this.balance) throw new Error(`insufficient balance: have ${this.balance}, need ${want}`);
       let send: Proof[];
-      if (amount === undefined) {
-        send = this.proofs;
-        this.proofs = [];
-      } else {
-        const r = await this.wallet.ops.send(want, this.proofs).run();
-        send = r.send;
-        this.proofs = r.keep;
-      }
-      await this.save();
+      const exact = amount === undefined ? { keep: [], send: this.proofs } : this.offlineExact(want, false);
+      if (exact) {
+        send = exact.send;
+        this.proofs = exact.keep;
+        await this.save();
+      } else send = (await this.swap(await this.wallet.prepareSwapToSend(want, this.proofs))).others;
       return getEncodedToken({ mint: this.mintUrl, unit: this.unit, proofs: send });
     });
   }
@@ -511,21 +867,17 @@ export class ViewerWallet {
     return this.serial(async () => {
       if (amount > this.balance) throw new Error(`insufficient balance: have ${this.balance}, need ${amount}`);
       const offered = this.inputsFor(amount) ?? this.proofs;
-      const { keep, send } = await this.wallet.ops.send(amount, offered).asCustom(outputs).run();
-      // `keep` is what is left of the proofs offered; the rest were never offered.
-      const was = new Set(offered.map((p) => p.secret));
-      this.proofs = [...this.proofs.filter((p) => !was.has(p.secret)), ...keep];
-      await this.save();
-      return send;
+      return (await this.swap(await this.wallet.ops.send(amount, offered).asCustom(outputs).prepare())).others;
     });
   }
 
   /** Add proofs this wallet already owns outright (e.g. a channel refund). */
   add(proofs: Proof[]) {
     return this.serial(async () => {
-      const have = new Set(this.proofs.map((p) => p.secret));
+      const have = new Set([...this.proofs, ...this.held].map((p) => p.secret));
       this.proofs.push(...proofs.filter((p) => !have.has(p.secret)));
-      await this.save();
+      // Made by the mint already (a sweep, a refund): never thrown away (Q2).
+      await this.persist();
     });
   }
 
@@ -538,18 +890,17 @@ export class ViewerWallet {
   adopt(proofs: Proof[]): Promise<number> {
     return this.serial(async () => {
       const mine = new Set(proofs.map((p) => p.secret));
-      const swap = async (ps: Proof[]) => (ps.length ? this.wallet.receive(getEncodedToken({ mint: this.mintUrl, unit: this.unit, proofs: ps })) : []);
-      let got: Proof[];
+      const before = this.balance;
+      const swapIn = async (ps: Proof[]) => void (ps.length && (await this.swap(await this.wallet.prepareSwapToReceive(getEncodedToken({ mint: this.mintUrl, unit: this.unit, proofs: ps })))));
       try {
-        got = await swap(proofs);
+        await swapIn(proofs);
       } catch {
         // Some are spent (taken and spent before the crash): asking about them is fine, they are swapped away next.
         const states = await this.wallet.checkProofsStates(proofs);
-        got = await swap(proofs.filter((_, i) => states[i]?.state === 'UNSPENT')).catch(() => []);
+        await swapIn(proofs.filter((_, i) => states[i]?.state === 'UNSPENT')).catch(() => undefined);
       }
-      const before = this.balance;
-      this.proofs = [...this.proofs.filter((p) => !mine.has(p.secret)), ...got];
-      await this.save();
+      this.proofs = this.proofs.filter((p) => !mine.has(p.secret));
+      await this.persist();
       return Math.max(0, this.balance - before);
     });
   }
@@ -560,10 +911,8 @@ export class ViewerWallet {
       const amount = getTokenMetadata(token).amount.toNumber();
       // The fee the swap takes comes out of the outputs: split what is left.
       const fee = this.wallet.getFeesForProofs(getDecodedToken(token, this.wallet.keyChain.getAllKeysetIds()).proofs).toNumber();
-      const got = await this.wallet.receive(token, privkey ? { privkey } : undefined, this.standardOutputs(amount - fee));
-      this.proofs.push(...got);
-      await this.save();
-      return total(got);
+      const r = await this.swap(await this.wallet.prepareSwapToReceive(token, undefined, this.standardOutputs(amount - fee)), privkey);
+      return total(r.own);
     });
   }
 
@@ -574,10 +923,14 @@ export class ViewerWallet {
   async pay(amount: number): Promise<{ token: string; refund: () => Promise<boolean> }> {
     const send = await this.serial(async () => {
       if (amount > this.balance) throw new Error(`insufficient balance: have ${this.balance}, need ${amount}`);
-      const r = await this.wallet.send(amount, this.proofs, { includeFees: true });
-      this.proofs = r.keep;
-      await this.save();
-      return r.send;
+      const exact = this.offlineExact(amount, true);
+      if (exact) {
+        this.proofs = exact.keep;
+        await this.save();
+        return exact.send;
+      }
+      // Written down before the swap (audit Q2): with storage full it stops before the mint; after the swap, the token is never lost.
+      return (await this.swap(await this.wallet.prepareSwapToSend(amount, this.proofs, { includeFees: true }))).others;
     });
     // Without the DLEQ proofs (NUT-12): the payee redeems at the mint at once and
     // needs none, and their `r` (and e, s) would let it and the mint, together,

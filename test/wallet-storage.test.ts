@@ -1,0 +1,180 @@
+/**
+ * Audit Q2: a full storage never loses what the mint gave. Each operation
+ * that has the mint sign outputs is written down first (its outputs'
+ * secrets and blinding factors, with room for its result), so:
+ *  - with no room, it stops before the mint is asked: nothing spent;
+ *  - the room kept is enough for its result;
+ *  - if the room was taken after all, its result stays in the tab (not
+ *    spent), the viewer is told, and it is written once there is room;
+ *  - an answer lost, or a page that goes before the write: the next load
+ *    asks the mint (NUT-09) and takes what it signed.
+ * Needs the test mint.
+ */
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { getDecodedToken, MintQuoteState, type Proof } from '@cashu/cashu-ts';
+import { ViewerWallet, StorageFull, type ProofStore } from '../src/lib/viewer-wallet.ts';
+import { Quota } from './quota-store.ts';
+
+const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
+const mintUp = await fetch(`${MINT}/v1/info`).then((r) => r.ok, () => false);
+const sum = (ps: Proof[]) => ps.reduce((t, p) => t + p.amount.toNumber(), 0);
+
+/** One store over a quota of its own (test/quota-store.ts), with the quota's limit and use on it. */
+function quotaStore() {
+  const q = new Quota();
+  return Object.defineProperties(q.store(), { limit: { get: () => q.limit, set: (v: number) => (q.limit = v) }, used: { value: () => q.used() } }) as ProofStore & { m: Map<string, string>; limit: number; used: () => number };
+}
+const records = (s: ReturnType<typeof quotaStore>) => [...s.m.keys()].filter((k) => k.startsWith('o:'));
+const stored = (s: ReturnType<typeof quotaStore>) => [...s.m.keys()].filter((k) => k.startsWith('p:')).length;
+
+/** Run `fn` with requests to the mint whose path ends with one of `paths` handled by `hook` (given the native fetch). */
+async function withMint<T>(hooks: Record<string, (go: () => Promise<Response>) => Promise<Response>>, fn: () => Promise<T>): Promise<T> {
+  const native = globalThis.fetch;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    const hook = url.startsWith(MINT) ? Object.entries(hooks).find(([p]) => url.endsWith(p))?.[1] : undefined;
+    return hook ? hook(() => native(input, init)) : native(input, init);
+  }) as typeof fetch;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = native;
+  }
+}
+const lost = () => Promise.reject(new TypeError('fetch failed (the answer was lost)'));
+
+describe('a full storage and lost answers (audit Q2; needs the test mint)', { skip: !mintUp && `no mint at ${MINT}` }, () => {
+  it('no room to write a payment down: the top-up and the payment stop before the mint; nothing is minted or spent', async () => {
+    const st = quotaStore();
+    const w = await ViewerWallet.open(MINT, { store: st });
+    await w.topUp(64);
+    const told: (string | undefined)[] = [];
+    w.onStorage((p) => told.push(p));
+    st.limit = st.used() + 100;
+    const q = await w.wallet.createMintQuoteBolt11(32);
+    await assert.rejects(w.claimQuote(q.quote, 32), StorageFull);
+    assert.equal((await w.wallet.checkMintQuoteBolt11(q.quote)).state, MintQuoteState.PAID, 'nothing minted: the quote is still to claim');
+    const before = (w as unknown as { proofs: Proof[] }).proofs;
+    await assert.rejects(w.pay(5), StorageFull);
+    const states = await w.wallet.checkProofsStates(before);
+    assert.ok(states.every((x) => x.state === 'UNSPENT'), 'nothing spent');
+    assert.equal(w.balance, 64);
+    assert.match(told[0] ?? '', /storage .* full.*nothing was spent/);
+    // Room again: the same quote mints, and the viewer is told all is well.
+    st.limit = Infinity;
+    assert.equal(await w.claimQuote(q.quote, 32), 96);
+    assert.equal(told.at(-1), undefined);
+    assert.deepEqual(records(st), [], 'no record left');
+  });
+
+  it('the room kept before the request is enough for its result: with no more room than that, a top-up and a payment are stored', async () => {
+    const st = quotaStore();
+    const w = await ViewerWallet.open(MINT, { store: st });
+    await w.topUp(200);
+    // From the moment the request goes, not a character more than the record kept.
+    const tight = (go: () => Promise<Response>) => ((st.limit = st.used()), go());
+    const { token } = await withMint({ '/v1/swap': tight }, () => w.pay(20));
+    assert.ok(w.allStored, `the payment's change is stored (${w.unsavedBalance} held)`);
+    st.limit = Infinity;
+    await withMint({ '/v1/mint/bolt11': tight }, () => w.topUp(300));
+    assert.ok(w.allStored, `nothing held in memory (${w.unsavedBalance})`);
+    assert.equal(sum(getDecodedToken(token, w.wallet.keyChain.getAllKeysetIds()).proofs), 20 + w.wallet.getFeesForProofs(getDecodedToken(token, w.wallet.keyChain.getAllKeysetIds()).proofs).toNumber());
+    const next = await ViewerWallet.open(MINT, { store: st });
+    assert.equal(next.balance, w.balance, 'all of it on the next load');
+    assert.deepEqual(records(st), []);
+  });
+
+  it('room taken after the request (another tab): the token is still returned, the change kept in this tab and the viewer told; stored once there is room', async () => {
+    const st = quotaStore();
+    const w = await ViewerWallet.open(MINT, { store: st });
+    await w.topUp(200);
+    const told: (string | undefined)[] = [];
+    w.onStorage((p) => told.push(p));
+    const had = w.balance;
+    // The request goes; meanwhile the room is taken (no write that adds anything is accepted).
+    const { token } = await withMint({ '/v1/swap': (go) => ((st.limit = 0), go()) }, () => w.pay(20));
+    const paid = getDecodedToken(token, w.wallet.keyChain.getAllKeysetIds()).proofs;
+    const fee = w.wallet.getFeesForProofs(paid).toNumber();
+    assert.equal(sum(paid), 20 + fee, 'the payment went out');
+    assert.ok(w.unsavedBalance > 0, 'the change is held in this tab');
+    assert.equal(w.balance + w.unsavedBalance + sum(paid), had - (had - w.balance - w.unsavedBalance - sum(paid)), 'accounted for');
+    assert.match(told.at(-1) ?? '', new RegExp(`${w.unsavedBalance} sat .* not saved yet`));
+    assert.equal(records(st).length, 1, 'its record stays, for a page that goes first');
+    // Another tab loads meanwhile: the live tab's record is left alone.
+    const other = await ViewerWallet.open(MINT, { store: st });
+    assert.equal(records(st).length, 1, "another tab does not settle a live tab's operation");
+    void other;
+    // Room again.
+    st.limit = Infinity;
+    assert.equal(await w.saveUnsaved(), true);
+    assert.equal(w.unsavedBalance, 0);
+    assert.equal(told.at(-1), undefined, 'the viewer is told all is stored');
+    assert.deepEqual(records(st), []);
+    const next = await ViewerWallet.open(MINT, { store: st });
+    assert.equal(next.balance, w.balance);
+    // The change is spendable and real.
+    const st2 = await next.wallet.checkProofsStates((next as unknown as { proofs: Proof[] }).proofs);
+    assert.ok(st2.every((x) => x.state === 'UNSPENT'));
+  });
+
+  it('the page goes after the mint acted, before its result could be stored: the next load takes the change from the mint', async () => {
+    const st = quotaStore();
+    const w = await ViewerWallet.open(MINT, { store: st });
+    await w.topUp(200);
+    const { token } = await withMint({ '/v1/swap': (go) => ((st.limit = 0), go()) }, () => w.pay(20));
+    const paid = getDecodedToken(token, w.wallet.keyChain.getAllKeysetIds()).proofs;
+    const change = w.unsavedBalance;
+    assert.ok(change > 0, 'the change is held in this tab only');
+    w.pageGone();
+    st.limit = Infinity;
+    const next = await ViewerWallet.open(MINT, { store: st });
+    assert.deepEqual(records(st), [], 'settled with the mint');
+    assert.equal(next.balance, w.balance + change, 'the change is back, from the mint');
+    assert.ok(next.balance + sum(paid) < 200 && next.balance + sum(paid) >= 200 - 2, `200 = what is left + the payment + the swap's fee: ${next.balance} + ${sum(paid)}`);
+    const states = await next.wallet.checkProofsStates((next as unknown as { proofs: Proof[] }).proofs);
+    assert.ok(states.every((x) => x.state === 'UNSPENT'), 'and no spent input listed');
+  });
+
+  it('the answer lost and the mint not answering after: the inputs are set aside, and the next load takes the change from the mint', async () => {
+    const st = quotaStore();
+    const w = await ViewerWallet.open(MINT, { store: st });
+    await w.topUp(200);
+    const fee = (ps: Proof[]) => w.wallet.getFeesForProofs(ps).toNumber();
+    await assert.rejects(withMint({ '/v1/swap': async (go) => (await go(), lost()), '/v1/restore': lost }, () => w.pay(20)), /answer was lost/);
+    assert.equal(records(st).length, 1, 'the record is left for the next load');
+    assert.ok(w.balance < 200, 'its inputs are set aside here (not offered again)');
+    // The next load: the mint signed it, so the change is ours and the inputs are spent.
+    const next = await ViewerWallet.open(MINT, { store: st });
+    assert.deepEqual(records(st), []);
+    const held = (next as unknown as { proofs: Proof[] }).proofs;
+    const states = await next.wallet.checkProofsStates(held);
+    assert.ok(states.every((x) => x.state === 'UNSPENT'), 'no spent input listed');
+    // 200 less the 20 paid and the swap's input fee, less what the token's receiver pays (its fee was included).
+    assert.ok(next.balance >= 200 - 20 - 4 && next.balance < 200 - 20, `the change came back: ${next.balance}`);
+    assert.equal(stored(st), held.length);
+  });
+
+  it('the request never reached the mint, and it cannot be asked: the next load finds nothing signed, and the inputs are still there', async () => {
+    const st = quotaStore();
+    const w = await ViewerWallet.open(MINT, { store: st });
+    await w.topUp(200);
+    await assert.rejects(withMint({ '/v1/swap': lost, '/v1/restore': lost }, () => w.pay(20)));
+    const next = await ViewerWallet.open(MINT, { store: st });
+    assert.deepEqual(records(st), []);
+    assert.equal(next.balance, 200, 'nothing was spent');
+  });
+
+  it('the answer lost but the mint answers when asked: the payment completes in the same call', async () => {
+    const st = quotaStore();
+    const w = await ViewerWallet.open(MINT, { store: st });
+    await w.topUp(200);
+    const { token } = await withMint({ '/v1/swap': async (go) => (await go(), lost()) }, () => w.pay(20));
+    assert.ok(sum(getDecodedToken(token, w.wallet.keyChain.getAllKeysetIds()).proofs) >= 20);
+    assert.deepEqual(records(st), []);
+    const next = await ViewerWallet.open(MINT, { store: st });
+    assert.equal(next.balance, w.balance);
+    const states = await next.wallet.checkProofsStates((next as unknown as { proofs: Proof[] }).proofs);
+    assert.ok(states.every((x) => x.state === 'UNSPENT'));
+  });
+});

@@ -305,6 +305,12 @@ async function openWallet() {
   try {
     tubeMints = await TubeMints.open(config.mints ?? [config.mint], config.mint);
     ({ wallet, channels } = tubeMints.active());
+    // Storage full (audit Q2): say so, plainly, as it happens; the header shows what is not saved yet.
+    for (const m of tubeMints.mints)
+      tubeMints.wallets.get(m)!.onStorage((problem) => {
+        if (problem) alertBar(problem);
+        refreshBalance();
+      });
     // Nothing is playing yet, so settle every channel left from an earlier
     // visit (e.g. a closed tab): unused prepaid credit and change come back.
     void tubeMints.settleAll().then(refreshBalance, () => undefined);

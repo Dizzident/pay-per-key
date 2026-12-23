@@ -67,7 +67,9 @@ export class TubeMints {
   balanceText(): string {
     const held = this.inChannels;
     const spread = this.mints.filter((m) => this.wallets.get(m)!.balance > 0).length;
-    return `${this.wallets.balance}${held ? ` (+${held} in channels)` : ''}${spread > 1 ? ` at ${spread} mints` : ''}`;
+    // Given by the mint, not stored yet (storage full, audit Q2): in this tab only until there is room.
+    const unsaved = this.mints.reduce((t, m) => t + this.wallets.get(m)!.unsavedBalance, 0);
+    return `${this.wallets.balance}${held ? ` (+${held} in channels)` : ''}${unsaved ? ` (+${unsaved} not saved yet: storage full)` : ''}${spread > 1 ? ` at ${spread} mints` : ''}`;
   }
 
   get prefer() {

@@ -39,3 +39,32 @@ export async function liveViewings(): Promise<Set<string> | undefined> {
   // Pending too: a viewing asking for its lock is about to open its channel.
   return new Set([...held, ...pending].map((l) => l.name ?? '').filter((n) => n.startsWith(PREFIX)).map((n) => n.slice(PREFIX.length)));
 }
+
+/**
+ * Hold the exclusive Web Lock `name` (one nobody else asks for, so it is
+ * held at once) until the returned function is called, or the page goes.
+ * Undefined without Web Locks. The wallet holds one per mint operation
+ * written down and not finished (viewer-wallet.ts), so another tab can tell
+ * a live operation from one whose page has gone.
+ */
+export async function holdLock(name: string): Promise<(() => void) | undefined> {
+  const locks = webLocks();
+  if (!locks) return undefined;
+  let release!: () => void;
+  const released = new Promise<void>((r) => (release = r));
+  const held = await new Promise<boolean>((done) => {
+    locks.request(name, () => (done(true), released)).catch(() => done(false));
+  });
+  return held ? release : undefined;
+}
+
+/**
+ * Run `fn` holding the exclusive lock `name`, only if nobody holds it (its
+ * holder's page has gone, or it never existed): `{ ran: false }` if it is
+ * held, undefined without Web Locks (no way to tell).
+ */
+export async function ifFree<T>(name: string, fn: () => Promise<T>): Promise<{ ran: true; value: T } | { ran: false } | undefined> {
+  const locks = webLocks();
+  if (!locks) return undefined;
+  return locks.request(name, { ifAvailable: true }, async (lock) => (lock ? { ran: true as const, value: await fn() } : { ran: false as const }));
+}
