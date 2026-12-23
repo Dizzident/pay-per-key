@@ -35,7 +35,11 @@ export interface LiveOptions {
   creator: CreatorKeys;
   /** Output root, as for a video: public/<streamId> and private/<streamId>. */
   outDir: string;
-  /** Called with each segment before its entry is shown (upload it to mirrors here). Errors are logged; the entry is shown anyway. */
+  /**
+   * Called with each segment before its entry is shown (upload it to mirrors here). Its entry is shown
+   * only once this succeeds: a failure is retried (later segments wait), and a viewer is never shown a
+   * segment no mirror has (review M4). If the stream is stopped while it still fails, the stream ends before it.
+   */
   onSegment?: (s: { entry: LiveEntry; cipher: Buffer; plain: Buffer }) => Promise<void>;
   log?: (msg: string) => void;
 }
@@ -116,9 +120,11 @@ export async function startLive(opts: LiveOptions): Promise<LiveStream> {
         '-re', '-f', 'lavfi', '-i', `sine=frequency=${opts.generateTone ?? 440}`,
         ...(opts.generateSeconds ? ['-t', String(opts.generateSeconds)] : []),
       ];
-  const ff = spawn(
-    'ffmpeg',
-    [
+  // ffmpeg ends with this process however it ends, a crash or kill -9 included (review M2): a shell holds
+  // its stdin, and when that closes (stop() closes it; the system does when this process dies) it sends
+  // ffmpeg SIGTERM, on which ffmpeg finishes the segment it is on. (SIGTERM, not SIGINT: a background job
+  // of a non-interactive shell starts with SIGINT ignored, and with /dev/null for stdin: hence fd 3.)
+  const ffArgs = [
       '-hide_banner', '-loglevel', 'error', '-y',
       ...input,
       '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p',
@@ -127,9 +133,9 @@ export async function startLive(opts: LiveOptions): Promise<LiveStream> {
       '-f', 'hls', '-hls_time', String(S), '-hls_list_size', '0', '-hls_playlist_type', 'event',
       '-hls_segment_filename', join(work, 'seg%05d.ts'),
       join(work, 'live.m3u8'),
-    ],
-    { stdio: ['pipe', 'ignore', 'pipe'] },
-  );
+  ];
+  const ff = spawn('sh', ['-c', 'exec 3<&0; ffmpeg "$@" </dev/null 3<&- & f=$!; (cat <&3 >/dev/null; kill -TERM $f) >/dev/null 2>&1 & wait $f', 'sh', ...ffArgs], { stdio: ['pipe', 'ignore', 'pipe'] });
+  ff.stdin.on('error', () => undefined); // (the shell gone first)
   let stderr = '';
   ff.stderr.on('data', (d: Buffer) => void (stderr = (stderr + d.toString()).slice(-2000)));
   const exited = new Promise<number | null>((resolve) => ff.on('close', (code) => resolve(code)));
@@ -149,11 +155,16 @@ export async function startLive(opts: LiveOptions): Promise<LiveStream> {
     await writeFile(join(publicDir, liveSegmentUri(index)), cipher);
     keys.push(Buffer.from(key).toString('hex'));
     await writeAtomic(join(privateDir, 'keys.json'), JSON.stringify({ contentId: streamId, keys }), 0o600);
-    const entry: LiveEntry = { type: 'live-entry', streamId, index, duration: seg.duration, iv: Buffer.from(iv).toString('hex'), cipherSha256: sha256Hex(cipher), plainSha256: sha256Hex(plain) };
-    try {
-      await opts.onSegment?.({ entry, cipher, plain });
-    } catch (e) {
-      log(`segment ${index}: upload failed (${(e as Error).message}); shown anyway`);
+    const entry: LiveEntry = { type: 'live-entry', streamId, index, duration: seg.duration, iv: Buffer.from(iv).toString('hex'), cipherSha256: sha256Hex(cipher), plainSha256: sha256Hex(plain), madeAt: Math.floor(Date.now() / 1000) };
+    for (let attempt = 1; opts.onSegment; attempt++) {
+      try {
+        await opts.onSegment({ entry, cipher, plain });
+        break;
+      } catch (e) {
+        if (!polling) throw new Error(`segment ${index} could not be uploaded (${(e as Error).message}): the stream ends before it`);
+        log(`segment ${index}: upload failed (${(e as Error).message}); trying again, later segments wait`);
+        await new Promise((r) => setTimeout(r, Math.min(5000, 500 * attempt)));
+      }
     }
     entries.push(sign(entry, opts.creator));
     await writeWindow();
@@ -163,17 +174,26 @@ export async function startLive(opts: LiveOptions): Promise<LiveStream> {
   let polling = true;
   const poll = (async () => {
     const file = join(work, 'live.m3u8');
-    for (;;) {
-      const finished = !polling;
-      const listed = listedSegments(await readFile(file, 'utf8').catch(() => ''));
-      for (const seg of listed.slice(entries.length)) await take(seg);
-      if (finished) return;
-      await new Promise((r) => setTimeout(r, 200));
+    try {
+      for (;;) {
+        const finished = !polling;
+        const listed = listedSegments(await readFile(file, 'utf8').catch(() => ''));
+        for (const seg of listed.slice(entries.length)) await take(seg);
+        if (finished) return;
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    } catch (e) {
+      // Nothing more can be shown in order: end the stream at the entries shown, rather than leave ffmpeg
+      // running with no one taking its segments (review M2).
+      log(`stream ${streamId.slice(0, 8)}…: ${(e as Error).message}; ending it`);
+      polling = false;
+      ff.stdin.end();
     }
   })();
 
   const done = (async () => {
     const code = await exited;
+    ff.stdin.end(); // (the shell's watcher, when ffmpeg ended by itself)
     polling = false;
     try {
       await poll; // the rest of what ffmpeg listed, the last segment included
@@ -200,7 +220,7 @@ export async function startLive(opts: LiveOptions): Promise<LiveStream> {
     firstSegment,
     done,
     async stop() {
-      if (ff.exitCode === null) ff.stdin.end('q'); // ffmpeg's own quit: it finishes the segment it is on
+      ff.stdin.end(); // ffmpeg is sent SIGTERM: it finishes the segment it is on
       await done.catch(() => undefined);
     },
   };

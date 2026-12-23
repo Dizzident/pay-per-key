@@ -45,6 +45,12 @@ export interface LiveEntry {
   iv: string;
   cipherSha256: string;
   plainSha256: string;
+  /**
+   * When the segment was made (Unix seconds, the creator's clock). A viewer
+   * joins only a stream whose newest entry is recent, so a stream that died
+   * without its end record (a crash) is not sold as live (review M2).
+   */
+  madeAt: number;
 }
 
 export interface LiveEnd {
@@ -101,9 +107,17 @@ export function verifyLiveEntry(s: Signed<LiveEntry>, start: LiveStart): Check<L
   // ffmpeg cuts at forced keyframes: a segment is about its length, the last one shorter.
   if (!(b.duration > 0 && b.duration <= start.segmentSeconds * 2)) return { ok: false, reason: 'malformed duration' };
   if (!HEX32.test(b.iv) || !HEX64.test(b.cipherSha256) || !HEX64.test(b.plainSha256)) return { ok: false, reason: 'malformed entry' };
+  if (!Number.isSafeInteger(b.madeAt) || b.madeAt <= 0) return { ok: false, reason: 'malformed time' };
   if (!signedBy(s, start.creator)) return { ok: false, reason: 'bad signature' };
   return { ok: true, value: b };
 }
+
+/**
+ * How long a stream may go without a new segment before a viewer treats it as
+ * stopped: it neither joins it nor buys more of it, and settles (review M2).
+ * Generous to a creator's slow upload; short next to a viewer's patience.
+ */
+export const liveStaleSeconds = (start: LiveStart) => Math.max(20, start.segmentSeconds * 6);
 
 export function verifyLiveEnd(s: Signed<LiveEnd>, start: LiveStart): Check<LiveEnd> {
   const b = s?.body;

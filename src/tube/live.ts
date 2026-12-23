@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 import { sha256Hex } from '../lib/crypto.ts';
 import type { ContentTerms } from '../lib/keyserver.ts';
 import { startLive, type LiveStream } from '../lib/live-packager.ts';
-import { KIND, liveEvent, now, pubkeyOf, sign, uploadBlob, type LiveInfo, type RelayPool } from './nostr.ts';
+import { KIND, LIVE_REFRESH_SEC, LIVE_TTL_SEC, liveEvent, now, pubkeyOf, sign, uploadBlob, type LiveInfo, type RelayPool } from './nostr.ts';
 import { behalf, creatorDir, keyServerUrl, reportPublish, withFreshPins, type Creator } from './publish.ts';
 
 const run = promisify(execFile);
@@ -67,7 +67,8 @@ export async function goLive(c: Creator, o: GoLiveOptions): Promise<LiveHandle> 
   const segmentSeconds = o.segmentSeconds ?? 4;
   /** To every mirror at once; the mirrors that took it (none: an error). */
   const upload = async (bytes: Uint8Array, type: string, sha: string, what: string) => {
-    const results = await Promise.all(o.blossoms.map((b) => uploadBlob(b, bytes, type, sha, c.nostrSk, what).then(() => b, (e: Error) => (log(`  ${what} -> ${b}: failed (${e.message})`), undefined))));
+    // (A hung mirror must not hold the stream: the packager retries a segment no mirror took.)
+    const results = await Promise.all(o.blossoms.map((b) => uploadBlob(b, bytes, type, sha, c.nostrSk, what, Math.max(10_000, segmentSeconds * 3000)).then(() => b, (e: Error) => (log(`  ${what} -> ${b}: failed (${e.message})`), undefined))));
     const ok = results.filter((b): b is string => !!b);
     if (!ok.length) throw new Error(`no mirror took ${what}`);
     return ok;
@@ -108,6 +109,8 @@ export async function goLive(c: Creator, o: GoLiveOptions): Promise<LiveHandle> 
   let lastAt = 0;
   const announce = async (status: LiveInfo['status'], ends?: number) => {
     const template = liveEvent({
+      // While live, the announcement lapses unless refreshed: a stream that dies without its end is not listed for long.
+      ...(status === 'live' ? { expires: now() + LIVE_TTL_SEC } : {}),
       streamId: stream.streamId,
       title: o.title,
       summary: o.summary,
@@ -130,6 +133,14 @@ export async function goLive(c: Creator, o: GoLiveOptions): Promise<LiveHandle> 
   };
   const announced = stream.firstSegment.then(() => announce('live'));
   announced.catch(() => {});
+  let refresh: ReturnType<typeof setInterval> | undefined;
+  void announced.then(() => {
+    if (ended) return;
+    refresh = setInterval(() => void announce('live').catch((e: Error) => log(`refreshing the announcement: ${e.message}`)), LIVE_REFRESH_SEC * 1000);
+  }, () => undefined);
+  let ended = false;
+  // (Each version's time is later than the one before, so a refresh in flight never outlives 'ended'.)
+  void stream.done.catch(() => undefined).finally(() => ((ended = true), clearInterval(refresh)));
   const done = stream.done.then(async (end) => {
     await announced.catch(() => undefined);
     await announce('ended', now());

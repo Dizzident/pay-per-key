@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { appendFile, mkdir, readFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { P2PKBuilder, PaymentRequest, deserializeProofs, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
@@ -481,18 +481,45 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       return r ? r.route(req, path, send) : false;
     }
 
-    /** `live`: a stream being made (lib/live-packager.ts): every key at one price, and keys added as segments are. */
-    type Content = { manifest: SignedManifest['manifest']; keys: string[]; terms: ContentTerms; live?: { price: number; readAt: number } };
+    /**
+     * `live`: a stream being made (lib/live-packager.ts): every key at one price, and keys added as segments
+     * are. `seen`: the version of keys.json last read; `reading`: the read in flight, shared by every request
+     * waiting on it.
+     */
+    type Content = { manifest: SignedManifest['manifest']; keys: string[]; terms: ContentTerms; live?: { price: number; seen?: string; reading?: Promise<void> } };
     const cache = new Map<string, Content>();
-    const readKeys = async (contentId: string) => (JSON.parse(await readFile(join(opts.outDir, 'private', contentId, 'keys.json'), 'utf8')) as { keys: string[] }).keys;
-    /** `index`: the key asked for. A stream's keys are read again when it is not known yet (at most every 100 ms). */
+    const keysFile = (contentId: string) => join(opts.outDir, 'private', contentId, 'keys.json');
+    const readKeys = async (contentId: string) => (JSON.parse(await readFile(keysFile(contentId), 'utf8')) as { keys: string[] }).keys;
+    /** A stream's keys again, if keys.json has changed (the packager replaces it whole): one read at a time. */
+    function refreshKeys(contentId: string, c: Content): Promise<void> {
+      const live = c.live!;
+      live.reading ??= (async () => {
+        try {
+          const st = await stat(keysFile(contentId));
+          const version = `${st.ino}:${st.mtimeMs}:${st.size}`;
+          if (version !== live.seen) {
+            c.keys = await readKeys(contentId);
+            live.seen = version;
+          }
+        } catch {
+          /* keep what we have */
+        } finally {
+          live.reading = undefined;
+        }
+      })();
+      return live.reading;
+    }
+    /**
+     * `index`: the key asked for. A stream's keys are read again when that one is not known yet. A viewer
+     * learns of a segment only after its key is in keys.json, so a read that starts after the request
+     * finds it. The one in flight may have started before: hence a second (review M3: a timer between
+     * reads answered 404 for keys that existed).
+     */
     async function load(contentId: string, index?: number): Promise<Content | undefined> {
       if (!/^[0-9a-f]{32}$/.test(contentId)) return undefined;
       const known = cache.get(contentId);
-      if (known?.live && index !== undefined && known.keys[index] === undefined && Date.now() - known.live.readAt >= 100) {
-        known.live.readAt = Date.now();
-        known.keys = await readKeys(contentId).catch(() => known.keys);
-      }
+      if (known?.live && index !== undefined)
+        for (let i = 0; i < 2 && known.keys[index] === undefined; i++) await refreshKeys(contentId, known);
       if (known) return known;
       const terms = await readFile(join(opts.outDir, 'private', contentId, 'terms.json'), 'utf8').then((t) => JSON.parse(t) as ContentTerms, (): ContentTerms => ({}));
       try {
@@ -505,7 +532,9 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       }
       try {
         const start = (JSON.parse(await readFile(join(opts.outDir, 'public', contentId, 'start.json'), 'utf8')) as Signed<LiveStart>).body;
-        const entry: Content = { manifest: liveManifest(start), keys: await readKeys(contentId), terms, live: { price: start.price, readAt: Date.now() } };
+        const entry: Content = { manifest: liveManifest(start), keys: [], terms, live: { price: start.price } };
+        await refreshKeys(contentId, entry);
+        if (!entry.live!.seen) return undefined;
         cache.set(contentId, entry);
         return entry;
       } catch {
@@ -513,13 +542,34 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       }
     }
 
-    /** A stream's window (public/<id>/live.json, rewritten by the packager), read at most every 200 ms. */
-    const windows = new Map<string, { at: number; window: Promise<LiveWindow | undefined> }>();
+    /**
+     * A stream's window (public/<id>/live.json, rewritten whole by the packager): looked at at most every
+     * 200 ms, and parsed again only when it has changed. Only streams that exist are kept, and at most
+     * WINDOWS of them, the least recently asked for going first (review C2: every made-up ID was kept).
+     */
+    const WINDOWS = 1000;
+    const windows = new Map<string, { at: number; version?: string; window: Promise<LiveWindow | undefined> }>();
     function liveWindow(streamId: string): Promise<LiveWindow | undefined> {
       const w = windows.get(streamId);
-      if (w && Date.now() - w.at < 200) return w.window;
-      const window = readFile(join(opts.outDir, 'public', streamId, 'live.json'), 'utf8').then((t) => JSON.parse(t) as LiveWindow, () => undefined);
-      windows.set(streamId, { at: Date.now(), window });
+      if (w) {
+        windows.delete(streamId); // (to the back: most recently asked for)
+        windows.set(streamId, w);
+        if (Date.now() - w.at < 200) return w.window;
+      }
+      const file = join(opts.outDir, 'public', streamId, 'live.json');
+      const at = Date.now();
+      const window = (async () => {
+        const st = await stat(file).catch(() => undefined);
+        if (!st) return void windows.delete(streamId);
+        const version = `${st.ino}:${st.mtimeMs}:${st.size}`;
+        if (w?.version === version) return w.window;
+        const parsed = await readFile(file, 'utf8').then((t) => JSON.parse(t) as LiveWindow, () => undefined);
+        const now = windows.get(streamId);
+        if (parsed && now?.at === at) now.version = version;
+        return parsed;
+      })();
+      windows.set(streamId, { at, version: w?.version, window });
+      while (windows.size > WINDOWS) windows.delete(windows.keys().next().value!);
       return window;
     }
 

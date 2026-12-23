@@ -86,3 +86,10 @@ Live is an opt-in mode, and what it links is labelled. Where live needs a looser
   - `docs/LIVE.md` covers the design, what live links party by party, the costs (a channel per 16 keys, the give-away at a closed tab), the measured numbers, and what is not done yet.
   - Labels: the viewer's watch page has a live note, and `tube:live` tells the creator what live keeps online.
   - **Fixed (found writing the docs):** opening a stream asked the relay for that creator's streams again, which would have told the relay which stream was opened. It now asks only when the stream is not already known from the listing, as for videos.
+- 2026-12-23, review round 1 (docs/REVIEW-LIVE-2026-12-23.md):
+  - An independent review found no regressions to the video path. In the new live feature it found M1–M4 (money), P1–P4 (privacy) and C1–C8 (correctness); all are fixed.
+  - Tests that failed before: `test/review-live-locked`, `keys-race`, `upload`, `window-map` (run with `--expose-gc`) and `comments`. The budget test now checks the chosen design: stop at the budget, offer to keep watching.
+  - A `kill -9` experiment: before the fix ffmpeg kept running; after it, ffmpeg is gone within 3 s.
+  - The live smoke gained the budget stop, keeping on, and an ended stream refused by its link.
+  - The two live linkability scenarios still pass on both mints.
+  - A bug in the fix was caught by the budget test: the stop reason starts with "segment N:", so the page's check missed it.

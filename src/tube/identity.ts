@@ -356,4 +356,9 @@ export class IdentityBook {
   addresses(pubkey: string, d: string, kind: number = KIND.video): string[] {
     return this.expand([pubkey]).map((k) => `${kind}:${k}:${d}`);
   }
+
+  /** The same for what the watch page shows: a video, or a stream (kind 30311) in a video's shape. Its comments are under these. */
+  addressesOf(v: { pubkey: string; d: string; event: { kind: number } }): string[] {
+    return this.addresses(v.pubkey, v.d, v.event.kind);
+  }
 }

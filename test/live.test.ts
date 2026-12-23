@@ -32,7 +32,7 @@ const start: LiveStart = {
   segmentSeconds: 2,
   price: 1,
 };
-const entry = (index: number): LiveEntry => ({ type: 'live-entry', streamId: start.streamId, index, duration: 2, iv: '0'.repeat(32), cipherSha256: 'c'.repeat(64), plainSha256: 'd'.repeat(64) });
+const entry = (index: number): LiveEntry => ({ type: 'live-entry', streamId: start.streamId, index, duration: 2, iv: '0'.repeat(32), cipherSha256: 'c'.repeat(64), plainSha256: 'd'.repeat(64), madeAt: Math.floor(Date.now() / 1000) });
 
 describe('live records', () => {
   it('a start, its entries and its end check out when the creator signed them', () => {

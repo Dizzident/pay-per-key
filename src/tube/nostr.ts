@@ -484,6 +484,8 @@ export interface LiveInfo {
   status: 'planned' | 'live' | 'ended';
   starts: number;
   ends?: number;
+  /** NIP-40: a 'live' announcement lapses unless the creator refreshes it (a stream that died without saying so). */
+  expires?: number;
   hashtags: string[];
   /** sha256 of the signed start record (lib/live.ts): the announcement pins it, as a video's pins its manifest. */
   startSha256: string;
@@ -508,6 +510,7 @@ export function liveEvent(v: {
   status: LiveInfo['status'];
   starts: number;
   ends?: number;
+  expires?: number;
   image?: string[];
   startSha256: string;
   startUrls: string[];
@@ -528,6 +531,7 @@ export function liveEvent(v: {
       ['status', v.status],
       ['starts', String(v.starts)],
       ...(v.ends !== undefined ? [['ends', String(v.ends)]] : []),
+      ...(v.expires !== undefined ? [['expiration', String(v.expires)]] : []),
       ['alt', `Pay-per-key live stream: ${v.title}. Encrypted; keys are sold per segment over HTTP 402.`],
       ['imeta', `url ${url}`, `x ${v.startSha256}`, `m ${LIVE_START_MIME}`, ...(v.image ?? []).map((u) => `image ${u}`), ...fallbacks.map((u) => `fallback ${u}`), 'service blossom'],
       ...[PPK_TAG, ...v.hashtags].map((t) => ['t', t.toLowerCase()]),
@@ -564,6 +568,7 @@ export function parseLive(ev: NostrEvent): LiveInfo | undefined {
     status: status === 'live' || status === 'ended' ? status : 'planned',
     starts: Number(tagValue(ev, 'starts') ?? ev.created_at),
     ...(Number.isFinite(ends) && ends > 0 ? { ends } : {}),
+    ...(Number(tagValue(ev, 'expiration')) > 0 ? { expires: Number(tagValue(ev, 'expiration')) } : {}),
     hashtags: tagValues(ev, 't').filter((x) => x !== PPK_TAG),
     startSha256: sha,
     startUrls: [...get('url'), ...get('fallback')],
@@ -573,6 +578,16 @@ export function parseLive(ev: NostrEvent): LiveInfo | undefined {
     commission: { max: Number.isFinite(max) && max > 0 ? Math.min(max, 100) : 0, sites: (t?.slice(2) ?? []).filter((s) => /^[0-9a-f]{64}$/.test(s)) },
   };
 }
+
+/** A 'live' announcement is refreshed this often, and lapses this long after (NIP-40). */
+export const LIVE_REFRESH_SEC = 300;
+export const LIVE_TTL_SEC = 900;
+/**
+ * Live now: said so, and said recently. Without an expiration (another client's), NIP-53's rule: a
+ * 'live' event not updated for an hour has ended.
+ */
+export const isLiveNow = (l: LiveInfo, nowSec = Math.floor(Date.now() / 1000)) =>
+  l.status === 'live' && (l.expires !== undefined ? l.expires > nowSec : l.event.created_at > nowSec - 3600);
 
 /** An imeta tag's space-separated "key value" fields (NIP-92). */
 const imetaFields = (t: string[]) => t.slice(1).filter((f) => f.includes(' ')).map((f) => [f.slice(0, f.indexOf(' ')), f.slice(f.indexOf(' ') + 1)] as const);
@@ -600,11 +615,11 @@ export function commentEvent(video: VideoInfo, text: string, relayHint = ''): Om
     content: text,
     tags: [
       ['A', video.address, relayHint],
-      ['K', String(KIND.video)],
+      ['K', String(video.event.kind)], // (a video's, or a stream's: NIP-22's root kind)
       ['P', video.pubkey],
       ['a', video.address, relayHint],
       ['e', video.event.id, relayHint],
-      ['k', String(KIND.video)],
+      ['k', String(video.event.kind)],
       ['p', video.pubkey],
     ],
   };
@@ -640,9 +655,10 @@ export interface BlobDescriptor {
 }
 
 /** PUT a blob to a Blossom server (BUD-02). */
-export async function uploadBlob(server: string, bytes: Uint8Array, type: string, sha256: string, skHex: string, what = 'blob'): Promise<BlobDescriptor> {
+export async function uploadBlob(server: string, bytes: Uint8Array, type: string, sha256: string, skHex: string, what = 'blob', timeoutMs?: number): Promise<BlobDescriptor> {
   const res = await fetch(`${server.replace(/\/$/, '')}/upload`, {
     method: 'PUT',
+    ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
     headers: { Authorization: blossomAuth(skHex, sha256, what), 'Content-Type': type, 'X-SHA-256': sha256 },
     body: bytes as BodyInit,
   });

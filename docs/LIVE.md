@@ -17,31 +17,36 @@ A video's manifest lists every segment and is signed once, and its ID hashes the
 | Record | Signed | What it holds | Where viewers get it |
 |---|---|---|---|
 | Start | once | the stream ID (random), title, key server, mints, unit, segment length, price | the mirrors, by hash; the NIP-53 announcement pins the hash, as a video's announcement pins its manifest |
-| Entry | per segment | index, duration, IV, cipher hash, plain hash | the key server's window, `GET /live/<id>[?from=n]` |
+| Entry | per segment | index, duration, IV, cipher hash, plain hash, when it was made | the key server's window, `GET /live/<id>[?from=n]` |
 | End | once | how many segments | the same window |
 
 - Each record's body names its type, so a signature over one kind of record can't pass for another kind, or for a video's manifest.
 - Each entry is checked on its own: whoever serves the window need not be trusted. An entry that fails its check stops the viewing, and nothing more is bought.
 
-**The packager** (`src/lib/live-packager.ts`) runs ffmpeg in real time (`-re`). For each finished segment, in this order:
+**The packager** (`src/lib/live-packager.ts`) runs ffmpeg in real time (`-re` for files and generated video; a camera, `--input /dev/video0`, runs at its own pace). For each finished segment, in this order:
 1. a new key and IV, and the key stored, so the key server can sell it;
-2. the encrypted bytes uploaded to the creator's mirrors;
+2. the encrypted bytes uploaded to the creator's mirrors, each upload with a time limit. This must succeed on at least one mirror: a failure is retried, and later segments wait;
 3. the signed entry added to the window.
 
-A viewer learns of a segment only in step 3, by which time its bytes and key exist.
+A viewer learns of a segment only in step 3, by which time its key and its bytes on a mirror exist. ffmpeg stops when the packager does, however that happens (a crash or `kill -9` included): a shell watches the packager's end of a pipe. Ctrl-C, SIGTERM and SIGHUP end the stream properly, with the end record and the announcement marked ended.
 
-**The key server** reads a stream's keys again when a key it doesn't have yet is asked for (at most every 100 ms), and serves the window from the packager's file. Every key has the price in the start record.
+**The key server** reads a stream's keys again when a key it doesn't have yet is asked for, if keys.json has changed. There is one read at a time, shared by every request waiting for it, and a second read if the one in flight began before the request. It serves the window from the packager's file, parsed again only when the file changes, and keeps at most 1,000 windows, of streams that exist. Every key has the price in the start record.
 
-**The announcement** is a NIP-53 live activity (kind 30311), `status` live, then ended. It carries no `streaming` tag: a stock NIP-53 client would try to play the stream, and it can only be played by paying for its keys. It goes out once the first segment can be watched. Site relays judge streams by the same rules as videos.
+**The announcement** is a NIP-53 live activity (kind 30311), `status` live, then ended. It carries no `streaming` tag: a stock NIP-53 client would try to play the stream, and it can only be played by paying for its keys. It goes out once the first segment can be watched.
+
+While live, it carries a NIP-40 `expiration` 15 minutes ahead and is refreshed every 5 minutes. A stream that dies without saying so drops off Live now within 15 minutes. An announcement with no expiration counts as ended an hour after its last update, as NIP-53 suggests. Site relays judge streams by the same rules as videos.
 
 **The viewer** uses the same watch page as for videos (`src/web/tube/app.ts`):
 - The start record stands where a video's manifest would.
-- The viewer joins at the newest few entries, and polls the window every half segment.
-- Each entry is checked, then added to the session (`KeySession.extend`).
-- The playlist is written afresh from the checked entries each time hls.js reloads it (`payingLoader`'s `playlists`). It has no `#EXT-X-ENDLIST` until the end record says every entry is in.
-- Keys are bought exactly as for a video: per segment, or by channel signature.
-- Settling at the last key waits for the end record.
-- Sites don't sponsor streams; a site's sponsorship is per video.
+- **Joining:** the viewer joins at the newest few entries. It does not join a stream that has ended, or whose newest segment is older than 6 segments (at least 20 s) by the key server's clock: what it would sell is its last few segments, old.
+- **Polling:** it polls the window every quarter segment (at least 500 ms), from the first play and not while paused. Each entry is checked, then added to the session (`KeySession.extend`). An entry out of order stops the viewing, as a failed check does.
+- **A stalled stream:** with no new segment for that long, the stream has stopped without saying so (a crash, or a key server withholding the end record). Nothing more is bought, and the viewing settles.
+- **The playlist** is written afresh from the checked entries each time hls.js reloads it (`payingLoader`'s `playlists`). It has no `#EXT-X-ENDLIST` until the end record says every entry is in.
+- **Paying:** keys are bought per segment or by channel signature, as for a video. They are not bought by prepaid batch: a batch covers the rest of what is watched, a stream has no rest to bound it, and its unused keys, locked to the creator, could not come back. With "Prepaid batch" chosen, a stream is paid by channel, and the page says so.
+- **The budget:** it covers one viewing. At the budget, buying stops, and the page offers "Keep watching: another N sat". That is a new viewing from the newest segment, after this one's channel settles.
+- **Settling:** settling at the last key waits for the end record. If the last key was bought before the end record came, it settles when the record comes.
+- **No sponsorship or release agents:** sites don't sponsor streams (a site's sponsorship is per video). The page does not ask for seeder offers or release agents for a stream: there are none, and asking would name the stream to the relay.
+- **Navigation:** a stream page left while it loads starts nothing: no session, no polling.
 
 ## What it links
 
@@ -49,15 +54,15 @@ Live links what a video of the same length links. Party by party:
 
 | Party | Sees for a live viewing | Compared with a video |
 |---|---|---|
-| Key server | key purchases; the channel (by default, mode `channel`); when the viewer joined and left; window polls carrying `from` = the next index the viewer needs | The same. The polls tell it the viewer's position, which its key sales already tell it. Through OHTTP (the default), the polls carry no IP. |
+| Key server | key purchases; the channel (by default, mode `channel`); when the viewer joined and left; window polls while it plays, carrying `from` = the next entry the viewer lacks (the live edge for everyone watching live) | The same, plus the polls. They show how long the stream played, not paused, which its key sales already show. Through OHTTP (the default), the polls carry no IP. Where a viewing stops at its budget, it shows the budget, a lasting setting, when it is not the default (as on a video longer than the budget, but here on almost every long viewing). |
 | Mint | channel funding and closing swaps, through OHTTP | The same, but more often: a channel holds 16 keys, so a long stream opens one per 16 segments (32 s at 2-s segments, about a minute at 4 s). |
 | Mirrors | segment fetches by hash, with the viewer's IP | The same as a video's segments. |
-| Relays | the list of live streams (all of them, not per stream) | The same as the video list. The watch page doesn't ask the relay again when opened from the listing: an early version did, which would have told the relay which creator's stream was opened (found and fixed in Phase 4). |
+| Relays | the list of live streams (all of them); then, with the viewer's IP over WebSocket, the stream's comments (by its address) | The same as a video, minus two queries a video page makes and a stream page does not (seeder offers and release agents, both by the video's ID). The watch page doesn't ask the relay for a stream it already knows from the listing: an early version did. |
 
 The watch page says this to the viewer: "The key server sees when you joined and left, as it does for a video."
 
 The linkability model checks this (`test/linkability.test.ts`, on the plain and rerandomizing mints):
-- **A stream watched to its end** between two videos: no observer links anything more than for online payment, and nothing is sent for the stream once the next viewing has begun.
+- **A stream watched to its end** between two videos: no observer links anything more than for online payment, and nothing is sent for the stream once the next viewing has begun. (The model drives its own loop; in the app, the same holds because a page left while it loads starts nothing.)
 - **A stream left mid-stream:** the tab is closed, and the channel is given away at pagehide. It links nothing more.
 
 ## What it costs, and the trade-offs
@@ -84,6 +89,10 @@ The linkability model checks this (`test/linkability.test.ts`, on the plain and 
 | Keys bought before the stream ended | yes, every segment as it appeared |
 | 18 keys | 25 sat: 18 for keys, 7 in fees for 2 channels |
 | After the end | the channels are closed and forgotten, the change is back, and the stream is no longer under Live now |
+
+## Review, 2026-12-23
+
+An independent review found 4 money issues, 4 privacy issues and 8 correctness issues in the first version. None were regressions to the video path. All are fixed, each with a test that failed before (`test/review-live-*.test.ts`) or a check in the live smoke. See [REVIEW-LIVE-2026-12-23.md](REVIEW-LIVE-2026-12-23.md).
 
 ## Not done yet
 

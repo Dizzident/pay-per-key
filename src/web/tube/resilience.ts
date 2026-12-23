@@ -107,7 +107,8 @@ export class TubeMints {
     if (offered?.length) accepted = accepted.filter((x) => offered.map(normalizeMint).includes(x));
     const ours = this.mints.filter((x) => accepted.includes(x));
     if (!ours.length) return `The creator accepts ecash only from ${m.mints.join(', ')}${offered ? ` (right now: ${offered.join(', ')})` : ''}; this site's wallet has none of those.`;
-    const price = Math.max(...m.segments.map((s) => s.price));
+    // (A stream's segments are filled in as they are made: the array has holes before the viewer joined. Review C6.)
+    const price = Math.max(0, ...m.segments.filter(Boolean).map((s) => s.price));
     // One that can pay a key; failing that, the fullest accepted one (the viewer tops it up).
     const mint = chooseMint(this.wallets.balances(), ours, price, this.prefer || undefined) ?? chooseMint(this.wallets.balances(), ours, 0)!;
     const w = this.wallets.get(mint)!;

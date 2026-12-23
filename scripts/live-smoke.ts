@@ -1,9 +1,11 @@
 /**
  * Browser check of live streams (docs/LIVE.md): a stream started here is
  * found on the home page, watched while it is being made (keys bought by
- * channel as segments appear), and played to its end, where the channel
- * settles and its change comes back. Runs with the default network privacy
- * (the stream's window and keys through the OHTTP relay).
+ * channel as segments appear) until the viewer's budget is spent, watched on
+ * at the viewer's choice, and played to its end, where the channel settles
+ * and its change comes back; once ended, it is neither listed nor sold.
+ * Runs with the default network privacy (the stream's window and keys
+ * through the OHTTP relay).
  * Needs `npm run tube:demo` running from this checkout.
  * Usage: tsx scripts/live-smoke.ts [browserPath] [screenshotDir]
  */
@@ -15,7 +17,9 @@ const shots = process.argv[3] ?? '.';
 const APP = 'http://127.0.0.1:8090/';
 const TITLE = `Live smoke ${new Date().toISOString().slice(11, 19)}`;
 const SEGMENT = 2;
-const SECONDS = 40;
+const SECONDS = 60;
+/** The viewer's budget per viewing: spent mid-stream (review C1). */
+const BUDGET = 10;
 
 let failures = 0;
 const expect = (ok: boolean, what: string) => {
@@ -49,7 +53,7 @@ const channelsIn = (p: Page) => p.evaluate(() => Object.entries(localStorage).fi
 const logText = (p: Page) => p.evaluate(() => document.querySelector('.panel ol.log')?.textContent ?? '');
 
 await page.goto(APP);
-await page.evaluate(() => (localStorage.clear(), localStorage.setItem('tube:mode', JSON.stringify('channel'))));
+await page.evaluate((b) => (localStorage.clear(), localStorage.setItem('tube:mode', JSON.stringify('channel')), localStorage.setItem('tube:budget', JSON.stringify(b))), BUDGET);
 await page.reload();
 await page.click('#topup');
 await page.waitForFunction(() => Number(document.querySelector('#balance')?.textContent) >= 100, null, { timeout: 30_000 });
@@ -67,6 +71,7 @@ await page.waitForSelector('.checks li:has-text("Start record matches")', { time
 expect(true, 'the start record matches the announcement and its signature checks');
 const liveNote = await page.locator('.checks li', { hasText: 'Live: keys are bought' }).innerText();
 expect(/closing the tab mid-stream gives what is left/.test(liveNote), `the page says what leaving costs: ${liveNote.slice(0, 120)}…`);
+expect(new RegExp(`budget of ${BUDGET} sat covers about ${BUDGET * SEGMENT} s`).test(liveNote), 'and how much of the stream the budget covers');
 await page.waitForSelector('video[data-ready]', { timeout: 60_000 });
 await page.evaluate(() => {
   const v = document.querySelector('video')!;
@@ -94,6 +99,21 @@ const behind = await page.evaluate(() => {
 });
 expect(Number.isFinite(behind), `buffered ${behind.toFixed(1)} s ahead of what plays`);
 
+// The budget is spent mid-stream: buying stops, and the viewer may choose to go on (a new viewing, from the newest segment).
+await page.waitForSelector('button.keep-watching', { timeout: 60_000 }).catch(() => undefined);
+const keys1 = await verified();
+expect((await page.locator('button.keep-watching').count()) === 1 && keys1 === BUDGET, `the budget stops the viewing at ${BUDGET} keys (${keys1}), and offers to keep watching: ${await page.locator('.status').innerText()}`);
+await page.click('button.keep-watching');
+await page.waitForSelector('video[data-ready]', { timeout: 60_000 });
+await page.evaluate(() => {
+  const v = document.querySelector('video')!;
+  v.muted = true;
+  return v.play();
+});
+await page.waitForFunction(() => document.querySelectorAll('.strip .cell.verified').length >= 1, null, { timeout: 30_000 });
+const joined2 = Number((await page.locator('.strip .cell').first().getAttribute('title'))?.match(/segment (\d+)/)?.[1]);
+expect(joined2 >= joined + BUDGET, `kept watching from the newest segments (segment ${joined2}), not where the budget stopped (${joined + BUDGET})`);
+
 // The stream ends: the player reaches the end, the viewing settles, the change comes back.
 await cliDone;
 expect(/^ended /m.test(out), `the stream ended: ${out.match(/^ended .* after (\d+) segments/m)?.[1]} segments`);
@@ -107,17 +127,24 @@ const cells = await page.$$eval('.strip .cell', (cs) => cs.map((c) => c.classNam
 expect(cells.length > 0 && cells.every((c) => c === 'verified'), `every segment from where the viewer joined was bought and verified (${cells.map((c) => c[0]).join('')})`);
 expect((await channelsIn(page)) === 0, 'the channel closed and was forgotten');
 const end = Number(await page.locator('#balance').innerText());
-const keys = cells.length;
 // Each channel holds 16 keys; each costs about 4 sat of mint fees (open, close, sweeps).
-const channels = ((await logText(page)).match(/opened a payment channel/g) ?? []).length;
-expect(channels === Math.ceil(keys / 16), `${channels} channel(s) for ${keys} keys, 16 to a channel`);
-expect(start - end >= keys && start - end <= keys + 4 * channels, `paid ${start - end} sat for ${keys} keys at 1 sat, plus fees for ${channels} channel(s): the change came back`);
+const channels2 = ((await logText(page)).match(/opened a payment channel/g) ?? []).length;
+expect(channels2 === Math.ceil(cells.length / 16), `${channels2} channel(s) for the ${cells.length} keys after keeping on, 16 to a channel`);
+const keys = keys1 + cells.length;
+const channels = 1 + channels2;
+expect(start - end >= keys && start - end <= keys + 4 * channels, `paid ${start - end} sat for ${keys} keys at 1 sat (${keys1} + ${cells.length}), plus fees for ${channels} channels: the change came back`);
 
 // The announcement says it ended: it is no longer listed as live.
 await page.goto(APP);
 await page.waitForSelector('.grid .card');
 await page.waitForTimeout(1500);
 expect((await page.locator('.live-now .card', { hasText: TITLE }).count()) === 0, 'once ended, it is no longer under "Live now"');
+// Opened by its link: nothing is sold of an ended stream (its last segments, old: review M2).
+const address = out.match(/^live 30311:([0-9a-f]{64}):([0-9a-f]{32})/m)!;
+await page.goto(`${APP}#/live/${address[1]}/${address[2]}`);
+await page.waitForFunction(() => /this stream has ended/.test(document.body.textContent ?? ''), null, { timeout: 30_000 }).catch(() => undefined);
+await page.waitForTimeout(2000);
+expect(/this stream has ended/.test((await page.textContent('body')) ?? '') && Number(await page.locator('#balance').innerText()) === end, 'opened by its link once ended: the page says so, and nothing is bought');
 
 console.log(errors.length ? `\npage errors:\n  ${errors.join('\n  ')}` : '\nno page errors');
 await browser.close();

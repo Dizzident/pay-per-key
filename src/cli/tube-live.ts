@@ -56,12 +56,16 @@ const live = await goLive(creator, {
   log: console.log,
 });
 let stopping = false;
-process.on('SIGINT', () => {
-  if (stopping) process.exit(130);
-  stopping = true;
-  console.log('ending the stream…');
-  void live.stop();
-});
+// Ctrl-C, a terminal closed, or a service manager's stop: the stream ends properly (its last segment, the
+// signed end record, the announcement marked ended), so viewers settle at its end (review M2). A second
+// Ctrl-C quits at once; ffmpeg stops with this process either way.
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const)
+  process.on(sig, () => {
+    if (stopping) process.exit(130);
+    stopping = true;
+    console.log('ending the stream…');
+    void live.stop();
+  });
 await live.announced;
 console.log(`live ${live.address}`);
 console.log(

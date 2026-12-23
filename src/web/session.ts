@@ -596,9 +596,11 @@ export class KeySession {
       }
     }
 
-    // 3b. Pay: a prepaid locked proof if the creator accepts them, else a fresh bearer token.
+    // 3b. Pay: a prepaid locked proof if the creator accepts them, else a fresh bearer token. Not for a
+    // stream: a batch is prepaid for the rest of what is watched, and a stream has no rest to bound it (its
+    // unused proofs, locked to the creator, would be lost: review M1). The app pays a stream by channel.
     let token: string | undefined;
-    if (this.opts.mode === 'locked' && pr.nut10?.kind === 'P2PK') {
+    if (this.opts.mode === 'locked' && !this.opts.live && pr.nut10?.kind === 'P2PK') {
       if (!this.purse || this.purse.creatorPubkey !== pr.nut10.data || this.purse.proofs.length === 0) {
         const remaining = this.left(index);
         const affordable = Math.floor((this.opts.budget - this.spent) / Math.max(price, 1));

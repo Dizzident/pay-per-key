@@ -38,8 +38,9 @@ import {
   type Profile,
   type VideoInfo,
   type LiveInfo,
+  isLiveNow,
 } from '../../tube/nostr.ts';
-import { livePlaylist, liveManifest, liveSegment, verifyLiveEnd, verifyLiveEntry, verifyLiveStart, type LiveStart, type LiveWindow, type Signed } from '../../lib/live.ts';
+import { livePlaylist, liveManifest, liveSegment, liveStaleSeconds, verifyLiveEnd, verifyLiveEntry, verifyLiveStart, type LiveStart, type LiveWindow, type Signed } from '../../lib/live.ts';
 import { commissionTerms, describePolicy, judgeVideo, sponsors, type SitePolicy } from '../../tube/site.ts';
 import { POW_COMMENT_HINT, commentPow, powFor, progressText, signWithWork, splitComments } from './pow-client.ts';
 import { cheapestFor, plan, videoValue } from '../../lib/backup-math.ts';
@@ -229,7 +230,7 @@ async function loadLive(extra: { authors?: string[] } = {}) {
     const e = { v: liveAsVideo(live), seenOn: res.seenOn.get(ev.id) ?? [], live };
     if (!judgeVideo(site, forSiteRules(e.v)).ok) continue;
     lives.set(live.address, e);
-    if (live.status === 'live') out.push(e);
+    if (isLiveNow(live)) out.push(e); // (a 'live' that lapsed: a stream that died without saying so)
   }
   await loadProfiles(out.map((e) => e.v.pubkey));
   return out.sort((a, b) => b.v.publishedAt - a.v.publishedAt);
@@ -583,7 +584,13 @@ interface LiveState {
   total?: number;
   /** Every entry is in: the playlist ends, and the viewing can settle at its last key. */
   ended: boolean;
+  /** When the newest entry was made (the creator's clock), and the key server's time when it said so. */
+  newestMadeAt?: number;
+  serverNow?: number;
 }
+
+/** "12 s", "3 min": a short span for labels. */
+const span = (sec: number) => (sec < 90 ? `${Math.round(sec)} s` : `${Math.round(sec / 60)} min`);
 
 /** An entry or end record that fails its check: the window is not trusted, and nothing more is bought. */
 class LiveRejected extends Error {}
@@ -596,15 +603,20 @@ class LiveRejected extends Error {}
 async function liveFetch(m: Manifest, st: LiveState, from: number | undefined, add: (seg: ReturnType<typeof liveSegment>) => void) {
   const res = await fetch(`${m.keyServer}/live/${m.contentId}${from === undefined ? '' : `?from=${from}`}`, { credentials: 'omit' });
   if (!res.ok) throw new Error(`the key server answered ${res.status}`);
+  // Its clock, not this device's, to judge how old the newest segment is (a device's clock may be off).
+  const date = Date.parse(res.headers.get('Date') ?? '');
+  st.serverNow = Number.isFinite(date) ? date / 1000 : Date.now() / 1000;
   const w = (await res.json()) as LiveWindow;
   for (const e of w.entries ?? []) {
     const ok = verifyLiveEntry(e, st.start);
     if (!ok.ok) throw new LiveRejected(`segment entry ${e?.body?.index}: ${ok.reason}`);
     if (from === undefined && st.next === 0 && st.first === 0) st.first = st.next = ok.value.index;
     if (ok.value.index < st.next) continue; // already have it
-    if (ok.value.index !== st.next) throw new Error(`entries skip from ${st.next} to ${ok.value.index}`);
+    // Out of order, or with a gap: not a window the packager writes (review C5).
+    if (ok.value.index !== st.next) throw new LiveRejected(`entries skip from ${st.next} to ${ok.value.index}`);
     add(liveSegment(ok.value, st.start));
     st.next++;
+    st.newestMadeAt = ok.value.madeAt;
   }
   if (w.end) {
     const end = verifyLiveEnd(w.end, st.start);
@@ -633,6 +645,7 @@ async function fetchLive(v: VideoInfo, log: (s: string, cls?: string) => void): 
       }
       const check = verifyLiveStart(JSON.parse(new TextDecoder().decode(bytes)) as Signed<LiveStart>);
       if (!check.ok) return `start record rejected: ${check.reason}`;
+      if (check.value.streamId !== v.d) return 'the start record is of another stream than the announcement'; // (review C8)
       log(`start record from ${mirrorName(url)}: hash matches the signed announcement`, 'ok');
       const manifest = liveManifest(check.value);
       const stream: LiveState = { start: check.value, first: 0, next: 0, ended: false };
@@ -642,6 +655,11 @@ async function fetchLive(v: VideoInfo, log: (s: string, cls?: string) => void): 
         return `the stream's entries: ${(e as Error).message}`;
       }
       if (stream.next === 0) return 'the stream has no segments yet';
+      // Nothing is bought of a stream that has ended or stopped: what it would sell is its last few segments, old
+      // (review M2: a stream that died without its end record stays announced for a while).
+      if (stream.total !== undefined) return `this stream has ended (${stream.total} segments). Replays are not offered yet`;
+      const age = (stream.serverNow ?? 0) - (stream.newestMadeAt ?? 0);
+      if (age > liveStaleSeconds(stream.start)) return `this stream has stopped: its newest segment was made ${span(age)} ago, and it has not said it ended`;
       log(`joined the stream at segment ${stream.first} (${stream.next - stream.first} ready)`, 'ok');
       return { manifest, url, stream };
     } catch (e) {
@@ -651,7 +669,12 @@ async function fetchLive(v: VideoInfo, log: (s: string, cls?: string) => void): 
   return 'no mirror could serve the start record';
 }
 
+/** Bumped at each navigation: a watch page still loading when the viewer moved on stops at its next step (review P1). */
+let navigation = 0;
+
 async function watch(pk: string, d: string, live = false) {
+  const nav = navigation;
+  const gone = () => nav !== navigation;
   const address = `${live ? KIND.live : KIND.video}:${pk}:${d}`;
   const known = () => (live ? lives : videos).get(address);
   let entry = known();
@@ -782,11 +805,26 @@ async function watch(pk: string, d: string, live = false) {
       ? `Start record matches the hash in the announcement, and its signature is valid; each segment's entry is signed by the same key and checked as it arrives`
       : `Manifest matches the hash in the announcement, and its signature is valid`,
   );
-  if (stream)
+  // A stream is not paid by prepaid batch: a batch covers the rest of what is watched, and a stream has no
+  // rest to bound it; its unused keys, locked to the creator, could not come back (review M1). By channel instead.
+  const mode = stream && settings.mode === 'locked' ? 'channel' : settings.mode;
+  if (stream) {
+    const S = stream.start.segmentSeconds;
     check(
       null,
-      `Live: keys are bought as the stream is made, from where you joined (segment ${stream.first}). Leaving it for another page here settles its channel and brings the change back; closing the tab mid-stream gives what is left in the channel, up to ${CHANNEL_SEGMENTS} keys' worth (about ${Math.round((CHANNEL_SEGMENTS * stream.start.segmentSeconds) / 60)} min), to the creator, as for a video left part-way. The key server sees when you joined and left, as it does for a video.`,
+      [
+        `Live: keys are bought as the stream is made, from where you joined (segment ${stream.first}).`,
+        settings.mode === 'locked' ? 'Prepaid batches are not used for streams (their unused keys could not come back): paying through a channel instead.' : '',
+        mode === 'channel'
+          ? `Leaving it for another page here settles its channel and brings the change back; closing the tab mid-stream gives what is left in the channel, up to ${CHANNEL_SEGMENTS} keys' worth (about ${span(CHANNEL_SEGMENTS * S)} of the stream), to the creator, as for a video left part-way.`
+          : 'Each key is paid on its own, so leaving costs nothing more.',
+        `Your budget of ${settings.budget} ${m.unit} covers about ${span(Math.floor(settings.budget / Math.max(1, stream.start.price)) * S)}; then you can choose to keep watching.`,
+        'The key server sees when you joined and left, as it does for a video.',
+      ]
+        .filter(Boolean)
+        .join(' '),
     );
+  }
   const maxPrice = stream ? stream.start.price : Math.max(...m.segments.map((s) => s.price));
   const priced = priceCheck(v, maxPrice, m.unit);
   check(priced.ok, priced.text);
@@ -876,6 +914,13 @@ async function watch(pk: string, d: string, live = false) {
       status.textContent = `Stopped: ${e.reason}`;
       status.classList.add('bad');
       hls.stopLoad();
+      // A stream has no end to bound the budget: the viewer chooses to go on (review C1). A new viewing,
+      // from the newest segment: this one's channel settles first. (The key server can tell it follows on.)
+      if (stream && !stream.ended && /\bbudget of \d+ \S+ reached/.test(e.reason))
+        status.append(
+          ' ',
+          h('button', { class: 'keep-watching', onclick: () => void route() }, `Keep watching: another ${settings.budget} ${m.unit}`),
+        );
     }
     refreshLedger();
   };
@@ -890,7 +935,8 @@ async function watch(pk: string, d: string, live = false) {
     offers.set(o.seller, o);
     seenSeeders.set(origin(o.url), o);
   };
-  const stopOffers = pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [v.manifestSha256] }], noteOffer);
+  // (Not for a stream: no seeder offers one, and the query would tell the relay which stream is watched. Review P3.)
+  const stopOffers = stream ? () => undefined : pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [v.manifestSha256] }], noteOffer);
   const seederList = () =>
     settings.seeders
       ? [...offers.values()]
@@ -901,7 +947,7 @@ async function watch(pk: string, d: string, live = false) {
       : [];
   let lastWant = 0;
   const announceDemand = () => {
-    if (Date.now() - lastWant < 10_000) return;
+    if (stream || Date.now() - lastWant < 10_000) return;
     lastWant = Date.now();
     // Signed by a throwaway key: says "this video is wanted", not who wants it.
     // Mined in a worker first: seeders count it only with proof of work (GAPS D8).
@@ -915,7 +961,12 @@ async function watch(pk: string, d: string, live = false) {
   // Release agents holding shares of the keys, if the creator entrusted them: the
   // fallback when the creator's key server is down or blocked. Terms count only
   // from the video's own author.
-  const releaseEv = (await pool.query([{ kinds: [KIND.keyRelease], authors: [pk], '#d': [m.contentId] }]).catch(() => ({ events: [] as NostrEvent[] }))).events.sort((a, b) => b.created_at - a.created_at)[0];
+  // (Not for a stream: its keys are made as it goes, and no agent holds them. Review P3.)
+  const releaseEv = stream
+    ? undefined
+    : (await pool.query([{ kinds: [KIND.keyRelease], authors: [pk], '#d': [m.contentId] }]).catch(() => ({ events: [] as NostrEvent[] }))).events.sort((a, b) => b.created_at - a.created_at)[0];
+  // The viewer moved on while this page loaded: it starts nothing (no session, no polling, no cleanup of the next page's).
+  if (gone()) return void stopOffers();
   const release = releaseEv ? parseKeyRelease(releaseEv) : undefined;
   const preferAgents = localStorage.getItem('ppkPreferAgents') === '1';
   if (release)
@@ -924,7 +975,7 @@ async function watch(pk: string, d: string, live = false) {
     live: !!stream,
     release: release && release.author === pk ? { terms: release, author: pk, prefer: preferAgents } : undefined,
     budget: settings.budget,
-    mode: settings.mode,
+    mode,
     channels,
     aheadSegments: settings.ahead,
     onEvent,
@@ -1004,9 +1055,12 @@ async function watch(pk: string, d: string, live = false) {
   });
   let started = false;
   let adTimer: ReturnType<typeof setInterval> | undefined;
+  /** A stream's polling, from the first play (review P4: not while the page is only open). */
+  let startLivePoll: (() => void) | undefined;
   video.onplay = () => {
     if (started) return;
     started = true;
+    startLivePoll?.();
     const adSpec = site.sponsor?.ad;
     if (!ad || !adSpec) return hls.startLoad();
     // The ad that pays for the video: shown before anything is bought.
@@ -1038,7 +1092,7 @@ async function watch(pk: string, d: string, live = false) {
   video.dataset.ready = '1';
   if (status.textContent === 'Loading the player…') status.textContent = 'Press play: keys are bought a few seconds ahead of what you watch.';
   video.onplaying = () => {
-    status.textContent = sponsored && !s.stopped && s.spent === 0 ? `Playing free: ${site.name} pays ${nameOf(pk)} for this video.` : `Playing. Budget ${settings.budget} sat for this ${stream ? 'stream' : 'video'}; ${settings.mode === 'locked' ? 'prepaying a locked batch' : settings.mode === 'channel' ? 'paying through a channel' : 'paying per segment'}.`;
+    status.textContent = sponsored && !s.stopped && s.spent === 0 ? `Playing free: ${site.name} pays ${nameOf(pk)} for this video.` : `Playing. Budget ${settings.budget} sat for this ${stream ? 'stream' : 'video'}; ${mode === 'locked' ? 'prepaying a locked batch' : mode === 'channel' ? 'paying through a channel' : 'paying per segment'}.`;
     status.classList.remove('bad');
   };
   video.onended = () => {
@@ -1054,14 +1108,28 @@ async function watch(pk: string, d: string, live = false) {
     void settleOnce?.();
   };
   // A stream: its next entries, each checked, as they are made (polled every quarter segment). hls.js reloads the playlist on its own.
+  // Polled from the first play, and not while paused (the key server hears nothing from a paused page, as for a
+  // video). No new segment for a while: the stream has stopped without saying so (a crash, or a key server that
+  // withholds its end); nothing more is bought, and the viewing settles (review M2).
   let livePoll: ReturnType<typeof setInterval> | undefined;
   if (stream) {
     let busy = false;
     let failing = false;
-    livePoll = setInterval(() => {
+    let lastNew = Date.now();
+    const staleMs = liveStaleSeconds(stream.start) * 1000;
+    startLivePoll = () =>
+      void (livePoll ??= setInterval(() => {
       if (busy) return;
       if (stream.ended || s.stopped) return clearInterval(livePoll);
+      if (video.paused && !video.ended) return void (lastNew = Date.now()); // (a pause is not a stall)
+      if (Date.now() - lastNew > staleMs) {
+        clearInterval(livePoll);
+        s.stop(`the stream stopped sending segments (none for ${span(staleMs / 1000)}) and has not said it ended: nothing more is bought`);
+        void settleOnce?.();
+        return;
+      }
       busy = true;
+      const had = stream.next;
       void liveFetch(m, stream, stream.next, (seg) => {
         s.extend(seg);
         addCell(seg.index);
@@ -1069,9 +1137,12 @@ async function watch(pk: string, d: string, live = false) {
         .then(() => {
           if (failing) addLog('live: the stream is reachable again', 'ok');
           failing = false;
+          if (stream.next > had) lastNew = Date.now();
           if (stream.ended) {
-            addLog(`the stream ended after ${stream.total} segments`, 'ok');
+            addLog(`the stream ended after ${stream.total} segments${s.keys.has(stream.next - 1) ? '' : '; its last segments play out'}`, 'ok');
             clearInterval(livePoll);
+            // Its last key already bought (the end record came after it): settle now (review C4).
+            if (s.keys.has(stream.next - 1)) void settleOnce?.();
           }
         })
         .catch((e: Error) => {
@@ -1084,7 +1155,8 @@ async function watch(pk: string, d: string, live = false) {
           }
         })
         .finally(() => (busy = false));
-    }, Math.max(500, stream.start.segmentSeconds * 250));
+    }, Math.max(500, stream.start.segmentSeconds * 250)));
+    if (started) startLivePoll();
   }
   cleanup = () => {
     stopOffers();
@@ -1150,7 +1222,7 @@ async function loadComments(v: VideoInfo, box: HTMLElement) {
   };
   const refresh = async () => {
     // Under every address the video's creator announced it with (one per key), minus a retired key's later posts.
-    const res = await pool.query([{ kinds: [KIND.comment], '#A': identities.addresses(v.pubkey, v.d), limit: 200 }]);
+    const res = await pool.query([{ kinds: [KIND.comment], '#A': identities.addressesOf(v), limit: 200 }]);
     const events = res.events.filter((e) => identities.accepts(e));
     await loadProfiles(events.map((e) => e.pubkey));
     render(events);
@@ -1601,6 +1673,7 @@ const discover = discovery({
 });
 
 async function route() {
+  navigation++;
   cleanup?.();
   cleanup = undefined;
   const parts = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
