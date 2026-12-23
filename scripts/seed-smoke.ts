@@ -38,7 +38,8 @@ async function viewer(busyMirrors: boolean) {
   if (busyMirrors) await page.route(SEGMENT, (r) => r.fulfill({ status: 503, headers: { 'X-Reason': 'busy: over capacity', 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'X-Reason' }, body: 'busy' }));
   await page.goto(COMMONS);
   // Direct requests (no OHTTP relay), so the busy-mirror route below sees the segment URLs.
-  await page.evaluate(() => (localStorage.clear(), localStorage.setItem('tube:ohttp', JSON.stringify('off'))));
+  // Paid seeders take only payment channels, so the viewer is in channel mode: "Per segment" pays no seeder (review R4).
+  await page.evaluate(() => (localStorage.clear(), localStorage.setItem('tube:ohttp', JSON.stringify('off')), localStorage.setItem('tube:mode', JSON.stringify('channel'))));
   await page.reload();
   await page.click('#topup');
   await page.waitForFunction(() => parseInt(document.querySelector('#balance')?.textContent ?? '0') >= 100, null, { timeout: 30_000 });
