@@ -260,20 +260,25 @@ const refused = (e: unknown) => (isMintOperationError(e) && INVALID_REQUEST.has(
 /**
  * A top-up the mint did not carry out, whose quote reads PAID: paid, not
  * claimed, and still claimable (audit round 7 check, D2, D3). Its record
- * (with the quote) is kept, and its lock held, until mintQuote has written
- * the record of a claim with new outputs; then it goes.
+ * (with the quote) is kept, and its lock held, for mintQuote:
+ * - nothing signed: the same request is sent again, under the same record
+ *   (round 9, E2);
+ * - `collided`, its outputs signed by another request (another copy of the
+ *   words, D2): a claim on new, random outputs, whose record replaces this
+ *   one (round 9, E1).
  */
 class ClaimAgain extends Error {
   override name = 'ClaimAgain';
   constructor(
     readonly op: string | undefined,
     override readonly cause: unknown,
+    readonly collided: boolean,
   ) {
-    super('the quote is paid and not claimed: claimed again with new outputs');
+    super('the quote is paid and not claimed: claimed again');
   }
 }
 
-/** How many times one claim of a paid quote is sent again with new outputs before it is left for "Take it back" (mintQuote). */
+/** How many times one claim of a paid quote is sent before it is left for "Take it back" (mintQuote). */
 const CLAIMS = 3;
 
 /**
@@ -363,14 +368,17 @@ const CASHU_TS_GET_HEADERS: Record<string, string> = {
   ...(typeof (globalThis as { document?: unknown }).document === 'undefined' && typeof (globalThis as { WorkerGlobalScope?: unknown }).WorkerGlobalScope === 'undefined' && { 'User-Agent': 'Mozilla/5.0' }),
 };
 
+/** The fetch options cashu-ts 4.15 sends with a GET: a browser reaching the mint directly then marks the two alike (no Referer, the same cache headers). */
+const CASHU_TS_FETCH: RequestInit = { cache: 'no-store', credentials: 'omit', referrer: '', referrerPolicy: 'no-referrer' };
+
 /**
  * A mint quote's state word as the mint sent it (NUT-04), or undefined if
  * the answer is not for this quote. Sent as cashu-ts sends its own polling
- * of the quote (claimQuote), headers and all, so the mint cannot tell the
- * two apart (audit round 7 check, a nit).
+ * of the quote (claimQuote), headers and fetch options, so the mint cannot
+ * tell the two apart (audit round 7 check, a nit; round 8 check, a nit).
  */
 async function quoteState(wallet: Wallet, quote: string): Promise<string | undefined> {
-  const res = await fetch(`${wallet.mint.mintUrl.replace(/\/+$/, '')}/v1/mint/quote/bolt11/${encodeURIComponent(quote)}`, { headers: CASHU_TS_GET_HEADERS });
+  const res = await fetch(`${wallet.mint.mintUrl.replace(/\/+$/, '')}/v1/mint/quote/bolt11/${encodeURIComponent(quote)}`, { headers: CASHU_TS_GET_HEADERS, ...CASHU_TS_FETCH });
   if (!res.ok) return undefined;
   const q = (await res.json()) as { quote?: unknown; state?: unknown };
   return q.quote === quote && typeof q.state === 'string' ? q.state : undefined;
@@ -434,45 +442,53 @@ function readOps(e: Entries): Map<string, OpRecord> {
  * never have received, which it then sees spent later (a link it has not).
  */
 async function settleOp(wallet: Wallet, e: Entries, id: string, fromWords = false): Promise<{ signed: Proof[] } | { unsigned: true } | { again: { quote: string; amount: number } } | undefined> {
+  // (`again`: a top-up whose outputs another request had signed, its quote still PAID: claimed again on new outputs by
+  // the caller, round 9, E1.)
   // As it is stored now (its tab's lock is held by the caller), once the writes of the lock's last holder have arrived.
   await lateWrites();
   const raw = e.get(id);
   const room = roomEntry(id.slice(2));
   if (raw === null) return undefined;
   const rec = JSON.parse(raw) as OpRecord;
-  const r = await restoreSigned(
-    wallet,
-    rec.outputs.map((o) => OutputData.deserialize(o)),
-    rec.others,
-  );
+  // A top-up's quote (recorded since round 7; a record from before has none). Its state word is read before the
+  // restore (round 9, E2): Nutshell commits a top-up's signatures before the quote reads ISSUED, so ISSUED read first
+  // and nothing signed after is definite. In the other order, the record's own request could land in between.
+  const quote = rec.inputs.length === 0 ? rec.quote : undefined;
+  const first = quote === undefined ? undefined : await quoteState(wallet, quote);
+  const restore = () =>
+    restoreSigned(
+      wallet,
+      rec.outputs.map((o) => OutputData.deserialize(o)),
+      rec.others,
+    );
+  let r = await restore();
   const unsigned = () => {
     e.remove(room);
     e.remove(id);
     return { unsigned: true as const };
   };
-  // A top-up's quote (recorded since round 7; a record from before has none), its state word asked once at most.
-  const quote = rec.inputs.length === 0 ? rec.quote : undefined;
-  let stated: Promise<string | undefined> | undefined;
-  const state = () => (stated ??= quote === undefined ? Promise.resolve(undefined) : quoteState(wallet, quote));
-  const again = () => ({ again: { quote: quote!, amount: rec.outputs.reduce((t, o) => t + Number(o.blindedMessage.amount), 0) } });
-  if (!r.signed) {
-    // None of its outputs signed. A top-up whose quote reads PAID was never claimed and still can be: claimed again by
-    // the caller, under a new record written before this one goes (audit round 7 check, D3). UNPAID, or ISSUED (by
-    // another request): nothing of it is ours. Anything else (PENDING, no answer for this quote): cannot tell yet.
-    if (quote !== undefined) {
-      const st = await state();
-      if (st === 'PAID') return again();
-      if (st !== 'UNPAID' && st !== 'ISSUED') throw new Error('the mint cannot tell yet whether the top-up was claimed');
-    }
-    return unsigned();
+  if (!r.signed && quote !== undefined) {
+    // None of its outputs signed. A top-up whose quote read PAID was never claimed, and still can be (D3): the same
+    // request is sent again, its outputs and its quote, as cashu-ts's own retry sends it. That shows the mint nothing
+    // new, and this request and one of it still on its way can only both have these same outputs signed (E2). Then
+    // asked again. UNPAID, or ISSUED (by another request, as read first): nothing of it is ours. Anything else
+    // (PENDING, no answer for this quote): cannot tell yet.
+    if (first === 'PAID') {
+      await wallet.mint.mintBolt11({ quote, outputs: rec.outputs.map((o) => OutputData.deserialize(o).blindedMessage) }).catch(() => undefined);
+      r = await restore();
+      if (!r.signed) throw new Error('the paid quote is not claimed yet');
+    } else if (first !== 'UNPAID' && first !== 'ISSUED') throw new Error('the mint cannot tell yet whether the top-up was claimed');
   }
+  if (!r.signed) return unsigned();
   // Signed, all or some: by this operation only if the mint carried it out. Not carried out, it never can be now
   // (its outputs are signed already: the mint would refuse it, 11003), so its inputs are still ours. A record from
   // before quotes were recorded (a top-up's) has nothing to ask: as before, by the restore.
   if (fromWords && (rec.inputs.length > 0 || quote !== undefined)) {
+    // The quote's state now, after the restore (the request sent again above may have been carried out since).
+    const now = quote === undefined ? undefined : await quoteState(wallet, quote);
     const did =
       quote !== undefined
-        ? issued(await state())
+        ? issued(now)
         : await carriedOut(
             wallet,
             rec.inputs.map((secret) => ({ secret })),
@@ -480,8 +496,8 @@ async function settleOp(wallet: Wallet, e: Entries, id: string, fromWords = fals
           );
     if (did === false) return unsigned();
     // Its outputs signed by another request (another copy of the words, C1) while its quote reads PAID: this one was
-    // never carried out, and the quote can still be claimed, with new counters (D2).
-    if (did === undefined && (await state()) === 'PAID') return again();
+    // never carried out, and the quote can still be claimed, on new outputs (D2; random ones, E1).
+    if (did === undefined && quote !== undefined && now === 'PAID') return { again: { quote, amount: rec.outputs.reduce((t, o) => t + Number(o.blindedMessage.amount), 0) } };
     if (did === undefined) throw new Error('the mint cannot tell yet whether it carried the operation out');
   }
   if (r.own.some((p) => !p)) throw new Error('the mint signed only some of the outputs');
@@ -594,8 +610,14 @@ export class ViewerWallet {
   private readonly writes = { last: Promise.resolve() as Promise<unknown> };
   /** The mint's answers not stored yet (storage full, audit Q2): kept aside in this tab, never spent, written as soon as there is room. */
   private held: Proof[] = [];
-  /** Some of `held` came from an operation with no record (finish): a closed tab would lose it. */
+  /** Some of `held` came from an operation whose record is not written yet (finish): a closed tab would lose it. */
   private unrecorded = false;
+  /**
+   * Records of paid top-ups claimed with no room to write them (beginOp),
+   * by operation: kept in this tab, written as soon as there is room
+   * (saveUnsaved), then settled like any other (round 9, E3).
+   */
+  private readonly unwritten = new Map<string, string>();
   /** Operations a page left unfinished, with their inputs (set aside: not in `proofs`), until takeBackInterrupted. */
   private readonly interrupted = new Map<string, { rec: OpRecord; inputs: Proof[] }>();
   /** This tab's operations written down (OpRecord): the padding of its room (roomEntry), and its lock. */
@@ -730,8 +752,9 @@ export class ViewerWallet {
         const settle = async () => {
           const r = await settleOp(this.wallet, e, id, this.fromWords);
           if (r && 'again' in r) {
-            // A paid quote never claimed (D2, D3): claimed now, under a new record written before this one goes.
-            const got = await this.mintQuote(r.again.quote, r.again.amount, id.slice(2));
+            // A paid quote whose outputs another request had signed (D2): claimed now on random outputs (E1), under a
+            // new record written before this one goes.
+            const got = await this.mintQuote(r.again.quote, r.again.amount, id.slice(2), true);
             this.interrupted.delete(id);
             back += total(got);
             return;
@@ -768,9 +791,9 @@ export class ViewerWallet {
     return total(this.held);
   }
 
-  /** Everything this wallet holds is stored (nothing held in memory only). */
+  /** Everything this wallet holds is stored (nothing held in memory only: proofs, or a top-up's record). */
   get allStored(): boolean {
-    return this.held.length === 0;
+    return this.held.length === 0 && this.unwritten.size === 0;
   }
 
   /** `cb` is told, in a sentence for the viewer, when storage fails, and with undefined once all is stored again. Returns the unsubscribe. */
@@ -801,38 +824,49 @@ export class ViewerWallet {
     const release = await holdLock(OP_LOCK + id);
     const rec: OpRecord = { at: Math.floor(Date.now() / 1000), inputs: inputs.map((p) => p.secret), outputs: own.map((o) => OutputData.serialize(o)), ...(others.length && { others: others.map((o) => o.blindedMessage) }), ...(quote !== undefined && { quote }) };
     const room = own.length ? '.'.repeat(ROOM_PER_PROOF * own.length) : undefined;
+    const json = JSON.stringify(rec);
+    let wrote = false;
     try {
-      e.set(opEntry(id), JSON.stringify(rec));
+      e.set(opEntry(id), json);
+      wrote = true;
       if (room) e.set(roomEntry(id), room);
     } catch (err) {
+      const free = `Free some room (closing other tabs of the site does not help; clearing other data of the site does). (${(err as Error).message})`;
+      // A top-up's first claim: the invoice is paid already, so stopping here would protect nothing and forget the
+      // quote. It goes on (round 8), and its record is kept (round 9, E3): in storage without its room if the record
+      // fit, else in this tab (`unwritten`), written as soon as there is room (saveUnsaved) and settled from there
+      // like any other. What the mint gives is kept in this tab until there is room (persist). A claim sent again
+      // (`replaces`) stops instead: the record it would replace keeps the quote.
+      if (quote !== undefined && !inputs.length && replaces === undefined) {
+        if (!wrote) {
+          this.unwritten.set(id, json);
+          this.scheduleRetry();
+        }
+        this.ops.set(id, { room: undefined, release });
+        this.report(`This site's storage on this device is full, so a paid top-up is claimed though there may be no room for it: what the mint gives is kept in this tab until there is room. ${free}`);
+        return id;
+      }
       try {
         e.remove(opEntry(id));
       } catch {
         /* not written */
       }
       release?.();
-      const room = `Free some room (closing other tabs of the site does not help; clearing other data of the site does). (${(err as Error).message})`;
-      // A top-up's first claim: the invoice is paid already, so stopping here would protect nothing and forget the
-      // quote. Claimed without a record: what the mint gives is kept in this tab until there is room (persist). A
-      // claim sent again (`replaces`) stops instead: the record it would replace keeps the quote (round 8).
-      if (quote !== undefined && !inputs.length && replaces === undefined) {
-        this.report(`This site's storage on this device is full, so a paid top-up is claimed without being written down first: what the mint gives is kept in this tab until there is room. ${room}`);
-        return undefined;
-      }
-      const problem = `This site's storage on this device is full, so payments stop before they reach the mint: nothing was spent. ${room}`;
+      const problem = `This site's storage on this device is full, so payments stop before they reach the mint: nothing was spent. ${free}`;
       this.report(problem);
       throw new StorageFull(problem);
     }
     this.ops.set(id, { room, release });
     // A claim of a paid quote sent again (mintQuote): its earlier record goes only now that this one is written.
     if (replaces !== undefined) this.dropOp(replaces);
-    if (!this.held.length) this.report(undefined);
+    if (this.allStored) this.report(undefined);
     return id;
   }
 
   /** The mint did nothing: the record goes. */
   private dropOp(op: string | undefined) {
     if (!op) return;
+    this.unwritten.delete(op);
     try {
       this.store?.entries?.remove(roomEntry(op));
       this.store?.entries?.remove(opEntry(op));
@@ -852,6 +886,7 @@ export class ViewerWallet {
    */
   private leaveOp(op: string | undefined, inputs: Proof[]) {
     if (!op) return;
+    if (this.unwritten.has(op)) this.scheduleRetry();
     const gone = new Set(inputs.map((p) => p.secret));
     this.proofs = this.proofs.filter((p) => !gone.has(p.secret));
     for (const s of gone) this.baseProofs.delete(s);
@@ -869,10 +904,11 @@ export class ViewerWallet {
    * top-up's. Returns their proofs and the operation, to finish with
    * `finish` once the wallet holds them. A top-up not carried out whose
    * quote reads PAID throws ClaimAgain, its record kept (D2, D3);
-   * `replaces` is such a record, removed once this one is written.
+   * `replaces` is such a record, removed once this one is written;
+   * `reuse`, such a record kept for this same request sent again.
    */
-  private async atMint(inputs: Proof[], own: OutputDataLike[], others: OutputDataLike[], request: () => Promise<{ own: Proof[]; others: Proof[] }>, quote?: string, replaces?: string): Promise<{ own: Proof[]; others: Proof[]; op?: string }> {
-    const op = await this.beginOp(inputs, own, others, quote, replaces);
+  private async atMint(inputs: Proof[], own: OutputDataLike[], others: OutputDataLike[], request: () => Promise<{ own: Proof[]; others: Proof[] }>, quote?: string, replaces?: string, reuse?: string): Promise<{ own: Proof[]; others: Proof[]; op?: string }> {
+    const op = reuse ?? (await this.beginOp(inputs, own, others, quote, replaces));
     let done: { own: Proof[]; others: Proof[]; op?: string };
     try {
       done = { ...(await request()), op };
@@ -906,13 +942,13 @@ export class ViewerWallet {
         throw e;
       }
       if (!r.signed) {
-        // None of its outputs signed. A top-up whose quote reads PAID was not carried out and still can be: claimed
-        // again, its record kept until the new claim's is written (audit round 7 check, D3). UNPAID: there is nothing
-        // to claim. Anything else (ISSUED while nothing of this request's is signed, PENDING, no answer): cannot be
-        // told now, so left for "Take it back".
+        // None of its outputs signed. A top-up whose quote reads PAID was not carried out and still can be: the same
+        // request is sent again, under the same record (audit round 7 check, D3; round 9, E2). UNPAID: there is
+        // nothing to claim. Anything else (ISSUED while nothing of this request's is signed, PENDING, no answer):
+        // cannot be told now, so left for "Take it back".
         if (topUp) {
           const st = await state();
-          if (st === 'PAID') throw new ClaimAgain(op, e);
+          if (st === 'PAID') throw new ClaimAgain(op, e, false);
           if (st !== 'UNPAID') {
             this.leaveOp(op, inputs);
             throw e;
@@ -936,8 +972,8 @@ export class ViewerWallet {
         }
         if (carried === undefined) {
           // Signed by another request (another copy of the words, C1) while its quote reads PAID: this one was not
-          // carried out, and the quote can still be claimed, with new counters (D2).
-          if (topUp && (await state()) === 'PAID') throw new ClaimAgain(op, e);
+          // carried out, and the quote can still be claimed, on new outputs (D2): random ones (E1).
+          if (topUp && (await state()) === 'PAID') throw new ClaimAgain(op, e, true);
           this.leaveOp(op, inputs);
           throw e;
         }
@@ -1005,9 +1041,9 @@ export class ViewerWallet {
   /** The operation is done and the wallet holds its result: write it (its record goes with it). */
   private finish(op: string | undefined) {
     if (op) this.done.add(op);
-    // No record for an operation of a store that has them: a paid top-up claimed with no room (beginOp). What it
-    // gave, if it cannot be written either, is in this tab only, and nothing would recover it at the next visit.
-    else if (this.store?.entries) this.unrecorded = true;
+    // Its record not written yet (a paid top-up claimed with no room, beginOp): what it gave, if it cannot be written
+    // either, is in this tab only, and nothing would recover it at the next visit.
+    if (op && this.unwritten.has(op)) this.unrecorded = true;
     return this.persist();
   }
 
@@ -1032,7 +1068,7 @@ export class ViewerWallet {
     }
     this.retryMs = RETRY_FIRST_MS;
     this.unrecorded &&= this.held.length > 0;
-    if (!this.held.length) this.report(undefined);
+    if (this.allStored) this.report(undefined);
   }
 
   private scheduleRetry() {
@@ -1062,19 +1098,40 @@ export class ViewerWallet {
   /** Try now to write what is held in memory only (also tried on a timer). True if all is stored. */
   saveUnsaved(): Promise<boolean> {
     return this.serial(async () => {
+      this.writeUnwritten();
       if (this.held.length || this.done.size) {
         this.proofs.push(...this.held);
         this.held = [];
         await this.persist();
       }
+      if (this.unwritten.size) this.scheduleRetry();
       return this.allStored;
     });
   }
 
+  /**
+   * Write the records kept in this tab (`unwritten`) that now fit. One whose
+   * operation was left (not in `ops`) is then shown set aside, for "Take it
+   * back" in this page too.
+   */
+  private writeUnwritten() {
+    const e = this.store?.entries;
+    if (!e) return;
+    for (const [id, json] of [...this.unwritten]) {
+      try {
+        e.set(opEntry(id), json);
+      } catch {
+        continue;
+      }
+      this.unwritten.delete(id);
+      if (!this.ops.has(id)) this.interrupted.set(opEntry(id), { rec: JSON.parse(json) as OpRecord, inputs: [] });
+    }
+  }
+
   /** New proofs for `amount` from outside the wallet (a top-up, a token received): standard amounts (standardDenominations), the wallet's usual secrets. */
-  private standardOutputs(amount: number) {
+  private standardOutputs(amount: number, random = false) {
     const mintAmounts = Object.keys(this.wallet.getKeyset().keys).map(Number);
-    return { ...this.wallet.defaultOutputType(), denominations: standardDenominations(amount, mintAmounts) } as OutputType;
+    return { ...(random ? { type: 'random' } : this.wallet.defaultOutputType()), denominations: standardDenominations(amount, mintAmounts) } as OutputType;
   }
 
   /**
@@ -1199,7 +1256,10 @@ export class ViewerWallet {
     // spendable without it.
     for (const s of this.baseProofs) if (!mine.has(s)) e.remove(proofEntry(s));
     for (const q of this.baseMelts) if (!myMelts.has(q)) e.remove(meltEntry(q));
-    for (const id of done) e.remove(opEntry(id));
+    for (const id of done) {
+      e.remove(opEntry(id));
+      this.unwritten.delete(id);
+    }
     this.baseProofs = mine;
     this.baseMelts = myMelts;
     for (const id of done) {
@@ -1277,42 +1337,71 @@ export class ViewerWallet {
 
   /**
    * Mint a paid quote's ecash into this wallet (in the wallet's queue
-   * already): prepared, written down, then sent (audit Q2: a full storage
-   * stops it here, before the mint mints). A request the mint did not carry
-   * out while the quote reads PAID (ClaimAgain: audit round 7 check, D2, D3)
-   * is sent again with new outputs, under a new record written before the
-   * old one goes: a crash in between still leaves the quote recorded, and
-   * the old record is gone before the quote can read ISSUED (else its
-   * take-back would count that as its own, and add another copy's proofs).
+   * already): prepared, written down, then sent (audit Q2; with no room, a
+   * top-up goes on all the same: beginOp). A request the mint did not carry
+   * out while the quote reads PAID (ClaimAgain: audit round 7 check, D2, D3):
+   * - nothing of it signed: the same request is sent again, under the same
+   *   record (round 9, E2). A request of it still on its way and this one
+   *   can then only both have the same outputs signed, which the record
+   *   keeps;
+   * - its outputs signed by another request (another copy of the words,
+   *   D2): claimed on new outputs, random ones (round 9, E1: the words' next
+   *   counters may be the other copy's too, and each refusal would show the
+   *   mint another of its operations next to this quote). Its record is
+   *   written before the old one goes: a crash in between still leaves the
+   *   quote recorded, and the old record is gone before the quote can read
+   *   ISSUED (else its take-back would count that as its own, and add the
+   *   other copy's proofs).
    * After CLAIMS tries it is left for "Take it back". `replaces`: a record
-   * of this quote left earlier (the take-back's), removed the same way.
-   * Fails with PaidNotReceived while a record keeps the quote.
+   * of this quote left earlier (the take-back's, D2), removed the same way;
+   * `random`: claim on random outputs from the start. Fails with
+   * PaidNotReceived while a record keeps the quote.
    */
-  private async mintQuote(quote: string, amount: number, replaces?: string): Promise<Proof[]> {
+  private async mintQuote(quote: string, amount: number, replaces?: string, random = false): Promise<Proof[]> {
+    let kept: string | undefined; // the record the last ClaimAgain kept, its lock held
     try {
+      const prepare = () => this.wallet.prepareMint('bolt11', amount, { quote }, undefined, this.standardOutputs(amount, random));
+      let preview = await prepare();
+      let reuse: string | undefined;
       for (let tries = 1; ; tries++) {
-        const preview = await this.wallet.prepareMint('bolt11', amount, { quote }, undefined, this.standardOutputs(amount));
         try {
-          const r = await this.atMint([], preview.outputData, [], async () => ({ own: await this.wallet.completeMint(preview), others: [] }), quote, replaces);
+          const r = await this.atMint([], preview.outputData, [], async () => ({ own: await this.wallet.completeMint(preview), others: [] }), quote, replaces, reuse);
           this.proofs.push(...r.own);
           await this.finish(r.op);
           return r.own;
         } catch (e) {
           if (!(e instanceof ClaimAgain)) throw e;
-          replaces = e.op;
+          kept = e.op;
           if (tries >= CLAIMS) throw e.cause;
+          if (e.collided) {
+            random = true;
+            preview = await prepare();
+            replaces = e.op;
+            reuse = undefined;
+          } else {
+            reuse = e.op;
+            replaces = undefined;
+          }
         }
       }
     } catch (e) {
-      // A record this claim kept (ClaimAgain) and did not replace (no room for the next one, the last try): left.
-      if (replaces !== undefined && this.ops.has(replaces)) this.leaveOp(replaces, []);
+      // A record this claim kept (ClaimAgain) and did not send again or replace (the last try; no room for the next): left.
+      if (kept !== undefined && this.ops.has(kept)) this.leaveOp(kept, []);
       if (didNothing(e)) throw e;
-      // Paid and recorded, not received: shown set aside now, for "Take it back" (not only from the next load).
+      // Paid and recorded, not received: shown set aside now, for "Take it back" (not only from the next load). A
+      // record kept in this tab (no room, E3) is shown once it is written.
       const e2 = this.store?.entries;
-      const kept = e2 ? [...readOps(e2)].filter(([, rec]) => rec.quote === quote && !rec.inputs.length) : [];
-      for (const [id, rec] of kept) if (!this.interrupted.has(id)) this.interrupted.set(id, { rec, inputs: [] });
-      if (!kept.length) throw e;
-      throw new PaidNotReceived(`The invoice is paid, but the mint has not given its ecash yet. It is kept on this device: "Take it back" claims it. (${(e as Error)?.message ?? e})`, { cause: e });
+      const stored = e2 ? [...readOps(e2)].filter(([, rec]) => rec.quote === quote && !rec.inputs.length) : [];
+      for (const [id, rec] of stored) if (!this.interrupted.has(id)) this.interrupted.set(id, { rec, inputs: [] });
+      const inTab = [...this.unwritten.values()].some((json) => (JSON.parse(json) as OpRecord).quote === quote);
+      if (!stored.length && !inTab) throw e;
+      const why = (e as Error)?.message ?? String(e);
+      throw new PaidNotReceived(
+        stored.length
+          ? `The invoice is paid, but the mint has not given its ecash yet. It is kept on this device: "Take it back" claims it. (${why})`
+          : `The invoice is paid, but the mint has not given its ecash yet, and this site's storage is full. It is kept in this tab until there is room (keep the tab open); then "Take it back" claims it. (${why})`,
+        { cause: e },
+      );
     }
   }
 

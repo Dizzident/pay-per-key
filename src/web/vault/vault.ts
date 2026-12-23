@@ -89,6 +89,7 @@ const app = document.getElementById('app')!;
 const popup = !!window.opener && location.hash === '#popup';
 const pending: { origin: string; id: string; amount: number; purpose: string }[] = [];
 let note = '';
+let problem = '';
 
 function render() {
   const rows = Object.entries(allowances());
@@ -97,6 +98,10 @@ function render() {
     h('div', { class: 'muted small' }, `Ecash from ${config.mint}. Kept here, on its own origin: video sites see only what you give them.`),
     h('div', { class: 'balance', id: 'vault-balance' }, `${wallet.balance} ${unit}`),
     ...(note ? [h('p', { class: 'ok', id: 'vault-note' }, note)] : []),
+    ...(problem ? [h('p', { class: 'bad', id: 'vault-problem' }, problem)] : []),
+    ...(wallet.interruptedBalance
+      ? [h('p', { class: 'small' }, `${wallet.interruptedBalance} ${unit} set aside by a top-up or payment left unfinished. `, h('button', { class: 'secondary', id: 'vault-take-back', onclick: () => void takeBack() }, 'Take it back'))]
+      : []),
     ...pending.map((r) =>
       h(
         'div',
@@ -120,8 +125,23 @@ function render() {
 }
 
 async function topUp() {
-  await wallet.topUp(100);
-  note = 'Topped up 100.';
+  try {
+    await wallet.topUp(100);
+    note = 'Topped up 100.';
+    problem = '';
+  } catch (e) {
+    // Paid, not received yet (PaidNotReceived): kept, and "Take it back" below claims it. Anything else: as it says.
+    note = '';
+    problem = (e as Error).name === 'PaidNotReceived' ? (e as Error).message : `Top-up failed: ${(e as Error).message}`;
+  }
+  render();
+}
+
+/** Settle, with the mint, top-ups (and payments) a page left unfinished (ViewerWallet.takeBackInterrupted). */
+async function takeBack() {
+  const back = await wallet.takeBackInterrupted();
+  note = back ? `Took back ${back} ${unit}.` : '';
+  problem = wallet.interruptedBalance ? `${wallet.interruptedBalance} ${unit} are still set aside: the mint could not tell yet. Try again later.` : '';
   render();
 }
 
