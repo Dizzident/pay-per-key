@@ -372,3 +372,189 @@ Every finding R1 to R10 is fixed. `test/review-channels.test.ts` passes 13 of 13
 - **R4:** a default-mode viewer can no longer buy from paid seeders. With every free mirror busy, the video waits. Token-paid seeders would restore this without a channel.
 - **R9:** a wallet that can fund one channel but not the whole viewing pays per key, with more fees, so it watches less. In the test: 11 keys, not 17 or more.
 - **R2:** a key server offering a lifetime under 2 minutes makes each key cost a channel's open and close.
+
+---
+
+## Fix check (f60c831)
+
+I checked the diff `909de5e..f60c831` (6b33040, 8cc2511, f60c831) adversarially, on my branch with integrate merged in (the tree is f60c831's, plus this section and its test).
+
+New tests are in `test/review-channels-fixes.test.ts`:
+
+```
+node --import tsx --test test/review-channels-fixes.test.ts
+```
+
+Every test fails 3/3 on f60c831. I also ran them once on a2c1de0, in a throwaway detached worktree that is now removed:
+
+- C3, C4 and C5 pass there, so the fixes brought them.
+- C1 and C2 fail there too, for the reasons given below.
+
+`test/review-channels.test.ts` passes 13/13 on f60c831 in my run, as the fixes table says.
+
+### Summary
+
+| # | Class | Brought by | What happens | Test |
+|---|---|---|---|---|
+| C1 | **Money (viewer; burned)** | R5 fix (my suggestion) | A tab closed while a finished video settles loses the change of the channel whose close is in flight. Neither the viewer nor the creator gets it. Before the fix it was kept, for "Close all". | Fails 3/3 on f60c831 |
+| C2 | **Money (viewer, to a dishonest key server)** | R2, not covered by its fix | A key server that offers short lifetimes and refuses cooperative closes still gets one channel per key, all given away at tab close: 60 sat for 4 keys, as before. | Fails 3/3 on f60c831 (and on a2c1de0) |
+| C3 | **Money (creator, if the key server goes down)** | R10 fix (my suggestion) | A full channel reaches the watchtower only 10 minutes before its deadline. A key server that goes down before then loses the creator's 16 keys' worth. | Fails 3/3 on f60c831; passes on a2c1de0 |
+| C4 | **Money (viewer; one key; prepay opt-in)** | R1 fix | A prepaying viewer who leaves with a key in flight is charged for it in the cooperative close. The key, which arrived during the pre-check, is refused. | Fails 3/3 on f60c831; passes on a2c1de0 |
+| C5 | **Liveness** | R6 fix (and R2's close-before-open) | A key already paid for waits for the old channel's change to be collected (a key-server round trip and a mint swap) before it reaches the player: 4.2 s with a slow mint. | Fails 3/3 on f60c831; passes on a2c1de0 |
+
+No fix creates a new privacy link that I could find. The notes after the findings cover smaller points, and two observations on R9.
+
+### C1. A tab closed while a finished video settles: the change is burned (Money: viewer)
+
+**What happens.** Since 8cc2511, `onended` starts the settle and leaves the give-away on pagehide until the settle is done. The settle's close request (`final` = used) goes first. If the tab closes in the next second or two:
+
+1. The give-away (`final` = capacity) reaches the key server after that close has begun.
+2. `closeChannel` returns the close already running, at `used`.
+3. `fire()` has forgotten the channel, and "Check later" is off by default.
+
+So the viewer's change waits at the mint with no record anywhere to claim it. The key server took only what was used, so the creator does not get it either.
+
+Before the fix, the app sent nothing, and the channel stayed for "Close all": recoverable, at the cost of a link. The change also applies to:
+
+- in-app navigation (`cleanup`);
+- a hidden tab frozen during an end-of-video settle, which may well have come back.
+
+**Test.** `C1` models the fixed app (as the updated R5 test does): it fires the give-away at pagehide, 0.3 s into a settle whose close takes 1.5 s. The key server closes at 2 of 16, and the next load knows nothing of the channel, so 14 sat are lost. On a2c1de0 the test also fails, because it calls `fire()`. The app at a2c1de0 did not fire at this point, and R5 shows it kept the channel. This test is why the changed R5 test passes: its "nothing left for Close all" holds because the money is gone. Its own precondition says so: "closed at the 2 sat used".
+
+**Known?** This is my own R5 suggestion, which said the change would be "lost at the mint" if the close landed first. I underweighted that it almost always does, because the settle's request leaves first.
+
+**Fix.**
+
+- **Settle when the viewing's last key is bought, not at `ended`.** That is a buffer's length (8 s or more) earlier, so the close is usually done before the viewer can close the tab. The key server already sees when the last key is bought.
+- **Order the settle with change first.** Close the channels with change first, newest first, and full channels last, since they hold nothing of the viewer's.
+- **Skip the NUT-07 for full channels.** Skip the R3 fix's funding-state query when `used === capacity`. This shortens the window (see note N4).
+- **Change the label.** Add "closing the tab in the seconds after a video ends may lose its change".
+
+### C2. R2 is still open against a dishonest key server (Money: viewer)
+
+**What happens.** The R2 fix closes a viewing's near-expiry channels before the next one opens. That only works if the key server accepts the close.
+
+A dishonest key server can offer `max_lifetime` 120 and answer every close below the capacity with `503 cannot close yet`, an ordinary answer, while letting a give-away (`final` = capacity) through. Then:
+
+1. `settleNow` cannot close the channel, and the mint shows it open and not expired, so it stays.
+2. Each key opens another channel.
+3. At pagehide every one of them is given away.
+
+The test shows 4 keys on 4 channels, 4 give-aways and 60 sat at stake. The key server closed them at 64 sat for 4 sat of keys, the same numbers as R2 on a2c1de0. Each purchase also now waits on a refused close of every older channel, a growing delay.
+
+CHANNELS.md:330 now says a short lifetime "does not multiply it", which holds only for an honest key server.
+
+**Fix.** Do one or both of these:
+
+- **Refuse short offers.** Refuse an offer whose `max_lifetime` is under a floor, say 15 minutes, as `ChannelRefused` (the viewing pays per key). Make the floor a `ChannelPayer` option so `test/linkability.test.ts` can keep its 4 s refund case.
+- **Give away only the newest channel per receiver.** In `fire()`, give away only each receiver's newest channel in the viewing, and forget the older ones. Their change is lost either way, but refusing closes then gains the receiver nothing.
+
+### C3. Full channels and the watchtower (Money: creator, if the key server goes down)
+
+**What happens.** Since 8cc2511, `uploadToTower` does not treat a full channel as idle. It reaches the tower only when its deadline is within `nearSec` (10 minutes). A full channel holds 16 keys' worth, all the creator's.
+
+If the key server goes down before that point and stays down past the deadline, nobody closes the channel:
+
+- the tower never got it;
+- the viewer forgot it at pagehide (full channels are forgotten with nothing sent), or settled it at the end, which needs the key server.
+
+With a 1-hour channel, that leaves the creator exposed for the first 50 minutes. Before the fix the tower got it 60 s after it filled. This defeats the tower's purpose (T2) for the channels that matter most. It also covers every channel of a viewer who prepays a whole channel (`ahead` 0), which is at capacity from its first key, finished or not.
+
+**Test.** `C3`: a viewer buys 17 keys and closes the tab. Half an hour later, by the clock, the key server's upload round hands the tower nothing. The full channel is still open at the key server. On a2c1de0 the tower holds it.
+
+**Known?** This is my own R10 suggestion, and my claim there that "the tower adds nothing for it until then" was wrong. The tower is for the key server being down.
+
+**Fix.** Choose the trade explicitly:
+
+- **Upload on a schedule.** Upload full channels at a fixed point in the channel's life (say `setup + lifetime / 2`), not tied to when they filled. The tower then learns only "full by its half-life", not the pace.
+- **Or keep the fix and say so.** Keep the current behaviour, and say in CHANNELS.md (the T2 paragraph and :273) that full channels are unprotected for most of their life.
+
+### C4. A refused key that the close charges for (Money: viewer; prepay)
+
+**What happens.** A viewer who prepays (`ahead` 8 or 0) buys key k from credit, and `pay()` counts it in `used`. While the key request is on its way, the viewer leaves. The settle offers `final` = used, which includes key k. The key server takes that cooperative close and fixes its balance, and the R1 fix then refuses key k because the close has begun. The close executes at `final`, so the viewer pays for a key it never gets. Before the fix, key k was served from credit during the pre-check, and paid for by the same `final`.
+
+With `ahead` 1 there is no loss: the payment carries the new balance, and the close and the change follow the key server's balance.
+
+**Test.** `C4` has a pre-check of 600 ms and key 1's request 300 ms on its way. The channel closes at 2 with 1 key served. On a2c1de0 it closes at 2 with 2 served.
+
+**Fix.** During a close, refuse only what the close does not already pay for. Record the close's balance in `usage` when it begins, and still serve an item if `consumed + price <= that balance`.
+
+### C5. A key held back by the change of a channel closed under the viewing (Liveness)
+
+**What happens.** When a purchase finds its channel closed (by `closeIdle` at a site's claim, `closeAbove`, the expiry margin, or the R1 refusal), the change is collected before the key is handed over:
+
+- `payNow`'s close-before-open (the R2 fix) collects `closed-remote` channels too, so it happens before the new channel opens;
+- `buy`'s R6 collection would otherwise do it after.
+
+That means a key-server round trip plus a mint swap. A slow mint holds the key for that long, and a key server that hangs on that close holds it for the 30 s timeout. The serial queue holds the viewing's seeder purchases meanwhile.
+
+**Test.** `C5` slows swaps of locked proofs by 4 s, not funding swaps. Key 2 then takes 4.2 s; on a2c1de0 it took under 2.5 s.
+
+**Fix.** Do not hold the purchase for it:
+
+- open the new channel and return the key first;
+- in `payNow`, do not collect `closed-remote` channels before the open; in `buy`, start the collection without awaiting it;
+- the collection still runs on the queue, within the viewing.
+
+### Notes (not tested)
+
+- **N1, liveness (R9 fix with seeders).** `total` counts only the key server's channels. A wallet that passed the first channel's check can fund seeder channels from the same money. At the next key-server channel it is then short:
+  1. `payNow` closes the viewing's seeder channels mid-viewing to free money (line 606).
+  2. If that is not enough, the viewing stops (`SHORT_MIDWAY`).
+
+  Counting one seeder channel per seeder in use in the reservation would avoid it.
+- **N2, privacy (R9 fix), an observation.** The choice between channel and tokens now depends on min(rest of the video, budget). Two viewers with the same balance and different budgets can choose differently on a long video, so the budget setting shows; the docs say it must not set viewers apart. Before the fix, the budget showed through the mid-viewing switch instead, so this is not worse. Basing `total` on the rest of the video alone would remove it, at the cost of more viewings paid per key.
+- **N3, liveness (R8 fix).** The next video's first key now waits for the previous viewing's whole settle. This is by design, but a key server of video A that hangs on closes delays video B by up to 30 s per channel (`KEY_SERVER_TIMEOUT_MS`). A bound on how long B waits would help.
+- **N4, latency (R3 fix).** Every full channel's settle now asks the mint about its funding (NUT-07). That is only useful when the viewer signed the capacity without using it (`ahead` 0). Skipping it when `used === capacity` shortens the settle, and C1's window.
+- **N5, replay (R7 fix; pre-existing for keys since `ba9506c`).** After `ended` the scope refuses purchases. Replay works from cached keys and ciphers. A segment never fetched cannot be bought, whether it was skipped before or comes from a new quality level while the mirrors are busy.
+- **N6, refunds (R2 fix).** `settleNow`'s `expired` still uses the device clock, not `skew`. A device an hour fast asks for refunds early, and the mint refuses and the payer retries. One an hour slow refunds an hour late.
+- **N7, nit (R8 docs).** A key request already sent when the viewer leaves can still reach the key server after the next viewing's channel opens, on a slow path. It is refused there. CHANNELS.md:271's "nothing of A happens after B has begun" holds for purchases, not for that request's arrival.
+- **N8, nit (R1 fix).** The give-away route still records `final` as a payment (`receivePaymentChecked`) while a close is running. No item is served, but the record then shows the capacity for a channel closed lower.
+
+### Answers to the questions asked
+
+- **`ViewingEnded`.** Only `settleChannels` calls `settle` with a scope, and scopes are fresh per session. Nothing settles a scope that then goes on, except replay after `ended` (N5). The `ended` set is per payer and in memory, which fits a page.
+- **R6's awaited collection.** Failures are swallowed (`.catch`), which is fine. The latency is C5, and the serial queue holds the viewing's seeder purchases meanwhile. In practice the collection runs in `payNow`'s close-before-open, so `buy`'s own collection finds nothing left.
+- **R1's refusal and an honest in-flight payment.** With `ahead` 1 nothing is lost: the reply's balance governs the change, and the refused payment is undone. With prepay, see C4.
+- **R9's `total` with a capped `max_capacity`.** It is consistent: `count` is `ceil(total / capped capacity)`, each channel at the capped funding. A key server can raise the threshold only slightly, by channel overhead. Seeders are not counted (N1).
+- **R2's close-before-open.** The 4 s refund case in `test/linkability.test.ts` buys one key, so no second open runs and the close-before-open is not reached. With an honest short-lived offer, each key costs an open, a close and a sweep, which the fixes' notes acknowledge. A dishonest key server is C2.
+
+### The three changed tests
+
+- **R4:** fair. The assertions (no channel opened, none given) still mean what they meant.
+- **R5:** fair as a model of the fixed app, but it now passes by losing the money (C1). It should also assert where the money went: back, kept, or to the creator.
+- **R9:** fair for the decision at the start. But the test no longer reaches the path part-way through. A test where money leaves the wallet mid-viewing (another tab, or a seeder channel) would cover `SHORT_MIDWAY`.
+
+### Labels and CHANNELS.md now
+
+The labels:
+
+- **The online label:** accurate.
+- **The seeder label:** accurate.
+- **The channel-mode label:** much better. The links are now named. It still misses:
+  - closing the tab in the seconds after a video ends can lose the change (C1);
+  - "up to 16 keys' worth" assumes an honest key server (C2).
+- **The prepay label:** accurate. C4 is too small to name there.
+
+CHANNELS.md:
+
+- **:219:** accurate.
+- **:271:** accurate for purchases (N7).
+- **:273:** accurate about the pace, but it should state the cost (C3).
+- **:320:** accurate, but it does not mention that a viewing can now stop part-way (`SHORT_MIDWAY`, N1).
+- **:330:** overstated (C2).
+- **:356, "A give-away that never arrives":** should also cover one that arrives after the settle's close (C1).
+
+### Did the fixes cause or worsen any money loss or privacy regression?
+
+**Money: yes, three cases.**
+
+- **C1 (the R5 fix):** a tab closed in the seconds after a video ends now loses the change of the channel being closed, where before it was recoverable at the cost of a link. This is a privacy-for-money trade, and it follows my own suggestion.
+- **C3 (the R10 fix):** a key server's full channels are no longer covered by the watchtower for most of their life. Also my suggestion.
+- **C4 (the R1 fix):** an honest prepaying viewer can be charged for one refused key.
+
+C2 was not caused by the fixes: R2 stays open against a dishonest key server.
+
+**Privacy: no regression found.** N2 moves an existing leak rather than adding one.
+
+**Liveness: worse in places,** namely C5, N1 and N3.
