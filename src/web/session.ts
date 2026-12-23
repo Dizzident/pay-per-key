@@ -7,6 +7,7 @@ import { prepayLocked, spendFromPurse, type PrepaidPurse } from '../lib/locked.t
 import { levelCount, segmentAt, type Manifest } from '../lib/manifest.ts';
 import type { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { ChannelRefused, type ChannelPayer } from '../lib/channel-payer.ts';
+import { holdViewing } from '../lib/viewing-lock.ts';
 import { buyKeyFromAgents, prepayAgent, releaseKeyPrice, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../lib/release.ts';
 
 /** Verified encrypted bytes of one segment at one quality level. */
@@ -153,6 +154,12 @@ export class KeySession {
   readonly scope: string;
   /** Why the key server's channel was refused (ChannelRefused): this viewing pays per key instead. */
   channelRefused?: string;
+  /**
+   * This viewing's Web Lock (lib/viewing-lock.ts), taken before its first
+   * channel payment and let go once it has settled (or with the page): while
+   * it is held, "Close all" in any tab leaves this viewing's channels alone.
+   */
+  private live?: Promise<() => void>;
 
   constructor(
     readonly manifest: Manifest,
@@ -279,6 +286,7 @@ export class KeySession {
         }
         // The same size as any channel (its unused money is tied up until it closes).
         const capacity = channelCapacity(sd.price, this.opts.channelSegments);
+        await this.holdLive();
         const { res, opened } = await payer!.buy(sd.url, url, sd.price, { capacity, lifetime: 3600, scope: this.scope });
         if (opened) this.seederChannels.add(sd.url);
         if (!res.ok) {
@@ -327,14 +335,38 @@ export class KeySession {
    */
   async settleChannels(): Promise<{ closed: number; returned: number; peers: string[] }> {
     const out = { closed: 0, returned: 0, peers: [] as string[] };
-    for (const p of new Set([this.opts.channels, this.opts.seedPayer]))
-      if (p) {
-        const r = await p.settle(undefined, { scope: this.scope });
-        out.closed += r.closed;
-        out.returned += r.returned;
-        out.peers.push(...r.peers);
-      }
+    try {
+      for (const p of new Set([this.opts.channels, this.opts.seedPayer]))
+        if (p) {
+          const r = await p.settle(undefined, { scope: this.scope });
+          out.closed += r.closed;
+          out.returned += r.returned;
+          out.peers.push(...r.peers);
+        }
+    } finally {
+      // Settled (or tried to: what is left is for "Close all"): the viewing is over.
+      const live = this.live;
+      this.live = undefined;
+      if (live) (await live)();
+    }
     return out;
+  }
+
+  /** Hold this viewing's lock (once): before any of its channels can exist. */
+  private holdLive() {
+    return (this.live ??= holdViewing(this.scope));
+  }
+
+  /**
+   * The page goes with this viewing not settled (a give-away, or a crash):
+   * let its lock go, so "Close all" may take its channels as left over. A
+   * browser does this itself as the page goes; this is for Node, where a
+   * test or script that models a page load has no page to lose.
+   */
+  pageGone() {
+    const live = this.live;
+    this.live = undefined;
+    void live?.then((release) => release());
   }
 
   /**
@@ -445,6 +477,7 @@ export class KeySession {
       const capacity = channelCapacity(price, this.opts.channelSegments);
       let r: Awaited<ReturnType<NonNullable<SessionOptions['channels']>['buy']>> | undefined;
       try {
+        await this.holdLive();
         r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope }, refHeaders);
       } catch (e) {
         if (e instanceof ChannelRefused) this.channelRefused = e.message;
@@ -481,6 +514,7 @@ export class KeySession {
       const capacity = channelCapacity(price, this.opts.channelSegments);
       let res: Response | undefined;
       try {
+        await this.holdLive();
         const r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope }, refHeaders);
         res = r.res;
         if (r.opened) this.opts.onEvent({ type: 'channel', capacity: r.opened.capacity });

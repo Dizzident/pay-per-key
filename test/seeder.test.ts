@@ -119,8 +119,8 @@ test('paid seeding: demand brings a seeder in, viewers pay it per segment, and i
   assert.equal(idle.list()[0]!.state, 'closed');
   assert.ok(before - wallet.balance <= 4, `only fees lost: ${before} -> ${wallet.balance}`);
 
-  // Settling pays both; the seeder collects its earnings in two swaps.
-  await payer.settle();
+  // The viewing ends (settleChannels, as the app does): settling pays both; the seeder collects its earnings in two swaps.
+  await s.settleChannels();
   await until(() => seeder.stats.channelsClosed === 2);
   assert.ok(seeder.stats.earned >= m.segments.length - 1, `seeder earned ${seeder.stats.earned} (after the mint fee)`);
 

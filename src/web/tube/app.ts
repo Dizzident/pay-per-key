@@ -1096,7 +1096,8 @@ function network() {
               ),
             ),
           ),
-          h('button', { class: 'secondary', onclick: async () => (await channels?.settle(), refreshBalance(), network()) }, 'Close all and take the change back'),
+          // Not the channels of a video playing now, in this tab or another (its viewing's Web Lock is held: lib/viewing-lock.ts).
+          h('button', { class: 'secondary', title: 'Channels of videos playing now, in this tab or another, are left alone until those videos end.', onclick: async () => (await channels?.settle(), refreshBalance(), network()) }, 'Close all and take the change back'),
           channels.leftOver
             ? h(
                 'p',

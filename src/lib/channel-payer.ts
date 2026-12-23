@@ -19,6 +19,7 @@ import {
   type CloseRequest,
 } from './channel-wire.ts';
 import { writeMerged, type Entries, type Merged, type ProofStore, type ViewerWallet } from './viewer-wallet.ts';
+import { liveViewings } from './viewing-lock.ts';
 
 export { closeMessage, verifyCloseRequest, type CloseReply } from './channel-wire.ts';
 
@@ -629,7 +630,9 @@ export class ChannelPayer {
    *
    * `scope`: only that scope's channels (the end of a viewing settles its own
    * channels, nothing else). `includeScoped: false`: leave every scoped
-   * channel alone (see settleOnLoad).
+   * channel alone (see settleOnLoad). Without either ("Close all"), the
+   * channels of viewings live now, in this tab or another, are left alone
+   * (their Web Locks are held: lib/viewing-lock.ts).
    */
   settle(keyServer?: string, opts: { dueWithin?: number; scope?: string; includeScoped?: boolean } = {}): Promise<{ closed: number; returned: number; peers: string[] }> {
     return this.serial(() => this.settleNow(keyServer, opts));
@@ -812,7 +815,9 @@ export class ChannelPayer {
     const now = Math.floor(Date.now() / 1000);
     const w = this.wallet;
     const due = (c: Stored) => opts.dueWithin === undefined || c.params.expiry_timestamp - now <= opts.dueWithin;
-    const inScope = (c: Stored) => (opts.scope !== undefined ? c.scope === opts.scope : opts.includeScoped !== false || c.scope === undefined);
+    // "Close all": not the channels of a viewing that plays now, in any tab (its lock is held).
+    const live = opts.scope === undefined && opts.includeScoped !== false && opts.only === undefined ? await liveViewings() : undefined;
+    const inScope = (c: Stored) => (opts.scope !== undefined ? c.scope === opts.scope : c.scope === undefined || (opts.includeScoped !== false && !live?.has(c.scope)));
     const candidates =
       opts.only !== undefined
         ? this.channels.filter((c) => c.channel_id === opts.only && c.state === 'given')

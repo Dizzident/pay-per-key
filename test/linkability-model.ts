@@ -413,8 +413,10 @@ export interface Device {
   wallet: ViewerWallet;
   store: ReturnType<typeof memoryStore>;
   payer: () => ChannelPayer;
-  /** A new page load: the same stored channels, a fresh ChannelPayer. */
+  /** A new page load: the same stored channels, a fresh ChannelPayer; the viewings of the page before are gone (onPageGone). */
   reload: () => Promise<void>;
+  /** Run `fn` as this page goes, at the next reload: e.g. a viewing's KeySession.pageGone() (its lock goes with the page). */
+  onPageGone: (fn: () => void) => void;
   run: <T>(tag: string, fn: () => Promise<T>) => Promise<T>;
 }
 
@@ -430,7 +432,12 @@ export async function device(name: string, mint: string, o: { topUp?: number; sk
   });
   const store = memoryStore();
   let payer = await ChannelPayer.load(wallet, store);
-  return { name, wallet, store, payer: () => payer, reload: async () => void (payer = await ChannelPayer.load(wallet, store)), run };
+  const gone: (() => void)[] = [];
+  const reload = async () => {
+    gone.splice(0).forEach((fn) => fn());
+    payer = await ChannelPayer.load(wallet, store);
+  };
+  return { name, wallet, store, payer: () => payer, reload, onPageGone: (fn) => void gone.push(fn), run };
 }
 
 /** The links each view makes among the activities of "me", from everything recorded since `state.events` was reset. */

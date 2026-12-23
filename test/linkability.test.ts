@@ -170,6 +170,8 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         // Through the site: the viewer loads its page, and every key request names it (10% commission).
         if (o.viaSite) void (await fetch(`${site.url}/`)).body?.cancel();
         const s = new KeySession(v.signed.manifest, manifestUrl(v), d.wallet, { budget: o.budget ?? 100, mode, channels: d.payer(), aheadSegments: o.ahead, onEvent: () => undefined, channelScope: o.scope, ...(o.viaSite && { referral: { pubkey: SITE, percent: 10 } }) });
+        // Not settled here: the viewing is live (its Web Lock held) until the page goes, at the next reload.
+        d.onPageGone(() => s.pageGone());
         const n = o.keys ?? v.signed.manifest.segments.length;
         for (let i = 0; i < n; i++) await s.buyKey(i);
         assert.equal(s.keys.size, n);
@@ -507,7 +509,8 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         try {
           const { r } = await scenario('dishonest key server: close ignored', async (me) => {
             const a = await watch(me, 'A', videos[0]!, { keys: 2 });
-            await me.run('A', async () => assert.equal((await me.payer().settle(ks.url, { scope: a.scope })).closed, 0, 'still open'));
+            // The viewing ends (settleViewing in the app): the close is ignored, and the viewing is over.
+            await me.run('A', async () => assert.equal((await a.settleChannels()).closed, 0, 'still open'));
             await watch(me, 'B', videos[1]!, { settle: true });
             await me.run('later', async () => assert.equal((await me.payer().settle()).closed, 1));
           });
@@ -525,6 +528,7 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           const { r, me } = await scenario('leftovers: refund after expiry', async (me) => {
             await watch(me, 'A', at(videos[0]!, ksShort), { keys: 1 });
             await sleep(5500);
+            await me.reload();
             await me.run('later', async () => assert.equal((await me.payer().settle()).closed, 1));
           });
           assert.ok(state.events.some((e) => e.tag === 'later' && e.to === 'mint' && e.what.endsWith('/swap')), 'refunded with the refund key');
@@ -625,7 +629,7 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           const s = new KeySession(videos[0]!.signed.manifest, manifestUrl(videos[0]!), wallet, { budget, mode: 'channel', channels: payer, onEvent: () => undefined });
           await s.buyKey(0);
           caps.push(payer.list()[0]!.capacity);
-          await payer.settle();
+          await s.settleChannels();
         }
         assert.deepEqual(caps, [CHANNEL_SEGMENTS, CHANNEL_SEGMENTS], '16 keys, for both, though the video has 4');
       });

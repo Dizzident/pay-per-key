@@ -13,6 +13,10 @@ import { ViewerWallet, type ProofStore } from '../src/lib/viewer-wallet.ts';
 import { ChannelPayer } from '../src/lib/channel-payer.ts';
 import { startKeyServer } from '../src/lib/keyserver.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
+import { generateCreatorKeys } from '../src/lib/crypto.ts';
+import { packageContent, type PackageResult } from '../src/lib/packager.ts';
+import { startSeeder } from '../src/lib/seeder.ts';
+import { KeySession } from '../src/web/session.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
 const mintUp = await fetch(`${MINT}/v1/info`).then((r) => r.ok, () => false);
@@ -177,4 +181,70 @@ describe('channels across tabs (F6; needs the test mint)', { skip: !mintUp && `n
       assert.deepEqual((await ChannelPayer.load(wallet, shared)).list(), []);
     });
   }
+});
+
+/**
+ * "Close all" (ChannelPayer.settle() with no scope) in a tab loaded while a
+ * viewing played in another: that tab holds the viewing's channel as it was
+ * stored, and used to close it under the viewing (the re-audit's R4 note).
+ * A live viewing holds a Web Lock, ppk-viewing:<scope>, from its first key
+ * until it settles or its page goes; "Close all" in any tab skips the
+ * channels of viewings whose lock is held.
+ */
+describe('"Close all" and a live viewing in another tab (needs the test mint)', { skip: !mintUp && `no mint at ${MINT}` }, () => {
+  let root: string;
+  let ks: Awaited<ReturnType<typeof startKeyServer>>;
+  let files: Awaited<ReturnType<typeof startSeeder>>;
+  let video: PackageResult;
+  before(async () => {
+    root = await mkdtemp(join(tmpdir(), 'ppk-cross-tab-live-'));
+    ks = await startKeyServer({ outDir: root, mintUrl: MINT, stateFile: ':memory:', channels: { privkey: newSecpKey().sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000 } });
+    files = await startSeeder({ roots: { '/content': join(root, 'public') } });
+    video = await packageContent({ generateSeconds: 16, segmentSeconds: 4, unit: 'sat', keyServer: ks.url, mints: [MINT], creator: generateCreatorKeys(), outDir: root, pricePerSegment: 1, title: 'live' });
+  });
+  after(async () => {
+    await ks.close();
+    await files.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const closedAt = (id: string) => fetch(`${ks.url}/channel/${id}`).then(async (r) => ((await r.json()) as { closed: unknown }).closed);
+
+  it("a stale tab's \"Close all\" never closes a live viewing's channel; once the viewing has settled, nothing is left to close", async () => {
+    const wallet = await ViewerWallet.open(MINT);
+    await wallet.topUp(60);
+    const shared = entriesLike();
+    // Tab B plays a video.
+    const tabB = await ChannelPayer.load(wallet, shared);
+    const s = new KeySession(video.signed.manifest, `${files.url}/content/${video.contentId}/manifest.json`, wallet, { budget: 100, mode: 'channel', channels: tabB, onEvent: () => undefined });
+    await s.buyKey(0);
+    const [id] = tabB.openIn(s.scope);
+    assert.ok(id, 'the viewing has its channel');
+    // Tab A loads now, and stays as it is (stale); its viewer clicks "Close all".
+    const tabA = await ChannelPayer.load(wallet, shared);
+    assert.deepEqual(tabA.list().map((c) => c.channelId), [id], 'tab A holds the live viewing\'s channel');
+    assert.equal((await tabA.settle()).closed, 0, '"Close all" skips it');
+    assert.equal(await closedAt(id), null, 'the key server still has it open');
+    // The viewing goes on in the same channel.
+    await s.buyKey(1);
+    assert.deepEqual(tabB.openIn(s.scope), [id]);
+    assert.equal(tabB.list().find((c) => c.channelId === id)?.used, 2);
+    // It ends: it settles its own channel, and lets its lock go.
+    assert.equal((await s.settleChannels()).closed, 1);
+    assert.equal((await tabA.settle()).closed, 0, 'nothing more to close');
+    assert.deepEqual((await ChannelPayer.load(wallet, shared)).list().filter((c) => c.state === 'open'), []);
+  });
+
+  it('a channel of a viewing whose page went (its lock gone with it) is still closed by "Close all"', async () => {
+    const wallet = await ViewerWallet.open(MINT);
+    await wallet.topUp(60);
+    const shared = entriesLike();
+    const tabB = await ChannelPayer.load(wallet, shared);
+    const s = new KeySession(video.signed.manifest, `${files.url}/content/${video.contentId}/manifest.json`, wallet, { budget: 100, mode: 'channel', channels: tabB, onEvent: () => undefined });
+    await s.buyKey(0);
+    const [id] = tabB.openIn(s.scope);
+    s.pageGone(); // tab B is closed mid-video, its channel kept (a give-away that did not fit, say): the browser drops its locks
+    const tabA = await ChannelPayer.load(wallet, shared);
+    assert.equal((await tabA.settle()).closed, 1, 'left over: "Close all" takes it back');
+    assert.notEqual(await closedAt(id!), null);
+  });
 });
