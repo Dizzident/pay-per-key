@@ -54,7 +54,7 @@ Live links what a video of the same length links. Party by party:
 
 | Party | Sees for a live viewing | Compared with a video |
 |---|---|---|
-| Key server | key purchases; the channel (by default, mode `channel`); when the viewer joined and left; window polls while it plays, carrying `from` = the next entry the viewer lacks (the live edge for everyone watching live) | The same, plus the polls. They show how long the stream played, not paused, which its key sales already show. Through OHTTP (the default), the polls carry no IP. Where a viewing stops at its budget, it shows the budget, a lasting setting, when it is not the default (as on a video longer than the budget, but here on almost every long viewing). |
+| Key server | key purchases (per segment by default; in channel mode, opt-in, the channel); when the viewer joined and left; window polls while it plays, carrying `from` = the next entry the viewer lacks (the live edge for everyone watching live) | The same, plus the polls. They show how long the stream played, not paused, which its key sales already show. Through OHTTP (the default), the polls carry no IP. Where a viewing stops at its budget, it shows the budget, a lasting setting, when it is not the default (as on a video longer than the budget, but here on almost every long viewing). |
 | Mint | channel funding and closing swaps, through OHTTP | The same, but more often: a channel holds 16 keys, so a long stream opens one per 16 segments (32 s at 2-s segments, about a minute at 4 s). |
 | Mirrors | segment fetches by hash, with the viewer's IP | The same as a video's segments. |
 | Relays | the list of live streams (all of them); then, with the viewer's IP over WebSocket, the stream's comments (by its address) | The same as a video, minus two queries a video page makes and a stream page does not (seeder offers and release agents, both by the video's ID). The watch page doesn't ask the relay for a stream it already knows from the listing: an early version did. |
@@ -68,10 +68,11 @@ The linkability model checks this (`test/linkability.test.ts`, on the plain and 
 ## What it costs, and the trade-offs
 
 - **Leaving:**
-  - **Leaving in the app** (another page of the site) settles the channel, and the unused part comes back.
-  - **Closing the tab** gives what is left in the open channel to the creator, up to 16 keys' worth, as for a video left part-way: taking it back later would link the return to the viewing. For live, almost every viewer leaves mid-stream, so this happens far more often than for videos. On average about half a channel is given away: 8 keys, 16 s of a 2-s-segment stream, 32 s of a 4-s one.
+  - **Per segment (the default):** each key is paid on its own, so leaving, however it happens, costs nothing more.
+  - **Channel mode, leaving in the app** (another page of the site): the channel settles, and the unused part comes back.
+  - **Channel mode, closing the tab:** gives what is left in the open channel to the creator, up to 16 keys' worth, as for a video left part-way: taking it back later would link the return to the viewing. For live, almost every viewer leaves mid-stream, so this happens far more often than for videos. On average about half a channel is given away: 8 keys, 16 s of a 2-s-segment stream, 32 s of a 4-s one.
   - A viewer who minds can turn on "Check later" (CHANNELS.md), which links that check instead.
-- **Mint fees:** about 4 sat per channel (open, close and sweeps on the test mints), so about 4 sat per 16 segments watched.
+- **Mint fees:** per segment, a payment's fee per key (1–2 sat per key on the test mints, measured in `test/review-live-locked.test.ts`). In channel mode, about 4 sat per channel (open, close and sweeps), so about 4 sat per 16 segments watched.
 - **Delay:** about 5 s from the camera to the viewer's screen with 2-s segments (measured below). Paying adds almost nothing: a key costs about 5 ms by channel, and pressing play to the first picture took 0.2–0.3 s. Where the delay comes from:
   - **The segment itself:** a frame waits for its segment to be cut, up to one segment length.
   - **Learning of it:** new entries are polled every quarter segment, and hls.js reloads the playlist once per segment.
@@ -99,7 +100,7 @@ An independent review found 4 money issues, 4 privacy issues and 8 correctness i
 - **Quality levels.** One rendition only.
 - **Replay as a video** after the end, with the same keys.
 - **A signing key per stream**, delegated by the creator: the creator's manifest key signs every entry, so it is online for the whole stream.
-- **The window from mirrors**, cacheable, for large audiences. Every viewer now polls the creator's key server through OHTTP every half segment: 8,000 viewers at 2-s segments is 8,000 requests a second.
+- **The window from mirrors**, cacheable, for large audiences. Every viewer now polls the creator's key server through OHTTP every quarter segment (at least 500 ms) while playing: 8,000 viewers at 2-s segments is 16,000 requests a second.
 - **Seeders for live.**
 - **Lower delay** (shorter segments, LL-HLS parts).
 - **Channel size for live.** A larger channel would mean fewer mint swaps but a larger give-away at a closed tab. It stays at 16 keys, as for videos.
