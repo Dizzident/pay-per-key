@@ -668,3 +668,22 @@ No. I found no new money loss and no new privacy link.
 - C2's residue needs a dishonest key server and a pause of over 13 minutes.
 
 One liveness regression remains: D1. It dates from R6's collection (round 1), and C5 moved it from the purchase that found the channel closed to the purchases after it.
+
+---
+
+## At the merge (team-lead, after the round 2 check)
+
+The round 2 check found no money loss or privacy regression caused by round 2. Integrate is merged into main on that basis, after the browser smokes.
+
+**Left open:**
+
+- **D1 (speed):** the R6 collection runs on the payer's one queue, so the next keys wait behind it on a slow mint. The test is marked todo. The fix holds the queue only for record updates, not for network calls; it touches what the audit rounds found races in, so it is its own round.
+- **C1 (the owner's call):** a tab closed while a close is under way loses that channel's change. The reviewer suggests the key server execute a give-away that arrives during the viewer's own close pre-check instead of that close, so the creator gets the change rather than nobody. That is not built; it waits on the owner's answer to C1.
+- **C2's remaining gap:** a key server offering exactly 900 s that also refuses closes. A viewer who pauses for more than 13 minutes mid-channel then gives away two channels at a closed tab.
+- **N5, one buffer earlier:** settling at the last key means a seek or quality change in the last ~8 s cannot buy from paid seeders while free mirrors are busy.
+
+**Changed at the merge:**
+
+- `channel.test.ts` checks the money after the settle, as the reviewer suggested, so it does not depend on the 1 s cap.
+- The channel-mode label covers leaving a video and its end, not only its last key.
+- CHANNELS.md:219 describes the collection as it is now.
