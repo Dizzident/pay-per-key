@@ -1,0 +1,207 @@
+/**
+ * Package a live stream as it is made (docs/LIVE.md). ffmpeg reads the input
+ * in real time and cuts HLS segments; each finished segment gets its own key
+ * and IV, as a video's do. In order, for each:
+ *
+ *  1. the key is stored (private/<id>/keys.json), so the key server can sell it;
+ *  2. the encrypted bytes go to the uploader (the creator's mirrors);
+ *  3. the signed entry is added to the window (public/<id>/live.json).
+ *
+ * A viewer learns of a segment only from step 3, so its bytes and key exist
+ * by then. On stop (or the end of the input), the last segment, then the
+ * signed end record.
+ */
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { canonicalJson } from './canonical.ts';
+import { encryptSegment, newIv, newSegmentKey, sha256Hex, signEd25519, type CreatorKeys } from './crypto.ts';
+import { liveSegmentUri, type LiveEnd, type LiveEntry, type LiveStart, type LiveWindow, type Signed } from './live.ts';
+
+export interface LiveOptions {
+  /** Input media (read in real time). If omitted, a generated test pattern of `generateSeconds` (or until stopped). */
+  input?: string;
+  generateSeconds?: number;
+  generateSource?: string;
+  generateTone?: number;
+  title: string;
+  segmentSeconds: number;
+  pricePerSegment: number;
+  unit: string;
+  keyServer: string;
+  mints: string[];
+  creator: CreatorKeys;
+  /** Output root, as for a video: public/<streamId> and private/<streamId>. */
+  outDir: string;
+  /** Called with each segment before its entry is shown (upload it to mirrors here). Errors are logged; the entry is shown anyway. */
+  onSegment?: (s: { entry: LiveEntry; cipher: Buffer; plain: Buffer }) => Promise<void>;
+  log?: (msg: string) => void;
+}
+
+export interface LiveStream {
+  streamId: string;
+  start: Signed<LiveStart>;
+  publicDir: string;
+  privateDir: string;
+  /** The first segment's entry is shown (the stream can be announced). */
+  firstSegment: Promise<void>;
+  /** Stop: ffmpeg finishes the segment it is on, then the end record is written. */
+  stop(): Promise<void>;
+  /** Resolves with the end record once the stream is over (stopped or the input ended). */
+  done: Promise<Signed<LiveEnd>>;
+}
+
+const sign = <T>(body: T, creator: CreatorKeys): Signed<T> => ({ body, signature: signEd25519(canonicalJson(body), creator.privateKeyPem) });
+
+/** Written whole and renamed into place: a reader never sees half a file. */
+async function writeAtomic(file: string, data: string, mode?: number) {
+  const tmp = `${file}.${randomBytes(4).toString('hex')}.tmp`;
+  await writeFile(tmp, data, mode === undefined ? undefined : { mode });
+  await rename(tmp, file);
+}
+
+/** Segments ffmpeg has finished: those its playlist lists. */
+function listedSegments(playlist: string): { file: string; duration: number }[] {
+  const out: { file: string; duration: number }[] = [];
+  let pending: number | undefined;
+  for (const line of playlist.split('\n').map((l) => l.trim())) {
+    if (line.startsWith('#EXTINF:')) pending = parseFloat(line.slice(8));
+    else if (line && !line.startsWith('#') && pending !== undefined) {
+      out.push({ file: line, duration: pending });
+      pending = undefined;
+    }
+  }
+  return out;
+}
+
+export async function startLive(opts: LiveOptions): Promise<LiveStream> {
+  const log = opts.log ?? (() => {});
+  const S = opts.segmentSeconds;
+  const streamId = randomBytes(16).toString('hex');
+  const start = sign<LiveStart>(
+    {
+      version: 1,
+      type: 'live-start',
+      streamId,
+      title: opts.title,
+      creator: opts.creator.publicKey,
+      keyServer: opts.keyServer.replace(/\/$/, ''),
+      unit: opts.unit,
+      mints: opts.mints,
+      startedAt: new Date().toISOString(),
+      segmentSeconds: S,
+      price: opts.pricePerSegment,
+    },
+    opts.creator,
+  );
+  const publicDir = join(opts.outDir, 'public', streamId);
+  const privateDir = join(opts.outDir, 'private', streamId);
+  await mkdir(publicDir, { recursive: true });
+  await mkdir(privateDir, { recursive: true });
+  const work = await mkdtemp(join(tmpdir(), 'ppk-live-'));
+  const keys: string[] = [];
+  const entries: Signed<LiveEntry>[] = [];
+  const windowFile = join(publicDir, 'live.json');
+  const writeWindow = (end?: Signed<LiveEnd>) => writeAtomic(windowFile, JSON.stringify({ start, entries, ...(end ? { end } : {}) } satisfies LiveWindow));
+  await writeFile(join(publicDir, 'start.json'), JSON.stringify(start, null, 2));
+  await writeAtomic(join(privateDir, 'keys.json'), JSON.stringify({ contentId: streamId, keys }), 0o600);
+  await writeWindow();
+
+  const input = opts.input
+    ? ['-re', '-i', opts.input]
+    : [
+        '-re', '-f', 'lavfi', '-i', opts.generateSource ?? 'testsrc2=size=640x360:rate=25',
+        '-re', '-f', 'lavfi', '-i', `sine=frequency=${opts.generateTone ?? 440}`,
+        ...(opts.generateSeconds ? ['-t', String(opts.generateSeconds)] : []),
+      ];
+  const ff = spawn(
+    'ffmpeg',
+    [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      ...input,
+      '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p',
+      '-force_key_frames', `expr:gte(t,n_forced*${S})`,
+      '-c:a', 'aac', '-b:a', '96k',
+      '-f', 'hls', '-hls_time', String(S), '-hls_list_size', '0', '-hls_playlist_type', 'event',
+      '-hls_segment_filename', join(work, 'seg%05d.ts'),
+      join(work, 'live.m3u8'),
+    ],
+    { stdio: ['pipe', 'ignore', 'pipe'] },
+  );
+  let stderr = '';
+  ff.stderr.on('data', (d: Buffer) => void (stderr = (stderr + d.toString()).slice(-2000)));
+  const exited = new Promise<number | null>((resolve) => ff.on('close', (code) => resolve(code)));
+
+  let firstDone!: () => void;
+  let firstFailed!: (e: Error) => void;
+  const firstSegment = new Promise<void>((res, rej) => ((firstDone = res), (firstFailed = rej)));
+  firstSegment.catch(() => {});
+
+  /** One segment at a time, in order. */
+  async function take(seg: { file: string; duration: number }) {
+    const index = entries.length;
+    const plain = await readFile(join(work, seg.file));
+    const key = newSegmentKey();
+    const iv = newIv();
+    const cipher = encryptSegment(plain, key, iv);
+    await writeFile(join(publicDir, liveSegmentUri(index)), cipher);
+    keys.push(Buffer.from(key).toString('hex'));
+    await writeAtomic(join(privateDir, 'keys.json'), JSON.stringify({ contentId: streamId, keys }), 0o600);
+    const entry: LiveEntry = { type: 'live-entry', streamId, index, duration: seg.duration, iv: Buffer.from(iv).toString('hex'), cipherSha256: sha256Hex(cipher), plainSha256: sha256Hex(plain) };
+    try {
+      await opts.onSegment?.({ entry, cipher, plain });
+    } catch (e) {
+      log(`segment ${index}: upload failed (${(e as Error).message}); shown anyway`);
+    }
+    entries.push(sign(entry, opts.creator));
+    await writeWindow();
+    if (index === 0) firstDone();
+  }
+
+  let polling = true;
+  const poll = (async () => {
+    const file = join(work, 'live.m3u8');
+    for (;;) {
+      const finished = !polling;
+      const listed = listedSegments(await readFile(file, 'utf8').catch(() => ''));
+      for (const seg of listed.slice(entries.length)) await take(seg);
+      if (finished) return;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+  })();
+
+  const done = (async () => {
+    const code = await exited;
+    polling = false;
+    try {
+      await poll; // the rest of what ffmpeg listed, the last segment included
+      if (code !== 0 && code !== 255) log(`ffmpeg exited with ${code}: ${stderr.trim().split('\n').pop() ?? ''}`);
+      if (!entries.length) throw new Error(`the stream produced no segments (ffmpeg: ${stderr.trim().split('\n').pop() ?? code})`);
+      const end = sign<LiveEnd>({ type: 'live-end', streamId, segments: entries.length, endedAt: new Date().toISOString() }, opts.creator);
+      await writeWindow(end);
+      log(`stream ${streamId.slice(0, 8)}… ended after ${entries.length} segments`);
+      return end;
+    } catch (e) {
+      firstFailed(e as Error);
+      throw e;
+    } finally {
+      await rm(work, { recursive: true, force: true });
+    }
+  })();
+  done.catch(() => {});
+
+  return {
+    streamId,
+    start,
+    publicDir,
+    privateDir,
+    firstSegment,
+    done,
+    async stop() {
+      if (ff.exitCode === null) ff.stdin.end('q'); // ffmpeg's own quit: it finishes the segment it is on
+      await done.catch(() => undefined);
+    },
+  };
+}

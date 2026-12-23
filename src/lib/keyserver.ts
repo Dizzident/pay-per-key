@@ -14,6 +14,7 @@ import { attachOhttpGateway } from './ohttp-gateway.ts';
 import { InFlight, endConnections } from './in-flight.ts';
 import { Readable } from 'node:stream';
 import type { SignedManifest } from './manifest.ts';
+import { LIVE_TAIL, LIVE_WINDOW, liveManifest, type LiveStart, type LiveWindow, type Signed } from './live.ts';
 
 export interface KeyServerOptions {
   /** Root written by the packager (`<out>`), containing public/ and private/. */
@@ -480,20 +481,46 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       return r ? r.route(req, path, send) : false;
     }
 
-    const cache = new Map<string, { manifest: SignedManifest['manifest']; keys: string[]; terms: ContentTerms }>();
-    async function load(contentId: string) {
+    /** `live`: a stream being made (lib/live-packager.ts): every key at one price, and keys added as segments are. */
+    type Content = { manifest: SignedManifest['manifest']; keys: string[]; terms: ContentTerms; live?: { price: number; readAt: number } };
+    const cache = new Map<string, Content>();
+    const readKeys = async (contentId: string) => (JSON.parse(await readFile(join(opts.outDir, 'private', contentId, 'keys.json'), 'utf8')) as { keys: string[] }).keys;
+    /** `index`: the key asked for. A stream's keys are read again when it is not known yet (at most every 100 ms). */
+    async function load(contentId: string, index?: number): Promise<Content | undefined> {
       if (!/^[0-9a-f]{32}$/.test(contentId)) return undefined;
-      if (cache.has(contentId)) return cache.get(contentId);
+      const known = cache.get(contentId);
+      if (known?.live && index !== undefined && known.keys[index] === undefined && Date.now() - known.live.readAt >= 100) {
+        known.live.readAt = Date.now();
+        known.keys = await readKeys(contentId).catch(() => known.keys);
+      }
+      if (known) return known;
+      const terms = await readFile(join(opts.outDir, 'private', contentId, 'terms.json'), 'utf8').then((t) => JSON.parse(t) as ContentTerms, (): ContentTerms => ({}));
       try {
         const signed = JSON.parse(await readFile(join(opts.outDir, 'public', contentId, 'manifest.json'), 'utf8')) as SignedManifest;
-        const { keys } = JSON.parse(await readFile(join(opts.outDir, 'private', contentId, 'keys.json'), 'utf8')) as { keys: string[] };
-        const terms = await readFile(join(opts.outDir, 'private', contentId, 'terms.json'), 'utf8').then((t) => JSON.parse(t) as ContentTerms, (): ContentTerms => ({}));
-        const entry = { manifest: signed.manifest, keys, terms };
+        const entry: Content = { manifest: signed.manifest, keys: await readKeys(contentId), terms };
+        cache.set(contentId, entry);
+        return entry;
+      } catch {
+        /* not a video: a stream? */
+      }
+      try {
+        const start = (JSON.parse(await readFile(join(opts.outDir, 'public', contentId, 'start.json'), 'utf8')) as Signed<LiveStart>).body;
+        const entry: Content = { manifest: liveManifest(start), keys: await readKeys(contentId), terms, live: { price: start.price, readAt: Date.now() } };
         cache.set(contentId, entry);
         return entry;
       } catch {
         return undefined;
       }
+    }
+
+    /** A stream's window (public/<id>/live.json, rewritten by the packager), read at most every 200 ms. */
+    const windows = new Map<string, { at: number; window: Promise<LiveWindow | undefined> }>();
+    function liveWindow(streamId: string): Promise<LiveWindow | undefined> {
+      const w = windows.get(streamId);
+      if (w && Date.now() - w.at < 200) return w.window;
+      const window = readFile(join(opts.outDir, 'public', streamId, 'live.json'), 'utf8').then((t) => JSON.parse(t) as LiveWindow, () => undefined);
+      windows.set(streamId, { at: Date.now(), window });
+      return window;
     }
 
     async function handle(req: IncomingMessage, res: ServerResponse) {
@@ -515,12 +542,23 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
         const { owedMsat, paid, lastPayout } = referralNow(owed[1]!);
         return send(200, JSON.stringify({ owedMsat, paid, ...(lastPayout ? { lastPayout } : {}) }), { 'Content-Type': 'application/json' });
       }
+      // A stream's newest entries (docs/LIVE.md): each is signed, so this answer need not be trusted.
+      const lw = /^\/live\/([0-9a-f]{32})$/.exec(path);
+      if (lw && req.method === 'GET') {
+        const w = await liveWindow(lw[1]!);
+        if (!w) return send(404, 'no such stream');
+        const from = reqUrl.searchParams.get('from');
+        const at = from !== null && /^\d{1,9}$/.test(from) ? Number(from) : undefined;
+        // Entries are stored in order, entry i at position i.
+        const entries = at === undefined ? w.entries.slice(-LIVE_TAIL) : w.entries.slice(at, at + LIVE_WINDOW);
+        return send(200, JSON.stringify({ start: w.start, entries, ...(w.end ? { end: w.end } : {}) } satisfies LiveWindow), { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      }
       const m = /^\/content\/([^/]+)\/key\/(\d+)$/.exec(new URL(req.url ?? '/', 'http://x').pathname);
       if (req.method !== 'GET' || !m) return send(404, 'not found');
-      const content = await load(m[1]!);
       const index = Number(m[2]);
-      const seg = content?.manifest.segments[index];
+      const content = await load(m[1]!, index);
       const key = content?.keys[index];
+      const seg = content?.live ? (key ? { price: content.live.price } : undefined) : content?.manifest.segments[index];
       if (!content || !seg || !key) return send(404, 'unknown content or segment');
 
       // Every accepted mint with room for this payment, least held first (GAPS P6).

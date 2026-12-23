@@ -1,0 +1,72 @@
+# Live streaming
+
+**Goal:** a creator streams live; viewers pay per segment key, as they do for videos, while the stream is being made.
+
+**Owner's steer (2026-12-23):** "attempt to build it as a feature and see if we can get it working; if we need a looser set of rules for this mode to make it work, that would be fine."
+
+**Rules that still hold:**
+- Test mints only.
+- No Tor.
+- Fail-first tests for fixes.
+- The repo stays private.
+
+Live is an opt-in mode, and what it links is labelled. Where live needs a looser rule than videos, this plan and docs/LIVE.md say which rule, and why.
+
+## What a video assumes that a stream cannot
+
+| Video | Live |
+|---|---|
+| `contentId` hashes every segment (`manifest.ts:86`) | an ID fixed at the start (random) |
+| one signed manifest lists every segment | a signed start record, then one signed entry per segment, then a signed end record |
+| a VOD playlist with `#EXT-X-ENDLIST` | a playlist that grows, with no ENDLIST until the end record |
+| the key server loads a video's keys once (`keyserver.ts:484`) | keys are read again when a newer segment is asked for |
+| settle once every key is bought (round 2) | only after the end record, when every key is bought |
+| reserve funds for the segments left (R9) | the segments left are unknown: the budget alone bounds it |
+
+## Format
+
+- **Start** (`LiveStart`, signed with the creator's manifest key):
+  - stream ID, title, creator, key server, unit, mints;
+  - segment length, price per segment, start time.
+
+  It is uploaded to the creator's mirrors as a blob. The Nostr announcement pins it by hash, as a video's announcement pins its manifest.
+- **Entry** (`LiveEntry`, signed with the same key): stream ID, index, duration, IV, cipher and plain hashes. The bytes are on the mirrors by hash before the entry is shown.
+- **End** (`LiveEnd`, signed): stream ID, segment count, end time.
+- **Window:** `GET <keyServer>/live/<streamId>?from=<index>` returns the start, up to 30 entries from `from` (the newest few without it), and the end once it exists. Viewers fetch it as they fetch keys (through OHTTP when on), so it tells the key server nothing that the key purchases do not. Every entry is checked on its own: the window itself need not be trusted.
+- **Announcement:** NIP-53 live activity (kind 30311), with `status` live → ended, `t pay-per-key`, the `ppk-*` tags, and an imeta pinning the start record.
+
+## Phases
+
+### Phase 1: format, packager, key server ✅ COMPLETED (2026-12-23)
+- `src/lib/live.ts`: types, signing and checking, the live playlist, a manifest view for KeySession.
+- `src/lib/live-packager.ts`: ffmpeg reads in real time (`-re`) and writes HLS. Each finished segment is encrypted with a new key, the key is stored, the bytes are handed to an uploader, and the entry is signed and added to the window. On stop or end, the last segment, then the end record.
+- `keyserver.ts`: live content (`start.json`), keys read again when a newer index is asked for, and the `/live/<id>` window route.
+- Tests: entries signed by another key or altered are refused; a key made after the first sale is sold; the window pages from `from`.
+
+### Phase 2: going live from the demo
+- `src/tube/live.ts`: start record and segments to the mirrors, the NIP-53 announcement once the first segment exists (with a preview frame), `ended` at the end.
+- `npm run tube:live -- --name … --title … [--seconds N | --input file]`.
+- Site relays carry live announcements under the same rules as videos.
+
+### Phase 3: watching
+- The app lists live streams (LIVE first) and opens them.
+- Polls the window, checks each entry, grows the session and the playlist.
+- hls.js plays it as a live stream.
+- Settles at the end, or when the viewer leaves in the app; a closed tab gives the rest away, as for videos.
+- `scripts/live-smoke.ts`: a stream started mid-test is watched in the browser, keys bought while it runs, the end reached, and the channel settled with the change back.
+
+### Phase 4: what it links, docs, review
+- A live viewing in the linkability model.
+- docs/LIVE.md; labels; an independent review.
+
+### Later (not in this round)
+- Quality levels for live.
+- Replay as a video after the end, with the same keys.
+- A signing key per stream, delegated by the creator, so the main key stays offline.
+- The window from mirrors, cacheable, for large audiences.
+- Seeders for live.
+- Lower delay (shorter segments, LL-HLS parts).
+
+## Progress
+
+- 2026-12-23, Phase 1: `src/lib/live.ts`, `src/lib/live-packager.ts`, the key server's stream support and `/live/<id>`. `test/live.test.ts` has 7 tests, all passing. ffmpeg (`-re`) shows the first 1 s segment well before a 4 s stream ends.
