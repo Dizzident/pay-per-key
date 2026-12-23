@@ -30,13 +30,15 @@ export interface Table<T> {
   delete(key: string): void;
   all(): [string, T][];
   size(): number;
+  /** Remove this table's rows whose `expires` has passed; returns how many. */
+  prune(now?: number): number;
 }
 
 export class StateDb {
   /** Process-wide counters (scripts/bench-keyserver.ts): commits that reached the disk, and time spent writing. */
   static readonly counters = { commits: 0, writeMs: 0 };
   private readonly db: DatabaseSync;
-  private readonly st: Record<'get' | 'put' | 'del' | 'all' | 'count' | 'prune', StatementSync>;
+  private readonly st: Record<'get' | 'put' | 'del' | 'all' | 'count' | 'prune' | 'pruneNs', StatementSync>;
 
   private readonly groupMs: number | undefined;
   private group = false;
@@ -63,6 +65,7 @@ export class StateDb {
       all: this.db.prepare('SELECT k, v FROM state WHERE ns = ? ORDER BY k'),
       count: this.db.prepare('SELECT count(*) AS n FROM state WHERE ns = ?'),
       prune: this.db.prepare('DELETE FROM state WHERE expires IS NOT NULL AND expires < ?'),
+      pruneNs: this.db.prepare('DELETE FROM state WHERE ns = ? AND expires IS NOT NULL AND expires < ?'),
     };
   }
 
@@ -78,6 +81,11 @@ export class StateDb {
       delete: (k) => this.timed(() => st.del.run(ns, k)),
       all: () => (st.all.all(ns) as { k: string; v: string }[]).map((r) => [r.k, JSON.parse(r.v) as T]),
       size: () => (st.count.get(ns) as { n: number }).n,
+      prune: (now = Math.floor(Date.now() / 1000)) => {
+        let n = 0;
+        this.timed(() => (n = Number(st.pruneNs.run(ns, now).changes)));
+        return n;
+      },
     };
   }
 

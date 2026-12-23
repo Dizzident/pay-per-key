@@ -622,6 +622,8 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     const json = { 'Content-Type': 'application/json' };
     const auth = httpAuth(req.headers.authorization, 'POST', '/referrals/claim');
     if (typeof auth === 'string') return send(401, JSON.stringify({ error: auth }), json);
+    // Events too old to be accepted again go now, not only at the next start: any key can add one (audit R3).
+    authSeen.prune();
     if (authSeen.has(auth.id)) return send(401, JSON.stringify({ error: 'authorization already used' }), json);
     authSeen.put(auth.id, 1, auth.created_at + AUTH_WINDOW + 60);
     const payout = auth.tags.find((t) => t[0] === 'payout')?.[1] ?? '';
