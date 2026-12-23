@@ -89,7 +89,7 @@ async function watch(page: Page, title: string) {
   await page.goto(COMMONS);
   await page.evaluate(() => localStorage.clear());
   await page.goto(`${COMMONS}#/network`);
-  await page.locator('label.radio', { hasText: 'Payment channel' }).locator('input').check();
+  await page.locator('input[name="mode"][value="channel"]').check(); // (other labels mention payment channels too)
   await page.click('#topup');
   await page.waitForFunction(() => parseInt(document.querySelector('#balance')?.textContent ?? '0') >= 100, null, { timeout: 30_000 });
   const start = parseInt(await page.locator('#balance').innerText());
@@ -129,7 +129,7 @@ async function watch(page: Page, title: string) {
   await page.goto(COMMONS);
   await page.evaluate(() => localStorage.clear());
   await page.goto(`${COMMONS}#/network`);
-  await page.locator('label.radio', { hasText: 'Payment channel' }).locator('input').check();
+  await page.locator('input[name="mode"][value="channel"]').check(); // (other labels mention payment channels too)
   await page.selectOption('label.budget select', '0');
   await page.click('#topup');
   await page.waitForFunction(() => parseInt(document.querySelector('#balance')?.textContent ?? '0') >= 100, null, { timeout: 30_000 });
@@ -165,14 +165,29 @@ async function watch(page: Page, title: string) {
   // Leaving the page mid-video instead (closing the tab, or going elsewhere): the rest of the
   // channel goes to the creator at pagehide (CHANNELS.md, "Leftover channels"), and the device
   // forgets it. Nothing is left to take back, so the next visit links nothing.
-  const playSome = async (p: Page) => {
-    await p.locator('.grid .card', { hasText: 'Zone plate' }).click();
+  const playSome = async (p: Page, title = 'Sierpi') => {
+    await p.locator('.grid .card', { hasText: title }).click();
     await p.waitForSelector('.checks li:has-text("signature is valid")', { timeout: 15_000 });
     await p.waitForSelector('video[data-ready]', { timeout: 60_000 }); // the player is ready: play now works
     await p.evaluate(() => void document.querySelector('video')!.play().catch(() => {}));
     await p.waitForFunction(() => document.querySelectorAll('.strip .cell.verified').length >= 1, null, { timeout: 30_000 });
     await p.waitForTimeout(500); // the give-away is made ready after each payment (encapsulated for the relay)
   };
+  // A whole channel prepaid buys every key of a short video at once, and the viewing is then settled at once (review
+  // C1, round 2), not at its end: the change is back while it plays, and leaving gives nothing away.
+  await page.goto(COMMONS);
+  await page.waitForSelector('.grid .card');
+  const beforeShort = parseInt(await page.locator('#balance').innerText());
+  await playSome(page, 'Zone plate');
+  await page.waitForFunction(() => /change back in your wallet/.test(document.querySelector('.panel ol.log')?.textContent ?? ''), null, { timeout: 20_000 }).catch(() => {});
+  const openShort = (await channelsIn(page)).filter((c) => c.state === 'open').length;
+  const paidShort = beforeShort - parseInt(await page.locator('#balance').innerText());
+  const playing = await page.evaluate(() => !document.querySelector('video')!.ended);
+  expect(openShort === 0 && playing && paidShort <= 4 * 2 + 4, `every key of a short video prepaid: its channel settled before the end, the change back as it plays (${paidShort} sat for 4 keys and fees; ${openShort} open)`);
+  // Signing key by key instead, on a longer video: the player buys a buffer's worth ahead, so leaving now is
+  // mid-channel.
+  await page.goto(`${COMMONS}#/network`);
+  await page.selectOption('label.budget select', '1');
   await page.goto(COMMONS);
   await page.waitForSelector('.grid .card');
   await playSome(page);
@@ -190,7 +205,7 @@ async function watch(page: Page, title: string) {
   expect(afterLeave === beforeLeave, `nothing comes back, so nothing is asked for (${beforeLeave} -> ${afterLeave} sat)`);
   await page.goto(`${COMMONS}#/network`);
   await page.waitForSelector('label.radio');
-  const label = await page.locator('label.radio', { hasText: 'Payment channel' }).innerText();
+  const label = await page.locator('label.radio', { has: page.locator('input[name="mode"][value="channel"]') }).innerText();
   expect(/Closing the tab mid-video gives what is left in its channel, up to 16 keys' worth, to the creator/.test(label), `the channel-mode label says what a closed tab costs: …${label.match(/Closing the tab[^.]*/)?.[0] ?? label.slice(0, 60)}…`);
   expect((await page.locator('p', { hasText: 'sat wait in channels' }).count()) === 0, 'no leftover waits to be taken back');
 
