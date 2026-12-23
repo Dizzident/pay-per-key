@@ -186,9 +186,9 @@ All runs were local, on 2026-12-21, against three Nutshell 0.22.1 test mints. Th
 - checking (key server): 0.84 ms in JavaScript (noble-curves), and **29 µs** with a native secp256k1 library on the same machine (measured in the mint's container, including hashing a 1.5 kB message);
 - state per open channel: about 5 to 6 KB (parameters, funding proofs, latest balance and signature).
 
-**In the browser** (`scripts/channel-smoke.ts`, 15 checks, against the running demo):
+**In the browser** (`scripts/channel-smoke.ts`, 26 checks, against the running demo):
 - **A viewer on Commons** watched Kit Fox's 32-second video: 8 keys at 2 sat, all paid by signature. That was one channel open, then a close when the video ended. Total 19 sat for 16 sat of keys.
-- **Prepaying the whole video:** one signature covered all 4 keys of a video (8 sat). The viewer left after 2 keys and paid 4 sat plus fees. Closing the tab instead gave the rest of the channel to the creator at pagehide (the next visit has nothing to take back); a channel left by a crash is taken back only by the viewer's "Close all".
+- **Prepaying the whole video:** one signature prepaid a whole channel, which holds 16 keys (32 sat) however short the video, so it covered all 4 keys of the video. The viewer left part-way and paid only for the keys used, plus fees; the channel was then forgotten and its change stored in the wallet. Closing the tab instead gave the rest of the channel to the creator at pagehide (the next visit has nothing to take back); a channel left by a crash is taken back only by the viewer's "Close all".
 - **GameHub** paid for Pete's video from a 200-sat channel it keeps with Pete: 12 sat out of the channel, no fee per key. Before channels, the same viewing cost GameHub about 24 sat.
 
 ## At a billion viewers

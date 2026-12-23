@@ -157,7 +157,8 @@ async function watch(page: Page, title: string) {
   const ch = written[0] ?? { balance: NaN, used: NaN, params: { capacity: NaN } };
   const remains = await channelsIn(page);
   const kept = await storedWallet(page);
-  expect(ch.params.capacity === total * 2 && ch.balance === ch.params.capacity, `one signature prepaid the whole video (${ch.balance} sat for ${total} keys)`);
+  // Every channel holds 16 keys, however short the video (24e92ce: its size must not point to the video).
+  expect(ch.params.capacity === 16 * 2 && ch.balance === ch.params.capacity && total <= 16, `one signature prepaid a whole 16-key channel, so the whole ${total}-key video (${ch.balance} of ${ch.params.capacity} sat)`);
   expect(ch.used < ch.balance && remains.length === 0, `left after ${ch.used / 2} keys; the channel closed and was forgotten (${remains.length} channel records left)`);
   expect(start - end <= ch.used + 4, `paid ${start - end} sat: the ${ch.used} sat used plus fees, not the ${ch.balance} sat prepaid`);
   expect(kept.sum === end && kept.ops === 0, `the change is stored in the wallet: ${kept.sum} sat stored, ${end} sat shown`);
