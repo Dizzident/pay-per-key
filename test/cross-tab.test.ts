@@ -27,6 +27,16 @@ const localLike = (): ProofStore & { data: string | null } => {
   };
   return s;
 };
+/** The browser's store (src/web/local-store.ts): an entry per item, each read and written at once (audit R1). */
+const entriesLike = (): ProofStore => {
+  const items = new Map<string, string>();
+  let single: string | null = null;
+  return {
+    load: async () => single,
+    save: async (d) => void (single = d || null),
+    entries: { all: () => new Map(items), get: (id) => items.get(id) ?? null, set: (id, d) => void items.set(id, d), remove: (id) => void items.delete(id) },
+  };
+};
 /** A store that can only be read asynchronously (a file, say). */
 const asyncOnly = (): ProofStore & { data: string | null } => {
   const s: ProofStore & { data: string | null } = {
@@ -39,7 +49,8 @@ const asyncOnly = (): ProofStore & { data: string | null } => {
 
 describe("the wallet's proofs across tabs (S3; needs the test mint)", { skip: !mintUp && `no mint at ${MINT}` }, () => {
   for (const [kind, store] of [
-    ['localStorage', localLike],
+    ['localStorage, an entry per proof', entriesLike],
+    ['one entry read at once', localLike],
     ['a store read asynchronously', asyncOnly],
   ] as const)
     it(`two tabs each topping up keep both top-ups (${kind})`, async () => {
@@ -53,8 +64,12 @@ describe("the wallet's proofs across tabs (S3; needs the test mint)", { skip: !m
       assert.equal(next.balance, 17, 'both top-ups are in storage');
     });
 
-  it('a tab spends only what it spends: proofs spent in one tab stay gone, the other tab’s stay', async () => {
-    const shared = localLike();
+  for (const [kind, store] of [
+    ['localStorage, an entry per proof', entriesLike],
+    ['one entry read at once', localLike],
+  ] as const)
+  it(`a tab spends only what it spends: proofs spent in one tab stay gone, the other tab’s stay (${kind})`, async () => {
+    const shared = store();
     const a = await ViewerWallet.open(MINT, { store: shared });
     await a.topUp(20);
     const b = await ViewerWallet.open(MINT, { store: shared }); // loads A's 20
@@ -82,7 +97,8 @@ describe('channels across tabs (F6; needs the test mint)', { skip: !mintUp && `n
   const settled = () => new Promise((r) => setTimeout(r, 50));
 
   for (const [kind, store] of [
-    ['localStorage', localLike],
+    ['localStorage, an entry per channel', entriesLike],
+    ['one entry read at once', localLike],
     ['a store read asynchronously', asyncOnly],
   ] as const)
     it(`each tab writes only its own channels: a forget in one tab erases nothing of the other's (${kind})`, async () => {
@@ -105,10 +121,14 @@ describe('channels across tabs (F6; needs the test mint)', { skip: !mintUp && `n
       );
     });
 
-  it('a tab that did not change a channel does not write its stale copy over another tab’s', async () => {
+  for (const [kind, store] of [
+    ['localStorage, an entry per channel', entriesLike],
+    ['one entry read at once', localLike],
+  ] as const)
+  it(`a tab that did not change a channel does not write its stale copy over another tab’s (${kind})`, async () => {
     const wallet = await ViewerWallet.open(MINT);
     await wallet.topUp(40);
-    const shared = localLike();
+    const shared = store();
     const first = await ChannelPayer.load(wallet, shared);
     const y = (await first.pay(ks.url, 1, want('B'))).channelId;
     // Both tabs load the channel; tab B pays on it, tab A opens its own.
@@ -120,4 +140,41 @@ describe('channels across tabs (F6; needs the test mint)', { skip: !mintUp && `n
     assert.deepEqual(next.list().find((c) => c.channelId === y)?.used, 2, 'tab A wrote its own channel only, not its copy of Y (used 1)');
     assert.equal(next.list().length, 2);
   });
+
+  // The re-audit's R2 and R4 (test/audit-fixes.test.ts, with the browser's store) with the other stores too.
+  for (const [kind, store] of [
+    ['localStorage, an entry per channel', entriesLike],
+    ['one entry read at once', localLike],
+  ] as const) {
+    it(`R2: "Check later" turned off forgets a channel another tab kept, which this tab still holds as open (${kind})`, async () => {
+      const wallet = await ViewerWallet.open(MINT);
+      await wallet.topUp(40);
+      const shared = store();
+      const tabB = await ChannelPayer.load(wallet, shared);
+      const x = (await tabB.pay(ks.url, 1, want('B'))).channelId;
+      const tabA = await ChannelPayer.load(wallet, shared);
+      tabB.giveUp(x, true);
+      await settled();
+      assert.equal(await tabA.forgetGiven(), 1);
+      assert.deepEqual(tabA.list(), [], 'its stale copy goes too');
+      const next = await ChannelPayer.load(wallet, shared);
+      assert.deepEqual(next.list(), []);
+    });
+
+    it(`R4: a channel another tab gave away is not left over here, not closed again, not written back (${kind})`, async () => {
+      const wallet = await ViewerWallet.open(MINT);
+      await wallet.topUp(40);
+      const shared = store();
+      const tabB = await ChannelPayer.load(wallet, shared);
+      const x = (await tabB.pay(ks.url, 1, want('B'))).channelId;
+      const tabA = await ChannelPayer.load(wallet, shared);
+      const [u, init] = tabB.giveAwayRequest(x);
+      tabB.giveUp(x, false);
+      assert.equal((await fetch(u, init)).status, 200);
+      await settled();
+      assert.equal(tabA.leftOver, 0);
+      assert.equal((await tabA.settle()).closed, 0);
+      assert.deepEqual((await ChannelPayer.load(wallet, shared)).list(), []);
+    });
+  }
 });

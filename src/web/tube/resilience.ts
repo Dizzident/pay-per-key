@@ -13,14 +13,15 @@
  */
 import { decodePaymentRequest } from '@cashu/cashu-ts';
 import { ChannelPayer } from '../../lib/channel-payer.ts';
+import { localStore } from '../local-store.ts';
 import { MultiMintWallet, chooseMint, normalizeMint } from '../../lib/multi-mint.ts';
 import type { Manifest } from '../../lib/manifest.ts';
 import type { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import { IdentityBook, asIdentity, type Querier } from '../../tube/identity.ts';
 import type { VideoInfo } from '../../tube/nostr.ts';
 
-/** One localStorage entry, shared by the app's tabs: read at once, so each tab writes only its own changes (ProofStore). */
-const ls = (k: string) => ({ load: async () => localStorage.getItem(k), save: async (d: string) => localStorage.setItem(k, d), read: () => localStorage.getItem(k) });
+/** Shared by the app's tabs, one key per proof or channel, so each tab writes only its own changes (local-store.ts). */
+const ls = localStore;
 const PREFER = 'ppkPreferMint';
 
 export class TubeMints {

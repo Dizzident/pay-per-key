@@ -368,22 +368,43 @@ export function shape(evs: Ev[], tag: string, to: Observer): string[] {
 // ------------------------------------------------------------------ devices and scenarios
 
 /**
- * A device's channel store: one localStorage entry. `ever`: every channel it
+ * A device's channel store, as the browser's (src/web/local-store.ts): an
+ * entry per channel (`entries`), each read and written at once, as
+ * localStorage is, beside the single entry from before (`load`/`save`).
+ * `data`: everything stored now, as one list (the single entry's format; a
+ * page given it as that entry moves it into entries). `ever`: every channel it
  * has stored, even one since forgotten (e.g. given away at pagehide): what an
  * observer can derive from a channel does not go away when the viewer
- * deletes it. Read at once (`read`), as localStorage is.
+ * deletes it.
  */
-export const memoryStore = (): ProofStore & { data?: string; ever: Map<string, StoredChannel> } => {
-  const s: ProofStore & { data?: string; ever: Map<string, StoredChannel> } = {
-    ever: new Map(),
-    read: () => s.data ?? null,
-    load: async () => s.data ?? null,
+export const memoryStore = (): ProofStore & { readonly data?: string; ever: Map<string, StoredChannel>; entries: NonNullable<ProofStore['entries']> } => {
+  const items = new Map<string, string>();
+  let single: string | null = null;
+  const ever = new Map<string, StoredChannel>();
+  const note = (cs: unknown[]) => {
+    for (const c of cs) if (typeof c === 'object' && c !== null && 'channel_id' in c) ever.set((c as StoredChannel).channel_id, structuredClone(c as StoredChannel));
+  };
+  return {
+    ever,
+    get data() {
+      if (single === null && !items.size) return undefined;
+      return JSON.stringify([...(single ? (JSON.parse(single) as unknown[]) : []), ...[...items.values()].map((v) => JSON.parse(v) as unknown)]);
+    },
+    load: async () => single,
     save: async (d) => {
-      s.data = d;
-      for (const c of JSON.parse(d) as StoredChannel[]) if (c.channel_id) s.ever.set(c.channel_id, structuredClone(c));
+      single = d || null;
+      if (d) note(JSON.parse(d) as unknown[]);
+    },
+    entries: {
+      all: () => new Map(items),
+      get: (id) => items.get(id) ?? null,
+      set: (id, d) => {
+        items.set(id, d);
+        note([JSON.parse(d) as unknown]);
+      },
+      remove: (id) => void items.delete(id),
     },
   };
-  return s;
 };
 
 /** One device: a wallet with its channel store; its activities are tagged "<name>:<activity>" ("me": just "<activity>"). */

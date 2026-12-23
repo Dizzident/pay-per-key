@@ -69,19 +69,43 @@ export interface InvoicePayment {
  * Where a wallet keeps its proofs (and a ChannelPayer its channels): a file
  * in Node, localStorage in the browser, or nothing.
  *
- * Several tabs of an origin share one localStorage entry, each with its own
- * copy of the list in memory. So a writer never puts its whole list over
- * what is stored: it reads the entry again and writes back only its own
- * changes (what it added, changed or removed since it last read or wrote).
- * `read` reads what is stored now, at once: only for a store whose `save`
- * also writes at once (localStorage). The read and the write then happen
- * together, before the caller goes on. Without it, the entry is read with
- * `load` first and written after that answer, one write at a time.
+ * With `entries` (the browser's store, src/web/local-store.ts), each item
+ * has an entry of its own: each proof, each Lightning payment in flight, each
+ * channel. Several tabs of an origin share the store, each with its own copy
+ * in memory, and a tab writes only the entries of what it added, changed or
+ * removed. Two tabs that write at the same moment then write different
+ * entries, so neither write can erase the other (audit 2026-12-22, R1). The
+ * single entry (`load`/`save`) then only holds data from before entries,
+ * which is moved into them on load.
+ *
+ * Without `entries`, everything is one entry (a file in Node). A writer never
+ * puts its whole list over what is stored: it reads the entry again and
+ * writes back only its own changes. `read` reads what is stored now, at once:
+ * only for a store whose `save` also writes at once. The read and the write
+ * then happen together. Without it, the entry is read with `load` first and
+ * written after that answer, one write at a time. That is safe for one
+ * process, and for tabs whose writes come apart; tabs of one browser that
+ * write at the same moment each merge into their own stale copy (R1), which
+ * is why the browser uses `entries`.
  */
 export interface ProofStore {
   load(): Promise<string | null>;
   save(data: string): Promise<void>;
   read?(): string | null;
+  entries?: Entries;
+}
+
+/**
+ * A store's items, one entry each, each read and written alone and at once
+ * (localStorage: one key each). One writer's change to an item is one entry
+ * written or removed, never a rewrite of what other writers own.
+ */
+export interface Entries {
+  /** Every entry now, by id. */
+  all(): Map<string, string>;
+  get(id: string): string | null;
+  set(id: string, data: string): void;
+  remove(id: string): void;
 }
 
 /** A writer's changes applied to what is stored now: the data to write, and what to note once it is written. */
@@ -118,6 +142,25 @@ export function writeMerged(store: ProofStore, merge: (current: string | null) =
  * from one mint in a pluggable store. The mint cannot link a withdrawal (top-up) to a later spend: that
  * unlinkability is what makes the viewer anonymous to the key server.
  */
+/** Entry ids in a wallet store with `entries`: one per proof (by secret), one per Lightning payment in flight (by quote). */
+const proofEntry = (secret: string) => `p:${secret}`;
+const meltEntry = (quote: string) => `m:${quote}`;
+
+/** A wallet's proofs and Lightning payments in flight, from its entries. */
+function readEntries(e: Entries): { list: string[]; pending: PendingMelt[] } {
+  const list: string[] = [];
+  const pending: PendingMelt[] = [];
+  for (const [id, data] of e.all()) {
+    try {
+      if (id.startsWith('p:') && deserializeProofs([data]).length === 1) list.push(data);
+      else if (id.startsWith('m:')) pending.push(JSON.parse(data) as PendingMelt);
+    } catch {
+      /* unreadable: skipped */
+    }
+  }
+  return { list, pending };
+}
+
 export class ViewerWallet {
   /** The proofs (by secret) and Lightning payments in flight (by quote) as this wallet last read or wrote them: what differs now is its own change. */
   private baseProofs: Set<string>;
@@ -146,8 +189,18 @@ export class ViewerWallet {
     const saved = await opts.store?.load();
     // A plain array of proofs; or, only while a Lightning payment is unresolved, { proofs, pendingMelts }.
     const data = saved ? (JSON.parse(saved) as string[] | { proofs: string[]; pendingMelts?: PendingMelt[] }) : [];
-    const list = Array.isArray(data) ? data : data.proofs;
-    const pending = Array.isArray(data) ? [] : (data.pendingMelts ?? []);
+    let list = Array.isArray(data) ? data : data.proofs;
+    let pending = Array.isArray(data) ? [] : (data.pendingMelts ?? []);
+    const e = opts.store?.entries;
+    if (e && opts.store) {
+      // Proofs kept in the single entry (before entries): each into its own entry, unless one is there already, then the single entry goes.
+      // What is added comes first: a crash in between leaves both, never neither.
+      const one = serializeProofs(deserializeProofs(list));
+      deserializeProofs(list).forEach((p, i) => e.get(proofEntry(p.secret)) === null && e.set(proofEntry(p.secret), one[i]!));
+      for (const m of pending) if (e.get(meltEntry(m.quote)) === null) e.set(meltEntry(m.quote), JSON.stringify(m));
+      if (saved) await opts.store.save('');
+      ({ list, pending } = readEntries(e));
+    }
     return new ViewerWallet(wallet, mintUrl, unit, deserializeProofs(list), opts.store, pending);
   }
 
@@ -207,20 +260,62 @@ export class ViewerWallet {
    * Run wallet changes one at a time. Each change reads the proof list, waits
    * for the mint, then writes it back: two at once could restore proofs the
    * other just spent (counting money that is gone) or drop ones it just added.
+   * Each starts from the store as it is now (see sync).
    */
   private serial<T>(fn: () => Promise<T>): Promise<T> {
-    const p = this.queue.then(fn);
+    const p = this.queue.then(() => {
+      this.sync();
+      return fn();
+    });
     this.queue = p.catch(() => undefined);
     return p;
+  }
+
+  /**
+   * With `entries`: drop the proofs (and Lightning payments in flight) another
+   * tab has spent (or settled) since this wallet last read or wrote them, so
+   * this wallet never offers them again. Proofs another tab added stay that
+   * tab's until the next page load, as before.
+   */
+  private sync() {
+    const e = this.store?.entries;
+    if (!e) return;
+    const gone = new Set([...this.baseProofs].filter((s) => e.get(proofEntry(s)) === null));
+    if (gone.size) {
+      this.proofs = this.proofs.filter((p) => !gone.has(p.secret));
+      for (const s of gone) this.baseProofs.delete(s);
+    }
+    const settled = new Set([...this.baseMelts].filter((q) => e.get(meltEntry(q)) === null));
+    if (settled.size) {
+      this.pendingMelts = this.pendingMelts.filter((m) => !settled.has(m.quote));
+      for (const q of settled) this.baseMelts.delete(q);
+    }
   }
 
   /**
    * Write this wallet's changes since it last read or wrote the store: the
    * proofs it added or spent, the payments it started or settled. Proofs
    * another tab added or spent stay as that tab left them (see ProofStore).
+   * With `entries`, each change is its own entry, written at once.
    */
   private async save() {
-    if (this.store) await writeMerged(this.store, (current) => this.merged(current), this.writes);
+    if (!this.store) return;
+    if (this.store.entries) return this.saveEntries(this.store.entries);
+    await writeMerged(this.store, (current) => this.merged(current), this.writes);
+  }
+
+  private saveEntries(e: Entries) {
+    const mine = new Set(this.proofs.map((p) => p.secret));
+    const myMelts = new Set(this.pendingMelts.map((m) => m.quote));
+    const added = this.proofs.filter((p) => !this.baseProofs.has(p.secret));
+    const one = serializeProofs(added);
+    // What is added first: a crash between two writes leaves a spent proof listed (the mint refuses it), never change lost.
+    added.forEach((p, i) => e.set(proofEntry(p.secret), one[i]!));
+    for (const m of this.pendingMelts) if (!this.baseMelts.has(m.quote)) e.set(meltEntry(m.quote), JSON.stringify(m));
+    for (const s of this.baseProofs) if (!mine.has(s)) e.remove(proofEntry(s));
+    for (const q of this.baseMelts) if (!myMelts.has(q)) e.remove(meltEntry(q));
+    this.baseProofs = mine;
+    this.baseMelts = myMelts;
   }
 
   private merged(current: string | null): Merged {

@@ -250,11 +250,13 @@ export function sharedChecks(key = 'ppk-check-later'): CheckCoordination {
  * less than 10 minutes after the last one ended, whatever the number of tabs.
  *
  * `enabled` (the viewer's setting, read fresh each time): while it is off,
- * nothing is checked (and nothing is sent).
+ * nothing is checked (and nothing is sent), and `off` runs at each tick: the
+ * app forgets there any record kept for a check that a tab closing at the
+ * moment the setting went off wrote all the same (audit RS2).
  */
 export function scheduleChecks(
   payers: () => ChannelPayer[],
-  o: { busy: () => boolean; enabled?: () => boolean; done?: (returned: number) => void; shared?: CheckCoordination },
+  o: { busy: () => boolean; enabled?: () => boolean; off?: () => void; done?: (returned: number) => void; shared?: CheckCoordination },
 ): () => void {
   const shared = o.shared ?? sharedChecks();
   const on = () => !o.enabled || o.enabled();
@@ -292,7 +294,10 @@ export function scheduleChecks(
   };
   const tick = async () => {
     if (stopped) return;
-    if (!on()) return next(minutes(20, 60));
+    if (!on()) {
+      o.off?.();
+      return next(minutes(20, 60));
+    }
     if (o.busy()) return next(minutes(5, 20));
     const due = payers().flatMap((p) => p.givenDue().map((id) => ({ p, id })));
     if (!due.length) return next(minutes(20, 60));

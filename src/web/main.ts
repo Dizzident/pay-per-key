@@ -1,6 +1,7 @@
 import Hls from 'hls.js';
 import { hlsMaster, hlsPlaylist, levelCount, verifyManifest, type SignedManifest } from '../lib/manifest.ts';
-import { ViewerWallet, type ProofStore } from '../lib/viewer-wallet.ts';
+import { ViewerWallet } from '../lib/viewer-wallet.ts';
+import { localStore } from './local-store.ts';
 import type { CatalogEntry } from '../lib/packager.ts';
 import { KeySession, type SessionEvent } from './session.ts';
 import { payingLoader } from './paying-loader.ts';
@@ -16,12 +17,6 @@ let session: KeySession | undefined;
 let hls: Hls | undefined;
 let playlists: string[] = []; // blob: URLs of the current video's playlists
 
-const localStore = (key: string): ProofStore => ({
-  load: async () => localStorage.getItem(key),
-  save: async (data) => localStorage.setItem(key, data),
-  // Read at once, so a write merges with what other tabs wrote (ProofStore).
-  read: () => localStorage.getItem(key),
-});
 
 function setStatus(text: string, bad = false) {
   status.textContent = text;

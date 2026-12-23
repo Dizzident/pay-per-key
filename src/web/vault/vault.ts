@@ -15,6 +15,7 @@
  *   vault → opener  { type: 'ppk-vault-reply', id, ok, token?, amount?, error? }
  */
 import { ViewerWallet } from '../../lib/viewer-wallet.ts';
+import { clearLocalStore, localStore } from '../local-store.ts';
 import { isMnemonic, kvCounters, newMnemonic, restoreFromSeed, seedOptions } from '../../lib/seed-wallet.ts';
 import { setupNetworkPrivacy, type OhttpConfig } from '../network-privacy.ts';
 
@@ -45,7 +46,7 @@ const open = (w: string) =>
   ViewerWallet.open(config.mint, {
     unit,
     walletOptions: seedOptions(w, counters),
-    store: { load: async () => localStorage.getItem(`${P}proofs`), save: async (d) => localStorage.setItem(`${P}proofs`, d), read: () => localStorage.getItem(`${P}proofs`) },
+    store: localStore(`${P}proofs`),
   });
 let wallet = await open(words);
 
@@ -130,7 +131,7 @@ async function restore() {
   }
   words = w.trim().toLowerCase().split(/\s+/).join(' ');
   localStorage.setItem(`${P}words`, words);
-  localStorage.removeItem(`${P}proofs`);
+  clearLocalStore(`${P}proofs`);
   wallet = await open(words);
   const found = await restoreFromSeed(wallet.wallet, counters, unit);
   await wallet.add(found);

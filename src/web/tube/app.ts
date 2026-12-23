@@ -143,11 +143,18 @@ const settings = {
 /**
  * The opt-in check, turned on or off. Off: every channel kept for a check is
  * forgotten (in every tab's storage), and nothing more is checked or sent.
+ * Once more a moment later: a tab closing at the very moment it went off may
+ * still have kept its channel, its write not yet seen here (audit RS2).
  */
 function setCheckGiven(on: boolean) {
   settings.checkGiven = on;
   saveSettings();
-  if (!on) void checkLaterOff(tubeMints ? [...tubeMints.payers.values()] : []).catch(() => undefined);
+  if (!on) forgetKept();
+}
+function forgetKept() {
+  const all = () => (tubeMints ? [...tubeMints.payers.values()] : []);
+  void checkLaterOff(all()).catch(() => undefined);
+  setTimeout(() => void (store.get<boolean>('checkGiven', false) || checkLaterOff(all()).catch(() => undefined)), 3000);
 }
 
 function saveSettings() {
@@ -1413,8 +1420,11 @@ await openWallet();
 // and only while the setting is on (read as stored: another tab may have turned it off). Every tab runs this; they keep their
 // checks apart through a Web Lock and localStorage (sharedChecks).
 const allPayers = () => (tubeMints ? [...tubeMints.payers.values()] : []);
+// Off: any record kept for a check is forgotten (at load, and at each of the scheduler's ticks).
+if (!store.get<boolean>('checkGiven', false)) void checkLaterOff(allPayers()).catch(() => undefined);
 scheduleChecks(allPayers, {
   enabled: () => store.get<boolean>('checkGiven', false),
+  off: () => void checkLaterOff(allPayers()).catch(() => undefined),
   busy: () => {
     const v = document.querySelector('video');
     return !!v && !v.paused && !v.ended;
@@ -1425,6 +1435,6 @@ scheduleChecks(allPayers, {
 addEventListener('storage', (e) => {
   if (e.key !== 'tube:checkGiven') return;
   settings.checkGiven = store.get<boolean>('checkGiven', false);
-  if (!settings.checkGiven) void checkLaterOff(allPayers());
+  if (!settings.checkGiven) forgetKept();
 });
 await route();

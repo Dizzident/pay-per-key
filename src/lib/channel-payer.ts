@@ -18,7 +18,7 @@ import {
   type CloseReply,
   type CloseRequest,
 } from './channel-wire.ts';
-import { writeMerged, type Merged, type ProofStore, type ViewerWallet } from './viewer-wallet.ts';
+import { writeMerged, type Entries, type Merged, type ProofStore, type ViewerWallet } from './viewer-wallet.ts';
 
 export { closeMessage, verifyCloseRequest, type CloseReply } from './channel-wire.ts';
 
@@ -145,19 +145,125 @@ export class ChannelPayer {
     for (const c of channels) this.base.set(c.channel_id, JSON.stringify(c));
   }
 
-  /** Entries in an older format are left in the store as they are (they are not used). */
+  /**
+   * Entries in an older format are left in the store as they are (they are
+   * not used). With `entries` (the browser), each channel is an entry of its
+   * own; channels kept in the single entry (before entries) are moved into
+   * theirs first.
+   */
   static async load(wallet: ViewerWallet, store?: ProofStore, opts: ChannelPayerOptions = {}): Promise<ChannelPayer> {
     const saved = await store?.load();
     const all = saved ? (JSON.parse(saved) as unknown[]) : [];
-    return new ChannelPayer(wallet, all.filter(isCurrent), store, opts);
+    const e = store?.entries;
+    if (!e || !store) return new ChannelPayer(wallet, all.filter(isCurrent), store, opts);
+    for (const c of all.filter(isCurrent)) if (e.get(c.channel_id) === null) e.set(c.channel_id, JSON.stringify(c));
+    const older = all.filter((c) => !isCurrent(c));
+    if (all.length > older.length) await store.save(older.length ? JSON.stringify(older) : '');
+    const channels: Stored[] = [];
+    for (const data of e.all().values()) {
+      try {
+        const c = JSON.parse(data) as unknown;
+        if (isCurrent(c)) channels.push(c);
+      } catch {
+        /* unreadable: left as it is */
+      }
+    }
+    return new ChannelPayer(wallet, channels, store, opts);
   }
 
   private queue: Promise<unknown> = Promise.resolve();
-  /** Channel state changes run one at a time (two payments must not sign from the same old balance). */
+  /**
+   * Channel state changes run one at a time (two payments must not sign from
+   * the same old balance). Each starts from the store as it is now (see sync).
+   */
   private serial<T>(fn: () => Promise<T>): Promise<T> {
-    const p = this.queue.then(fn);
+    const p = this.queue.then(() => {
+      this.sync();
+      return fn();
+    });
     this.queue = p.catch(() => undefined);
     return p;
+  }
+
+  /**
+   * How each channel this payer knows is stored now, if the store can be read
+   * at once (`entries`, or `read`): its JSON, or null if it is not stored any
+   * more (another tab forgot it: given away, checked). Undefined: cannot tell.
+   */
+  private storedNow(): ((id: string) => string | null) | undefined {
+    const e = this.store?.entries;
+    if (e) return (id) => e.get(id);
+    if (!this.store?.read) return undefined;
+    const byId = new Map<string, string>();
+    try {
+      const all = JSON.parse(this.store.read() ?? '[]') as unknown;
+      if (Array.isArray(all)) for (const c of all) if (isCurrent(c)) byId.set(c.channel_id, JSON.stringify(c));
+    } catch {
+      return undefined;
+    }
+    return (id) => byId.get(id) ?? null;
+  }
+
+  /**
+   * Take other tabs' changes to the channels this payer knows (audit
+   * 2026-12-22, R4): one another tab forgot (gave away, checked) is forgotten
+   * here too, and one it changed (given away and kept for a check, closed)
+   * takes that tab's version, unless this payer has changed it too. So no
+   * stale copy is shown, closed again or written back. Channels other tabs
+   * opened since this page loaded stay theirs.
+   */
+  private sync() {
+    const stored = this.storedNow();
+    if (!stored) return;
+    for (const c of [...this.channels]) {
+      const id = c.channel_id;
+      const was = this.base.get(id);
+      if (was === undefined) continue; // not written yet
+      const now = stored(id);
+      if (now === null) {
+        this.drop(c);
+        this.base.delete(id);
+      } else if (now !== was && JSON.stringify(c) === was) {
+        let next: unknown;
+        try {
+          next = JSON.parse(now);
+        } catch {
+          continue;
+        }
+        if (!isCurrent(next)) continue;
+        for (const k of Object.keys(c)) delete (c as unknown as Record<string, unknown>)[k];
+        Object.assign(c, next);
+        this.senders.delete(id); // rebuilt from the new state when next needed
+        this.base.set(id, now);
+      }
+    }
+  }
+
+  /** This payer's channels as stored now (see sync), without changing what it holds: for counting, outside its queue. */
+  private current(): Stored[] {
+    const stored = this.storedNow();
+    if (!stored) return this.channels;
+    return this.channels.flatMap((c) => {
+      const was = this.base.get(c.channel_id);
+      if (was === undefined) return [c];
+      const now = stored(c.channel_id);
+      if (now === null) return [];
+      if (now === was) return [c];
+      try {
+        const s = JSON.parse(now) as unknown;
+        return isCurrent(s) ? [s] : [c];
+      } catch {
+        return [c];
+      }
+    });
+  }
+
+  /** Forget a channel here (its keys too), whoever forgot it in the store. */
+  private drop(c: Stored) {
+    const i = this.channels.indexOf(c);
+    if (i >= 0) this.channels.splice(i, 1);
+    this.senders.delete(c.channel_id);
+    this.forgotten.add(c.channel_id);
   }
 
   /**
@@ -170,7 +276,46 @@ export class ChannelPayer {
    * channel given away at pagehide leaves storage before its request goes.
    */
   private save(): Promise<void> {
-    return this.store ? writeMerged(this.store, (current) => this.merged(current), this.writes) : Promise.resolve();
+    if (!this.store) return Promise.resolve();
+    if (this.store.entries) {
+      try {
+        this.saveEntries(this.store.entries);
+        return Promise.resolve();
+      } catch (e) {
+        return Promise.reject(e);
+      }
+    }
+    return writeMerged(this.store, (current) => this.merged(current), this.writes);
+  }
+
+  /**
+   * With `entries`: each channel this payer changed is written to its own
+   * entry, each it forgot is removed; nothing else is touched. A channel
+   * another tab has forgotten since this payer last read or wrote it is not
+   * written back (R4): it is forgotten here too.
+   */
+  private saveEntries(e: Entries) {
+    const now = new Set<string>();
+    for (const c of [...this.channels]) {
+      const id = c.channel_id;
+      const json = JSON.stringify(c);
+      const was = this.base.get(id);
+      now.add(id);
+      if (json === was) continue;
+      if (was !== undefined && e.get(id) === null) {
+        this.drop(c);
+        this.base.delete(id);
+        now.delete(id);
+        continue;
+      }
+      e.set(id, json);
+      this.base.set(id, json);
+    }
+    for (const id of [...this.base.keys()])
+      if (!now.has(id)) {
+        e.remove(id);
+        this.base.delete(id);
+      }
   }
 
   private merged(current: string | null): Merged {
@@ -193,7 +338,8 @@ export class ChannelPayer {
       }
       seen.add(e.channel_id);
       if (this.forgotten.has(e.channel_id)) continue;
-      if (this.dropGiven && e.state === 'given' && !now.has(e.channel_id)) {
+      // Every record kept for a check goes, whichever tab kept it, and so does this payer's stale copy of it (audit R2).
+      if (this.dropGiven && e.state === 'given') {
         dropped.push(e.channel_id);
         continue;
       }
@@ -205,8 +351,13 @@ export class ChannelPayer {
     return {
       data: JSON.stringify(out),
       written: () => {
+        for (const id of dropped) {
+          const c = this.channels.find((x) => x.channel_id === id);
+          if (c) this.drop(c);
+          this.forgotten.add(id);
+          now.delete(id);
+        }
         this.base = now;
-        for (const id of dropped) this.forgotten.add(id);
         if (dropping) this.dropGiven = false;
       },
     };
@@ -247,7 +398,7 @@ export class ChannelPayer {
    * cooperative close).
    */
   get lockedRemaining() {
-    return this.channels.filter((s) => s.state === 'open' || s.state === 'closed-remote').reduce((t, s) => t + s.params.capacity - this.used(s), 0);
+    return this.current().filter((s) => s.state === 'open' || s.state === 'closed-remote').reduce((t, s) => t + s.params.capacity - this.used(s), 0);
   }
 
   private usable(c: Stored, server: string, price: number, margin: number, scope: string | undefined, now = Math.floor(Date.now() / 1000)) {
@@ -525,47 +676,48 @@ export class ChannelPayer {
     void this.save().catch(() => undefined);
   }
 
-  /** Given channels whose check is due (and that no other tab has checked or forgotten since: see stillStored). */
-  givenDue(now = Math.floor(Date.now() / 1000)): string[] {
-    const stored = this.storedIds();
-    return this.channels.filter((c) => c.state === 'given' && (c.checkAfter ?? 0) <= now && (!stored || stored.has(c.channel_id))).map((c) => c.channel_id);
-  }
-
   /**
-   * The channel ids in the store now, if it can be read at once (localStorage):
-   * a channel kept for a check that another tab has since checked, or forgot
-   * when the viewer turned the check off, is not in it any more.
+   * Given channels whose check is due, as stored now: not one another tab has
+   * checked or forgotten since, and also one this payer knew as open that
+   * another tab has since given away and kept for its check.
    */
-  private storedIds(): Set<string> | undefined {
-    if (!this.store?.read) return undefined;
-    try {
-      const all = JSON.parse(this.store.read() ?? '[]') as unknown;
-      return new Set(Array.isArray(all) ? all.filter(isCurrent).map((c) => c.channel_id) : []);
-    } catch {
-      return undefined;
-    }
+  givenDue(now = Math.floor(Date.now() / 1000)): string[] {
+    return this.current().filter((c) => c.state === 'given' && (c.checkAfter ?? 0) <= now).map((c) => c.channel_id);
   }
 
   /**
    * The viewer turned the opt-in check off: forget every channel kept for a
-   * check, in this payer and in the store (those other tabs kept too).
-   * Nothing about them is kept on the device. Returns how many were
-   * forgotten.
+   * check, in this payer and in the store, whichever tab kept it, and this
+   * payer's stale copy of one another tab kept (it may still hold it as
+   * open: audit R2). Nothing about them is kept on the device. With
+   * `entries` it is done before this returns; a check under way finishes.
+   * Returns how many were forgotten.
    */
   async forgetGiven(): Promise<number> {
     const ids = new Set(this.channels.filter((c) => c.state === 'given').map((c) => c.channel_id));
-    for (const id of this.storedGiven()) ids.add(id);
-    for (const c of this.channels.filter((x) => x.state === 'given')) {
-      this.channels.splice(this.channels.indexOf(c), 1);
-      this.senders.delete(c.channel_id);
-      this.forgotten.add(c.channel_id);
+    const e = this.store?.entries;
+    if (e) {
+      for (const [id, data] of e.all()) {
+        try {
+          const c = JSON.parse(data) as unknown;
+          if (isCurrent(c) && c.state === 'given') ids.add(id);
+        } catch {
+          /* not a channel */
+        }
+      }
+      for (const id of ids) e.remove(id);
+    } else for (const id of this.storedGiven()) ids.add(id);
+    for (const c of this.channels.filter((x) => ids.has(x.channel_id))) {
+      this.drop(c);
+      if (e) this.base.delete(c.channel_id);
     }
+    if (e) return ids.size;
     this.dropGiven = true;
     await this.save();
     return ids.size;
   }
 
-  /** Ids of channels kept for a check in the store (empty if it cannot be read at once). */
+  /** Ids of channels kept for a check in the single entry (empty if it cannot be read at once). */
   private storedGiven(): string[] {
     try {
       const all = JSON.parse(this.store?.read?.() ?? '[]') as unknown;
@@ -587,15 +739,8 @@ export class ChannelPayer {
    */
   checkGiven(channelId: string): Promise<{ returned: number; done: boolean }> {
     return this.serial(async () => {
-      const stored = this.storedIds();
-      if (stored && !stored.has(channelId)) {
-        // Checked by another tab, or forgotten when the viewer turned the check off: nothing to ask.
-        const i = this.channels.findIndex((c) => c.channel_id === channelId && c.state === 'given');
-        if (i >= 0) this.channels.splice(i, 1);
-        this.senders.delete(channelId);
-        this.forgotten.add(channelId);
-        return { returned: 0, done: true };
-      }
+      // (sync has run:) checked by another tab, or forgotten when the viewer turned the check off: nothing to ask.
+      if (!this.channels.some((c) => c.channel_id === channelId && c.state === 'given')) return { returned: 0, done: true };
       const r = await this.settleNow(undefined, { only: channelId });
       const c = this.channels.find((x) => x.channel_id === channelId);
       if (c?.state !== 'closed') return { returned: r.returned, done: false };
@@ -619,9 +764,13 @@ export class ChannelPayer {
     void this.save().catch(() => undefined);
   }
 
-  /** Value waiting in scoped channels left by interrupted viewings (not settled on load). */
+  /**
+   * Value waiting in scoped channels left by interrupted viewings (not
+   * settled on load), as stored now: not one another tab has given away
+   * since (audit R4).
+   */
   get leftOver() {
-    return this.channels.filter((s) => (s.state === 'open' || s.state === 'closed-remote') && s.scope !== undefined).reduce((t, s) => t + s.params.capacity - this.used(s), 0);
+    return this.current().filter((s) => (s.state === 'open' || s.state === 'closed-remote') && s.scope !== undefined).reduce((t, s) => t + s.params.capacity - this.used(s), 0);
   }
 
   /** `only`: one given channel (checkGiven): the mint alone is asked, never the receiver. */
