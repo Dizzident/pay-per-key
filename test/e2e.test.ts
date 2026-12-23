@@ -117,7 +117,8 @@ describe('pay-per-key end to end (needs a local test mint)', { skip: mintUp ? fa
 
   it('stops after one bad key when the key server cheats', async () => {
     // A dishonest creator: valid signed manifest, but their key server sells wrong keys from segment 1.
-    const cheat = await startKeyServer({ outDir: out, mintUrl: MINT, cheatFromSegment: 1 });
+    // Its own state db: one key server per state db (the first one holds out/private/state.db).
+    const cheat = await startKeyServer({ outDir: out, mintUrl: MINT, stateFile: ':memory:', cheatFromSegment: 1 });
     closers.push(cheat.close);
     const creator = generateCreatorKeys();
     const cheatPkg = await packageContent({

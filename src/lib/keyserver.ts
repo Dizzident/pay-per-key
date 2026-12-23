@@ -206,6 +206,27 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
   const stateFile = opts.stateFile ?? join(opts.outDir, 'private', 'state.db');
   if (stateFile !== ':memory:') await mkdir(dirname(stateFile), { recursive: true, mode: 0o700 });
   const db = new StateDb(stateFile, { groupCommitMs: opts.groupCommitMs ?? 2 });
+  /**
+   * One key server per state db (audit RS3): it keeps channel usage, its
+   * purses and its claim chains in memory, so a second one on the same db
+   * could pay what the first already paid. The lease is taken before
+   * anything is read; a second key server is refused while this one runs.
+   * In this process, one that no longer listens (stopped, or a crash
+   * simulated in a test) counts as gone.
+   */
+  let httpServer: Server | undefined;
+  let halt = () => {};
+  let lease: Awaited<ReturnType<StateDb['takeLease']>> | undefined;
+  if (stateFile !== ':memory:')
+    try {
+      lease = await db.takeLease('key-server', {
+        alive: () => !httpServer || httpServer.listening,
+        onLost: () => halt(),
+      });
+    } catch (e) {
+      db.close();
+      throw e;
+    }
   db.prune();
   let crashOnce = opts.crashAfterMintOnce ?? false;
   const stats: KeyServerStats = { releaseCollected: 0, keysSold: 0, earned: 0, rejected: 0, mintRedemptions: 0, pendingLocked: 0, commissionCreditedMsat: 0, commissionPaid: 0, channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0, mintMoves: 0, moveFees: 0 };
@@ -624,8 +645,8 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     if (typeof auth === 'string') return send(401, JSON.stringify({ error: auth }), json);
     // Events too old to be accepted again go now, not only at the next start: any key can add one (audit R3).
     authSeen.prune();
-    if (authSeen.has(auth.id)) return send(401, JSON.stringify({ error: 'authorization already used' }), json);
-    authSeen.put(auth.id, 1, auth.created_at + AUTH_WINDOW + 60);
+    // Checked and remembered in one statement: accepted only if this call inserted it (audit RS3).
+    if (!authSeen.insertNew(auth.id, 1, auth.created_at + AUTH_WINDOW + 60)) return send(401, JSON.stringify({ error: 'authorization already used' }), json);
     const payout = auth.tags.find((t) => t[0] === 'payout')?.[1] ?? '';
     if (!/^0[23][0-9a-f]{64}$/.test(payout)) return send(400, JSON.stringify({ error: 'payout must be a compressed secp256k1 public key' }), json);
     const site = auth.pubkey;
@@ -646,6 +667,9 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
           also: (t) => {
             // Read again here, in the payout's transaction: credits made since the claim began stay owed.
             const r = referralNow(site);
+            // And the debt must still cover it (audit RS3): if not, the transaction is undone and
+            // nothing is paid or recorded (MintPurse.payOut keeps its change; the payout is not handed out).
+            if (r.owedMsat < sats * 1000) throw new Error(`the debt (${r.owedMsat} msat) no longer covers ${sats} ${unit}`);
             r.owedMsat -= sats * 1000;
             r.paid += sats;
             // The payout is kept with the debt: if this answer never reaches the
@@ -672,6 +696,17 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       res.end();
     });
   });
+  httpServer = server;
+  // Another key server took the lease (this one was taken for gone): stop serving and writing, at once.
+  halt = () => {
+    log(`error: another key server took the lease on ${stateFile}: this one stops`);
+    if (flushTimer) clearInterval(flushTimer);
+    if (movesTimer) clearInterval(movesTimer);
+    if (releaseTimer) clearInterval(releaseTimer);
+    for (const r of receivers.values()) r.stop();
+    server.close(() => {});
+    server.closeAllConnections();
+  };
   const host = opts.host ?? '127.0.0.1';
   await new Promise<void>((r) => server.listen(opts.port ?? 0, host, r));
   const addr = server.address();
@@ -708,6 +743,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       for (const r of receivers.values()) r.stop();
       await flush();
       await new Promise<void>((r) => server.close(() => r()));
+      lease?.release();
       db.close();
     },
   };
