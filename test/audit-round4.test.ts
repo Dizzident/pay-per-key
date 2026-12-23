@@ -2,9 +2,10 @@
  * Audit 2026-12-22, check of round 4 (integrate at 00f2508):
  * docs/AUDIT-2026-12-22.md, "Round 4 check (00f2508)".
  *
- * THESE TESTS FAIL ON PURPOSE on 00f2508: each one states what should hold
- * and shows, in its failure message, what happens instead. They change
- * nothing in src/.
+ * THESE TESTS FAIL ON PURPOSE on 00f2508 (B1 to B3) and on 9e7ea09 (B1,
+ * B1b, B2 and B4; B3 passes there, fixed by 9842eba): each one states what
+ * should hold and shows, in its failure message, what happens instead. They
+ * change nothing in src/.
  *
  * - B1: the wallet takes any HttpResponseError below 500 for the mint's
  *   refusal (`refused()` in src/lib/viewer-wallet.ts). cashu-ts also throws
@@ -34,6 +35,13 @@
  *   back. "Take it back" then writes its change again, spent since. The
  *   test fixes the moment (the lock request waits for the other tab's
  *   lock, granted right after its release); the stale read is Brave's.
+ * - B4: 9842eba's wait under the lock (lateWrites, 1 s) bounds how late
+ *   another renderer's writes may be; it does not order them. With another
+ *   page of the site writing large values to localStorage, a second "Take
+ *   it back" granted the lock as the first lets it go still reads the
+ *   record after the wait: it asks the mint again and writes back what the
+ *   first took back and spent. Without that load the same forced handoff
+ *   passes.
  */
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -62,7 +70,7 @@ const repo = fileURLToPath(new URL('../', import.meta.url));
 const listen = (s: Server) => new Promise<string>((r) => s.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${(s.address() as { port: number }).port}`)));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** What each tab runs (B3): the app's ViewerWallet over the app's localStorage store (src/web/local-store.ts). */
+/** What each tab runs (B3, B4): the app's ViewerWallet over the app's localStorage store (src/web/local-store.ts). */
 const ENTRY = `
 import { serializeProofs } from '@cashu/cashu-ts';
 import { ViewerWallet } from ${JSON.stringify(`${repo}src/lib/viewer-wallet.ts`)};
@@ -75,10 +83,17 @@ let gate: Promise<void> | undefined;
 let open = () => {};
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = input instanceof Request ? input.url : String(input);
+  if (url.endsWith('/v1/restore')) api.restores = (api.restores ?? 0) + 1;
   if (gate && url.endsWith('/v1/swap')) {
     api.atMint = true;
     await gate;
   }
+  // B4: the mint swaps, and its answer is lost; nor does it answer when asked (NUT-09) right after.
+  if (api.lost && url.endsWith('/v1/swap')) {
+    await native(input, init);
+    throw new TypeError('the answer was lost');
+  }
+  if (api.lost && url.endsWith('/v1/restore')) throw new TypeError('the mint does not answer');
   return native(input, init);
 }) as typeof fetch;
 api.openWallet = async () => void (api.w = await ViewerWallet.open(cfg.mint, { store: store() }));
@@ -119,6 +134,59 @@ api.takeBack = async () => {
   const back = await v.takeBackInterrupted();
   return { back, held: serializeProofs((v as any).proofs) };
 };
+// B4. Tab P: a token taken in on store \`key\` and left behind (the mint swapped; its answer was lost, and it did not
+// answer when asked right after): its record stays, for "Take it back".
+api.leaveOne = async (key: string, token: string) => {
+  const w = await ViewerWallet.open(cfg.mint, { store: localStore(key) });
+  api.lost = true;
+  try {
+    await w.receive(token);
+  } catch {
+    /* recorded */
+  } finally {
+    api.lost = false;
+  }
+  return Object.keys(localStorage).filter((k) => k.startsWith(key + '#o:')).length;
+};
+// Tabs B and C: loaded; both show the payment as set aside.
+api.load = async (key: string) => {
+  api.v = await ViewerWallet.open(cfg.mint, { store: localStore(key) });
+  return api.v.interruptedBalance;
+};
+// Tab C: "Take it back" (it waits under the lock for late writes, lateWrites, then settles), then spends all.
+api.takeBackNow = () => api.v.takeBackInterrupted();
+api.spendAll = () => api.v.withdraw();
+// Tab B: "Take it back" too, its request for the lock landing as C lets it go (modelled as in B3: waiting for it).
+api.takeBackLate = () => {
+  const locks = navigator.locks as any;
+  const request = locks.request;
+  api.waiting = false;
+  api.restores = 0;
+  locks.request = function (name: string, a: any, b?: any) {
+    if (typeof name === 'string' && name.startsWith('ppk-op:') && b && a?.ifAvailable) {
+      api.waiting = true;
+      return request.call(locks, name, b);
+    }
+    return request.apply(locks, arguments as any);
+  };
+  api.late = api.v.takeBackInterrupted().finally(() => (locks.request = request));
+};
+api.lateDone = async () => ({ back: await api.late, restores: api.restores });
+// Tab F: another page of the site writing large values to localStorage meanwhile (\`size\` characters, two keys).
+api.flood = async (ms: number, size: number) => {
+  const end = performance.now() + ms;
+  const v = 'y'.repeat(size);
+  let n = 0;
+  while (performance.now() < end) {
+    localStorage.setItem('audit:big' + (n % 2), v + n);
+    n++;
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  localStorage.removeItem('audit:big0');
+  localStorage.removeItem('audit:big1');
+  return n;
+};
+api.heldIn = async (key: string) => serializeProofs(((await ViewerWallet.open(cfg.mint, { store: localStore(key) })) as any).proofs);
 (window as any).api = api;
 (window as any).ready = true;
 `;
@@ -308,7 +376,7 @@ describe('audit: round 4 check (needs the test mint)', { skip: !mintUp && `no mi
     );
   });
 
-  describe('B3: two renderers (Brave)', { skip: !browserThere && `no browser at ${BROWSER}` }, () => {
+  describe('B3, B4: two renderers (Brave)', { skip: !browserThere && `no browser at ${BROWSER}` }, () => {
     let browser: Browser;
     let page: Server;
     let pageUrl: string;
@@ -379,6 +447,60 @@ describe('audit: round 4 check (needs the test mint)', { skip: !mintUp && `no mi
           { finishedPaymentTakenForLeftBehind: records > 0, spentProofsInWallet: spent.length },
           { finishedPaymentTakenForLeftBehind: false, spentProofsInWallet: 0 },
           `in ${takenInB} of ${tries} tries, B (another renderer) took A's finished payment for one left behind (shown set aside in B's tab); in the last it also wrote the record back (${records} record in storage; ${shownAside} sat shown set aside). B decided under the payment's lock, from the record as its localStorage copy had it: A removed the record before letting the lock go, but the lock reached B first. "Take it back" (tab C) then took back ${back} sat: the payment's change again, which A had spent: ${spent.length} spent proofs (${sum(spent)} sat) in the wallet`,
+        );
+      } finally {
+        await ctx.close();
+      }
+    });
+
+    it('B4: a second "Take it back", in another renderer, landing as the first lets the lock go, neither asks the mint again nor writes back what the first took back and spent (another page writing to storage meanwhile)', { timeout: 600_000 }, async () => {
+      const funder = await ViewerWallet.open(MINT);
+      await funder.topUp(800);
+      const ctx = await browser.newContext();
+      try {
+        const [p, b, c, f] = [await tab(ctx), await tab(ctx), await tab(ctx), await tab(ctx)];
+      /** What a page loaded now reads (a new tab's copy is the browser's). */
+      const fresh = async (key: string) => {
+        const d = await tab(ctx);
+        try {
+          return deserializeProofs(await call<string[]>(d, 'heldIn', key));
+        } finally {
+          await d.close();
+        }
+      };
+        // Each try on a store of its own. Until the second take-back acts on what it read, at most 15 tries.
+        let tries = 0;
+        let late = { back: 0, restores: 0 };
+        let first = 0;
+        let spent: Proof[] = [];
+        let held: Proof[] = [];
+        while (tries < 15 && late.back === 0) {
+          tries++;
+          const key = `audit:b4-${tries}`;
+          const { token } = await funder.pay(30);
+          assert.equal(await call<number>(p, 'leaveOne', key, token), 1, 'precondition: one operation left behind');
+          for (const t of [b, c]) await t.waitForFunction((k) => Object.keys(localStorage).some((x) => x.startsWith(k + '#o:')), key, { timeout: 30_000 }); // its record has reached B's and C's copies
+          assert.ok((await call<number>(b, 'load', key)) > 0 && (await call<number>(c, 'load', key)) > 0, 'precondition: both tabs show it set aside');
+          // Another page of the site writes large values meanwhile (as in the measurements: 3 MB each).
+          const flooding = call<number>(f, 'flood', 4000, 1_500_000);
+          await sleep(300);
+          const firstBack = call<number>(c, 'takeBackNow'); // C holds the lock, waits lateWrites (1 s), settles
+          await sleep(150);
+          await call(b, 'takeBackLate'); // B's take-back, granted the lock as C lets it go
+          await flag(b, 'waiting');
+          first = await firstBack;
+          await funder.receive(await call<string>(c, 'spendAll')); // C goes on to spend what it took back
+          late = await call<{ back: number; restores: number }>(b, 'lateDone');
+          await flooding;
+          await sleep(1500);
+          held = await fresh(key);
+          const states = held.length ? await funder.wallet.checkProofsStates(held) : [];
+          spent = held.filter((_, i) => states[i]?.state === 'SPENT');
+        }
+        assert.deepEqual(
+          { secondTakeBackActed: late.back > 0, restoresBySecond: late.restores, spentProofsInStorage: spent.length },
+          { secondTakeBackActed: false, restoresBySecond: 0, spentProofsInStorage: 0 },
+          `try ${tries}: C took back ${first} sat and spent it; B, granted the lock as C let it go, waited 1 s (lateWrites) and still read the record from its copy of storage: it asked the mint again (${late.restores} restore) and took back ${late.back} sat more, writing back ${spent.length} proofs C had spent (${sum(spent)} sat; a page loaded now holds ${held.length}). The wait bounds how late another renderer's writes may be; with another page writing large values, they were later than 1 s`,
         );
       } finally {
         await ctx.close();
