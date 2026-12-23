@@ -246,8 +246,11 @@ function readOps(e: Entries): Map<string, OpRecord> {
  * Undefined: another tab has settled it already. Throws if the mint does
  * not answer (it stays for later).
  */
-async function settleOp(wallet: Wallet, e: Entries, id: string, rec: OpRecord): Promise<{ signed: Proof[] } | { unsigned: true } | undefined> {
-  if (e.get(id) === null) return undefined;
+async function settleOp(wallet: Wallet, e: Entries, id: string): Promise<{ signed: Proof[] } | { unsigned: true } | undefined> {
+  // As it is stored now (its tab's lock is held by the caller).
+  const raw = e.get(id);
+  if (raw === null) return undefined;
+  const rec = JSON.parse(raw) as OpRecord;
   const r = await restoreSigned(
     wallet,
     rec.outputs.map((o) => OutputData.deserialize(o)),
@@ -258,14 +261,37 @@ async function settleOp(wallet: Wallet, e: Entries, id: string, rec: OpRecord): 
     return { unsigned: true };
   }
   if (r.own.some((p) => !p)) throw new Error('the mint signed only some of the outputs');
-  // Its proofs written, then its inputs and it go: a crash in between leaves it to settle again.
+  if (e.get(id) !== raw) return undefined; // settled (or changed) by another tab meanwhile
+  // All or nothing (audit round 3, A2): its room let go of, then its proofs written; if a write fails, the
+  // ones written go again and its room comes back, so nothing of it is stored half. Then its inputs and it go.
+  // (A crash part-way leaves some written: they stay set aside with it at load, ownSecrets, until it is settled.)
   const proofs = r.own as Proof[];
   const one = serializeProofs(proofs);
-  proofs.forEach((p, i) => e.get(proofEntry(p.secret)) === null && e.set(proofEntry(p.secret), one[i]!));
+  const wrote: string[] = [];
+  try {
+    if (rec.room !== undefined) e.set(id, JSON.stringify({ ...rec, room: undefined }));
+    proofs.forEach((p, i) => {
+      const k = proofEntry(p.secret);
+      if (e.get(k) !== null) return; // written by an earlier take-back cut short (set aside since, never spent)
+      e.set(k, one[i]!);
+      wrote.push(k);
+    });
+  } catch (err) {
+    for (const k of wrote) e.remove(k);
+    try {
+      e.set(id, raw);
+    } catch {
+      /* its room is taken: the record stays, without it */
+    }
+    throw err;
+  }
   for (const s of rec.inputs) e.remove(proofEntry(s));
   e.remove(id);
   return { signed: proofs };
 }
+
+/** The secrets of an operation's own outputs: the proofs it will add (set aside with it until it is settled). */
+const ownSecrets = (rec: OpRecord) => rec.outputs.map((o) => new TextDecoder().decode(OutputData.deserialize(o).secret));
 
 /** The entry that records what was moved from the single entry into entries (moveOnce). */
 export const MOVED_ENTRY = '!moved';
@@ -385,25 +411,42 @@ export class ViewerWallet {
       const moved = moveOnce(e, [...old.map((p, i) => ({ id: proofEntry(p.secret), data: one[i]! })), ...pending.map((m) => ({ id: meltEntry(m.quote), data: JSON.stringify(m) }))]);
       if (saved && moved) await opts.store.save('');
       ({ list, pending } = readEntries(e));
-      // Operations written down and not finished (audit Q2): their inputs are not spendable here, whether another tab
-      // is doing one now or a page left it behind. One left behind (its tab's lock is free; without Web Locks, a day
-      // old) waits until the viewer takes it back: settling it at once would tell the mint that whoever made it is
-      // back now (as a viewing's left-over channel waits for "Close all"). Its room is let go of meanwhile.
+      // Operations written down and not finished (audit Q2): their inputs, and any of their own outputs already
+      // stored (a take-back cut short, A2), are not spendable here, whether another tab is doing one now or a page
+      // left it behind. One left behind (its tab's lock is free; without Web Locks, a day old) waits until the viewer
+      // takes it back: settling it at once would tell the mint that whoever made it is back now (as a viewing's
+      // left-over channel waits for "Close all"), its room let go of meanwhile. Whether it was left behind is decided
+      // under its lock, from the record as stored then (A3): one that another tab finished meanwhile is gone, and
+      // nothing of it is written back.
       const now = Math.floor(Date.now() / 1000);
       const interrupted = new Map<string, { rec: OpRecord; inputs: Proof[] }>();
       const aside = new Set<string>();
-      for (const [id, rec] of readOps(e)) {
-        for (const s of rec.inputs) aside.add(s);
-        const left = await ifFree(OP_LOCK + id.slice(2), async () => true).catch(() => undefined);
-        if (!(left?.ran ?? now - rec.at > ORPHAN_AFTER)) continue;
-        const inputs = deserializeProofs(list).filter((p) => rec.inputs.includes(p.secret));
-        interrupted.set(id, { rec, inputs });
-        if (rec.room !== undefined)
+      /** The record as stored now, its room let go of. */
+      const leftBehind = (id: string) => {
+        const raw = e.get(id);
+        if (raw === null) return undefined;
+        let rec: OpRecord;
+        try {
+          rec = JSON.parse(raw) as OpRecord;
+        } catch {
+          return undefined;
+        }
+        if (rec.room !== undefined) {
+          rec = { ...rec, room: undefined };
           try {
-            e.set(id, JSON.stringify({ ...rec, room: undefined }));
+            e.set(id, JSON.stringify(rec));
           } catch {
             /* smaller: cannot fail for room */
           }
+        }
+        return rec;
+      };
+      for (const [id, rec] of readOps(e)) {
+        for (const s of [...rec.inputs, ...ownSecrets(rec)]) aside.add(s);
+        const held = await ifFree(OP_LOCK + id.slice(2), async () => leftBehind(id)).catch(() => undefined);
+        const left = held === undefined ? (now - rec.at > ORPHAN_AFTER ? leftBehind(id) : undefined) : held.ran ? held.value : undefined;
+        if (!left) continue;
+        interrupted.set(id, { rec: left, inputs: deserializeProofs(list).filter((p) => left.inputs.includes(p.secret)) });
       }
       const w = new ViewerWallet(
         wallet,
@@ -442,17 +485,22 @@ export class ViewerWallet {
       const e = this.store?.entries;
       if (!e) return 0;
       let back = 0;
-      for (const [id, { rec, inputs }] of [...this.interrupted]) {
+      for (const [id, { inputs }] of [...this.interrupted]) {
         const settle = async () => {
-          const r = await settleOp(this.wallet, e, id, rec);
+          const r = await settleOp(this.wallet, e, id);
           this.interrupted.delete(id);
-          const add = r && 'signed' in r ? r.signed : r ? inputs : [];
+          const have = new Set(this.proofs.map((p) => p.secret));
+          const add = (r && 'signed' in r ? r.signed : r ? inputs : []).filter((p) => !have.has(p.secret));
           for (const p of add) this.baseProofs.add(p.secret);
           this.proofs.push(...add);
           back += total(add);
         };
-        const free = await ifFree(OP_LOCK + id.slice(2), () => settle().catch(() => undefined)).catch(() => undefined);
-        if (free === undefined) await settle().catch(() => undefined); // no Web Locks: a day old already
+        const tell = (err: unknown) => {
+          if ((err as Error)?.name === 'QuotaExceededError')
+            this.report("This site's storage on this device is full, so a payment could not be taken back: nothing of it was stored. Try again once there is room.");
+        };
+        const free = await ifFree(OP_LOCK + id.slice(2), () => settle().catch(tell)).catch(() => undefined);
+        if (free === undefined) await settle().catch(tell); // no Web Locks: a day old already
       }
       return back;
     });
@@ -1011,7 +1059,10 @@ export class ViewerWallet {
    * Take in proofs of ours restored from the mint (NUT-09) after a crash:
    * perhaps already in the wallet, perhaps spent since. They are swapped for
    * fresh proofs (dropping any copy held), so the wallet never keeps a proof
-   * whose Y the mint has been shown outside a spend. Returns the value added.
+   * whose Y the mint has been shown outside a spend. Returns the value added,
+   * once every one is either taken in or known spent; throws otherwise (no
+   * room to write the swap down, the mint not answering), dropping nothing,
+   * so the caller keeps its own record of them (audit round 3, A1).
    */
   adopt(proofs: Proof[]): Promise<number> {
     return this.serial(async () => {
@@ -1020,10 +1071,14 @@ export class ViewerWallet {
       const swapIn = async (ps: Proof[]) => void (ps.length && (await this.swap(await this.wallet.prepareSwapToReceive(getEncodedToken({ mint: this.mintUrl, unit: this.unit, proofs: ps })))));
       try {
         await swapIn(proofs);
-      } catch {
-        // Some are spent (taken and spent before the crash): asking about them is fine, they are swapped away next.
+      } catch (e) {
+        // Only the mint's refusal means some are spent (taken and spent before the crash). Anything else (no room
+        // to write the swap down: StorageFull; the mint not answering) is thrown, nothing dropped: the caller keeps
+        // its record of these proofs (a channel's sweep outputs) for later (audit round 3, A1).
+        if (!refused(e)) throw e;
+        // Asking about them is fine: they are swapped away next.
         const states = await this.wallet.checkProofsStates(proofs);
-        await swapIn(proofs.filter((_, i) => states[i]?.state === 'UNSPENT')).catch(() => undefined);
+        await swapIn(proofs.filter((_, i) => states[i]?.state === 'UNSPENT'));
       }
       this.proofs = this.proofs.filter((p) => !mine.has(p.secret));
       await this.persist();

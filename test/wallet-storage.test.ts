@@ -193,6 +193,51 @@ describe('a full storage and lost answers (audit Q2; needs the test mint)', { sk
     assert.equal(next.balance, 200, 'nothing was spent');
   });
 
+  it('a take-back with too little room stores nothing of it and says so; with room it completes (audit round 3, A2)', async () => {
+    const st = quotaStore();
+    const w = await ViewerWallet.open(MINT, { store: st });
+    await w.topUp(200);
+    await withMint({ '/v1/swap': (go) => ((st.limit = 0), go()) }, () => w.pay(20));
+    w.pageGone();
+    st.limit = Infinity;
+    const a = await ViewerWallet.open(MINT, { store: st });
+    const told: (string | undefined)[] = [];
+    a.onStorage((x) => told.push(x));
+    const proofsBefore = stored(st);
+    const entry = Math.max(...[...st.m].filter(([k]) => k.startsWith('p:')).map(([k, v]) => k.length + v.length));
+    st.limit = st.used() + Math.floor(entry * 1.5); // room for one of its proofs, not all
+    assert.equal(await a.takeBackInterrupted(), 0);
+    assert.equal(stored(st), proofsBefore, 'none of its proofs stored: all or nothing');
+    assert.equal(records(st).length, 1, 'still recorded');
+    assert.match(told.at(-1) ?? '', /storage .* full/);
+    st.limit = Infinity;
+    assert.ok((await a.takeBackInterrupted()) > 0);
+    assert.deepEqual(records(st), []);
+    const next = await ViewerWallet.open(MINT, { store: st });
+    const states = await next.wallet.checkProofsStates((next as unknown as { proofs: Proof[] }).proofs);
+    assert.ok(states.every((x) => x.state === 'UNSPENT'));
+    assert.equal(next.balance, a.balance);
+  });
+
+  it('adopt with no room to write its swap down: StorageFull, the mint not asked about the proofs (NUT-07), nothing dropped (audit round 3, A1)', async () => {
+    const st = quotaStore();
+    const w = await ViewerWallet.open(MINT, { store: st });
+    // Proofs restored from the mint (a channel's earlier sweep, say).
+    const src = await ViewerWallet.open(MINT);
+    await src.topUp(20);
+    const restored = JSON.parse(JSON.stringify((src as unknown as { proofs: Proof[] }).proofs)) as Proof[];
+    let nut07 = 0;
+    const check = w.wallet.checkProofsStates.bind(w.wallet);
+    w.wallet.checkProofsStates = ((ps: Proof[]) => (nut07++, check(ps))) as typeof check;
+    st.limit = st.used();
+    await assert.rejects(w.adopt(restored), StorageFull);
+    assert.equal(nut07, 0, 'no room is not a spent input');
+    st.limit = Infinity;
+    const got = await w.adopt(restored);
+    assert.ok(got > 0 && got <= 20, `still there to take: ${got}`);
+    assert.equal(nut07, 0);
+  });
+
   it('the answer lost but the mint answers when asked: the payment completes in the same call', async () => {
     const st = quotaStore();
     const w = await ViewerWallet.open(MINT, { store: st });
