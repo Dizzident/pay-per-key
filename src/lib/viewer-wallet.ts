@@ -320,6 +320,35 @@ async function carriedOut(wallet: Wallet, inputs: Pick<Proof, 'secret'>[], quote
   return q.state === MintQuoteState.PAID || q.state === MintQuoteState.UNPAID ? false : undefined;
 }
 
+/**
+ * A kept-alive socket the mint's server closed just as it was reused (its
+ * keep-alive timeout ran out): Node's fetch fails with UND_ERR_SOCKET or
+ * ECONNRESET, where a browser sends the request again itself.
+ */
+function socketReset(e: unknown): boolean {
+  for (let c = e, depth = 0; typeof c === 'object' && c !== null && depth < 5; c = (c as { cause?: unknown }).cause, depth++) {
+    const code = (c as { code?: unknown }).code;
+    if (code === 'UND_ERR_SOCKET' || code === 'ECONNRESET') return true;
+  }
+  return false;
+}
+
+/**
+ * The mint's info, keysets and keys (GETs only), loaded once more after a
+ * socket reset (item 7): the same requests again, on a new connection, so
+ * nothing new for the mint to link. Nothing else is sent again: a POST may
+ * have been carried out (cashu-ts's own NUT-19 retry covers a swap, a mint
+ * and a melt).
+ */
+async function loadMint(wallet: Wallet): Promise<void> {
+  try {
+    await wallet.loadMint();
+  } catch (e) {
+    if (!socketReset(e)) throw e;
+    await wallet.loadMint();
+  }
+}
+
 /** Every operation written down in the store (OpRecord), by entry id. */
 function readOps(e: Entries): Map<string, OpRecord> {
   const out = new Map<string, OpRecord>();
@@ -520,7 +549,7 @@ export class ViewerWallet {
   ): Promise<ViewerWallet> {
     const unit = opts.unit ?? 'sat';
     const wallet = new Wallet(mintUrl, { ...opts.walletOptions, unit });
-    await wallet.loadMint();
+    await loadMint(wallet);
     const saved = await opts.store?.load();
     // A plain array of proofs; or, only while a Lightning payment is unresolved, { proofs, pendingMelts }.
     const data = saved ? (JSON.parse(saved) as string[] | { proofs: string[]; pendingMelts?: PendingMelt[] }) : [];
