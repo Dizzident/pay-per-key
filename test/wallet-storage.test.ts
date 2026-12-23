@@ -193,6 +193,22 @@ describe('a full storage and lost answers (audit Q2; needs the test mint)', { sk
     assert.equal(next.balance, 200, 'nothing was spent');
   });
 
+  it('an interrupted payment keeps its room until it is taken back: with the storage then filled to the brim, "Take it back" still stores it all', async () => {
+    const st = quotaStore();
+    const w = await ViewerWallet.open(MINT, { store: st });
+    await w.topUp(200);
+    await assert.rejects(withMint({ '/v1/swap': async (go) => (await go(), lost()), '/v1/restore': lost }, () => w.pay(20)));
+    w.pageGone();
+    const next = await ViewerWallet.open(MINT, { store: st });
+    const aside = next.interruptedBalance;
+    assert.ok(aside > 0, 'precondition: interrupted');
+    st.limit = st.used(); // another tab, another site's data: not one character left
+    const back = await next.takeBackInterrupted();
+    assert.ok(back > 0, `taken back in the room it kept: ${back}`);
+    assert.deepEqual(records(st), []);
+    assert.equal((await ViewerWallet.open(MINT, { store: st })).balance, next.balance, 'all of it stored');
+  });
+
   it('a take-back with too little room stores nothing of it and says so; with room it completes (audit round 3, A2)', async () => {
     const st = quotaStore();
     const w = await ViewerWallet.open(MINT, { store: st });

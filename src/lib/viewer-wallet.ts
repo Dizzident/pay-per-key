@@ -176,10 +176,11 @@ interface OpRecord {
 const opEntry = (id: string) => `o:${id}`;
 /**
  * The room an operation's proofs will take: padding in an entry of its own
- * (not in its record), let go of just before they are written, or when a
- * load finds the operation left behind. Letting go of it is a removal, so a
- * tab whose copy of storage is behind another renderer's (lib/viewing-lock.ts,
- * lateWrites) never writes back a record that tab has finished and removed.
+ * (not in its record), let go of just before they are written, also when
+ * one left behind is taken back (so that always fits). The record itself is
+ * never rewritten, so a tab whose copy of storage is behind another
+ * renderer's (lib/viewing-lock.ts, lateWrites) never writes back a record
+ * that tab has finished and removed.
  */
 const roomEntry = (op: string) => `r:${op}`;
 /** The Web Lock a tab holds while one of its operations is written down and not finished (lib/viewing-lock.ts). */
@@ -426,25 +427,22 @@ export class ViewerWallet {
       // stored (a take-back cut short, A2), are not spendable here, whether another tab is doing one now or a page
       // left it behind. One left behind (its tab's lock is free; without Web Locks, a day old) waits until the viewer
       // takes it back: settling it at once would tell the mint that whoever made it is back now (as a viewing's
-      // left-over channel waits for "Close all"), its room let go of meanwhile. Whether it was left behind is decided
-      // under its lock, from the record as stored then (A3): one that another tab finished meanwhile is gone. Nothing
-      // of it is written back: this copy of storage may be behind another renderer's (lateWrites), so the only write
-      // is its room's removal, which cannot bring a finished one back.
+      // left-over channel waits for "Close all"). It keeps its room meanwhile, so the take-back always fits. Whether
+      // it was left behind is decided under its lock, from the record as stored then (A3): one that another tab
+      // finished meanwhile is gone. The load writes nothing of it: this copy of storage may be behind another
+      // renderer's (lateWrites).
       const now = Math.floor(Date.now() / 1000);
       const interrupted = new Map<string, { rec: OpRecord; inputs: Proof[] }>();
       const aside = new Set<string>();
-      /** The record as stored now, its room let go of. */
+      /** The record as stored now. */
       const leftBehind = (id: string) => {
         const raw = e.get(id);
         if (raw === null) return undefined;
-        let rec: OpRecord;
         try {
-          rec = JSON.parse(raw) as OpRecord;
+          return JSON.parse(raw) as OpRecord;
         } catch {
           return undefined;
         }
-        e.remove(roomEntry(id.slice(2)));
-        return rec;
       };
       for (const [id, rec] of readOps(e)) {
         for (const s of [...rec.inputs, ...ownSecrets(rec)]) aside.add(s);
