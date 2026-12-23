@@ -146,4 +146,30 @@ describe('full channels at pagehide (needs the test mint)', { skip: !mintUp && `
         assert.deepEqual([full.closed, full.balance], [null, full.capacity], 'a full channel: left for the key server to close, at its capacity');
       }
     });
+  it('RS4: a full channel whose last payment got no answer is given away, not forgotten (the receiver may not have that payment)', async () => {
+    const wallet = await ViewerWallet.open(MINT);
+    await wallet.topUp(40);
+    const payer = await ChannelPayer.load(wallet, memoryStore());
+    const want = { capacity: 2, lifetime: 3600, scope: 'rs4' };
+    await payer.pay(ks.url, 1, want); // the first key's payment (its answer does not matter here)
+    // The last key: its request fails on the way (no answer). The channel is full by the payer's count.
+    await assert.rejects(payer.buy(ks.url, 'http://127.0.0.1:1/key', 1, want));
+    const id = payer.openIn('rs4')[0]!;
+    assert.equal(payer.list()[0]!.used, 2, 'full by the payer’s count');
+    assert.equal(payer.valueLeft(id), 1, 'but the last payment may not have arrived');
+    const sent: string[] = [];
+    const counting: Prepare = async (url, init) => {
+      const p = (await directPrepare(url, init))!;
+      return { size: p.size, send: () => (sent.push(url), p.send()) };
+    };
+    const ga = new GiveAway({ viewingChannels: () => [{ channelId: id, payer, left: payer.valueLeft(id) }] } as never, counting);
+    await ga.arm();
+    assert.equal(ga.fire(), 1, 'given away');
+    let st: { closed: { balance: number } | null } = { closed: null };
+    for (let i = 0; i < 50 && !st.closed; i++) {
+      st = (await (await fetch(`${ks.url}/channel/${id}`)).json()) as typeof st;
+      if (!st.closed) await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(st.closed?.balance, 2, 'the key server closed it at its capacity: the creator is paid the key whose payment got no answer');
+  });
 });

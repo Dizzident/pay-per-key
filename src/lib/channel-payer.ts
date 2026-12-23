@@ -40,6 +40,13 @@ interface Stored extends SenderState {
   state: 'open' | 'closed-remote' | 'closed' | 'given';
   /** A given channel's check: not before this (unix seconds), after the channel's lifetime. */
   checkAfter?: number;
+  /**
+   * The last payment's request got no answer (a network error): the receiver
+   * may not have it. Its value counts as left (valueLeft), so a give-away
+   * still pays it: a full channel is given away rather than forgotten
+   * (audit RS4).
+   */
+  unconfirmed?: number;
 }
 
 /** How a viewer wants a channel: its size, its lifetime, and how much to prepay with each signature. */
@@ -578,7 +585,15 @@ export class ChannelPayer {
     for (let attempt = 0; ; attempt++) {
       const p = await this.pay(keyServer, price, want, path);
       opened ??= p.opened;
-      const res = await fetch(keyUrl, { headers: { ...headers, 'X-PPK-Channel': p.header } });
+      let res: Response;
+      try {
+        res = await fetch(keyUrl, { headers: { ...headers, 'X-PPK-Channel': p.header } });
+      } catch (e) {
+        // No answer: the receiver may or may not have this payment (RS4). Any later answer on the channel settles it.
+        await this.note(p.channelId, price);
+        throw e;
+      }
+      await this.note(p.channelId, undefined);
       if (res.status === 400 && attempt === 0) {
         const why = await res.text();
         if (/channel closed|channel blocked|unknown channel|too close to expiry/.test(why)) {
@@ -642,10 +657,26 @@ export class ChannelPayer {
     return this.channels.filter((c) => c.scope === scope && c.state === 'open' && c.status === 'open').map((c) => c.channel_id);
   }
 
-  /** What is left of an open channel for items not bought yet (capacity less used); 0 if it is full or not open. */
+  /**
+   * What is left of an open channel for items not bought yet (capacity less
+   * used), plus a last payment whose request got no answer (the receiver may
+   * not have it: RS4); 0 if it is full or not open.
+   */
   valueLeft(channelId: string): number {
     const c = this.channels.find((x) => x.channel_id === channelId && x.state === 'open' && x.status === 'open');
-    return c ? Math.max(0, c.params.capacity - this.used(c)) : 0;
+    return c ? Math.max(0, c.params.capacity - this.used(c) + (c.unconfirmed ?? 0)) : 0;
+  }
+
+  /** Note (or clear) a payment on a channel whose request got no answer. */
+  private note(channelId: string, unconfirmed: number | undefined): Promise<void> {
+    if (unconfirmed === undefined && !this.channels.some((x) => x.channel_id === channelId && x.unconfirmed !== undefined)) return Promise.resolve();
+    return this.serial(async () => {
+      const c = this.channels.find((x) => x.channel_id === channelId);
+      if (!c || c.unconfirmed === unconfirmed) return;
+      if (unconfirmed === undefined) delete c.unconfirmed;
+      else c.unconfirmed = unconfirmed;
+      await this.save();
+    });
   }
 
   /**
