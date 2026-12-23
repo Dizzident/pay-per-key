@@ -60,7 +60,8 @@ interface Allowance {
 const allowances = (): Record<string, Allowance> => JSON.parse(localStorage.getItem(`${P}allowances`) ?? '{}');
 const saveAllowances = (a: Record<string, Allowance>) => localStorage.setItem(`${P}allowances`, JSON.stringify(a));
 const today = () => new Date().toISOString().slice(0, 10);
-function record(origin: string, amount: number, perDay?: number) {
+/** Count `amount` as given to `origin` (and set its daily allowance, if `perDay`). Returns what gives it back. */
+function record(origin: string, amount: number, perDay?: number): () => void {
   const all = allowances();
   const a = all[origin] ?? { perDay: 0, day: today(), usedToday: 0, total: 0 };
   if (a.day !== today()) Object.assign(a, { day: today(), usedToday: 0 });
@@ -69,6 +70,15 @@ function record(origin: string, amount: number, perDay?: number) {
   a.total += amount;
   all[origin] = a;
   saveAllowances(all);
+  const day = a.day;
+  return () => {
+    const now = allowances();
+    const b = now[origin];
+    if (!b) return;
+    if (b.day === day) b.usedToday = Math.max(0, b.usedToday - amount);
+    b.total = Math.max(0, b.total - amount);
+    saveAllowances(now);
+  };
 }
 const withinAllowance = (origin: string, amount: number) => {
   const a = allowances()[origin];
@@ -145,12 +155,16 @@ function reply(origin: string, msg: Record<string, unknown>) {
 const closeSoon = () => popup && !pending.length && setTimeout(() => window.close(), 400);
 
 async function grant(origin: string, id: string, amount: number, perDay?: number) {
+  // Counted before anything is awaited (audit round 6, C2): of requests posted at once, each is checked against
+  // what those before it took (withinAllowance), not only against what was taken before they all arrived. Given
+  // back if the withdrawal fails.
+  const giveBack = record(origin, amount, perDay);
   try {
     const token = await wallet.withdraw(amount);
-    record(origin, amount, perDay);
     reply(origin, { id, ok: true, token, amount });
     note = `Gave ${amount} ${unit} to ${origin}.`;
   } catch (e) {
+    giveBack();
     reply(origin, { id, ok: false, error: (e as Error).message });
   }
   render();
