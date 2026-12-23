@@ -29,6 +29,7 @@ import { PaymentRequest, Wallet, getTokenMetadata } from '@cashu/cashu-ts';
 import { readBody } from '../../lib/channel-receiver.ts';
 import { startChannelReceiver, type ChannelStats } from '../../lib/channel-receiver.ts';
 import { StateDb, deterministicWallet } from '../../lib/state-db.ts';
+import { InFlight, endConnections } from '../../lib/in-flight.ts';
 import { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import { attachOhttpGateway } from '../../lib/ohttp-gateway.ts';
 import { startOhttpRelay } from '../../lib/ohttp-relay.ts';
@@ -132,6 +133,8 @@ const sum = (ps: { amount: { toNumber(): number } }[]) => ps.reduce((t, p) => t 
 
 export async function startSearchNode(o: SearchNodeOptions) {
   const log = o.log ?? (() => {});
+  /** Requests and the timer's pass in flight: close() waits for them before the db closes (lib/in-flight.ts). */
+  const work = new InFlight((m) => log(`${o.name}: ${m}`));
   const unit = o.unit ?? 'sat';
   await mkdir(o.dir, { recursive: true });
   const stats: SearchNodeStats = { channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0, mintRedemptions: 0, rejected: 0, lookups: 0, docRequests: 0, shards: 0, packs: 0, earned: 0, unpaid: 0, refused: 0, relayEarned: 0 };
@@ -386,7 +389,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
     return send(405, 'method not allowed');
   }
 
-  const server: Server = createServer(async (req, res) => {
+  const server: Server = createServer(work.serve(async (req, res) => {
     const send = async (status: number, body: string | Uint8Array, h: Record<string, string> = {}) => {
       await db.durable();
       res.writeHead(status, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-Cashu, X-PPK-Pad, X-PPK-Channel, Content-Type', 'Access-Control-Expose-Headers': 'X-Cashu, X-PPK-Price', ...h });
@@ -409,7 +412,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
     } catch (e) {
       if (!res.headersSent) await send(500, (e as Error).message);
     }
-  });
+  }));
   async function route(req: IncomingMessage, path: string, send: (s: number, b: string | Uint8Array, h?: Record<string, string>) => Promise<void>) {
     if (path.startsWith('/channel/') && (await receiver.route(req, path, send))) return;
     if (path.startsWith('/storage/') && (await storage.route(req, path, send))) return;
@@ -452,7 +455,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
   }
   let payer: ChannelPayer | undefined;
   await announce();
-  const timer = setInterval(() => void storage.tick(), 5_000);
+  const timer = setInterval(work.job('storage housekeeping', () => storage.tick()), 5_000);
   timer.unref();
   log(`${o.name}: search node on ${base}`);
 
@@ -505,12 +508,17 @@ export async function startSearchNode(o: SearchNodeOptions) {
       return out;
     },
     tick: () => storage.tick(),
+    /** Take nothing new; wait for what is in flight (requests, closes, the timer's pass); then close the db. */
     close: async () => {
+      work.stop();
       clearInterval(timer);
+      const listening = new Promise<void>((r) => server.close(() => r()));
       await relay?.close();
-      receiver.stop();
-      await new Promise<void>((r) => server.close(() => r()));
+      await work.drain();
+      await receiver.stop();
+      await work.drain();
       db.close();
+      await endConnections(server, listening);
     },
   };
 }

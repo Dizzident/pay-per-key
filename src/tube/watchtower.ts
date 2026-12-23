@@ -29,6 +29,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import { Wallet, getTokenMetadata } from '@cashu/cashu-ts';
 import { StateDb } from '../lib/state-db.ts';
+import { InFlight, endConnections } from '../lib/in-flight.ts';
 
 /**
  * A mint swap request, as POSTed to /v1/swap. The close of a rerandomized
@@ -83,6 +84,8 @@ export async function startWatchtower(o: WatchtowerOptions) {
   await mkdir(o.dir, { recursive: true, mode: 0o700 });
   const db = new StateDb(join(o.dir, 'state.db'));
   db.prune();
+  /** Requests and submissions in flight: close() waits for them before the db closes (lib/in-flight.ts). */
+  const work = new InFlight(log);
   const watched = db.table<Record_>('watched');
   const wallet = new Wallet(o.mintUrl, { unit });
   await wallet.loadMint();
@@ -118,7 +121,7 @@ export async function startWatchtower(o: WatchtowerOptions) {
     const now = Math.floor(Date.now() / 1000);
     for (const [key, r] of watched.all()) if (r.status === 'waiting' && r.closeBy <= now) await submit(key, r);
   };
-  const timer = setInterval(() => void tick(), o.checkMs ?? 5000);
+  const timer = setInterval(work.job('submitting closes', tick), o.checkMs ?? 5000);
   timer.unref();
 
   const body = (req: IncomingMessage) =>
@@ -132,7 +135,7 @@ export async function startWatchtower(o: WatchtowerOptions) {
       req.on('error', reject);
     });
 
-  const server = createServer(async (req, res) => {
+  const server = createServer(work.serve(async (req, res) => {
     const send = (status: number, v: unknown) => {
       res.writeHead(status, { ...CORS, 'Content-Type': 'application/json' });
       res.end(JSON.stringify(v));
@@ -187,19 +190,22 @@ export async function startWatchtower(o: WatchtowerOptions) {
     } catch (e) {
       send(500, { error: (e as Error).message });
     }
-  });
+  }, CORS));
   await new Promise<void>((r) => server.listen(o.port ?? 0, o.host ?? '127.0.0.1', r));
   const url = `http://${o.host ?? '127.0.0.1'}:${(server.address() as { port: number }).port}`;
   log(`watchtower ${o.name} at ${url}, ${o.fee} ${unit} per channel`);
   return {
     url,
     stats,
-    tick,
+    tick: () => work.track(tick()),
+    /** Take nothing new, wait for what is in flight (an upload being stored, a close being submitted), then close the db. */
     close: async () => {
+      work.stop();
       clearInterval(timer);
-      server.closeAllConnections();
-      await new Promise<void>((r) => server.close(() => r()));
+      const listening = new Promise<void>((r) => server.close(() => r()));
+      await work.drain();
       db.close();
+      await endConnections(server, listening);
     },
   };
 }

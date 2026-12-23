@@ -119,6 +119,14 @@ export class MintPurse {
     return p;
   }
 
+  /** Resolves once no operation is queued or running (a service closing waits for it before its db closes). */
+  async idle(): Promise<void> {
+    for (let c = this.chain; ; c = this.chain) {
+      await c;
+      if (c === this.chain) return;
+    }
+  }
+
   /** Redeemed ecash held here. */
   get balance(): number {
     return sum(this.proofs);

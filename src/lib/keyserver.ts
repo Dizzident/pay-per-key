@@ -11,6 +11,7 @@ import { StateDb } from './state-db.ts';
 import { MintPurse, type PurseMoveResult } from './mint-purse.ts';
 import { normalizeMint } from './multi-mint.ts';
 import { attachOhttpGateway } from './ohttp-gateway.ts';
+import { InFlight, endConnections } from './in-flight.ts';
 import { Readable } from 'node:stream';
 import type { SignedManifest } from './manifest.ts';
 
@@ -228,6 +229,13 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       throw e;
     }
   db.prune();
+  /**
+   * Everything in flight (requests, timers' jobs, background work), so
+   * close() can refuse new work and wait for all of it before the db closes:
+   * a key server shutting down mid-write must not lose money that reached
+   * the mint but not the db (test/shutdown.test.ts).
+   */
+  const work = new InFlight(log);
   let crashOnce = opts.crashAfterMintOnce ?? false;
   const stats: KeyServerStats = { releaseCollected: 0, keysSold: 0, earned: 0, rejected: 0, mintRedemptions: 0, pendingLocked: 0, commissionCreditedMsat: 0, commissionPaid: 0, channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0, mintMoves: 0, moveFees: 0 };
   // One purse per accepted mint (mint-purse.ts): each keeps its own ecash,
@@ -296,7 +304,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       .catch(() => [] as PurseMoveResult[])
       .finally(() => (settling = undefined)));
   await settleMoves();
-  const movesTimer = purses.length > 1 ? setInterval(() => void settleMoves(), opts.settleMovesMs ?? 30_000) : undefined;
+  const movesTimer = purses.length > 1 ? setInterval(work.job('settling moves between mints', settleMoves), opts.settleMovesMs ?? 30_000) : undefined;
   movesTimer?.unref();
 
   // ---- exposure: how much one mint may hold (GAPS P6)
@@ -325,7 +333,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     return rebalancing;
   }
   const afterIncome = () => {
-    if (opts.overflow === 'move' && opts.maxPerMint !== undefined && purses.some((p) => p.held >= opts.maxPerMint!)) void rebalance();
+    if (opts.overflow === 'move' && opts.maxPerMint !== undefined && purses.some((p) => p.held >= opts.maxPerMint!)) work.job('moving the excess between mints', rebalance)();
   };
 
   /** Redeem queued locked proofs, one swap per mint. Must run well before their refund locktimes. */
@@ -335,7 +343,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     stats.pendingLocked = pendingCount();
     afterIncome();
   }
-  const flushTimer = opts.locked ? setInterval(() => void flush(), opts.locked.flushMs ?? 30_000) : undefined;
+  const flushTimer = opts.locked ? setInterval(work.job('redeeming locked proofs', flush), opts.locked.flushMs ?? 30_000) : undefined;
   flushTimer?.unref();
 
   // ---- what release agents sold for us
@@ -356,7 +364,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       }
     }
   }
-  const releaseTimer = opts.releaseAgents ? setInterval(() => void collectRelease(), opts.releaseAgents.everyMs ?? 60_000) : undefined;
+  const releaseTimer = opts.releaseAgents ? setInterval(work.job('collecting from release agents', collectRelease), opts.releaseAgents.everyMs ?? 60_000) : undefined;
   releaseTimer?.unref();
 
   // ---- payment channels (shared with any service that sells per request)
@@ -578,7 +586,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
           stats.pendingLocked = pendingCount();
           stats.keysSold++;
           log(`sold key ${m[1]!.slice(0, 8)}…/${index} for a locked ${check.amount} ${unit} proof (offline)`);
-          if (at.pendingCount >= (opts.locked.batchSize ?? 50)) void flush();
+          if (at.pendingCount >= (opts.locked.batchSize ?? 50)) work.job('redeeming locked proofs', flush)();
         } else {
           if (!at.wallet.isPaymentRequestSatisfied(unlockedRequest, decoded.proofs)) {
             stats.rejected++;
@@ -689,24 +697,43 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     });
   }
 
-  const server = createServer((req, res) => {
-    handle(req, res).catch((e) => {
-      log(`error: ${(e as Error).message}`);
-      if (!res.headersSent) res.writeHead(500, CORS);
-      res.end();
-    });
-  });
+  // Once close() has begun: 503 (a request through the OHTTP gateway comes back in here, and is refused the same).
+  const server = createServer(work.serve(handle, CORS));
   httpServer = server;
+  const stopTimers = () => {
+    for (const t of [flushTimer, movesTimer, releaseTimer]) if (t) clearInterval(t);
+  };
   // Another key server took the lease (this one was taken for gone): stop serving and writing, at once.
   halt = () => {
     log(`error: another key server took the lease on ${stateFile}: this one stops`);
-    if (flushTimer) clearInterval(flushTimer);
-    if (movesTimer) clearInterval(movesTimer);
-    if (releaseTimer) clearInterval(releaseTimer);
-    for (const r of receivers.values()) r.stop();
+    work.stop();
+    stopTimers();
+    for (const r of receivers.values()) void r.stop();
     server.close(() => {});
     server.closeAllConnections();
   };
+  /**
+   * Stop: take no new request or job, then wait for everything in flight
+   * (requests being answered, even if their clients have gone; timers' jobs;
+   * the channel receivers' closes and checks), redeem the locked batch, and
+   * only then close the db.
+   */
+  let closed: Promise<void> | undefined;
+  const close = () =>
+    (closed ??= (async () => {
+      work.stop();
+      stopTimers();
+      const listening = new Promise<void>((r) => server.close(() => r())); // no new connections; idle ones close
+      await work.drain();
+      for (const r of receivers.values()) await r.stop();
+      await work.drain();
+      await flush().catch((e: Error) => log(`error: redeeming locked proofs: ${e.message}`));
+      await settling;
+      for (const p of purses) await p.idle();
+      lease?.release();
+      db.close();
+      await endConnections(server, listening);
+    })());
   const host = opts.host ?? '127.0.0.1';
   await new Promise<void>((r) => server.listen(opts.port ?? 0, host, r));
   const addr = server.address();
@@ -725,26 +752,17 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       const a = purseAt(from);
       const b = purseAt(to);
       if (!a || !b) throw new Error('both mints must be accepted by this key server');
-      return a.moveTo(b, amount, o);
+      return work.track(a.moveTo(b, amount, o));
     },
-    rebalance,
+    // (Each counted in flight: close() waits for it.)
+    rebalance: () => work.track(rebalance()),
     /** Finish moves still in flight now, rather than at the next timer tick. */
-    settleMoves,
-    flush,
-    collectRelease,
-    closeExpiringChannels: async () => receiver?.closeExpiring(),
-    checkChannelOutputs: async () => receiver?.checkOutputs(),
-    uploadToTower: async () => receiver?.uploadToTower(),
-    close: async () => {
-      if (flushTimer) clearInterval(flushTimer);
-      if (movesTimer) clearInterval(movesTimer);
-      await settling;
-      if (releaseTimer) clearInterval(releaseTimer);
-      for (const r of receivers.values()) r.stop();
-      await flush();
-      await new Promise<void>((r) => server.close(() => r()));
-      lease?.release();
-      db.close();
-    },
+    settleMoves: () => work.track(settleMoves()),
+    flush: () => work.track(flush()),
+    collectRelease: () => work.track(collectRelease()),
+    closeExpiringChannels: async () => work.track((async () => receiver?.closeExpiring())()),
+    checkChannelOutputs: async () => work.track((async () => receiver?.checkOutputs())()),
+    uploadToTower: async () => work.track((async () => receiver?.uploadToTower())()),
+    close,
   };
 }
