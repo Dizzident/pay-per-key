@@ -238,8 +238,10 @@ const INVALID_REQUEST = new Set([
 ]);
 
 /**
- * The mint refused the request (a swap or a mint is all or nothing): it did
- * nothing. Only an invalid request (INVALID_REQUEST) or a stale keyset;
+ * The mint refused the request (a swap or a mint is all or nothing): this
+ * attempt did nothing, though an earlier attempt of it may have (atMint asks
+ * of its inputs or quote, carriedOut). Only an invalid request
+ * (INVALID_REQUEST) or a stale keyset;
  * everything else is unknown, perhaps carried out, and is settled by asking
  * the mint (NUT-09) for the operation's own outputs (audit round 4, B1):
  * - any 2xx (cashu-ts reports one whose body is cut off or unreadable as
@@ -255,9 +257,9 @@ const INVALID_REQUEST = new Set([
  */
 const refused = (e: unknown) => (isMintOperationError(e) && INVALID_REQUEST.has(e.code)) || e instanceof StaleKeysetError;
 
-/** Errors after which the mint is known to have done nothing: refused, or none of the operation's outputs signed when asked (atMint). */
+/** Errors after which the mint is known to have done nothing (atMint marks them): a refusal with an input unspent or the quote unpaid, or none of the operation's outputs signed when asked. */
 const nothingDone = new WeakSet<object>();
-const didNothing = (e: unknown) => refused(e) || (typeof e === 'object' && e !== null && nothingDone.has(e));
+const didNothing = (e: unknown) => typeof e === 'object' && e !== null && nothingDone.has(e);
 const markNothingDone = (e: unknown) => void (typeof e === 'object' && e !== null && nothingDone.add(e));
 
 const asOutputData = (o: OutputDataLike) => (o instanceof OutputData ? o : OutputData.deserialize(OutputData.serialize(o)));
@@ -297,27 +299,40 @@ const notOurs = <T>(f: () => T): T | undefined => {
 };
 
 /**
- * Whether the mint carried out an operation, asked of the operation itself:
- * a swap's inputs (NUT-07: all spent; or one still unspent, so not carried
- * out, a swap being all or nothing), a top-up's quote (NUT-04: issued; or
- * still unpaid or paid, so not). Undefined while it cannot be told (pending,
- * or nothing to ask). A restore (NUT-09) shows only that the operation's
- * outputs were signed, not that this request was: a wallet whose secrets
- * come from words (the vault) can send outputs another copy of the same
- * words already had signed, and the mint refuses it (11003) and does nothing
- * (audit round 6, C1). Shows the mint only what the operation showed it.
+ * Whether the mint carried out an operation, asked of the operation itself.
+ * True or false only on a definite answer; undefined when it cannot be told
+ * (audit round 7, D1):
+ * - a swap's inputs (NUT-07): all SPENT, true; one UNSPENT and none in
+ *   another state, false (a swap is all or nothing); one PENDING, or a state
+ *   not known, undefined;
+ * - a top-up's quote (NUT-04), the state word as the mint sent it: ISSUED,
+ *   true; UNPAID, false; anything else (PENDING: the mint signs and then
+ *   marks the quote issued, and a crash in between leaves it pending for
+ *   good; or PAID), undefined. Not cashu-ts's state, which reads a pending
+ *   quote as PAID.
+ * A restore (NUT-09) shows only that the operation's outputs were signed,
+ * not that this request was: a wallet whose secrets come from words (the
+ * vault) can send outputs another copy of the same words already had
+ * signed, and the mint refuses it (11003) and does nothing (audit round 6,
+ * C1). Shows the mint only what the operation showed it.
  */
 async function carriedOut(wallet: Wallet, inputs: Pick<Proof, 'secret'>[], quote: string | undefined): Promise<boolean | undefined> {
   if (inputs.length) {
     const states = await wallet.checkProofsStates(inputs);
-    if (states.length !== inputs.length) return undefined;
-    if (states.some((st) => st.state === 'UNSPENT')) return false;
-    return states.every((st) => st.state === 'SPENT') ? true : undefined;
+    if (states.length !== inputs.length || states.some((st) => st.state !== 'UNSPENT' && st.state !== 'SPENT')) return undefined;
+    return !states.some((st) => st.state === 'UNSPENT');
   }
   if (quote === undefined) return undefined;
-  const q = await wallet.checkMintQuoteBolt11(quote);
-  if (q.state === MintQuoteState.ISSUED) return true;
-  return q.state === MintQuoteState.PAID || q.state === MintQuoteState.UNPAID ? false : undefined;
+  const state = await quoteState(wallet, quote);
+  return state === 'ISSUED' ? true : state === 'UNPAID' ? false : undefined;
+}
+
+/** A mint quote's state word as the mint sent it (NUT-04), or undefined if the answer is not for this quote. */
+async function quoteState(wallet: Wallet, quote: string): Promise<string | undefined> {
+  const res = await fetch(`${wallet.mint.mintUrl.replace(/\/+$/, '')}/v1/mint/quote/bolt11/${encodeURIComponent(quote)}`, { headers: { Accept: 'application/json' } });
+  if (!res.ok) return undefined;
+  const q = (await res.json()) as { quote?: unknown; state?: unknown };
+  return q.quote === quote && typeof q.state === 'string' ? q.state : undefined;
 }
 
 /**
@@ -616,7 +631,9 @@ export class ViewerWallet {
       w.fromWords = opts.walletOptions?.bip39seed !== undefined;
       return w;
     }
-    return new ViewerWallet(wallet, mintUrl, unit, deserializeProofs(list), opts.store, pending);
+    const w = new ViewerWallet(wallet, mintUrl, unit, deserializeProofs(list), opts.store, pending);
+    w.fromWords = opts.walletOptions?.bip39seed !== undefined;
+    return w;
   }
 
   /**
@@ -774,16 +791,19 @@ export class ViewerWallet {
     try {
       done = { ...(await request()), op };
     } catch (e) {
-      // Whether the mint carried this request out (carriedOut): asked once at most, only once it refused the request
-      // or has its outputs signed. With random secrets too: it shows the mint only the inputs or the quote this
-      // request has just shown it (audit round 6, C1).
+      // The record goes only on a definite answer that the mint did not carry this request out: none of its outputs
+      // signed, or, asked of the request itself (carriedOut), an input unspent or its quote unpaid. Anything it cannot
+      // tell (a quote or an input pending, no answer) leaves the operation for later (audit round 7, D1). carriedOut
+      // is asked once at most, and shows the mint only the inputs or the quote this request has just shown it.
       let asked: Promise<boolean | undefined> | undefined;
       const did = () => (asked ??= carriedOut(this.wallet, inputs, quote).catch(() => undefined));
       // A refusal can meet what an earlier attempt of the same request did (cashu-ts sends it again, NUT-19): after a
       // restart of the mint that rotated its keyset (12002, StaleKeysetError, comes before 20002), or a change of its
-      // settings (20003, 3xxxx). Unless its inputs are spent or its quote issued, the mint did nothing.
-      if (refused(e) && (await did()) !== true) {
+      // settings (20003, 3xxxx). Dropped at once if an input is unspent or the quote unpaid; else (carried out, or
+      // the mint cannot tell: a quote pending or paid) its outputs are asked for, as after any other error.
+      if (refused(e) && (await did()) === false) {
         this.dropOp(op);
+        markNothingDone(e);
         throw e;
       }
       // Rate-limited: ask once the mint says it will answer again (bounded).
@@ -800,16 +820,24 @@ export class ViewerWallet {
         markNothingDone(e);
         throw e;
       }
-      // Signed, all or some: by this request only if its inputs are spent, or its quote issued (C1, C1b). If not,
-      // the mint did nothing with it, and never can now (its outputs are signed already: 11003). A wallet from
-      // words has its counters past these outputs already (reserved before the request): the next uses new ones.
-      const carried = await did();
-      if (carried === false) {
-        this.dropOp(op);
-        markNothingDone(e);
-        throw e;
+      // Signed, all or some. With random secrets, only this wallet ever made these blinded messages: carried out,
+      // nothing more to ask (D1). With words, another copy may have had them signed (C1, C1b): carried out only if
+      // its inputs are spent or its quote issued; dropped only if an input is unspent or the quote unpaid (it never
+      // can be carried out now: its outputs are signed already, 11003; and its counters are past them, reserved
+      // before the request); otherwise left.
+      if (this.fromWords) {
+        const carried = await did();
+        if (carried === false) {
+          this.dropOp(op);
+          markNothingDone(e);
+          throw e;
+        }
+        if (carried === undefined) {
+          this.leaveOp(op, inputs);
+          throw e;
+        }
       }
-      if (carried === undefined || r.own.some((p) => !p)) {
+      if (r.own.some((p) => !p)) {
         this.leaveOp(op, inputs);
         throw e;
       }

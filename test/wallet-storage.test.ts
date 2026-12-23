@@ -437,4 +437,100 @@ describe('whether the mint carried a request out (audit round 6; needs the test 
     assert.deepEqual(records(st), []);
     assert.equal(nut07, 0);
   });
+
+  /**
+   * A top-up the mint signed but did not mark issued: a crash in between leaves its quote PENDING for good (audit
+   * round 7, D1; seen on :3338 as {"state":"PENDING","amount_paid":64,"amount_issued":0}), which cashu-ts reads as
+   * PAID. `signed()` tells when the mint has signed; from then on the quote reads PENDING.
+   */
+  const pendingAfterSigned = (quote: string, signed: () => boolean) => ({
+    [`/v1/mint/quote/bolt11/${quote}`]: async (go: () => Promise<Response>) => {
+      const r = await go();
+      if (!signed()) return r;
+      return json(200, { ...((await r.json()) as object), state: 'PENDING', amount_issued: 0 });
+    },
+  });
+
+  for (const kind of ['random', 'words'] as const)
+    it(`a top-up the mint signed, its answer lost, its quote left PENDING (${kind === 'random' ? 'random secrets: its own outputs signed, so carried out' : 'words: the mint cannot tell, so left for later'}): nothing lost (audit round 7, D1)`, async () => {
+      const st = quotaStore();
+      const words = newMnemonic();
+      const counters = kvCounters(kv(), 'c:');
+      const open = () => ViewerWallet.open(MINT, { store: st, ...(kind === 'words' && { walletOptions: seedOptions(words, counters) }) });
+      const w = await open();
+      const q = await w.wallet.createMintQuoteBolt11(64);
+      let signed = false;
+      const got = await withMint(
+        { '/v1/mint/bolt11': async (go) => (await go(), (signed = true), lost()), ...pendingAfterSigned(q.quote, () => signed) },
+        () => w.claimQuote(q.quote, 64).catch(() => undefined),
+      );
+      if (kind === 'random') {
+        assert.equal(got, 64, 'topped up');
+        assert.deepEqual(records(st), []);
+        assert.equal((await ViewerWallet.open(MINT, { store: st })).balance, 64);
+        return;
+      }
+      assert.equal(got, undefined, 'the top-up fails');
+      assert.equal(records(st).length, 1, 'its record is left, not dropped');
+      // Once the mint can tell (here the quote reads ISSUED, as it really is), "Take it back" takes what it signed.
+      const next = await open();
+      assert.equal(next.interruptedBalance, 64);
+      assert.equal(await next.takeBackInterrupted(), 64);
+      assert.deepEqual(records(st), []);
+    });
+
+  for (const kind of ['random', 'words'] as const)
+    it(`a top-up left behind, taken back while its quote reads PENDING (${kind}): ${kind === 'random' ? 'its own outputs signed: taken back' : 'the mint cannot tell: kept for later, then taken back'} (audit round 7, D1b)`, async () => {
+      const st = quotaStore();
+      const words = newMnemonic();
+      const counters = kvCounters(kv(), 'c:');
+      const open = () => ViewerWallet.open(MINT, { store: st, ...(kind === 'words' && { walletOptions: seedOptions(words, counters) }) });
+      const w = await open();
+      const q = await w.wallet.createMintQuoteBolt11(64);
+      await assert.rejects(withMint({ '/v1/mint/bolt11': async (go) => (await go(), lost()), '/v1/restore': lost }, () => w.claimQuote(q.quote, 64)));
+      assert.equal(records(st).length, 1, 'precondition: left behind');
+      const next = await open();
+      const back = await withMint(pendingAfterSigned(q.quote, () => true), () => next.takeBackInterrupted());
+      if (kind === 'random') {
+        assert.equal(back, 64);
+        assert.deepEqual(records(st), []);
+        return;
+      }
+      assert.equal(back, 0, 'nothing taken yet');
+      assert.equal(records(st).length, 1, 'its record kept');
+      assert.equal(next.interruptedBalance, 64, 'still set aside');
+      assert.equal(await next.takeBackInterrupted(), 64, 'taken back once the quote reads ISSUED');
+      assert.deepEqual(records(st), []);
+    });
+
+  it('a top-up the mint signed, its answer lost, the retry refused (12002) and its quote left PENDING: carried out (its own outputs signed), not dropped (audit round 7, D1)', async () => {
+    const st = quotaStore();
+    const w = await ViewerWallet.open(MINT, { store: st });
+    const q = await w.wallet.createMintQuoteBolt11(64);
+    let n = 0;
+    const got = await withMint(
+      { '/v1/mint/bolt11': async (go) => (++n === 1 ? (await go(), lost()) : json(400, { detail: 'keyset is inactive', code: 12002 })), ...pendingAfterSigned(q.quote, () => n > 0) },
+      () => w.claimQuote(q.quote, 64),
+    );
+    assert.equal(got, 64);
+    assert.deepEqual(records(st), []);
+  });
+
+  it('a wallet from words, its receive refused because another copy had those counters signed, one of the token\'s proofs PENDING: the mint cannot tell, so the receive is left for later, not dropped (audit round 7)', async () => {
+    const { one, reload, st, two } = await twoCopies();
+    const t = await token(40);
+    const n = getTokenMetadata(t.token).amount.toNumber() - two.wallet.getFeesForProofs(t.proofs).toNumber();
+    await one.topUp(n);
+    const pendingFirst = async (go: () => Promise<Response>) => {
+      const r = (await (await go()).json()) as { states: { state: string }[] };
+      r.states[0]!.state = 'PENDING';
+      return json(200, r);
+    };
+    await assert.rejects(withMint({ '/v1/checkstate': pendingFirst }, () => two.receive(t.token)), /already signed/);
+    assert.equal(records(st).length, 1, 'left, not dropped');
+    // Once the mint can tell (the proofs unspent): taken back as not carried out, nothing taken.
+    const next = await reload();
+    assert.equal(await next.takeBackInterrupted(), 0);
+    assert.deepEqual(records(st), []);
+  });
 });
