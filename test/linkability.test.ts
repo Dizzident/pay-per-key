@@ -532,7 +532,7 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
             await me.run('later', async () => assert.equal((await me.payer().settle()).closed, 1));
           });
           assert.ok(state.events.some((e) => e.tag === 'later' && e.to === 'mint' && e.what.endsWith('/swap')), 'refunded with the refund key');
-          assert.equal(me.payer().list()[0]!.state, 'closed');
+          assert.deepEqual(me.payer().list(), [], 'refunded, then forgotten (audit Q1)');
           assert.deepEqual(r.ks, []);
           assert.deepEqual(r.mint, []);
           assert.deepEqual(r['ks+mint'], ['A-later'], 'the refund spends the funding proofs, whose Ys the key server knows');

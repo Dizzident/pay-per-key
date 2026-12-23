@@ -116,7 +116,7 @@ test('paid seeding: demand brings a seeder in, viewers pay it per segment, and i
   assert.equal(idle.list()[0]!.balance, 0);
   const back = await idle.settle();
   assert.equal(back.closed, 1);
-  assert.equal(idle.list()[0]!.state, 'closed');
+  assert.deepEqual(idle.list(), [], 'closed, then forgotten (audit Q1)');
   assert.ok(before - wallet.balance <= 4, `only fees lost: ${before} -> ${wallet.balance}`);
 
   // The viewing ends (settleChannels, as the app does): settling pays both; the seeder collects its earnings in two swaps.

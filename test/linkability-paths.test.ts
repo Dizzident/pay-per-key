@@ -222,7 +222,10 @@ describe('linkability with release agents, two mints, and a sponsor (needs local
     const at2 = await device('me', MINT2);
     await watch(at1, 'A', videos[0]!, 2);
     await watch(at2, 'B', videos[1]!, 4);
-    assert.equal(at2.payer().list()[0]?.state, 'closed', 'B paid by a channel at the second mint');
+    const atB = [...at2.store.ever.values()];
+    assert.equal(atB.length, 1, 'B paid by a channel');
+    assert.equal(new URL(atB[0]!.params.mint).port, new URL(MINT2).port, 'at the second mint');
+    assert.deepEqual(at2.payer().list(), [], 'closed, then forgotten (audit Q1)');
     await spendAll([at1, at2]);
     const { r } = await analyse('two mints', [...crowd, at1, at2], ['ks', 'mint', 'ks+mint']);
     results['two mints'] = r;
@@ -247,7 +250,7 @@ describe('linkability with release agents, two mints, and a sponsor (needs local
     const me = await device('me', MINT);
     const a = await watch(me, 'A', videos[0]!, 4, { sponsor: sponsor(videos[0]!) });
     assert.equal(a.sponsored, 2);
-    assert.equal(me.payer().list()[0]?.capacity, CHANNEL_SEGMENTS, 'the channel opened when the sponsor declined: 16 keys, as any channel');
+    assert.equal([...me.store.ever.values()][0]?.params.capacity, CHANNEL_SEGMENTS, 'the channel opened when the sponsor declined: 16 keys, as any channel');
     await watch(me, 'B', videos[1]!, 4);
     await spendAll([me]);
     const { r } = await analyse('sponsor ends', [...crowd, me, site], ['ks', 'mint', 'ks+mint']);
