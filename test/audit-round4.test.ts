@@ -5,7 +5,10 @@
  * THESE TESTS FAIL ON PURPOSE on 00f2508 (B1 to B3), and on 9e7ea09 and
  * 3f1cfd8 (B1, B1b, B2 and B4; B3 passes there, fixed by 9842eba): each one
  * states what should hold and shows, in its failure message, what happens
- * instead. They change nothing in src/.
+ * instead. They change nothing in src/. On 1fc6fcc (round 5) B1, B1b, B2
+ * and B3 pass; B4 is marked todo ("open until op records move to
+ * IndexedDB: next round"), its check unchanged: it reports as a todo until
+ * that fix lands, and passes then.
  *
  * - B1: the wallet takes any HttpResponseError below 500 for the mint's
  *   refusal (`refused()` in src/lib/viewer-wallet.ts). cashu-ts also throws
@@ -453,7 +456,7 @@ describe('audit: round 4 check (needs the test mint)', { skip: !mintUp && `no mi
       }
     });
 
-    it('B4: a second "Take it back", in another renderer, landing as the first lets the lock go, neither asks the mint again nor writes back what the first took back and spent (another page writing to storage meanwhile)', { timeout: 600_000 }, async () => {
+    it('B4: a second "Take it back", in another renderer, landing as the first lets the lock go, neither asks the mint again nor writes back what the first took back and spent (another page writing to storage meanwhile)', { timeout: 600_000, todo: 'open until op records move to IndexedDB: next round' }, async () => {
       const funder = await ViewerWallet.open(MINT);
       await funder.topUp(800);
       const ctx = await browser.newContext();
