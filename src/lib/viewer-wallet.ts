@@ -19,6 +19,8 @@ import {
   type SerializedOutputData,
   type SwapPreview,
 } from '@cashu/cashu-ts';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import { checkedProof } from './spilman/channel.ts';
 import { holdLock, ifFree } from './viewing-lock.ts';
 
@@ -265,6 +267,58 @@ async function recoverOps(wallet: Wallet, e: Entries) {
 }
 
 /** A wallet's proofs and Lightning payments in flight, from its entries. */
+/** The entry that records what was moved from the single entry into entries (moveOnce). */
+export const MOVED_ENTRY = '!moved';
+/** An item's mark in MOVED_ENTRY: 64 bits of SHA-256 of its entry id, not the id (a proof's secret) itself. */
+const movedMark = (id: string) => bytesToHex(sha256(utf8ToBytes(id))).slice(0, 16);
+
+/**
+ * Move items from a store's single entry (from before entries) into
+ * entries, each once (audit 2026-12-22, M1 and FS1). After the first move
+ * the single entry is written only by a tab still running the code from
+ * before, from its own stale copy: it may list items this code has since
+ * spent, given away or forgotten, whose entries are gone. So the move is
+ * recorded (MOVED_ENTRY, a mark per item moved), and an item already moved
+ * is never moved again, whatever the single entry says later; only items
+ * never seen before (the old tab's own new proofs or channels) are taken,
+ * and marked in turn. Nothing is removed for being absent from the single
+ * entry: a stale list leaves out what it never knew.
+ *
+ * `data` undefined: mark the item without taking it (nothing in it to
+ * keep). Entries first, then the marks: a crash in between leaves items
+ * with entries and the single entry still there, which the next load marks
+ * without taking again. If the marks cannot be written (storage full), the
+ * entries this call wrote are removed again and it returns false: the
+ * single entry must then stay, and the next load tries again.
+ */
+export function moveOnce(e: Entries, items: { id: string; data?: string }[]): boolean {
+  let marks: string[] = [];
+  try {
+    const m = JSON.parse(e.get(MOVED_ENTRY) ?? '[]') as unknown;
+    if (Array.isArray(m)) marks = m.filter((x): x is string => typeof x === 'string');
+  } catch {
+    /* unreadable: as if none */
+  }
+  const moved = new Set(marks);
+  const wrote: string[] = [];
+  try {
+    for (const { id, data } of items) {
+      const mark = movedMark(id);
+      if (moved.has(mark)) continue;
+      if (data !== undefined && e.get(id) === null) {
+        e.set(id, data);
+        wrote.push(id);
+      }
+      moved.add(mark);
+    }
+    if (moved.size > marks.length) e.set(MOVED_ENTRY, JSON.stringify([...moved]));
+    return true;
+  } catch {
+    for (const id of wrote) e.remove(id);
+    return false;
+  }
+}
+
 function readEntries(e: Entries): { list: string[]; pending: PendingMelt[] } {
   const list: string[] = [];
   const pending: PendingMelt[] = [];
@@ -322,12 +376,12 @@ export class ViewerWallet {
     let pending = Array.isArray(data) ? [] : (data.pendingMelts ?? []);
     const e = opts.store?.entries;
     if (e && opts.store) {
-      // Proofs kept in the single entry (before entries): each into its own entry, unless one is there already, then the single entry goes.
-      // What is added comes first: a crash in between leaves both, never neither.
-      const one = serializeProofs(deserializeProofs(list));
-      deserializeProofs(list).forEach((p, i) => e.get(proofEntry(p.secret)) === null && e.set(proofEntry(p.secret), one[i]!));
-      for (const m of pending) if (e.get(meltEntry(m.quote)) === null) e.set(meltEntry(m.quote), JSON.stringify(m));
-      if (saved) await opts.store.save('');
+      // Proofs and payments kept in the single entry (before entries): each into its own entry, once (moveOnce, audit M1),
+      // then the single entry goes. What is added comes first: a crash in between leaves both, never neither.
+      const old = deserializeProofs(list);
+      const one = serializeProofs(old);
+      const moved = moveOnce(e, [...old.map((p, i) => ({ id: proofEntry(p.secret), data: one[i]! })), ...pending.map((m) => ({ id: meltEntry(m.quote), data: JSON.stringify(m) }))]);
+      if (saved && moved) await opts.store.save('');
       await recoverOps(wallet, e);
       ({ list, pending } = readEntries(e));
     }

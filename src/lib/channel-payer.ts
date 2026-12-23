@@ -18,7 +18,7 @@ import {
   type CloseReply,
   type CloseRequest,
 } from './channel-wire.ts';
-import { writeMerged, type Entries, type Merged, type ProofStore, type ViewerWallet } from './viewer-wallet.ts';
+import { moveOnce, writeMerged, type Entries, type Merged, type ProofStore, type ViewerWallet } from './viewer-wallet.ts';
 import { holdLock, ifFree, liveViewings } from './viewing-lock.ts';
 
 export { closeMessage, verifyCloseRequest, type CloseReply } from './channel-wire.ts';
@@ -190,9 +190,11 @@ export class ChannelPayer {
       if (current.some(settled)) await p.save().catch(() => undefined);
       return p;
     }
-    for (const c of all.filter(isCurrent)) if (e.get(c.channel_id) === null) e.set(c.channel_id, JSON.stringify(c));
+    // Channels kept in the single entry (before entries): each into its own entry, once (moveOnce, audit FS1): a tab
+    // still running the code from before cannot bring back one given away or forgotten since. A closed one is only marked.
     const older = all.filter((c) => !isCurrent(c));
-    if (all.length > older.length) await store.save(older.length ? JSON.stringify(older) : '');
+    const moved = moveOnce(e, all.filter(isCurrent).map((c) => ({ id: c.channel_id, data: settled(c) ? undefined : JSON.stringify(c) })));
+    if (moved && all.length > older.length) await store.save(older.length ? JSON.stringify(older) : '');
     const channels: Stored[] = [];
     for (const [id, data] of e.all()) {
       try {
