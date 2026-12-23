@@ -181,6 +181,51 @@ describe('closed channels are forgotten (audit Q1; needs the test mint)', { skip
     );
   });
 
+  it('the same in another renderer: its copy of storage gets the kept channel\'s forgetting only after the lock (lateWrites); nothing asked, nothing added', async () => {
+    const l = await device();
+    assert.equal((await l.p.buy(ks.url, keyUrl(0), 1, { ...WANT, scope: 'viewing' })).res.status, 200);
+    await settleFull(l); // tab L: closed, its change held in memory, the channel kept (unstored) under L's lock
+    l.q.limit = Infinity;
+    /** Another renderer's view of a store: its own copy, which the store's other writes reach only at deliver(). */
+    const lagging = (st: typeof l.ws) => {
+      const copy = new Map(st.m);
+      const store: ProofStore = {
+        load: st.load,
+        save: st.save,
+        entries: {
+          all: () => new Map(copy),
+          get: (id) => copy.get(id) ?? null,
+          set: (id, v) => (st.entries!.set(id, v), void copy.set(id, v)),
+          remove: (id) => (st.entries!.remove(id), void copy.delete(id)),
+        },
+      };
+      return { store, deliver: () => (copy.clear(), [...st.m].forEach(([k, v]) => copy.set(k, v))) };
+    };
+    const nw = lagging(l.ws);
+    const nc = lagging(l.cs);
+    const wn = await ViewerWallet.open(MINT, { store: nw.store });
+    const pn = await ChannelPayer.load(wn, nc.store);
+    assert.equal(pn.list().length, 1, 'precondition');
+    // L stores the change, forgets the channel (its lock goes) and spends the change; N's copies get it 100 ms late.
+    assert.equal(await l.w.saveUnsaved(), true);
+    await (await ViewerWallet.open(MINT)).receive(await l.w.withdraw());
+    setTimeout(() => (nw.deliver(), nc.deliver()), 100);
+    const native = globalThis.fetch;
+    let restores = 0;
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      if ((input instanceof Request ? input.url : String(input)).endsWith('/v1/restore')) restores++;
+      return native(input, init);
+    }) as typeof fetch;
+    try {
+      await pn.settle(); // "Close all"
+    } finally {
+      globalThis.fetch = native;
+    }
+    const next = await ViewerWallet.open(MINT, { store: l.ws });
+    const states = await next.wallet.checkProofsStates((next as unknown as { proofs: Proof[] }).proofs);
+    assert.deepEqual({ restoresAtTheMint: restores, spentProofsInWallet: states.filter((x) => x.state === 'SPENT').length }, { restoresAtTheMint: 0, spentProofsInWallet: 0 });
+  });
+
   it('storage full when the change comes back and the page goes before it is stored: kept; "Close all" fetches the change from the mint, not the load by itself', async () => {
     const d = await device();
     assert.equal((await d.p.buy(ks.url, keyUrl(0), 1, { ...WANT, scope: 'viewing' })).res.status, 200);

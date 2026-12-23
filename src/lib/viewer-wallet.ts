@@ -22,7 +22,7 @@ import {
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import { checkedProof } from './spilman/channel.ts';
-import { holdLock, ifFree } from './viewing-lock.ts';
+import { holdLock, ifFree, lateWrites } from './viewing-lock.ts';
 
 const total = (proofs: Proof[]) => proofs.reduce((sum, p) => sum + p.amount.toNumber(), 0);
 
@@ -161,10 +161,10 @@ const meltEntry = (quote: string) => `m:${quote}`;
  * A mint operation written down before the mint is asked (audit Q2): the
  * outputs that will be this wallet's (secret and blinding factor, as
  * cashu-ts serializes them), the blinded messages of the others (a payee's,
- * a channel's: only to ask the mint whether it signed them), the inputs it
- * spends, and room for its result. Written before the request, so a full
- * storage stops the operation before the mint acts; removed once its
- * proofs are stored. One left behind by a page that went waits, its
+ * a channel's: only to ask the mint whether it signed them), and the inputs
+ * it spends; room for its result is kept beside it (roomEntry). Written
+ * before the request, so a full storage stops the operation before the
+ * mint acts; removed once its proofs are stored. One left behind by a page that went waits, its
  * inputs set aside, until the viewer takes it back (takeBackInterrupted).
  */
 interface OpRecord {
@@ -172,10 +172,16 @@ interface OpRecord {
   inputs: string[];
   outputs: SerializedOutputData[];
   others?: SerializedBlindedMessage[];
-  /** Padding: the room the operation's proofs will take, let go of just before they are written (the rest of the record stays until they are). */
-  room?: string;
 }
 const opEntry = (id: string) => `o:${id}`;
+/**
+ * The room an operation's proofs will take: padding in an entry of its own
+ * (not in its record), let go of just before they are written, or when a
+ * load finds the operation left behind. Letting go of it is a removal, so a
+ * tab whose copy of storage is behind another renderer's (lib/viewing-lock.ts,
+ * lateWrites) never writes back a record that tab has finished and removed.
+ */
+const roomEntry = (op: string) => `r:${op}`;
 /** The Web Lock a tab holds while one of its operations is written down and not finished (lib/viewing-lock.ts). */
 const OP_LOCK = 'ppk-op:';
 /**
@@ -247,8 +253,10 @@ function readOps(e: Entries): Map<string, OpRecord> {
  * not answer (it stays for later).
  */
 async function settleOp(wallet: Wallet, e: Entries, id: string): Promise<{ signed: Proof[] } | { unsigned: true } | undefined> {
-  // As it is stored now (its tab's lock is held by the caller).
+  // As it is stored now (its tab's lock is held by the caller), once the writes of the lock's last holder have arrived.
+  await lateWrites();
   const raw = e.get(id);
+  const room = roomEntry(id.slice(2));
   if (raw === null) return undefined;
   const rec = JSON.parse(raw) as OpRecord;
   const r = await restoreSigned(
@@ -257,6 +265,7 @@ async function settleOp(wallet: Wallet, e: Entries, id: string): Promise<{ signe
     rec.others,
   );
   if (!r.signed) {
+    e.remove(room);
     e.remove(id);
     return { unsigned: true };
   }
@@ -268,8 +277,9 @@ async function settleOp(wallet: Wallet, e: Entries, id: string): Promise<{ signe
   const proofs = r.own as Proof[];
   const one = serializeProofs(proofs);
   const wrote: string[] = [];
+  const padding = e.get(room);
   try {
-    if (rec.room !== undefined) e.set(id, JSON.stringify({ ...rec, room: undefined }));
+    if (padding !== null) e.remove(room);
     proofs.forEach((p, i) => {
       const k = proofEntry(p.secret);
       if (e.get(k) !== null) return; // written by an earlier take-back cut short (set aside since, never spent)
@@ -278,11 +288,12 @@ async function settleOp(wallet: Wallet, e: Entries, id: string): Promise<{ signe
     });
   } catch (err) {
     for (const k of wrote) e.remove(k);
-    try {
-      e.set(id, raw);
-    } catch {
-      /* its room is taken: the record stays, without it */
-    }
+    if (padding !== null)
+      try {
+        e.set(room, padding);
+      } catch {
+        /* its room is taken: the record stays, without it */
+      }
     throw err;
   }
   for (const s of rec.inputs) e.remove(proofEntry(s));
@@ -368,8 +379,8 @@ export class ViewerWallet {
   private held: Proof[] = [];
   /** Operations a page left unfinished, with their inputs (set aside: not in `proofs`), until takeBackInterrupted. */
   private readonly interrupted = new Map<string, { rec: OpRecord; inputs: Proof[] }>();
-  /** This tab's operations written down (OpRecord): the record without and with its room, and its lock. */
-  private readonly ops = new Map<string, { bare: string; json: string; release?: () => void }>();
+  /** This tab's operations written down (OpRecord): the padding of its room (roomEntry), and its lock. */
+  private readonly ops = new Map<string, { room?: string; release?: () => void }>();
   /** Operations done: their records go once their proofs are written. */
   private readonly done = new Set<string>();
   private retryTimer?: ReturnType<typeof setTimeout>;
@@ -416,8 +427,9 @@ export class ViewerWallet {
       // left it behind. One left behind (its tab's lock is free; without Web Locks, a day old) waits until the viewer
       // takes it back: settling it at once would tell the mint that whoever made it is back now (as a viewing's
       // left-over channel waits for "Close all"), its room let go of meanwhile. Whether it was left behind is decided
-      // under its lock, from the record as stored then (A3): one that another tab finished meanwhile is gone, and
-      // nothing of it is written back.
+      // under its lock, from the record as stored then (A3): one that another tab finished meanwhile is gone. Nothing
+      // of it is written back: this copy of storage may be behind another renderer's (lateWrites), so the only write
+      // is its room's removal, which cannot bring a finished one back.
       const now = Math.floor(Date.now() / 1000);
       const interrupted = new Map<string, { rec: OpRecord; inputs: Proof[] }>();
       const aside = new Set<string>();
@@ -431,14 +443,7 @@ export class ViewerWallet {
         } catch {
           return undefined;
         }
-        if (rec.room !== undefined) {
-          rec = { ...rec, room: undefined };
-          try {
-            e.set(id, JSON.stringify(rec));
-          } catch {
-            /* smaller: cannot fail for room */
-          }
-        }
+        e.remove(roomEntry(id.slice(2)));
         return rec;
       };
       for (const [id, rec] of readOps(e)) {
@@ -468,6 +473,9 @@ export class ViewerWallet {
    * amount.
    */
   get interruptedBalance(): number {
+    // Only those still recorded (another tab may have taken one back since), as this tab's copy of storage has them.
+    const e = this.store?.entries;
+    if (e) for (const id of [...this.interrupted.keys()]) if (e.get(id) === null) this.interrupted.delete(id);
     // A swap's inputs; a top-up has none: what it asked the mint to sign.
     return [...this.interrupted.values()].reduce((t, x) => t + (total(x.inputs) || x.rec.outputs.reduce((u, o) => u + Number(o.blindedMessage.amount), 0)), 0);
   }
@@ -549,17 +557,22 @@ export class ViewerWallet {
     const id = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, '0')).join('');
     const release = await holdLock(OP_LOCK + id);
     const rec: OpRecord = { at: Math.floor(Date.now() / 1000), inputs: inputs.map((p) => p.secret), outputs: own.map((o) => OutputData.serialize(o)), ...(others.length && { others: others.map((o) => o.blindedMessage) }) };
-    const bare = JSON.stringify(rec);
-    const json = own.length ? JSON.stringify({ ...rec, room: '.'.repeat(ROOM_PER_PROOF * own.length) }) : bare;
+    const room = own.length ? '.'.repeat(ROOM_PER_PROOF * own.length) : undefined;
     try {
-      e.set(opEntry(id), json);
+      e.set(opEntry(id), JSON.stringify(rec));
+      if (room) e.set(roomEntry(id), room);
     } catch (err) {
+      try {
+        e.remove(opEntry(id));
+      } catch {
+        /* not written */
+      }
       release?.();
       const problem = `This site's storage on this device is full, so payments stop before they reach the mint: nothing was spent. Free some room (closing other tabs of the site does not help; clearing other data of the site does). (${(err as Error).message})`;
       this.report(problem);
       throw new StorageFull(problem);
     }
-    this.ops.set(id, { bare, json, release });
+    this.ops.set(id, { room, release });
     if (!this.held.length) this.report(undefined);
     return id;
   }
@@ -568,6 +581,7 @@ export class ViewerWallet {
   private dropOp(op: string | undefined) {
     if (!op) return;
     try {
+      this.store?.entries?.remove(roomEntry(op));
       this.store?.entries?.remove(opEntry(op));
     } catch {
       /* left: the next load finds that the mint signed nothing */
@@ -820,7 +834,7 @@ export class ViewerWallet {
     const written: string[] = [];
     try {
       // The room the finished operations kept is let go of, their records stay until their proofs are written (Q2).
-      for (const id of done) e.set(opEntry(id), this.ops.get(id)!.bare);
+      for (const id of done) e.remove(roomEntry(id));
       // What is added first: a crash between two writes leaves a spent proof listed (the mint refuses it), never change lost.
       added.forEach((p, i) => {
         e.set(proofEntry(p.secret), one[i]!);
@@ -830,12 +844,15 @@ export class ViewerWallet {
     } catch (err) {
       // No room after all: back as it was (the records with their room), and the caller keeps the proofs in memory.
       for (const s of written) e.remove(proofEntry(s));
-      for (const id of done)
-        try {
-          e.set(opEntry(id), this.ops.get(id)!.json);
-        } catch {
-          /* the record without its room is still there */
-        }
+      for (const id of done) {
+        const room = this.ops.get(id)!.room;
+        if (room)
+          try {
+            e.set(roomEntry(id), room);
+          } catch {
+            /* the record without its room is still there */
+          }
+      }
       throw err;
     }
     for (const id of done) e.remove(opEntry(id));

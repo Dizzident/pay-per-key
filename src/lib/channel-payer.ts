@@ -19,7 +19,7 @@ import {
   type CloseRequest,
 } from './channel-wire.ts';
 import { moveOnce, writeMerged, type Entries, type Merged, type ProofStore, type ViewerWallet } from './viewer-wallet.ts';
-import { holdLock, ifFree, liveViewings } from './viewing-lock.ts';
+import { holdLock, ifFree, lateWrites, liveViewings } from './viewing-lock.ts';
 
 export { closeMessage, verifyCloseRequest, type CloseReply } from './channel-wire.ts';
 
@@ -761,7 +761,9 @@ export class ChannelPayer {
     for (const s of this.channels.filter((c) => c.state === 'closed' && c.unstored !== undefined && !this.awaiting.has(c.channel_id) && (scoped || c.scope === undefined))) {
       const fetchBack = async () => {
         // Decided under its lock, from storage as it is then (audit round 3): the tab that kept it may have
-        // stored the change, forgotten the channel and spent the change while this one waited for the lock.
+        // stored the change, forgotten the channel and spent the change while this one waited for the lock;
+        // its writes may reach this tab's copy of storage later than the lock (another renderer: lateWrites).
+        await lateWrites();
         const now = this.storedNow()?.(s.channel_id);
         if (now === null) {
           this.drop(s);

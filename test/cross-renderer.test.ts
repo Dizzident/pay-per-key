@@ -1,0 +1,138 @@
+/**
+ * Audit 2026-12-22, round 3 (A3, and two take-backs at once), across
+ * renderers: tabs in two renderer processes share the browser's Web Locks,
+ * but each reads its own copy of localStorage, which another tab's writes
+ * reach only later (test/renderers.ts). A lock gives a tab the record's
+ * operation to itself, not a fresh copy of storage: what it reads under the
+ * lock may still be from before the last holder's writes. So:
+ *
+ * - a load that decides an operation was left behind writes nothing that
+ *   could bring a finished one back (its room is a separate entry, and is
+ *   only removed);
+ * - a take-back waits, under the lock, for the writes already on their way
+ *   before it reads, so it neither asks the mint about an operation another
+ *   tab finished nor writes back what that tab spent since.
+ */
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import type { Proof } from '@cashu/cashu-ts';
+import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
+import { Origin, type Tab } from './renderers.ts';
+
+const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
+const mintUp = await fetch(`${MINT}/v1/info`).then((r) => r.ok, () => false);
+const KEY = 'ppk-wallet';
+/** How long after a write another renderer's copy gets it, here (Chromium: about a millisecond, more if that tab is busy). */
+const LATE_MS = 100;
+
+const records = (o: Origin) => [...o.shared.keys()].filter((k) => k.startsWith(`${KEY}#o:`));
+const proofsOf = (w: ViewerWallet) => (w as unknown as { proofs: Proof[] }).proofs;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** fetch to the mint through hooks (by path end), and a count of restores (NUT-09). */
+function mintHooks(hooks: Record<string, (go: () => Promise<Response>) => Promise<Response>> = {}) {
+  const native = globalThis.fetch;
+  const count = { restores: 0 };
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.startsWith(MINT) && url.endsWith('/v1/restore')) count.restores++;
+    const hook = url.startsWith(MINT) ? Object.entries(hooks).find(([p]) => url.endsWith(p))?.[1] : undefined;
+    return hook ? hook(() => native(input, init)) : native(input, init);
+  }) as typeof fetch;
+  return { count, restore: () => void (globalThis.fetch = native) };
+}
+
+/** The other renderers get every write waiting for them, LATE_MS from now. */
+const lateFor = (...tabs: Tab[]) => setTimeout(() => tabs.forEach((t) => t.deliver(Infinity)), LATE_MS);
+
+/** A fresh load (a new tab, once every write has arrived) that takes back what it finds: records found, restores asked, spent proofs held after. */
+async function nextLoad(o: Origin) {
+  o.settle();
+  const found = records(o).length;
+  const w = await ViewerWallet.open(MINT, { store: o.tab().store(KEY) });
+  const n = mintHooks();
+  try {
+    await w.takeBackInterrupted();
+  } finally {
+    n.restore();
+  }
+  const states = await w.wallet.checkProofsStates(proofsOf(w));
+  return { recordsNextLoad: found, restoresNextLoad: n.count.restores, spentProofs: states.filter((s) => s.state === 'SPENT').length };
+}
+
+describe('two renderers, one lock manager (audit round 3, A3 and take-backs; needs the test mint)', { skip: !mintUp && `no mint at ${MINT}` }, () => {
+  it('a tab whose copy does not have a finished payment\'s writes yet, loading as it finishes: it brings nothing of it back, and asks the mint nothing', async () => {
+    const o = new Origin();
+    const tA = o.tab();
+    const a = await ViewerWallet.open(MINT, { store: tA.store(KEY) });
+    await a.topUp(100);
+    // A's payment is at the mint; B's renderer starts now (its copy has A's record), A's writes reach it late.
+    let answer!: () => void;
+    const held = new Promise<void>((r) => (answer = r));
+    const m = mintHooks({ '/v1/swap': async (go) => (await held, go()) });
+    let tB: Tab;
+    try {
+      const paying = a.pay(10);
+      while (!records(o).length) await sleep(5);
+      tB = o.tab();
+      answer();
+      await paying;
+    } finally {
+      m.restore();
+    }
+    assert.equal(records(o).length, 0, 'precondition: A finished, its record gone');
+    assert.ok(tB.inbox.length > 0, 'precondition: B has not got A\'s writes yet');
+    const n = mintHooks();
+    let b: ViewerWallet;
+    try {
+      b = await ViewerWallet.open(MINT, { store: tB.store(KEY) }); // its lock is free: A is done
+      tB.deliver(Infinity);
+      await a.withdraw().then((t) => ViewerWallet.open(MINT).then((x) => x.receive(t))); // A spends everything, its change too
+      tB.deliver(Infinity);
+      await b.takeBackInterrupted();
+    } finally {
+      n.restore();
+    }
+    assert.deepEqual(
+      { ...(await nextLoad(o)), restoresAtTheMint: n.count.restores, setAsideInB: b.interruptedBalance },
+      { recordsNextLoad: 0, restoresNextLoad: 0, spentProofs: 0, restoresAtTheMint: 0, setAsideInB: 0 },
+    );
+  });
+
+  it('two take-backs of one interrupted payment in two renderers: the second, whose copy does not have the first\'s writes yet, asks the mint nothing and writes nothing back', async () => {
+    const o = new Origin();
+    const tA = o.tab();
+    const a = await ViewerWallet.open(MINT, { store: tA.store(KEY) });
+    await a.topUp(100);
+    // A payment whose answer is lost, the mint not answering after: left recorded; the page goes.
+    const m = mintHooks({
+      '/v1/swap': async (go) => (await go(), Promise.reject(new TypeError('fetch failed (the answer was lost)'))),
+      '/v1/restore': () => Promise.reject(new TypeError('fetch failed')),
+    });
+    try {
+      await assert.rejects(a.pay(20));
+    } finally {
+      m.restore();
+    }
+    a.pageGone();
+    assert.equal(records(o).length, 1, 'precondition: left behind');
+    o.settle();
+    const tB = o.tab();
+    const tC = o.tab();
+    const b = await ViewerWallet.open(MINT, { store: tB.store(KEY) });
+    const c = await ViewerWallet.open(MINT, { store: tC.store(KEY) });
+    assert.ok(b.interruptedBalance > 0 && c.interruptedBalance > 0, 'precondition: both show it');
+    o.settle();
+    // B takes it back, then spends everything; C's copy gets those writes late.
+    assert.ok((await b.takeBackInterrupted()) > 0);
+    await b.withdraw().then((t) => ViewerWallet.open(MINT).then((x) => x.receive(t)));
+    const n = mintHooks();
+    try {
+      lateFor(tC);
+      await c.takeBackInterrupted();
+    } finally {
+      n.restore();
+    }
+    assert.deepEqual({ ...(await nextLoad(o)), restoresAtTheMint: n.count.restores }, { recordsNextLoad: 0, restoresNextLoad: 0, spentProofs: 0, restoresAtTheMint: 0 });
+  });
+});

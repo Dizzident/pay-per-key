@@ -27,7 +27,8 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright-core';
 import { deserializeProofs, serializeProofs, type Proof } from '@cashu/cashu-ts';
-import { ViewerWallet, type ProofStore } from '../src/lib/viewer-wallet.ts';
+import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
+import { Origin, type Tab } from './renderers.ts';
 import { ChannelPayer } from '../src/lib/channel-payer.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
@@ -49,63 +50,7 @@ function rng(seed: number) {
   };
 }
 
-// ------------------------------------------------------------------ localStorage as Chromium has it
-
-type Msg = [key: string, value: string | null];
-
-/** The browser's copy (what a page loaded now would read, and what the disk gets), and a copy per tab. */
-class Origin {
-  readonly shared = new Map<string, string>();
-  readonly tabs: Tab[] = [];
-  /** A new tab: its copy is what the browser holds now. */
-  tab(): Tab {
-    const t = new Tab(this);
-    this.tabs.push(t);
-    return t;
-  }
-  /** Every message delivered: every tab's copy is the browser's. */
-  settle() {
-    for (const t of this.tabs) t.deliver(Infinity);
-  }
-}
-
-class Tab {
-  readonly copy: Map<string, string>;
-  readonly inbox: Msg[] = [];
-  constructor(private readonly origin: Origin) {
-    this.copy = new Map(origin.shared);
-  }
-  get(k: string) {
-    return this.copy.get(k) ?? null;
-  }
-  /** Written to this tab's copy and the browser's at once; to the other tabs' copies later (their inboxes, in order). */
-  write(k: string, v: string | null) {
-    for (const m of [this.copy, this.origin.shared]) v === null ? m.delete(k) : m.set(k, v);
-    for (const t of this.origin.tabs) if (t !== this) t.inbox.push([k, v]);
-  }
-  /** Take the first `n` messages waiting (between two of this tab's tasks). */
-  deliver(n: number) {
-    for (const [k, v] of this.inbox.splice(0, n)) v === null ? this.copy.delete(k) : this.copy.set(k, v);
-  }
-  /** The app's store (src/web/local-store.ts), over this tab's copy. */
-  store(key: string): ProofStore {
-    const prefix = `${key}#`;
-    return {
-      load: async () => this.get(key),
-      save: async (d) => this.write(key, d || null),
-      entries: {
-        all: () => new Map([...this.copy].filter(([k]) => k.startsWith(prefix)).map(([k, v]) => [k.slice(prefix.length), v])),
-        get: (id) => this.get(prefix + id),
-        set: (id, d) => this.write(prefix + id, d),
-        remove: (id) => this.write(prefix + id, null),
-      },
-    };
-  }
-  /** The store of before R1's fix: one entry, read, merged and written at once. */
-  single(key: string): ProofStore {
-    return { load: async () => this.get(key), save: async (d) => this.write(key, d || null), read: () => this.get(key) };
-  }
-}
+// localStorage as Chromium has it: test/renderers.ts
 
 type Kind = 'entries' | 'single';
 const storeOf = (t: Tab, kind: Kind, key: string) => (kind === 'entries' ? t.store(key) : t.single(key));

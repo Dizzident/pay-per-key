@@ -59,6 +59,18 @@ export async function holdLock(name: string): Promise<(() => void) | undefined> 
 }
 
 /**
+ * How long a tab holding a lock waits before it reads what the lock's last
+ * holder wrote (lateWrites). Web Locks are the browser's, for every tab at
+ * once; localStorage is not: a tab in another renderer process reads its own
+ * copy, which another tab's writes reach as messages, in no order with the
+ * lock (about a millisecond in Chromium, longer when a tab is busy). Waiting
+ * lets the writes already on their way arrive (audit round 3, A3 across
+ * renderers).
+ */
+export const LATE_WRITES_MS = 1000;
+export const lateWrites = () => new Promise<void>((r) => setTimeout(r, LATE_WRITES_MS));
+
+/**
  * Run `fn` holding the exclusive lock `name`, only if nobody holds it (its
  * holder's page has gone, or it never existed): `{ ran: false }` if it is
  * held, undefined without Web Locks (no way to tell).
