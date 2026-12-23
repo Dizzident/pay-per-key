@@ -600,8 +600,8 @@ class LiveRejected extends Error {}
  * (through OHTTP when on, as its keys are), each checked before it is used.
  * Without `from`: the newest few, where a viewer who just arrived starts.
  */
-async function liveFetch(m: Manifest, st: LiveState, from: number | undefined, add: (seg: ReturnType<typeof liveSegment>) => void) {
-  const res = await fetch(`${m.keyServer}/live/${m.contentId}${from === undefined ? '' : `?from=${from}`}`, { credentials: 'omit' });
+async function liveFetch(m: Manifest, st: LiveState, from: number | undefined, add: (seg: ReturnType<typeof liveSegment>) => void, signal?: AbortSignal) {
+  const res = await fetch(`${m.keyServer}/live/${m.contentId}${from === undefined ? '' : `?from=${from}`}`, { credentials: 'omit', signal });
   if (!res.ok) throw new Error(`the key server answered ${res.status}`);
   // Its clock, not this device's, to judge how old the newest segment is (a device's clock may be off).
   const date = Date.parse(res.headers.get('Date') ?? '');
@@ -1130,18 +1130,33 @@ async function watch(pk: string, d: string, live = false) {
       s.stop(`the stream stopped sending segments (none for ${span(staleMs / 1000)}) and has not said it ended: nothing more is bought`);
       void settleOnce?.();
     };
+    /** The request in flight: when it began, what was known then, and how to give it up. */
+    let asking: { since: number; had: number; abort: AbortController } | undefined;
     startLivePoll = () =>
       void (livePoll ??= ((lastNew = Date.now()), setInterval(() => {
-      if (busy) return;
+      if (busy) {
+        // A request unanswered for half the stale span is given up, as one that failed: a hung key server or
+        // relay must not keep a stalled viewing from stopping and settling (review round 3).
+        if (!asking || Date.now() - asking.since <= staleMs / 2) return;
+        asking.abort.abort();
+        const { had } = asking;
+        asking = undefined;
+        busy = false;
+        stalled(had);
+        if (s.stopped) return;
+      }
       if (stream.ended || s.stopped) return clearInterval(livePoll);
       if (video.paused && !video.ended) return void (lastNew = Date.now()); // (a pause is not a stall)
       busy = true;
       const had = stream.next;
+      const mine = (asking = { since: Date.now(), had, abort: new AbortController() });
+      const current = () => asking === mine; // (an answer to a request given up is ignored)
       void liveFetch(m, stream, stream.next, (seg) => {
         s.extend(seg);
         addCell(seg.index);
-      })
+      }, mine.abort.signal)
         .then(() => {
+          if (!current()) return;
           if (failing) addLog('live: the stream is reachable again', 'ok');
           failing = false;
           if (stream.next > had) lastNew = Date.now();
@@ -1153,15 +1168,19 @@ async function watch(pk: string, d: string, live = false) {
           }
         })
         .catch((e: Error) => {
+          if (!current()) return;
           if (e instanceof LiveRejected) {
             clearInterval(livePoll);
             s.stop(`the stream failed a check (${e.message}): nothing more is bought`);
+            void settleOnce?.(); // (as a stall is: its channel's change back, not left to a closed tab; round 3)
           } else if (!failing) {
             failing = true;
             addLog(`live: ${e.message}; trying again`, 'bad');
           }
         })
         .finally(() => {
+          if (!current()) return;
+          asking = undefined;
           busy = false;
           stalled(had);
         });

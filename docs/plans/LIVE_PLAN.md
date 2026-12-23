@@ -94,3 +94,4 @@ Live is an opt-in mode, and what it links is labelled. Where live needs a looser
   - The two live linkability scenarios still pass on both mints.
   - A bug in the fix was caught by the budget test: the stop reason starts with "segment N:", so the page's check missed it.
 - 2026-12-23, review round 2: six problems in the round-1 fixes, all fixed. The worst was a false stall stop: a viewer who pressed play late was stopped on a healthy stream. The others: Ctrl-C under npm and closed terminals; a hung mirror; a stale page's render; locked mode now goes to per segment, not channel; the window cache bounded by size. The round-2 tests failed before and pass now; see docs/REVIEW-LIVE-2026-12-23.md.
+- 2026-12-23, review round 3: no money or privacy regression. Two low findings are fixed: Ctrl-C followed by a hangup, and the stall rule with hung requests or failed checks in channel mode. One, the parse cost of evicted long windows, is listed as "windows in chunks".

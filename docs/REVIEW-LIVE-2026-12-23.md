@@ -80,3 +80,18 @@ It found six problems in the fixes, all now fixed:
 | 4 (low) | A page left while it loaded could still draw over the next page. | The navigation check follows every wait before the page is drawn and before anything is bought. | reasoned |
 | 5 (low, privacy) | Prepaid-batch mode was moved to a channel for streams, the mode held back as opt-in for privacy. | Moved to per segment, the default, instead. | — |
 | 6 (low) | The window cache was bounded by count, not size (1,000 long streams, about 2 GB), and made-up IDs entered it before the check. | Made-up IDs never enter. 64 MB of windows at most, and one load at a time per stream. | `test/review-live-window-map.test.ts` |
+
+## Round 3: the round-2 fixes reviewed (77c5e6f)
+
+No money or privacy regression, for videos or live. All six round-2 findings are fixed. Three low findings:
+
+| | Finding | Fix | Shown by |
+|---|---|---|---|
+| 1 | Ctrl-C and then closing the window a second later quit at once (any second signal did): the end record was written, but the 'ended' announcement never went out. | Only a repeated Ctrl-C quits at once; a hangup or SIGTERM after the first signal is ignored. | `test/review-live3-signals.test.ts` (a real terminal, under `npm run`), failed 3 of 3 before |
+| 2 | Channel mode, opt-in (from round 1): a window request that never answered kept the stall rule from running, so the viewing never stopped or settled. A window that failed its check stopped the viewing without settling it, leaving its channel to a closed tab. | A request unanswered for half the stale span is given up (aborted, its answer ignored). A failed check settles, as a stall does. | `test/review-live3-stall.test.ts` (the page's own code, on a mocked clock), failed before |
+| 3 | Once more long ended streams than fit in the 64 MB cache are asked for in turn, each request costs a full parse (7 ms for a 2-hour stream). | Not fixed: listed in LIVE.md, "Not done yet" (windows in chunks). Load only: no money or privacy at stake. | measured by the reviewer |
+
+Also from round 3:
+- The start record and the preview frame go on 2 s after the first mirror takes them. With a hung mirror, going live took 18.9 s.
+- A mirror's 30-s rest is logged each time it begins.
+- Checked: every entry shown was already on a mirror at that moment. Background uploads are bounded by the upload time limit.
