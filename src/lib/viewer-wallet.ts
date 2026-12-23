@@ -19,12 +19,14 @@ import {
   type SerializedBlindedSignature,
   type SerializedOutputData,
   type SwapPreview,
+  type CounterSource,
 } from '@cashu/cashu-ts';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import { checkedProof } from './spilman/channel.ts';
 import { SpilmanError } from './spilman/params.ts';
 import { holdLock, ifFree, lateWrites } from './viewing-lock.ts';
+import { scanSeed } from './seed-wallet.ts';
 
 const total = (proofs: Proof[]) => proofs.reduce((sum, p) => sum + p.amount.toNumber(), 0);
 
@@ -261,22 +263,29 @@ const refused = (e: unknown) => (isMintOperationError(e) && INVALID_REQUEST.has(
  * A top-up the mint did not carry out, whose quote reads PAID: paid, not
  * claimed, and still claimable (audit round 7 check, D2, D3). Its record
  * (with the quote) is kept, and its lock held, for mintQuote:
- * - nothing signed: the same request is sent again, under the same record
- *   (round 9, E2);
- * - `collided`, its outputs signed by another request (another copy of the
- *   words, D2): a claim on new, random outputs, whose record replaces this
- *   one (round 9, E1).
+ * - `same`: nothing signed; the same request is sent again, under the same
+ *   record (round 9, E2);
+ * - `collided`: its outputs signed by another request (another copy of the
+ *   words, D2); a claim on new, random outputs, whose record replaces this
+ *   one (round 9, E1);
+ * - `keyset`: nothing signed, and its outputs on a keyset the mint no
+ *   longer signs on (refused, 12001 or 12002); they never can be signed
+ *   now. The keysets are loaded again, and a claim on new outputs replaces
+ *   this record (round 10, F1).
  */
 class ClaimAgain extends Error {
   override name = 'ClaimAgain';
   constructor(
     readonly op: string | undefined,
     override readonly cause: unknown,
-    readonly collided: boolean,
+    readonly kind: 'same' | 'collided' | 'keyset',
   ) {
     super('the quote is paid and not claimed: claimed again');
   }
 }
+
+/** The mint refused outputs for their keyset (not known, or inactive: rotated out), or cashu-ts found the keyset stale. */
+const keysetRefused = (e: unknown) => (isMintOperationError(e) && (e.code === 12001 || e.code === 12002)) || e instanceof StaleKeysetError;
 
 /** How many times one claim of a paid quote is sent before it is left for "Take it back" (mintQuote). */
 const CLAIMS = 3;
@@ -404,12 +413,12 @@ function socketReset(e: unknown): boolean {
  * have been carried out (cashu-ts's own NUT-19 retry covers a swap, a mint
  * and a melt).
  */
-async function loadMint(wallet: Wallet): Promise<void> {
+async function loadMint(wallet: Wallet, force = false): Promise<void> {
   try {
-    await wallet.loadMint();
+    await wallet.loadMint(force);
   } catch (e) {
     if (!socketReset(e)) throw e;
-    await wallet.loadMint();
+    await wallet.loadMint(force);
   }
 }
 
@@ -441,9 +450,10 @@ function readOps(e: Entries): Map<string, OpRecord> {
  * would show the mint, in the take-back, the inputs of an operation it may
  * never have received, which it then sees spent later (a link it has not).
  */
-async function settleOp(wallet: Wallet, e: Entries, id: string, fromWords = false): Promise<{ signed: Proof[] } | { unsigned: true } | { again: { quote: string; amount: number } } | undefined> {
-  // (`again`: a top-up whose outputs another request had signed, its quote still PAID: claimed again on new outputs by
-  // the caller, round 9, E1.)
+async function settleOp(wallet: Wallet, e: Entries, id: string, fromWords = false): Promise<{ signed: Proof[] } | { unsigned: true } | { again: Again } | undefined> {
+  // (`again`: a top-up whose quote is still PAID and whose outputs never can be signed by this request: signed by another
+  // request, round 9 E1, or on a keyset the mint no longer signs on, round 10 F1. Claimed again on new outputs by the
+  // caller.)
   // As it is stored now (its tab's lock is held by the caller), once the writes of the lock's last holder have arrived.
   await lateWrites();
   const raw = e.get(id);
@@ -474,8 +484,15 @@ async function settleOp(wallet: Wallet, e: Entries, id: string, fromWords = fals
     // asked again. UNPAID, or ISSUED (by another request, as read first): nothing of it is ours. Anything else
     // (PENDING, no answer for this quote): cannot tell yet.
     if (first === 'PAID') {
-      await wallet.mint.mintBolt11({ quote, outputs: rec.outputs.map((o) => OutputData.deserialize(o).blindedMessage) }).catch(() => undefined);
+      const sent = await wallet.mint.mintBolt11({ quote, outputs: rec.outputs.map((o) => OutputData.deserialize(o).blindedMessage) }).then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+      // Asked again whatever the answer, before anything is decided.
       r = await restore();
+      // Refused for its keyset, and still nothing signed: these outputs never can be now (F1). Claimed on new ones,
+      // once the keysets are loaded again.
+      if (!r.signed && keysetRefused(sent)) return { again: { quote, amount: amountOf(rec), random: false, refresh: true } };
       if (!r.signed) throw new Error('the paid quote is not claimed yet');
     } else if (first !== 'UNPAID' && first !== 'ISSUED') throw new Error('the mint cannot tell yet whether the top-up was claimed');
   }
@@ -497,7 +514,7 @@ async function settleOp(wallet: Wallet, e: Entries, id: string, fromWords = fals
     if (did === false) return unsigned();
     // Its outputs signed by another request (another copy of the words, C1) while its quote reads PAID: this one was
     // never carried out, and the quote can still be claimed, on new outputs (D2; random ones, E1).
-    if (did === undefined && quote !== undefined && now === 'PAID') return { again: { quote, amount: rec.outputs.reduce((t, o) => t + Number(o.blindedMessage.amount), 0) } };
+    if (did === undefined && quote !== undefined && now === 'PAID') return { again: { quote, amount: amountOf(rec), random: true, refresh: false } };
     if (did === undefined) throw new Error('the mint cannot tell yet whether it carried the operation out');
   }
   if (r.own.some((p) => !p)) throw new Error('the mint signed only some of the outputs');
@@ -533,6 +550,16 @@ async function settleOp(wallet: Wallet, e: Entries, id: string, fromWords = fals
   e.remove(id);
   return { signed: proofs };
 }
+
+/** A paid quote to claim again on new outputs (settleOp): random ones after a collision; with the keysets loaded again after a keyset refusal. */
+interface Again {
+  quote: string;
+  amount: number;
+  random: boolean;
+  refresh: boolean;
+}
+/** What an operation asked the mint to sign, in all. */
+const amountOf = (rec: OpRecord) => rec.outputs.reduce((t, o) => t + Number(o.blindedMessage.amount), 0);
 
 /** The secrets of an operation's own outputs: the proofs it will add (set aside with it until it is settled). */
 const ownSecrets = (rec: OpRecord) => rec.outputs.map((o) => new TextDecoder().decode(OutputData.deserialize(o).secret));
@@ -752,9 +779,10 @@ export class ViewerWallet {
         const settle = async () => {
           const r = await settleOp(this.wallet, e, id, this.fromWords);
           if (r && 'again' in r) {
-            // A paid quote whose outputs another request had signed (D2): claimed now on random outputs (E1), under a
-            // new record written before this one goes.
-            const got = await this.mintQuote(r.again.quote, r.again.amount, id.slice(2), true);
+            // A paid quote whose outputs never can be signed by its request: signed by another (D2), claimed now on
+            // random outputs (E1); or on a keyset rotated out, claimed on the mint's keyset now (F1). Under a new record,
+            // written before this one goes.
+            const got = await this.mintQuote(r.again.quote, r.again.amount, id.slice(2), r.again);
             this.interrupted.delete(id);
             back += total(got);
             return;
@@ -948,7 +976,7 @@ export class ViewerWallet {
         // cannot be told now, so left for "Take it back".
         if (topUp) {
           const st = await state();
-          if (st === 'PAID') throw new ClaimAgain(op, e, false);
+          if (st === 'PAID') throw new ClaimAgain(op, e, keysetRefused(e) ? 'keyset' : 'same');
           if (st !== 'UNPAID') {
             this.leaveOp(op, inputs);
             throw e;
@@ -973,7 +1001,7 @@ export class ViewerWallet {
         if (carried === undefined) {
           // Signed by another request (another copy of the words, C1) while its quote reads PAID: this one was not
           // carried out, and the quote can still be claimed, on new outputs (D2): random ones (E1).
-          if (topUp && (await state()) === 'PAID') throw new ClaimAgain(op, e, true);
+          if (topUp && (await state()) === 'PAID') throw new ClaimAgain(op, e, 'collided');
           this.leaveOp(op, inputs);
           throw e;
         }
@@ -1091,6 +1119,7 @@ export class ViewerWallet {
     for (const { release } of this.ops.values()) release?.();
     this.ops.clear();
     this.done.clear();
+    this.unwritten.clear(); // kept in the page only, so gone with it
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = undefined;
   }
@@ -1126,6 +1155,8 @@ export class ViewerWallet {
       this.unwritten.delete(id);
       if (!this.ops.has(id)) this.interrupted.set(opEntry(id), { rec: JSON.parse(json) as OpRecord, inputs: [] });
     }
+    // Every record written: what is held in the tab now has one, and the next load recovers it if the tab closes.
+    if (!this.unwritten.size) this.unrecorded = false;
   }
 
   /** New proofs for `amount` from outside the wallet (a top-up, a token received): standard amounts (standardDenominations), the wallet's usual secrets. */
@@ -1302,7 +1333,7 @@ export class ViewerWallet {
       this.proofs = [];
       this.held = [];
       await this.save();
-      this.report(undefined);
+      if (this.allStored) this.report(undefined);
     });
   }
 
@@ -1352,15 +1383,21 @@ export class ViewerWallet {
    *   quote recorded, and the old record is gone before the quote can read
    *   ISSUED (else its take-back would count that as its own, and add the
    *   other copy's proofs).
+   * - its outputs on a keyset the mint no longer signs on (F1): the
+   *   keysets loaded again, then as after a collision, on the words' next
+   *   counters (or random ones, after a collision).
    * After CLAIMS tries it is left for "Take it back". `replaces`: a record
-   * of this quote left earlier (the take-back's, D2), removed the same way;
-   * `random`: claim on random outputs from the start. Fails with
-   * PaidNotReceived while a record keeps the quote.
+   * of this quote left earlier (the take-back's), removed the same way;
+   * `how`: claim on random outputs from the start, or load the keysets
+   * again first. Fails with PaidNotReceived while a record keeps the quote.
    */
-  private async mintQuote(quote: string, amount: number, replaces?: string, random = false): Promise<Proof[]> {
+  private async mintQuote(quote: string, amount: number, replaces?: string, how: { random?: boolean; refresh?: boolean } = {}): Promise<Proof[]> {
     let kept: string | undefined; // the record the last ClaimAgain kept, its lock held
+    let random = how.random ?? false;
     try {
       const prepare = () => this.wallet.prepareMint('bolt11', amount, { quote }, undefined, this.standardOutputs(amount, random));
+      // The mint's keysets now (GETs only, as at every load): one rotated out is no longer picked.
+      if (how.refresh) await loadMint(this.wallet, true);
       let preview = await prepare();
       let reuse: string | undefined;
       for (let tries = 1; ; tries++) {
@@ -1373,14 +1410,15 @@ export class ViewerWallet {
           if (!(e instanceof ClaimAgain)) throw e;
           kept = e.op;
           if (tries >= CLAIMS) throw e.cause;
-          if (e.collided) {
-            random = true;
+          if (e.kind === 'same') {
+            reuse = e.op;
+            replaces = undefined;
+          } else {
+            if (e.kind === 'collided') random = true;
+            if (e.kind === 'keyset') await loadMint(this.wallet, true);
             preview = await prepare();
             replaces = e.op;
             reuse = undefined;
-          } else {
-            reuse = e.op;
-            replaces = undefined;
           }
         }
       }
@@ -1570,6 +1608,28 @@ export class ViewerWallet {
       this.proofs = this.proofs.filter((p) => !mine.has(p.secret));
       await this.persist();
       return Math.max(0, this.balance - before);
+    });
+  }
+
+  /**
+   * Rebuild what this wallet's words hold (NUT-13; the vault's "Restore
+   * from words"): the words' counters are scanned (NUT-09 restore), and the
+   * proofs they derive that the mint signed are replaced by those of them
+   * it shows unspent (NUT-07). Nothing else is touched (round 10, F2):
+   * records of operations left unfinished, proofs on random outputs (a
+   * claim after a collision, round 9 E1), proofs from other words. Returns
+   * the value the scan found unspent.
+   */
+  restoreFromWords(counters: CounterSource): Promise<number> {
+    if (!this.fromWords) return Promise.reject(new Error('this wallet has no words'));
+    return this.serial(async () => {
+      const { unspent, signed } = await scanSeed(this.wallet, counters, this.unit);
+      this.proofs = this.proofs.filter((p) => !signed.has(p.secret));
+      this.held = this.held.filter((p) => !signed.has(p.secret));
+      const have = new Set([...this.proofs, ...this.held].map((p) => p.secret));
+      this.proofs.push(...unspent.filter((p) => !have.has(p.secret)));
+      await this.persist();
+      return total(unspent);
     });
   }
 

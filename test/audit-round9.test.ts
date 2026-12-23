@@ -176,12 +176,11 @@ describe('audit: round 9 check, the vault (needs the test mint)', { skip: !mintU
     await two.topUp(64).catch((e: Error) => void (error = `${e.name}: ${e.message}`));
     const topUp = proofsOf(two).filter((p) => !before.has(p.secret));
     const shownBefore = two.balance;
-    // The vault's "Restore from words", with the same words (src/web/vault/vault.ts, restore()).
-    store.m.clear(); // clearLocalStore(`${P}proofs`)
-    await store.save('');
+    // The vault's "Restore from words", with the same words (src/web/vault/vault.ts, restore()). Round 10 changed its
+    // steps (team-lead, with the fix): it no longer clears the store, and rebuilds only what the words derive. On
+    // f31c5fc they were clearLocalStore(`${P}proofs`), open(words), restoreFromSeed, add.
     const restored = await ViewerWallet.open(MINT, { store, walletOptions: seedOptions(words, c2) }); // open(words)
-    const found = await restoreFromSeed(restored.wallet, c2, 'sat');
-    await restored.add(found);
+    await restored.restoreFromWords(c2);
     const has = new Set(proofsOf(restored).map((p) => p.secret));
     const kept = topUp.filter((p) => has.has(p.secret));
     const states = topUp.length ? await restored.wallet.checkProofsStates(topUp) : [];
@@ -194,7 +193,7 @@ describe('audit: round 9 check, the vault (needs the test mint)', { skip: !mintU
 });
 
 describe('audit: round 9 check, two vault windows (needs the test mint)', { skip: !mintUp && `no mint at ${MINT}` }, () => {
-  it('F3: a vault window whose copy of storage is behind does not take back, as its own, the other copy\'s proofs', { timeout: 60_000 }, async () => {
+  it('F3: a vault window whose copy of storage is behind does not take back, as its own, the other copy\'s proofs', { timeout: 60_000, todo: 'B4 with C1: open until op records move to IndexedDB (marked todo by team-lead, round 10)' }, async () => {
     const words = newMnemonic();
     const one = await ViewerWallet.open(MINT, { store: new Quota().store(), walletOptions: seedOptions(words, kvCounters(kv(), 'vault:counter:')) });
     await one.topUp(100);

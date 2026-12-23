@@ -15,8 +15,8 @@
  *   vault → opener  { type: 'ppk-vault-reply', id, ok, token?, amount?, error? }
  */
 import { ViewerWallet } from '../../lib/viewer-wallet.ts';
-import { clearLocalStore, localStore } from '../local-store.ts';
-import { isMnemonic, kvCounters, newMnemonic, restoreFromSeed, seedOptions } from '../../lib/seed-wallet.ts';
+import { localStore } from '../local-store.ts';
+import { isMnemonic, kvCounters, newMnemonic, seedOptions } from '../../lib/seed-wallet.ts';
 import { setupNetworkPrivacy, type OhttpConfig } from '../network-privacy.ts';
 
 type Child = Node | string | number | null | undefined | false;
@@ -100,7 +100,14 @@ function render() {
     ...(note ? [h('p', { class: 'ok', id: 'vault-note' }, note)] : []),
     ...(problem ? [h('p', { class: 'bad', id: 'vault-problem' }, problem)] : []),
     ...(wallet.interruptedBalance
-      ? [h('p', { class: 'small' }, `${wallet.interruptedBalance} ${unit} set aside by a top-up or payment left unfinished. `, h('button', { class: 'secondary', id: 'vault-take-back', onclick: () => void takeBack() }, 'Take it back'))]
+      ? [
+          h(
+            'p',
+            { class: 'small' },
+            `${wallet.interruptedBalance} ${unit} are set aside by a top-up or payment that was interrupted (the page went, or the mint did not answer, before its result was saved). They are not taken back by themselves: taking them back asks the mint what became of it, which tells the mint that whoever made it is back now. `,
+            h('button', { class: 'secondary', id: 'vault-take-back', onclick: () => void takeBack() }, 'Take it back'),
+          ),
+        ]
       : []),
     ...pending.map((r) =>
       h(
@@ -161,11 +168,11 @@ async function restore() {
   }
   words = w.trim().toLowerCase().split(/\s+/).join(' ');
   localStorage.setItem(`${P}words`, words);
-  clearLocalStore(`${P}proofs`);
+  // Nothing is cleared (round 10, F2): what the words derive is rebuilt from the mint, and everything else stays (a
+  // top-up claimed on random outputs after a collision, a record of one left unfinished, proofs from other words).
   wallet = await open(words);
-  const found = await restoreFromSeed(wallet.wallet, counters, unit);
-  await wallet.add(found);
-  note = `Restored ${found.reduce((t, p) => t + p.amount.toNumber(), 0)} ${unit} from the words.`;
+  const found = await wallet.restoreFromWords(counters);
+  note = `Restored ${found} ${unit} from the words.`;
   render();
 }
 
