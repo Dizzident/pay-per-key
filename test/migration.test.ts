@@ -75,6 +75,20 @@ describe('the move from the single entry is one-time (audit M1, FS1)', { skip: !
     }
   });
 
+  it('wallet: two tabs of the new code moving at once (one browser realm): the second, having read the single entry before the first removed it, brings back nothing the first spent since (audit round 3, suspected)', async () => {
+    const src = await ViewerWallet.open(MINT);
+    await src.topUp(200);
+    const st = new Quota().store();
+    await st.save(JSON.stringify((src as unknown as { proofs: Proof[] }).proofs.map((p) => JSON.stringify(p))));
+    const stale = await st.load(); // tab Y read the single entry here, before tab X moved it
+    const x = await ViewerWallet.open(MINT, { store: st });
+    await x.pay(100); // X spends moved proofs
+    const y = await ViewerWallet.open(MINT, { store: { ...st, load: async () => stale } });
+    assert.equal(y.balance, x.balance, 'Y read the marks as it moved (one synchronous run): nothing spent comes back');
+    const states = await y.wallet.checkProofsStates((y as unknown as { proofs: Proof[] }).proofs);
+    assert.ok(states.every((v) => v.state === 'UNSPENT'));
+  });
+
   it('wallet: a Lightning payment in flight, settled since, does not come back from the single entry', async () => {
     const src = await ViewerWallet.open(MINT);
     await src.topUp(20);
