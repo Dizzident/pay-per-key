@@ -91,7 +91,19 @@ export interface ChannelPayerOptions {
    * or the receiver cannot do it).
    */
   commitmentMode?: 'auto' | CommitmentMode;
+  /**
+   * How long to wait for a key server's answer (ms, default 30 s) on what the
+   * payer's queue waits for: a channel's offer, its open, its status, its
+   * close. No answer counts as none (as a network error): a close then asks
+   * the mint, and what is left is for a later settle. So a key server that
+   * never answers cannot hold a viewing's settle, and its lock, for the
+   * page's life (audit FS6).
+   */
+  timeoutMs?: number;
 }
+
+/** ChannelPayerOptions.timeoutMs's default. */
+const KEY_SERVER_TIMEOUT_MS = 30_000;
 
 /**
  * The commitment mode for a new channel: what we want, what the mint
@@ -402,6 +414,11 @@ export class ChannelPayer {
     };
   }
 
+  /** A request to a key server that the queue waits for: given up after timeoutMs (FS6). */
+  private ksFetch(url: string, init: RequestInit = {}): Promise<Response> {
+    return fetch(url, { ...init, signal: AbortSignal.timeout(this.opts.timeoutMs ?? KEY_SERVER_TIMEOUT_MS) });
+  }
+
   /** The NUT-XX sender for a stored channel; it reads and writes the stored object itself. */
   private sender(s: Stored): SpilmanSender {
     let sd = this.senders.get(s.channel_id);
@@ -471,7 +488,7 @@ export class ChannelPayer {
     const wanted = Math.max(want.capacity, price);
     if (!w.canSend(this.fundingFor(wanted))) throw new ShortOfFunds(`insufficient balance for a channel of ${wanted} ${w.unit}: paying per key`);
     // A receiver taking several mints answers for the one named; others ignore the query (and the mint check below catches it).
-    const offer = (await fetch(`${keyServer}/channel/info?mint=${encodeURIComponent(this.wallet.mintUrl)}`).then((r) => (r.ok ? r.json() : undefined), () => undefined)) as ChannelOffer | undefined;
+    const offer = (await this.ksFetch(`${keyServer}/channel/info?mint=${encodeURIComponent(this.wallet.mintUrl)}`).then((r) => (r.ok ? r.json() : undefined), () => undefined)) as ChannelOffer | undefined;
     if (!offer?.receiver_pubkey) throw new Error('this key server does not take channel payments');
     if (normalizeMint(offer.mint) !== normalizeMint(w.mintUrl) || offer.unit !== w.unit) throw new Error('the key server takes another mint or unit');
     // The keyset this wallet pays tokens in, never one the receiver picks: a channel in a
@@ -528,7 +545,7 @@ export class ChannelPayer {
         throw e;
       }
     }
-    const res = await fetch(`${keyServer}/channel/open`, {
+    const res = await this.ksFetch(`${keyServer}/channel/open`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(sender.openMessage()),
@@ -587,7 +604,7 @@ export class ChannelPayer {
   private async refreshNow(opts: { includeScoped?: boolean } = {}): Promise<number> {
     let found = 0;
     for (const s of this.channels.filter((c) => c.state === 'open' && c.status === 'open' && (opts.includeScoped !== false || c.scope === undefined))) {
-      const st = await fetch(`${s.keyServer}/channel/${s.channel_id}`)
+      const st = await this.ksFetch(`${s.keyServer}/channel/${s.channel_id}`)
         .then((r) => (r.ok ? (r.json() as Promise<ChannelStatus>) : undefined))
         .catch(() => undefined);
       if (st?.closed) {
@@ -955,11 +972,13 @@ export class ChannelPayer {
             sig: signCloseRequest(s.channel_id, s.sender_secret_key),
             ...((used < s.balance || s.balance === 0) && { final: sender.signBalance(used) }),
           };
-          const reply = await fetch(`${s.keyServer}/channel/${s.channel_id}/close`, {
+          const reply = await this.ksFetch(`${s.keyServer}/channel/${s.channel_id}/close`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body),
-          }).then((r) => (r.ok ? (r.json() as Promise<CloseReply>) : undefined), () => undefined);
+          })
+            .then((r) => (r.ok ? (r.json() as Promise<CloseReply>) : undefined))
+            .catch(() => undefined); // no answer (or none in time, FS6): ask the mint (2.)
           if (reply?.executed) {
             const mine = sender.channel.commitmentOutputs(reply.balance).filter((o) => o.context === 'sender').length;
             if (reply.sender_signatures.length === mine) {
