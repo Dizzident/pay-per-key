@@ -580,3 +580,91 @@ C2 was not caused by the fixes: R2 stays open against a dishonest key server.
 Both failed in the full run of f60c831 only on the in-between state, which R6 removes on purpose.
 
 **N1, N2, N3, N5, N6, N7, N8 are not fixed.** N1 is now stated in CHANNELS.md (a viewing can stop part-way when money was spent elsewhere). N3 and N6 are liveness only. N5 (no purchase after a replay of a finished video) stays as it is.
+
+---
+
+## Round 2 check (d165983)
+
+I checked the diff `134d60d..d165983` on my branch, with integrate merged in. The tree is d165983's, plus this section and its test. One new test is in `test/review-channels-fixes2.test.ts`:
+
+```
+node --import tsx --test test/review-channels-fixes2.test.ts
+```
+
+It fails 3/3 on d165983. I also ran it on a2c1de0, in a detached worktree in the scratchpad, now removed, and it passes there.
+
+On d165983 the earlier tests stand as follows:
+
+- `test/review-channels.test.ts` passes 13/13.
+- `test/review-channels-fixes.test.ts` passes 4 and has 1 todo (C1).
+
+### Round 2 fixes
+
+- **C2:** the 900 s floor holds against a key server that offers short lifetimes and refuses closes: the viewing pays per key.
+  - One residue remains. With such a key server offering exactly 900 s, a channel is usable for 13 minutes. A viewer who pauses longer than that mid-channel has it closed before the next one opens. The key server refuses that close, so a closed tab gives away two channels.
+  - That takes a dishonest key server and a pause of over 13 minutes. CHANNELS.md:330's "neither … multiplies it" is otherwise true.
+- **C3:** correct.
+  - A full channel reaches the tower at its half-life, judged in the receiver's time.
+  - A channel that fills after its half-life goes to the tower at the next round. Such a channel had already been idle, and handed over, during the viewer's pause, so nothing new is shown.
+- **C4:** correct. `closeAt` is set synchronously in `doClose`, before `closing` is, and is cleared with it. Within a close, only items paid from credit up to `closeAt` go out, so the R1 attack stays closed:
+  - With a cooperative `final`, `closeAt` is the `final`, so nothing past it goes out.
+  - Without one, `closeAt` is the signed balance, and the close executes at exactly that balance.
+- **N4:** correct. With `used >= capacity` nothing of the viewer's is left in the channel. A lying reply then costs nothing, apart from a payment whose answer was lost (RS4), which is at most one key.
+- **C5:** this fix moves the wait rather than removing it (D1 below).
+- **C1:** this is the trade the owner is deciding (see below).
+
+### D1. The next key waits on the old channel's change (Liveness)
+
+**What happens.** R6's collection still goes on the payer's serial queue: `this.serial(() => this.settleNow(..., { collect }))`. The race added for C5 only stops the purchase that found the channel closed from waiting longer than 1 s. The collection keeps the queue busy after that, so the next purchase waits behind it. That includes the next key on the new channel, which needs a signature and no mint call, and every seeder segment, since the app uses one payer for both.
+
+With a slow mint the next key waits for the rest of the sweep. With a mint that does not answer, it waits until cashu-ts's request timeout, up to 5 minutes (AUDIT line 776). That stops playback, although an open channel needs no mint.
+
+Before R6 (a2c1de0), keys kept flowing on the new channel, and the old change waited for the settle.
+
+**Test.** `D1` slows swaps of locked proofs by 8 s; funding swaps are not slowed. The key server closes the viewing's channel.
+
+- Key 2 takes 1.3 s, held for 1 s as intended.
+- Key 3 is bought 1 s later on the open channel and takes 6.2 s.
+- It fails 3/3 on d165983 and passes on a2c1de0.
+
+**Fix.** Collect outside the serial queue:
+
+- Take the queue only for the record's bookkeeping, not for the close request and the sweep, which touch only that channel and the wallet's own locks.
+- Or give the collection a per-channel lock.
+
+Either way the next purchase never waits on the mint.
+
+### C1, the trade
+
+I agree that the loss that remains is the owner's call, and `settleOnce` makes it rare for most videos.
+
+On short videos, the last key is bought within the first buffer (8 s), so the settle runs in the first seconds, when bounces are common. A bounce during that settle loses the change. That is still no worse for the viewer than before: a bounce mid-video already gave the change away. A bounce after the settle now gets the change back, which is better than before.
+
+Two points for the owner:
+
+- **With "Check later" on, C1 loses nothing.** `fire()` keeps the record, and the check later finds the viewer's outputs of the close at `used` and brings them back. Only the default loses.
+- **A server-side improvement, with no link.** Suppose a give-away (`final` = capacity, signed by the same payer) arrives while that payer's own close is still in its pre-check. The receiver could then execute at the give-away's balance rather than the one fixed before the check. In that part of the window, the change would go to the creator, as the label says a closed tab does, rather than to nobody. After the swap, nothing can be done.
+
+The label's "(as the last key of a video is bought)" is a little narrow. The same happens when the viewer leaves a video in the app, or when it ends without every key bought; in those cases the settle starts then.
+
+### The changed tests
+
+- **`channel-guard.test.ts`:** fair. Both orders are accepted, and the end state is checked (nothing left).
+- **`channel.test.ts`:** fair in intent, and better than the in-between state it replaces, since it checks money. But it now asserts that the collection finished within the 1 s the purchase waits for it. That is true against a local mint, but it would flake against a slow one (or under load, on the msat mint the loop also runs).
+  - Assert the money after the settle instead: what came back from both channels, whichever path collected it.
+  - Or wait for the wallet's balance to rise, with a timeout.
+- **`linkability-model.ts`** (`minLifetime: 1`): fair. It measures links, not the floor.
+
+### Notes
+
+- **CHANNELS.md:219 is stale.** It still says the old change is collected "before that purchase returns". It is now collected within a second, or in the background, and left for "Close all" if the tab closes first.
+- **`settleOnce` moves N5 a buffer earlier.** Once every key is bought, the viewing has ended for the payer. A manual quality change (`hls.currentLevel` flushes the buffer) or a seek back within the last ~8 s needs segments at a level not yet fetched. With the free mirrors busy, those cannot be bought from paid seeders. This is liveness only, and rare.
+
+### Did round 2 cause or worsen any money loss or privacy regression?
+
+No. I found no new money loss and no new privacy link.
+
+- C1's remaining loss is the stated trade, now rarer, and it is nil with "Check later" on.
+- C2's residue needs a dishonest key server and a pause of over 13 minutes.
+
+One liveness regression remains: D1. It dates from R6's collection (round 1), and C5 moved it from the purchase that found the channel closed to the purchases after it.
