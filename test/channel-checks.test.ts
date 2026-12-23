@@ -27,19 +27,40 @@ const now = () => Math.floor(Date.now() / 1000);
 /** Count this process's requests to the mint, by "METHOD /path"; optionally make restores slow. */
 function countMintRequests(o: { restoreDelayMs?: number } = {}) {
   const counts = new Map<string, number>();
+  /** When the first restore asked since the last reset got its answer back (performance.now()). */
+  let firstAnswer: { at?: number; seen: Promise<number>; got: (t: number) => void };
+  const fresh = () => {
+    let got!: (t: number) => void;
+    const seen = new Promise<number>((r) => (got = r));
+    firstAnswer = { seen, got };
+  };
+  fresh();
   const real = globalThis.fetch;
   globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
     const u = String(input instanceof Request ? input.url : input);
     if (u.startsWith(MINT)) {
       const k = `${init?.method ?? (input instanceof Request ? input.method : 'GET')} ${new URL(u).pathname}`;
       counts.set(k, (counts.get(k) ?? 0) + 1);
-      if (o.restoreDelayMs && k === 'POST /v1/restore') return new Promise((r) => setTimeout(r, o.restoreDelayMs)).then(() => real(input, init));
+      if (o.restoreDelayMs && k === 'POST /v1/restore') {
+        const since = firstAnswer;
+        return new Promise((r) => setTimeout(r, o.restoreDelayMs))
+          .then(() => real(input, init))
+          .then((res) => {
+            if (since.at === undefined) since.got((since.at = performance.now()));
+            return res;
+          });
+      }
     }
     return real(input, init);
   }) as typeof fetch;
   return {
     get: (k: string) => counts.get(k) ?? 0,
-    reset: () => counts.clear(),
+    /** Resolves with when the first restore asked since the last reset was answered, as the asker got it. */
+    firstRestoreAnswer: () => firstAnswer.seen,
+    reset: () => {
+      counts.clear();
+      fresh();
+    },
     restore: () => {
       globalThis.fetch = real;
     },
@@ -151,16 +172,21 @@ describe('batched blocked-close checks (needs a local test mint)', { skip: up ? 
     }
     mint.reset();
     const headers = await Promise.all(alices.map(async (a) => encodePaymentHeader(await a.pay(1))));
-    const t0 = Date.now();
     const served: number[] = [];
     await Promise.all(
       headers.map(async (h) => {
         const r = await fetch(keyUrl(0), { headers: { 'X-PPK-Channel': h } });
-        served.push(Date.now() - t0);
+        served.push(performance.now());
         assert.equal(r.status, 200);
       }),
     );
-    assert.ok(Math.max(...served) < 400, `every first key went out without waiting for the (600 ms) mint: ${served.join(', ')} ms`);
+    // Whatever the load: every first key is out before the first check's answer is back from the (slow) mint.
+    const answered = await Promise.race([mint.firstRestoreAnswer(), new Promise<number>((r) => setTimeout(() => r(NaN), 10_000))]);
+    assert.ok(!Number.isNaN(answered), 'the first checks went to the mint');
+    assert.ok(
+      served.every((t) => t < answered),
+      `every first key went out without waiting for the mint's answer to the first check: served ${served.map((t) => Math.round(t - answered)).join(', ')} ms from that answer`,
+    );
     // The first checks follow, batched.
     await new Promise((r) => setTimeout(r, 1000));
     const firstChecks = mint.get('POST /v1/restore');
