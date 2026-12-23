@@ -933,9 +933,12 @@ export class ViewerWallet {
       }
       throw err;
     }
-    for (const id of done) e.remove(opEntry(id));
+    // What was spent goes before the records: a copy of storage with only part of these writes (another renderer's,
+    // R1), or a crash part-way, then shows an operation still in progress (its inputs set aside), never its inputs
+    // spendable without it.
     for (const s of this.baseProofs) if (!mine.has(s)) e.remove(proofEntry(s));
     for (const q of this.baseMelts) if (!myMelts.has(q)) e.remove(meltEntry(q));
+    for (const id of done) e.remove(opEntry(id));
     this.baseProofs = mine;
     this.baseMelts = myMelts;
     for (const id of done) {

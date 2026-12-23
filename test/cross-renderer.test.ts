@@ -16,7 +16,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Proof } from '@cashu/cashu-ts';
-import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
+import { ViewerWallet, type ProofStore } from '../src/lib/viewer-wallet.ts';
 import { Origin, type Tab } from './renderers.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
@@ -58,6 +58,23 @@ async function nextLoad(o: Origin) {
   }
   const states = await w.wallet.checkProofsStates(proofsOf(w));
   return { recordsNextLoad: found, restoresNextLoad: n.count.restores, spentProofs: states.filter((s) => s.state === 'SPENT').length };
+}
+
+/** A store over a tab's copy with only the first `n` of the writes waiting for it applied (a load at that point). */
+function storeAt(t: Tab, n: number): ProofStore {
+  const m = new Map(t.copy);
+  for (const [k, v] of t.inbox.slice(0, n)) v === null ? m.delete(k) : m.set(k, v);
+  const prefix = `${KEY}#`;
+  return {
+    load: async () => m.get(KEY) ?? null,
+    save: async (d) => void (d ? m.set(KEY, d) : m.delete(KEY)),
+    entries: {
+      all: () => new Map([...m].filter(([k]) => k.startsWith(prefix)).map(([k, v]) => [k.slice(prefix.length), v])),
+      get: (id) => m.get(prefix + id) ?? null,
+      set: (id, d) => void m.set(prefix + id, d),
+      remove: (id) => void m.delete(prefix + id),
+    },
+  };
 }
 
 describe('two renderers, one lock manager (audit round 3, A3 and take-backs; needs the test mint)', { skip: !mintUp && `no mint at ${MINT}` }, () => {
@@ -134,5 +151,26 @@ describe('two renderers, one lock manager (audit round 3, A3 and take-backs; nee
       n.restore();
     }
     assert.deepEqual({ ...(await nextLoad(o)), restoresAtTheMint: n.count.restores }, { recordsNextLoad: 0, restoresNextLoad: 0, spentProofs: 0, restoresAtTheMint: 0 });
+  });
+
+  it('a tab whose copy has only part of another renderer\'s finished payment, from its record on: at no point does it count a spent proof as spendable', async () => {
+    const o = new Origin();
+    const tA = o.tab();
+    const a = await ViewerWallet.open(MINT, { store: tA.store(KEY) });
+    await a.topUp(100);
+    o.settle();
+    const tB = o.tab();
+    await a.pay(10);
+    // A's writes, in order, as they reach B: the record, then what finishing the payment writes and removes.
+    const writes = tB.inbox.map(([k, v]) => `${v === null ? '-' : '+'}${k.slice(KEY.length + 1, KEY.length + 3)}`);
+    const first = tB.inbox.findIndex(([k, v]) => k.startsWith(`${KEY}#o:`) && v !== null);
+    assert.ok(first >= 0, 'precondition: the payment was written down');
+    const stale: number[] = [];
+    for (let k = first + 1; k <= tB.inbox.length; k++) {
+      const b = await ViewerWallet.open(MINT, { store: storeAt(tB, k) });
+      const states = await b.wallet.checkProofsStates(proofsOf(b));
+      if (states.some((x) => x.state === 'SPENT')) stale.push(k);
+    }
+    assert.deepEqual(stale, [], `loads after which B counts a spent proof as spendable, of A's writes ${writes.join(' ')}`);
   });
 });
