@@ -1,14 +1,15 @@
 import {
   Wallet,
-  HttpResponseError,
   MeltQuoteState,
   MintQuoteState,
   OutputData,
+  RateLimitError,
   StaleKeysetError,
   deserializeProofs,
   getDecodedToken,
   getEncodedToken,
   getTokenMetadata,
+  isMintOperationError,
   serializeProofs,
   type OutputDataLike,
   type OutputType,
@@ -204,8 +205,56 @@ export class StorageFull extends Error {
   override name = 'StorageFull';
 }
 
-/** The mint refused the request (a swap or a mint is all or nothing): it did nothing. A gateway's 5xx may hide one it did. */
-const refused = (e: unknown) => (e instanceof HttpResponseError && e.status < 500) || e instanceof StaleKeysetError;
+/**
+ * Mint error codes (NUTs, error_codes.md; Nutshell 0.22 and CDK send these)
+ * that say the request was invalid in itself, so the mint did nothing with
+ * it, and that no earlier attempt of the same request can have caused:
+ * cashu-ts sends a NUT-19 cached request (a swap, a mint) again after a
+ * network error or a 5xx, and that retry may meet what the first attempt did.
+ */
+const INVALID_REQUEST = new Set([
+  10001, // a proof does not verify
+  11005, // inputs and outputs not balanced (the fee)
+  11006, // an amount outside the mint's limits
+  11007, // duplicate inputs
+  11008, // duplicate outputs
+  11009, // inputs or outputs of several units
+  11010, // inputs and outputs of different units
+  11013, // unit not supported
+  12001, // keyset not known
+  12002, // keyset inactive
+  20001, // mint quote not paid
+  20003, // minting disabled
+  20008, // mint quote signature invalid (NUT-20)
+  20009, // mint quote needs a pubkey (NUT-20)
+  30001, // clear authentication required (NUT-21)
+  30002, // clear authentication failed
+  31001, // blind authentication required (NUT-22)
+  31002, // blind authentication failed
+]);
+
+/**
+ * The mint refused the request (a swap or a mint is all or nothing): it did
+ * nothing. Only an invalid request (INVALID_REQUEST) or a stale keyset;
+ * everything else is unknown, perhaps carried out, and is settled by asking
+ * the mint (NUT-09) for the operation's own outputs (audit round 4, B1):
+ * - any 2xx (cashu-ts reports one whose body is cut off or unreadable as
+ *   HttpResponseError, with its status);
+ * - a 400 with code 0 or none (Nutshell 0.22 answers that to any exception,
+ *   even one raised after the swap committed);
+ * - inputs already spent or pending, outputs already signed or pending
+ *   (11001 to 11004), a quote issued, pending or expired (20002, 20005,
+ *   20007): a retry of a request the mint carried out meets these too;
+ * - a 429: Nutshell's rate limit comes before its NUT-19 cache, so a retry
+ *   of a swap already done can get one;
+ * - a 5xx, a network error.
+ */
+const refused = (e: unknown) => (isMintOperationError(e) && INVALID_REQUEST.has(e.code)) || e instanceof StaleKeysetError;
+
+/** Errors after which the mint is known to have done nothing: refused, or none of the operation's outputs signed when asked (atMint). */
+const nothingDone = new WeakSet<object>();
+const didNothing = (e: unknown) => refused(e) || (typeof e === 'object' && e !== null && nothingDone.has(e));
+const markNothingDone = (e: unknown) => void (typeof e === 'object' && e !== null && nothingDone.add(e));
 
 const asOutputData = (o: OutputDataLike) => (o instanceof OutputData ? o : OutputData.deserialize(OutputData.serialize(o)));
 
@@ -614,13 +663,16 @@ export class ViewerWallet {
    */
   private async atMint(inputs: Proof[], own: OutputDataLike[], others: OutputDataLike[], request: () => Promise<{ own: Proof[]; others: Proof[] }>): Promise<{ own: Proof[]; others: Proof[]; op?: string }> {
     const op = await this.beginOp(inputs, own, others);
+    let done: { own: Proof[]; others: Proof[]; op?: string };
     try {
-      return { ...(await request()), op };
+      done = { ...(await request()), op };
     } catch (e) {
       if (refused(e)) {
         this.dropOp(op);
         throw e;
       }
+      // Rate-limited: ask once the mint says it will answer again (bounded).
+      if (e instanceof RateLimitError) await new Promise((r) => setTimeout(r, Math.min(e.retryAfterMs ?? 1000, 10_000)));
       let r: Awaited<ReturnType<typeof restoreSigned>>;
       try {
         r = await restoreSigned(this.wallet, [...own, ...others].map(asOutputData));
@@ -630,6 +682,7 @@ export class ViewerWallet {
       }
       if (!r.signed) {
         this.dropOp(op);
+        markNothingDone(e);
         throw e;
       }
       if (r.own.some((p) => !p)) {
@@ -637,7 +690,34 @@ export class ViewerWallet {
         throw e;
       }
       const all = r.own as Proof[];
-      return { own: all.slice(0, own.length), others: all.slice(own.length), op };
+      done = { own: all.slice(0, own.length), others: all.slice(own.length), op };
+    }
+    this.dropSuperseded(inputs, op);
+    return done;
+  }
+
+  /**
+   * The mint carried out an operation with these inputs, so no other one
+   * recorded with any of them (left behind, its outcome unknown) can have
+   * been carried out: the mint would have refused this one. Its record goes,
+   * and what it set aside here of its other inputs comes back (audit round 4,
+   * B2). Nothing is asked of the mint.
+   */
+  private dropSuperseded(inputs: Proof[], op: string | undefined) {
+    const e = this.store?.entries;
+    if (!e || !inputs.length) return;
+    const spent = new Set(inputs.map((p) => p.secret));
+    for (const [id, rec] of readOps(e)) {
+      if (op !== undefined && id === opEntry(op)) continue;
+      if (!rec.inputs.some((s) => spent.has(s))) continue;
+      e.remove(roomEntry(id.slice(2)));
+      e.remove(id);
+      const x = this.interrupted.get(id);
+      this.interrupted.delete(id);
+      const have = new Set(this.proofs.map((p) => p.secret));
+      const back = (x?.inputs ?? []).filter((p) => !spent.has(p.secret) && !have.has(p.secret));
+      for (const p of back) this.baseProofs.add(p.secret);
+      this.proofs.push(...back);
     }
   }
 
@@ -1087,10 +1167,12 @@ export class ViewerWallet {
       try {
         await swapIn(proofs);
       } catch (e) {
-        // Only the mint's refusal means some are spent (taken and spent before the crash). Anything else (no room
-        // to write the swap down: StorageFull; the mint not answering) is thrown, nothing dropped: the caller keeps
-        // its record of these proofs (a channel's sweep outputs) for later (audit round 3, A1).
-        if (!refused(e)) throw e;
+        // Only a swap the mint is known to have done nothing with (refused, or none of its outputs signed when
+        // asked: atMint) means some are spent (taken and spent before the crash). Anything else (no room to write
+        // the swap down: StorageFull; the mint not answering; an answer that cannot be read) is thrown, nothing
+        // dropped: the caller keeps its record of these proofs (a channel's sweep outputs) for later (audit round
+        // 3, A1; round 4, B1b).
+        if (!didNothing(e)) throw e;
         // Asking about them is fine: they are swapped away next.
         const states = await this.wallet.checkProofsStates(proofs);
         await swapIn(proofs.filter((_, i) => states[i]?.state === 'UNSPENT'));

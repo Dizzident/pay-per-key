@@ -15,7 +15,7 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { getDecodedToken, MintQuoteState, type Proof } from '@cashu/cashu-ts';
+import { getDecodedToken, getEncodedToken, MintQuoteState, type Proof } from '@cashu/cashu-ts';
 import { ViewerWallet, StorageFull, type ProofStore } from '../src/lib/viewer-wallet.ts';
 import { Quota } from './quota-store.ts';
 
@@ -252,6 +252,58 @@ describe('a full storage and lost answers (audit Q2; needs the test mint)', { sk
     const got = await w.adopt(restored);
     assert.ok(got > 0 && got <= 20, `still there to take: ${got}`);
     assert.equal(nut07, 0);
+  });
+
+  /** A payment's swap, carried out by the mint, whose answer comes back as `answer` instead: the payment completes from the mint's restore, nothing lost (audit round 4, B1). */
+  const swapAnsweredAs = async (answer: (n: number) => Promise<Response>) => {
+    const st = quotaStore();
+    const w = await ViewerWallet.open(MINT, { store: st });
+    await w.topUp(200);
+    let n = 0;
+    const { token } = await withMint({ '/v1/swap': async (go) => (await (await go()).text(), answer(++n)) }, () => w.pay(20));
+    assert.ok(sum(getDecodedToken(token, w.wallet.keyChain.getAllKeysetIds()).proofs) >= 20, 'the payment');
+    assert.deepEqual(records(st), []);
+    const next = await ViewerWallet.open(MINT, { store: st });
+    assert.equal(next.balance, w.balance);
+    assert.ok(next.balance >= 200 - 20 - 2, `the change: ${next.balance}`);
+    const states = await next.wallet.checkProofsStates((next as unknown as { proofs: Proof[] }).proofs);
+    assert.ok(states.every((x) => x.state === 'UNSPENT'), 'no spent proof held');
+  };
+  const json = (status: number, body: unknown) => Promise.resolve(new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } }));
+
+  it('a swap the mint carried out, answered 400 with code 0 (Nutshell\'s answer to any exception, even after the commit): not a refusal, nothing lost', async () => {
+    await swapAnsweredAs(() => json(400, { detail: 'an error after the swap committed', code: 0 }));
+  });
+
+  it('a 429 on cashu-ts\'s own retry (NUT-19), after the answer to a swap the mint carried out was lost: not a refusal, nothing lost', async () => {
+    // Nutshell's rate limit comes before its NUT-19 cache, so a retry can get a 429 for a swap already done.
+    await swapAnsweredAs((n) => (n === 1 ? lost() : json(429, { detail: 'rate limit exceeded' })));
+  });
+
+  it('adopt, its swap carried out and answered 400 with code 0: the proofs are taken in, not read as spent and dropped', async () => {
+    const st = quotaStore();
+    const w = await ViewerWallet.open(MINT, { store: st });
+    const src = await ViewerWallet.open(MINT);
+    await src.topUp(20);
+    const restored = JSON.parse(JSON.stringify((src as unknown as { proofs: Proof[] }).proofs)) as Proof[];
+    const got = await withMint({ '/v1/swap': async (go) => (await (await go()).text(), json(400, { detail: 'an error after the swap committed', code: 0 })) }, () => w.adopt(restored));
+    assert.ok(got > 0 && got <= 20, `taken in: ${got}`);
+    assert.equal((await ViewerWallet.open(MINT, { store: st })).balance, got);
+  });
+
+  it('adopt, some of the proofs spent since: the mint refuses (11001), signed none of the swap\'s outputs when asked, and the unspent ones are taken in', async () => {
+    const st = quotaStore();
+    const w = await ViewerWallet.open(MINT, { store: st });
+    const src = await ViewerWallet.open(MINT);
+    await src.topUp(24);
+    const restored = [...(src as unknown as { proofs: Proof[] }).proofs];
+    assert.ok(restored.length >= 2, 'precondition: several proofs');
+    const [gone, ...kept] = restored;
+    await (await ViewerWallet.open(MINT)).receive(getEncodedToken({ mint: MINT, unit: 'sat', proofs: [gone!] }));
+    const got = await w.adopt(restored);
+    assert.ok(got > 0 && got <= sum(kept), `the unspent ones: ${got} of ${sum(kept)}`);
+    assert.deepEqual(records(st), []);
+    assert.equal((await ViewerWallet.open(MINT, { store: st })).balance, got);
   });
 
   it('the answer lost but the mint answers when asked: the payment completes in the same call', async () => {
