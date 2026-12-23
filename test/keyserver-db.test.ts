@@ -15,6 +15,7 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -83,6 +84,28 @@ describe('one key server per state db (RS3; needs the test mint)', { skip: !mint
     await new Promise((r) => second.server.close(r));
     const third = await start(file);
     await third.close();
+  });
+
+  it('(a) a start that fails after taking the lease (its mint down, its port taken) lets it go: the next start on that db is not refused (audit L1)', async () => {
+    const file = join(root, 'l1', 'state.db');
+    // The mint unreachable at start: nothing listens on this port.
+    const dead = createServer();
+    await new Promise<void>((r) => dead.listen(0, '127.0.0.1', r));
+    const deadPort = (dead.address() as { port: number }).port;
+    await new Promise((r) => dead.close(r));
+    await assert.rejects(startKeyServer({ outDir: root, mintUrl: `http://127.0.0.1:${deadPort}`, stateFile: file, ohttp: false }));
+    // The port taken: an error of the start, not an 'error' event nobody hears.
+    const taken = createServer();
+    await new Promise<void>((r) => taken.listen(0, '127.0.0.1', r));
+    try {
+      await assert.rejects(startKeyServer({ outDir: root, mintUrl: MINT, stateFile: file, ohttp: false, port: (taken.address() as { port: number }).port }), /EADDRINUSE/);
+    } finally {
+      await new Promise((r) => taken.close(r));
+    }
+    // At once, in the same process: the lease was let go.
+    const k = await start(file);
+    assert.equal((await fetch(`${k.url}/referrals/${'a'.repeat(64)}`)).status, 200);
+    await k.close();
   });
 
   it('(a) and in another process: refused while that one runs; taken over once it is killed', async () => {
