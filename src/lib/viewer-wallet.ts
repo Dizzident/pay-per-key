@@ -421,10 +421,12 @@ export class ViewerWallet {
 
   /**
    * Value set aside by payments or top-ups a page left unfinished (audit
-   * Q2): their inputs, until the viewer takes them back.
+   * Q2), until the viewer takes them back: a payment's inputs, a top-up's
+   * amount.
    */
   get interruptedBalance(): number {
-    return [...this.interrupted.values()].reduce((t, x) => t + total(x.inputs), 0);
+    // A swap's inputs; a top-up has none: what it asked the mint to sign.
+    return [...this.interrupted.values()].reduce((t, x) => t + (total(x.inputs) || x.rec.outputs.reduce((u, o) => u + Number(o.blindedMessage.amount), 0)), 0);
   }
 
   /**

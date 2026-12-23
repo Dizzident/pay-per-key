@@ -167,6 +167,19 @@ describe('a full storage and lost answers (audit Q2; needs the test mint)', { sk
     assert.equal(stored(st), held.length);
   });
 
+  it('a top-up whose answer was lost, the mint not answering after: shown as set aside at the next load (it has no inputs), and taken back', async () => {
+    const st = quotaStore();
+    const w = await ViewerWallet.open(MINT, { store: st });
+    await assert.rejects(withMint({ '/v1/mint/bolt11': async (go) => (await go(), lost()), '/v1/restore': lost }, () => w.topUp(200)));
+    assert.equal(records(st).length, 1);
+    const next = await ViewerWallet.open(MINT, { store: st });
+    assert.equal(next.balance, 0);
+    assert.equal(next.interruptedBalance, 200, 'what it asked the mint to sign');
+    assert.equal(await next.takeBackInterrupted(), 200);
+    assert.deepEqual(records(st), []);
+    assert.equal((await ViewerWallet.open(MINT, { store: st })).balance, 200);
+  });
+
   it('the request never reached the mint, and it cannot be asked: taken back later, the mint signed nothing, and the inputs are still there', async () => {
     const st = quotaStore();
     const w = await ViewerWallet.open(MINT, { store: st });
