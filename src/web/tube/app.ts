@@ -349,7 +349,8 @@ $('topup').addEventListener('click', async (e) => {
       await wallet.receive(r.token);
     } else await wallet.topUp(100);
   } catch (err) {
-    alertBar(`${vault ? 'Your wallet gave nothing' : 'Top-up failed'}: ${(err as Error).message}`);
+    // Paid, not received yet (PaidNotReceived): kept on this device, not failed; its message says so.
+    alertBar((err as Error).name === 'PaidNotReceived' ? (err as Error).message : `${vault ? 'Your wallet gave nothing' : 'Top-up failed'}: ${(err as Error).message}`);
   } finally {
     btn.disabled = false;
     btn.textContent = topupLabel;

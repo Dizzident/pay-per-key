@@ -49,25 +49,30 @@ async function withMint<T>(hooks: Record<string, (go: () => Promise<Response>) =
 const lost = () => Promise.reject(new TypeError('fetch failed (the answer was lost)'));
 
 describe('a full storage and lost answers (audit Q2; needs the test mint)', { skip: !mintUp && `no mint at ${MINT}` }, () => {
-  it('no room to write a payment down: the top-up and the payment stop before the mint; nothing is minted or spent', async () => {
+  it('no room to write a payment down: the payment stops before the mint, nothing spent; a paid top-up is claimed and kept in the tab', async () => {
     const st = quotaStore();
     const w = await ViewerWallet.open(MINT, { store: st });
     await w.topUp(64);
     const told: (string | undefined)[] = [];
     w.onStorage((p) => told.push(p));
     st.limit = st.used() + 100;
-    const q = await w.wallet.createMintQuoteBolt11(32);
-    await assert.rejects(w.claimQuote(q.quote, 32), StorageFull);
-    assert.equal((await w.wallet.checkMintQuoteBolt11(q.quote)).state, MintQuoteState.PAID, 'nothing minted: the quote is still to claim');
     const before = (w as unknown as { proofs: Proof[] }).proofs;
     await assert.rejects(w.pay(5), StorageFull);
     const states = await w.wallet.checkProofsStates(before);
     assert.ok(states.every((x) => x.state === 'UNSPENT'), 'nothing spent');
     assert.equal(w.balance, 64);
     assert.match(told[0] ?? '', /storage .* full.*nothing was spent/);
-    // Room again: the same quote mints, and the viewer is told all is well.
+    // A top-up's invoice is paid before its claim: stopping would forget the quote (topUp keeps it nowhere else).
+    // Claimed without a record, and what it gave kept in this tab, the viewer told to keep it open (round 8).
+    const q = await w.wallet.createMintQuoteBolt11(32);
+    assert.equal(await w.claimQuote(q.quote, 32), 64, 'not stored yet: not in the balance');
+    assert.equal(w.unsavedBalance, 32);
+    assert.equal((await w.wallet.checkMintQuoteBolt11(q.quote)).state, MintQuoteState.ISSUED);
+    assert.match(told.at(-1) ?? '', /kept in this tab only.*keep this tab open/);
+    // Room again: stored, and the viewer is told all is well.
     st.limit = Infinity;
-    assert.equal(await w.claimQuote(q.quote, 32), 96);
+    assert.equal(await w.saveUnsaved(), true);
+    assert.equal(w.balance, 96);
     assert.equal(told.at(-1), undefined);
     assert.deepEqual(records(st), [], 'no record left');
   });
