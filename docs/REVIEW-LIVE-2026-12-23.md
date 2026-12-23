@@ -57,3 +57,26 @@ The review checked the claims in LIVE.md.
 - "keys are bought exactly as for a video" (M1);
 - the polls tell the key server the viewer's position: they carry the live edge;
 - the poll interval.
+
+## Round 2: the fixes reviewed (17b5ac4)
+
+The reviewer checked each fix and looked for problems the fixes introduced. All round-1 tests pass. There is no money or privacy regression for videos.
+
+Sound as fixed:
+- the key server's shared re-read: 80 keys renamed in back to back, 25 buyers each, under a flood of requests for unknown keys, never a 404 (`test/review-live2-keys.test.ts`);
+- the window's version reuse;
+- a refresh of the announcement never outliving 'ended' (each version's time is set before it is signed);
+- the use of the key server's Date (it can do no more than the creator already can);
+- the ffmpeg wrapper;
+- video comments, which are unchanged (`test/review-live2-comments.test.ts`).
+
+It found six problems in the fixes, all now fixed:
+
+| | Finding | Fix | Shown by |
+|---|---|---|---|
+| 1 (high) | A viewer who pressed play more than 20 s after the page was ready was stopped at once on a healthy stream, and so was a tab whose timers had been held back. The stall clock started with the page, not with polling, and the stall was judged before asking. | The clock starts with polling. A stall is judged only after a request that brought nothing new. | `test/review-live2-stall.test.ts` (the page's own polling code, on a mocked clock), failed before |
+| 2 | One Ctrl-C under `npm run` arrives twice, and the second took the "quit at once" path. A closed terminal made the handler's log fail (EIO) and the process die. In both cases there was no end record. | `endOnSignals` (src/tube/live.ts), used by the CLI: a second signal quits only a second or more after the first, and writes to a closed terminal are ignored. | `test/review-live2-signals.test.ts` (a real terminal, under `npm run`), failed before, and now runs the CLI's handler itself rather than a copy |
+| 3 | One hung mirror held every segment for its upload timeout: 1 entry per 10 s for a 1-s-segment stream. | A segment goes on as soon as one mirror has it. A mirror that fails or times out is left out for 30 s. | `test/review-live2-mirrors.test.ts`, failed before |
+| 4 (low) | A page left while it loaded could still draw over the next page. | The navigation check follows every wait before the page is drawn and before anything is bought. | reasoned |
+| 5 (low, privacy) | Prepaid-batch mode was moved to a channel for streams, the mode held back as opt-in for privacy. | Moved to per segment, the default, instead. | — |
+| 6 (low) | The window cache was bounded by count, not size (1,000 long streams, about 2 GB), and made-up IDs entered it before the check. | Made-up IDs never enter. 64 MB of windows at most, and one load at a time per stream. | `test/review-live-window-map.test.ts` |

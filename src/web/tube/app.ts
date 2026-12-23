@@ -683,6 +683,7 @@ async function watch(pk: string, d: string, live = false) {
   // it which stream was opened. Whether the stream has ended comes from its signed window.)
   if (!entry) {
     await (live ? loadLive({ authors: [pk] }) : loadVideos({ authors: [pk] }));
+    if (gone()) return; // (the viewer moved on: this page draws nothing over the next)
     entry = known();
   }
   if (!entry) {
@@ -695,6 +696,7 @@ async function watch(pk: string, d: string, live = false) {
   pk = v.pubkey;
   privacy.focus(pk); // where signed records disagree about a server's OHTTP key, this creator's count
   await loadProfiles([pk]);
+  if (gone()) return;
   const moved = identities.note(pk);
 
   // No controls until the player is ready (manifest, wallet, mint and stream attached): a play
@@ -791,6 +793,7 @@ async function watch(pk: string, d: string, live = false) {
   refreshLedger();
 
   const got = live ? await fetchLive(v, addLog) : await fetchManifest(v, addLog);
+  if (gone()) return;
   if (typeof got === 'string') {
     check(false, got);
     status.textContent = `Cannot play: ${got}`;
@@ -806,15 +809,16 @@ async function watch(pk: string, d: string, live = false) {
       : `Manifest matches the hash in the announcement, and its signature is valid`,
   );
   // A stream is not paid by prepaid batch: a batch covers the rest of what is watched, and a stream has no
-  // rest to bound it; its unused keys, locked to the creator, could not come back (review M1). By channel instead.
-  const mode = stream && settings.mode === 'locked' ? 'channel' : settings.mode;
+  // rest to bound it; its unused keys, locked to the creator, could not come back (review M1). Per segment
+  // instead, the default: channels stay the viewer's own choice (privacy first; review round 2).
+  const mode = stream && settings.mode === 'locked' ? 'online' : settings.mode;
   if (stream) {
     const S = stream.start.segmentSeconds;
     check(
       null,
       [
         `Live: keys are bought as the stream is made, from where you joined (segment ${stream.first}).`,
-        settings.mode === 'locked' ? 'Prepaid batches are not used for streams (their unused keys could not come back): paying through a channel instead.' : '',
+        settings.mode === 'locked' ? 'Prepaid batches are not used for streams (their unused keys could not come back): paying per segment instead.' : '',
         mode === 'channel'
           ? `Leaving it for another page here settles its channel and brings the change back; closing the tab mid-stream gives what is left in the channel, up to ${CHANNEL_SEGMENTS} keys' worth (about ${span(CHANNEL_SEGMENTS * S)} of the stream), to the creator, as for a video left part-way.`
           : 'Each key is paid on its own, so leaving costs nothing more.',
@@ -835,6 +839,7 @@ async function watch(pk: string, d: string, live = false) {
   check(null, `Commission: ${terms.percent > 0 ? `${terms.percent}% of each payment goes to ${terms.to}, out of the creator's share` : 'none'} (${terms.why})`);
 
   if (!wallet) await openWallet();
+  if (gone()) return;
   if (!wallet) {
     status.textContent = 'No wallet: the mint is not reachable.';
     status.classList.add('bad');
@@ -842,6 +847,7 @@ async function watch(pk: string, d: string, live = false) {
   }
   // Pay at a mint the creator accepts: the preferred one, else the one holding most (GAPS P6).
   const pick = await tubeMints!.pickFor(m);
+  if (gone()) return;
   if (typeof pick === 'string') {
     check(false, pick);
     return;
@@ -1110,24 +1116,25 @@ async function watch(pk: string, d: string, live = false) {
   // A stream: its next entries, each checked, as they are made (polled every quarter segment). hls.js reloads the playlist on its own.
   // Polled from the first play, and not while paused (the key server hears nothing from a paused page, as for a
   // video). No new segment for a while: the stream has stopped without saying so (a crash, or a key server that
-  // withholds its end); nothing more is bought, and the viewing settles (review M2).
+  // withholds its end); nothing more is bought, and the viewing settles (review M2). Judged only after asking,
+  // never before: a page played late, or a tab whose timers were held back (hidden, asleep), asks first (round 2).
   let livePoll: ReturnType<typeof setInterval> | undefined;
   if (stream) {
     let busy = false;
     let failing = false;
-    let lastNew = Date.now();
+    let lastNew = 0;
     const staleMs = liveStaleSeconds(stream.start) * 1000;
+    const stalled = (had: number) => {
+      if (stream.ended || s.stopped || stream.next > had || Date.now() - lastNew <= staleMs) return;
+      clearInterval(livePoll);
+      s.stop(`the stream stopped sending segments (none for ${span(staleMs / 1000)}) and has not said it ended: nothing more is bought`);
+      void settleOnce?.();
+    };
     startLivePoll = () =>
-      void (livePoll ??= setInterval(() => {
+      void (livePoll ??= ((lastNew = Date.now()), setInterval(() => {
       if (busy) return;
       if (stream.ended || s.stopped) return clearInterval(livePoll);
       if (video.paused && !video.ended) return void (lastNew = Date.now()); // (a pause is not a stall)
-      if (Date.now() - lastNew > staleMs) {
-        clearInterval(livePoll);
-        s.stop(`the stream stopped sending segments (none for ${span(staleMs / 1000)}) and has not said it ended: nothing more is bought`);
-        void settleOnce?.();
-        return;
-      }
       busy = true;
       const had = stream.next;
       void liveFetch(m, stream, stream.next, (seg) => {
@@ -1154,8 +1161,11 @@ async function watch(pk: string, d: string, live = false) {
             addLog(`live: ${e.message}; trying again`, 'bad');
           }
         })
-        .finally(() => (busy = false));
-    }, Math.max(500, stream.start.segmentSeconds * 250)));
+        .finally(() => {
+          busy = false;
+          stalled(had);
+        });
+    }, Math.max(500, stream.start.segmentSeconds * 250))));
     if (started) startLivePoll();
   }
   cleanup = () => {

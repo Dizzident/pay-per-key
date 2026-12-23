@@ -544,32 +544,48 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
 
     /**
      * A stream's window (public/<id>/live.json, rewritten whole by the packager): looked at at most every
-     * 200 ms, and parsed again only when it has changed. Only streams that exist are kept, and at most
-     * WINDOWS of them, the least recently asked for going first (review C2: every made-up ID was kept).
+     * 200 ms, and parsed again only when it has changed; one load at a time per stream. Only streams that
+     * exist are kept (a made-up ID never enters), at most WINDOWS of them and WINDOW_BYTES of their files, the
+     * least recently asked for going first (review C2, and round 2: bounded by size, not only by count).
      */
     const WINDOWS = 1000;
-    const windows = new Map<string, { at: number; version?: string; window: Promise<LiveWindow | undefined> }>();
+    const WINDOW_BYTES = 64 * 2 ** 20;
+    const windows = new Map<string, { at: number; version: string; size: number; window: LiveWindow }>();
+    const loadingWindow = new Map<string, Promise<LiveWindow | undefined>>();
+    let windowBytes = 0;
+    const forgetWindow = (id: string) => {
+      const w = windows.get(id);
+      if (w) (windowBytes -= w.size), windows.delete(id);
+    };
     function liveWindow(streamId: string): Promise<LiveWindow | undefined> {
       const w = windows.get(streamId);
       if (w) {
         windows.delete(streamId); // (to the back: most recently asked for)
         windows.set(streamId, w);
-        if (Date.now() - w.at < 200) return w.window;
+        if (Date.now() - w.at < 200) return Promise.resolve(w.window);
       }
+      const busy = loadingWindow.get(streamId);
+      if (busy) return busy;
       const file = join(opts.outDir, 'public', streamId, 'live.json');
-      const at = Date.now();
       const window = (async () => {
-        const st = await stat(file).catch(() => undefined);
-        if (!st) return void windows.delete(streamId);
-        const version = `${st.ino}:${st.mtimeMs}:${st.size}`;
-        if (w?.version === version) return w.window;
-        const parsed = await readFile(file, 'utf8').then((t) => JSON.parse(t) as LiveWindow, () => undefined);
-        const now = windows.get(streamId);
-        if (parsed && now?.at === at) now.version = version;
-        return parsed;
+        try {
+          const st = await stat(file).catch(() => undefined);
+          if (!st) return void forgetWindow(streamId);
+          const version = `${st.ino}:${st.mtimeMs}:${st.size}`;
+          const known = windows.get(streamId);
+          if (known?.version === version) return ((known.at = Date.now()), known.window);
+          const parsed = await readFile(file, 'utf8').then((t) => JSON.parse(t) as LiveWindow, () => undefined);
+          if (!parsed) return known?.window;
+          forgetWindow(streamId);
+          windows.set(streamId, { at: Date.now(), version, size: st.size, window: parsed });
+          windowBytes += st.size;
+          while (windows.size > WINDOWS || (windowBytes > WINDOW_BYTES && windows.size > 1)) forgetWindow(windows.keys().next().value!);
+          return parsed;
+        } finally {
+          loadingWindow.delete(streamId);
+        }
       })();
-      windows.set(streamId, { at, version: w?.version, window });
-      while (windows.size > WINDOWS) windows.delete(windows.keys().next().value!);
+      loadingWindow.set(streamId, window);
       return window;
     }
 

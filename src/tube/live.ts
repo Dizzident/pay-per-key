@@ -67,11 +67,34 @@ export async function goLive(c: Creator, o: GoLiveOptions): Promise<LiveHandle> 
   const segmentSeconds = o.segmentSeconds ?? 4;
   /** To every mirror at once; the mirrors that took it (none: an error). */
   const upload = async (bytes: Uint8Array, type: string, sha: string, what: string) => {
-    // (A hung mirror must not hold the stream: the packager retries a segment no mirror took.)
     const results = await Promise.all(o.blossoms.map((b) => uploadBlob(b, bytes, type, sha, c.nostrSk, what, Math.max(10_000, segmentSeconds * 3000)).then(() => b, (e: Error) => (log(`  ${what} -> ${b}: failed (${e.message})`), undefined))));
     const ok = results.filter((b): b is string => !!b);
     if (!ok.length) throw new Error(`no mirror took ${what}`);
     return ok;
+  };
+  /** Mirrors that failed or timed out lately, and until when they are left out of segment uploads. */
+  const resting = new Map<string, number>();
+  /**
+   * A segment: on as soon as one mirror has it (viewers try the next mirror for one that lacks it); the others
+   * finish meanwhile. A hung mirror must not hold the stream: one that fails or times out rests for 30 s (review
+   * round 2: waiting for every mirror held each segment for the hung one's timeout).
+   */
+  const uploadSegment = (bytes: Uint8Array, sha: string, what: string) => {
+    const now = Date.now();
+    const awake = o.blossoms.filter((b) => (resting.get(b) ?? 0) <= now);
+    const tries = (awake.length ? awake : o.blossoms).map((b) =>
+      uploadBlob(b, bytes, 'video/mp2t', sha, c.nostrSk, what, Math.max(10_000, segmentSeconds * 3000)).then(
+        () => void resting.delete(b),
+        (e: Error) => {
+          if (!resting.has(b)) log(`  ${what} -> ${b}: failed (${e.message}); left out for 30 s`);
+          resting.set(b, Date.now() + 30_000);
+          throw e;
+        },
+      ),
+    );
+    return Promise.any(tries).catch(() => {
+      throw new Error(`no mirror took ${what}`);
+    });
   };
   let image: string[] | undefined;
   const stream = await startLive({
@@ -89,7 +112,7 @@ export async function goLive(c: Creator, o: GoLiveOptions): Promise<LiveHandle> 
     outDir: creatorDir(o.root, c.slug),
     log,
     onSegment: async ({ entry, cipher, plain }) => {
-      await upload(cipher, 'video/mp2t', entry.cipherSha256, `live segment ${entry.index}`);
+      await uploadSegment(cipher, entry.cipherSha256, `live segment ${entry.index}`);
       if (entry.index === 0) {
         const jpg = await frameOf(plain).catch(() => undefined);
         if (jpg) {
@@ -158,4 +181,29 @@ export async function goLive(c: Creator, o: GoLiveOptions): Promise<LiveHandle> 
       await done.catch(() => undefined);
     },
   };
+}
+
+/**
+ * Ctrl-C, a closed terminal, or a service manager's stop: the stream ends properly (its last segment, the
+ * signed end record, the announcement marked ended), so viewers settle at its end (review M2).
+ * - One Ctrl-C under `npm run` arrives twice, a few ms apart (the terminal signals the process group, and npm
+ *   passes its own on): a second signal quits at once only a second or more after the first (round 2).
+ * - A closed terminal makes writes to it fail (EIO): ignored, so the stream can still end (round 2).
+ * ffmpeg stops with this process however it ends (lib/live-packager.ts).
+ */
+export function endOnSignals(stop: () => Promise<unknown>, log: (msg: string) => void = console.log) {
+  const ignore = () => undefined;
+  process.stdout.on('error', ignore);
+  process.stderr.on('error', ignore);
+  let first = 0;
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const)
+    process.on(sig, () => {
+      if (first) {
+        if (Date.now() - first >= 1000) process.exit(130);
+        return;
+      }
+      first = Date.now();
+      log('ending the stream… (Ctrl-C again, after a second, to quit at once)');
+      void stop();
+    });
 }

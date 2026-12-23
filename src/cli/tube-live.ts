@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { RelayPool, pubkeyOf } from '../tube/nostr.ts';
 import { loadOrCreateCreator, publishProfile } from '../tube/publish.ts';
-import { goLive } from '../tube/live.ts';
+import { endOnSignals, goLive } from '../tube/live.ts';
 
 const { values: a } = parseArgs({
   options: {
@@ -55,17 +55,7 @@ const live = await goLive(creator, {
   root: a.root!,
   log: console.log,
 });
-let stopping = false;
-// Ctrl-C, a terminal closed, or a service manager's stop: the stream ends properly (its last segment, the
-// signed end record, the announcement marked ended), so viewers settle at its end (review M2). A second
-// Ctrl-C quits at once; ffmpeg stops with this process either way.
-for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const)
-  process.on(sig, () => {
-    if (stopping) process.exit(130);
-    stopping = true;
-    console.log('ending the stream…');
-    void live.stop();
-  });
+endOnSignals(() => live.stop());
 await live.announced;
 console.log(`live ${live.address}`);
 console.log(
