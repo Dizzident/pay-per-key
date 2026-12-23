@@ -10,7 +10,7 @@
  * Shared by the site's relay (accept/reject on publish), its server
  * (sponsorship) and the browser app (display), so all three agree.
  */
-import { KIND, PPK_TAG, parseVideo, tagValue, type NostrEvent, type VideoInfo } from './nostr.ts';
+import { KIND, PPK_TAG, parseLive, parseVideo, tagValue, type NostrEvent, type VideoInfo } from './nostr.ts';
 import { parseCuration } from './curation.ts';
 import { IDENTITY_KIND, asIdentity, resolveChain, validIn } from './identity.ts';
 
@@ -122,6 +122,13 @@ export function relayWritePolicy(p: SitePolicy, carried: (address: string) => bo
       case KIND.video: {
         const v = parseVideo(ev);
         if (!v || !ev.tags.some((t) => t[0] === 't' && t[1] === PPK_TAG)) return 'invalid: not a pay-per-key video';
+        const verdict = judgeVideo(p, asIdentity(v, speaker(ev)));
+        return verdict.ok ? undefined : `blocked: ${verdict.reason}`;
+      }
+      case KIND.live: {
+        // A stream is judged as a video is: by its creator, its address and its tags.
+        const v = parseLive(ev);
+        if (!v) return 'invalid: not a pay-per-key stream';
         const verdict = judgeVideo(p, asIdentity(v, speaker(ev)));
         return verdict.ok ? undefined : `blocked: ${verdict.reason}`;
       }

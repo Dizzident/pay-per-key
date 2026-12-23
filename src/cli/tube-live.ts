@@ -1,0 +1,69 @@
+/** Go live on the network started by `npm run tube:demo`, as any creator (docs/LIVE.md). Ctrl-C ends the stream. */
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { RelayPool, pubkeyOf } from '../tube/nostr.ts';
+import { loadOrCreateCreator, publishProfile } from '../tube/publish.ts';
+import { goLive } from '../tube/live.ts';
+
+const { values: a } = parseArgs({
+  options: {
+    root: { type: 'string', default: 'out/tube' },
+    name: { type: 'string' },
+    about: { type: 'string', default: '' },
+    input: { type: 'string' },
+    /** Seconds of generated test pattern; 0: until Ctrl-C. */
+    generate: { type: 'string', default: '0' },
+    title: { type: 'string' },
+    summary: { type: 'string', default: '' },
+    tags: { type: 'string', default: '' },
+    price: { type: 'string', default: '1' },
+    segment: { type: 'string', default: '4' },
+    commission: { type: 'string', default: '0' },
+  },
+});
+if (!a.name || !a.title) {
+  console.error('usage: npm run tube:live -- --name "Creator Name" --title "Stream title" [--input file.mp4 | --generate seconds (0: until Ctrl-C)] [--summary …] [--tags a,b] [--price sat-per-segment] [--segment seconds] [--commission percent]');
+  process.exit(1);
+}
+const network = JSON.parse(await readFile(join(a.root!, 'network.json'), 'utf8').catch(() => {
+  console.error('No network found: start it first with npm run tube:demo');
+  process.exit(1);
+})) as { mint: string; relays: { url: string }[]; mirrors: { url: string }[] };
+
+const { creator, created } = await loadOrCreateCreator(a.root!, a.name, a.about);
+if (created) {
+  console.log(`new creator ${creator.name} (npub hex ${pubkeyOf(creator.nostrSk)}); key server port ${creator.keyServerPort}`);
+  console.log('The running demo starts this creator\'s key server within 5 seconds.');
+}
+const pool = new RelayPool(network.relays.map((r) => r.url));
+const blossoms = network.mirrors.map((m) => m.url);
+await publishProfile(creator, pool, blossoms, console.log);
+const seconds = Number(a.generate);
+const live = await goLive(creator, {
+  input: a.input,
+  generate: a.input ? undefined : { source: 'testsrc2=size=640x360:rate=25', seconds: seconds > 0 ? seconds : undefined, tone: 440 },
+  title: a.title,
+  summary: a.summary!,
+  hashtags: a.tags!.split(',').map((t) => t.trim()).filter(Boolean),
+  pricePerSegment: Number(a.price),
+  segmentSeconds: Number(a.segment),
+  commission: Number(a.commission) > 0 ? { max: Number(a.commission) } : undefined,
+  mint: network.mint,
+  blossoms,
+  relays: pool,
+  root: a.root!,
+  log: console.log,
+});
+let stopping = false;
+process.on('SIGINT', () => {
+  if (stopping) process.exit(130);
+  stopping = true;
+  console.log('ending the stream…');
+  void live.stop();
+});
+await live.announced;
+console.log(`live ${live.address}`);
+const { segments } = await live.done;
+pool.close();
+console.log(`ended ${live.address} after ${segments} segments`);

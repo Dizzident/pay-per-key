@@ -15,6 +15,7 @@ import { hexToBytes } from '../lib/iso.ts';
 import { checkTerms, type ReleaseTerms } from '../lib/release.ts';
 import { mineSync } from '../lib/pow.ts';
 import { HLS_IMETA_MIME } from '../lib/blossom-hls.ts';
+import { LIVE_START_MIME } from '../lib/live.ts';
 
 export type { NostrEvent };
 
@@ -37,6 +38,8 @@ export const KIND = {
   blossomServers: 10063, // BUD-03
   blossomAuth: 24242, // BUD-02
   video: 34235, // NIP-71, addressable (editable) normal video
+  /** NIP-53 live activity: a live stream, addressable per stream; `status` goes planned → live → ended. */
+  live: 30311,
   /** NIP-51 video curation set: a curator's named list of videos (`a` tags), addressable per list. */
   videoCuration: 30005,
   /** pay-per-key (non-standard): "I sell the encrypted segments of this manifest", addressable per manifest, expires (NIP-40). */
@@ -466,6 +469,108 @@ export function parseVideo(ev: NostrEvent): VideoInfo | undefined {
       const max = Number(t?.[1] ?? 0);
       return { max: Number.isFinite(max) && max > 0 ? Math.min(max, 100) : 0, sites: (t?.slice(2) ?? []).filter((s) => /^[0-9a-f]{64}$/.test(s)) };
     })(),
+  };
+}
+
+export interface LiveInfo {
+  event: NostrEvent;
+  /** `30311:<pubkey>:<d>`; d is the stream ID. */
+  address: string;
+  pubkey: string;
+  d: string;
+  title: string;
+  summary: string;
+  image?: string;
+  status: 'planned' | 'live' | 'ended';
+  starts: number;
+  ends?: number;
+  hashtags: string[];
+  /** sha256 of the signed start record (lib/live.ts): the announcement pins it, as a video's pins its manifest. */
+  startSha256: string;
+  startUrls: string[];
+  price: { amount: number; unit: string; perSeconds: number };
+  keyServer: string;
+  mint: string;
+  commission: { max: number; sites: string[] };
+}
+
+/**
+ * A pay-per-key live stream as a NIP-53 live activity. No \`streaming\` tag: a
+ * stock NIP-53 client would try to play it, and the stream is only playable
+ * by paying for its keys. The start record is pinned by hash (imeta); the
+ * window of entries is at the key server the start record names.
+ */
+export function liveEvent(v: {
+  streamId: string;
+  title: string;
+  summary: string;
+  hashtags: string[];
+  status: LiveInfo['status'];
+  starts: number;
+  ends?: number;
+  image?: string[];
+  startSha256: string;
+  startUrls: string[];
+  price: { amount: number; unit: string; perSeconds: number };
+  keyServer: string;
+  mint: string;
+  commission?: { max: number; sites?: string[] };
+}): Omit<EventTemplate, 'created_at'> {
+  const [url, ...fallbacks] = v.startUrls;
+  return {
+    kind: KIND.live,
+    content: '',
+    tags: [
+      ['d', v.streamId],
+      ['title', v.title],
+      ['summary', v.summary],
+      ...(v.image ?? []).slice(0, 1).map((u) => ['image', u]),
+      ['status', v.status],
+      ['starts', String(v.starts)],
+      ...(v.ends !== undefined ? [['ends', String(v.ends)]] : []),
+      ['alt', `Pay-per-key live stream: ${v.title}. Encrypted; keys are sold per segment over HTTP 402.`],
+      ['imeta', `url ${url}`, `x ${v.startSha256}`, `m ${LIVE_START_MIME}`, ...(v.image ?? []).map((u) => `image ${u}`), ...fallbacks.map((u) => `fallback ${u}`), 'service blossom'],
+      ...[PPK_TAG, ...v.hashtags].map((t) => ['t', t.toLowerCase()]),
+      ['ppk-price', String(v.price.amount), v.price.unit, String(v.price.perSeconds)],
+      ['ppk-keyserver', v.keyServer],
+      ['ppk-mint', v.mint],
+      ['ppk-commission', String(v.commission?.max ?? 0), ...(v.commission?.sites ?? [])],
+    ],
+  };
+}
+
+/** Parse a live announcement; undefined if it is not a (well-formed) pay-per-key stream. */
+export function parseLive(ev: NostrEvent): LiveInfo | undefined {
+  if (ev.kind !== KIND.live) return undefined;
+  const d = tagValue(ev, 'd');
+  const fields = ev.tags.filter((t) => t[0] === 'imeta').map(imetaFields).find((f) => f.some(([k, v]) => k === 'm' && v.toLowerCase() === LIVE_START_MIME));
+  if (!d || !/^[0-9a-f]{32}$/.test(d) || !fields) return undefined;
+  const get = (k: string) => fields.filter(([x]) => x === k).map(([, v]) => v);
+  const sha = get('x')[0];
+  if (!sha || !/^[0-9a-f]{64}$/.test(sha)) return undefined;
+  const status = tagValue(ev, 'status');
+  const price = ev.tags.find((t) => t[0] === 'ppk-price');
+  const t = ev.tags.find((x) => x[0] === 'ppk-commission');
+  const max = Number(t?.[1] ?? 0);
+  const ends = Number(tagValue(ev, 'ends'));
+  return {
+    event: ev,
+    address: `${KIND.live}:${ev.pubkey}:${d}`,
+    pubkey: ev.pubkey,
+    d,
+    title: tagValue(ev, 'title') ?? '(untitled)',
+    summary: tagValue(ev, 'summary') ?? ev.content,
+    image: tagValue(ev, 'image') ?? get('image')[0],
+    status: status === 'live' || status === 'ended' ? status : 'planned',
+    starts: Number(tagValue(ev, 'starts') ?? ev.created_at),
+    ...(Number.isFinite(ends) && ends > 0 ? { ends } : {}),
+    hashtags: tagValues(ev, 't').filter((x) => x !== PPK_TAG),
+    startSha256: sha,
+    startUrls: [...get('url'), ...get('fallback')],
+    price: price ? { amount: Number(price[1]), unit: price[2] ?? 'sat', perSeconds: Number(price[3] ?? 4) } : { amount: 0, unit: 'sat', perSeconds: 4 },
+    keyServer: tagValue(ev, 'ppk-keyserver') ?? '',
+    mint: tagValue(ev, 'ppk-mint') ?? '',
+    commission: { max: Number.isFinite(max) && max > 0 ? Math.min(max, 100) : 0, sites: (t?.slice(2) ?? []).filter((s) => /^[0-9a-f]{64}$/.test(s)) },
   };
 }
 

@@ -43,7 +43,7 @@ Live is an opt-in mode, and what it links is labelled. Where live needs a looser
 - `keyserver.ts`: live content (`start.json`), keys read again when a newer index is asked for, and the `/live/<id>` window route.
 - Tests: entries signed by another key or altered are refused; a key made after the first sale is sold; the window pages from `from`.
 
-### Phase 2: going live from the demo
+### Phase 2: going live from the demo ✅ COMPLETED (2026-12-23)
 - `src/tube/live.ts`: start record and segments to the mirrors, the NIP-53 announcement once the first segment exists (with a preview frame), `ended` at the end.
 - `npm run tube:live -- --name … --title … [--seconds N | --input file]`.
 - Site relays carry live announcements under the same rules as videos.
@@ -70,3 +70,8 @@ Live is an opt-in mode, and what it links is labelled. Where live needs a looser
 ## Progress
 
 - 2026-12-23, Phase 1: `src/lib/live.ts`, `src/lib/live-packager.ts`, the key server's stream support and `/live/<id>`. `test/live.test.ts` has 7 tests, all passing. ffmpeg (`-re`) shows the first 1 s segment well before a 4 s stream ends.
+- 2026-12-23, Phase 2:
+  - `src/tube/live.ts` (goLive) and `npm run tube:live`.
+  - The NIP-53 announcement (kind 30311) has no `streaming` tag, since a stock NIP-53 client could not play the stream without paying. It goes out once the first segment is on the mirrors, and is marked ended at the end.
+  - Site relays judge streams as they judge videos; privacy-relay pins cover streams.
+  - The test goes live on a real relay, mirror and key server.

@@ -145,6 +145,7 @@ export function pinScope(ev: { kind: number; tags: string[][] }): string[] {
   const values = (name: string) => ev.tags.filter((t) => t[0] === name).map((t) => t[1] ?? '');
   switch (ev.kind) {
     case 34235: // NIP-71 video (the creator): its key server, and the mirrors in its imeta tags
+    case 30311: // NIP-53 live stream (the creator): the same
       return [
         ...values('ppk-keyserver'),
         ...ev.tags

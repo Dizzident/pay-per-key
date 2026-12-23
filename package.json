@@ -32,6 +32,7 @@
     "build:web": "tsx src/web/build.ts",
     "tube:demo": "tsx src/cli/tube-demo.ts",
     "tube:publish": "tsx src/cli/tube-publish.ts",
+    "tube:live": "tsx src/cli/tube-live.ts",
     "tube:backup": "tsx src/cli/tube-backup.ts",
     "tube:curate": "tsx src/cli/tube-curate.ts",
     "tube:rotate": "tsx src/cli/tube-rotate.ts",

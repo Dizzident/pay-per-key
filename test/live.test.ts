@@ -147,3 +147,54 @@ describe('a key server selling a stream (needs the test mint)', { skip: !mintUp 
     assert.equal((await fetch(`${ks.url}/live/${'00'.repeat(16)}`)).status, 404);
   });
 });
+
+describe('going live on a relay and a mirror (needs the test mint)', { skip: !mintUp && `no mint at ${MINT}` }, () => {
+  it('announces the stream once its first segment can be watched, every segment on the mirror, then marks it ended', { timeout: 90_000 }, async () => {
+    const { startBlossom } = await import('../src/tube/blossom.ts');
+    const { startRelay } = await import('../src/tube/relay.ts');
+    const { KIND, RelayPool, parseLive, pubkeyOf } = await import('../src/tube/nostr.ts');
+    const { creatorDir, loadOrCreateCreator } = await import('../src/tube/publish.ts');
+    const { goLive } = await import('../src/tube/live.ts');
+    const root = await mkdtemp(join(tmpdir(), 'ppk-golive-'));
+    const relay = await startRelay({ name: 'open relay' });
+    const pool = new RelayPool([relay.url]);
+    const mirror = await startBlossom({ name: 'Creator mirror', dir: join(root, 'mirror') });
+    const { creator } = await loadOrCreateCreator(root, 'Live Test', '', 17621);
+    const ks = await startKeyServer({ outDir: creatorDir(root, creator.slug), mintUrl: MINT, stateFile: ':memory:', port: creator.keyServerPort });
+    try {
+      const live = await goLive(creator, { generate: { seconds: 4 }, segmentSeconds: 1, title: 'Live test', summary: 'on air', hashtags: ['test'], pricePerSegment: 1, mint: MINT, blossoms: [mirror.url], relays: pool, root });
+      const announcement = async () => {
+        const evs = (await pool.query([{ kinds: [KIND.live], authors: [pubkeyOf(creator.nostrSk)] }])).events;
+        assert.equal(evs.length, 1, 'one announcement per stream (replaceable)');
+        return parseLive(evs[0]!)!;
+      };
+      await live.announced;
+      const on = await announcement();
+      assert.equal(on.status, 'live');
+      assert.equal(on.d, live.streamId);
+      assert.equal(on.keyServer, ks.url);
+      assert.ok(on.image, 'a preview frame');
+      const startBytes = new Uint8Array(await (await fetch(on.startUrls[0]!)).arrayBuffer());
+      assert.equal(sha256Hex(startBytes), on.startSha256, 'the mirror serves the start record the announcement pins');
+      const start = verifyLiveStart(JSON.parse(new TextDecoder().decode(startBytes)) as Signed<LiveStart>, creator.manifestKeys.publicKey);
+      assert.ok(start.ok && start.value.streamId === live.streamId);
+
+      const { segments } = await live.done;
+      const off = await announcement();
+      assert.equal(off.status, 'ended');
+      assert.ok(off.ends && off.ends >= off.starts);
+      const w = (await (await fetch(`${ks.url}/live/${live.streamId}?from=0`)).json()) as LiveWindow;
+      assert.equal(w.entries.length, segments);
+      for (const e of w.entries) {
+        const bytes = new Uint8Array(await (await fetch(`${mirror.url}/${e.body.cipherSha256}.ts`)).arrayBuffer());
+        assert.equal(sha256Hex(bytes), e.body.cipherSha256, `segment ${e.body.index} is on the mirror`);
+      }
+    } finally {
+      await ks.close();
+      await mirror.close();
+      pool.close();
+      await relay.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

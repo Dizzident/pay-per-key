@@ -44,7 +44,7 @@ export interface Creator {
 /** The identity pubkey a creator speaks for (its first key, whatever key it signs with now). */
 export const identityOf = (c: Creator) => c.identity ?? pubkeyOf(c.nostrSk);
 /** Tags each event the creator signs carries once it has rotated (NIP-D8 "on behalf of"). */
-const behalf = (c: Creator) => onBehalfOf(identityOf(c), pubkeyOf(c.nostrSk));
+export const behalf = (c: Creator) => onBehalfOf(identityOf(c), pubkeyOf(c.nostrSk));
 export const recoveryFile = (root: string, slug: string) => join(creatorDir(root, slug), 'recovery.json');
 
 export const creatorDir = (root: string, slug: string) => join(root, 'creators', slug);
@@ -125,7 +125,7 @@ export async function ohttpPinTags(origins: string[], own?: { root: string; crea
  * servers it names. A server that cannot be asked now keeps its unexpired
  * pins (an outage should not unpin it).
  */
-async function withFreshPins(kind: number, tags: string[][], own?: { root: string; creator: Creator }): Promise<string[][]> {
+export async function withFreshPins(kind: number, tags: string[][], own?: { root: string; creator: Creator }): Promise<string[][]> {
   const kept = tags.filter((t) => t[0] !== PIN_TAG);
   const fresh = await ohttpPinTags(pinScope({ kind, tags: kept }), own);
   const answered = new Set(fresh.map((t) => t[1]));
@@ -174,7 +174,7 @@ export async function publishProfile(c: Creator, relays: RelayPool, blossoms: st
   for (const ev of events) reportPublish(log, `${c.name}: kind ${ev.kind}`, await relays.publish(ev));
 }
 
-function reportPublish(log: Log, what: string, results: Map<string, { ok: boolean; message: string }>) {
+export function reportPublish(log: Log, what: string, results: Map<string, { ok: boolean; message: string }>) {
   for (const [url, r] of results) log(`  ${what} -> ${url}: ${r.ok ? 'accepted' : `REFUSED (${r.message})`}`);
 }
 
