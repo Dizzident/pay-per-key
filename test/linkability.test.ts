@@ -672,8 +672,12 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           { tag: 'leftC', v: videos[2]!, mode: 'channel', keys: 3, end: 'left' },
           { tag: 'leftD', v: D, mode: 'channel', keys: 19, end: 'left' },
           { tag: 'givenC', v: videos[2]!, mode: 'channel', keys: 2, end: 'given' },
-          { tag: 'givenD', v: D, mode: 'channel', keys: 18, end: 'given' },
+          // Its full channel is left to the key server (F5): watched at the one that closes channels on request
+          // (closeExpiringChannels, below), so that its later close is recorded too. Only this viewing uses it here,
+          // so its key server's own key ties it to nothing else.
+          { tag: 'givenD', v: at(D, ksCloser), mode: 'channel', keys: 18, end: 'given' },
         ];
+        let ended = 0;
         const { r, events: evs } = await scenario('amounts: recorded viewings', async (me) => {
           for (const p of plan) {
             const s = await watch(me, p.tag, p.v, { mode: p.mode, keys: p.keys });
@@ -681,11 +685,18 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
             if (p.end === 'given') await giveAway(me, p.tag, s);
             else await me.run(p.tag, () => s.settleChannels());
           }
+          // Later, the key server closes the full channels the give-aways left (F5), as it would before their expiry.
+          ended = performance.now();
+          await ksCloser.closeExpiringChannels();
         }, { topUp: 1000 });
+        const whileEnding = evs.filter((e) => e.t <= ended);
         for (const p of plan) {
-          const seen = viewingAmounts(evs, p.tag);
+          const seen = viewingAmounts(whileEnding, p.tag);
           console.log(`    ${p.tag.padEnd(7)} ${seen.join(' | ')}`);
-          assert.deepEqual(seen, predictAmounts(p.mode, videoOf(p.v), p.keys, p.end, rules, sizing), `${p.tag}: what the mint saw`);
+          assert.deepEqual(seen, predictAmounts(p.mode, videoOf(p.v), p.keys, p.end, rules, sizing), `${p.tag}: what the mint saw while the viewing ended`);
+          const eventually = viewingAmounts(evs, p.tag);
+          if (p.end === 'given') console.log(`    ${''.padEnd(7)} with the key server's later closes: ${eventually.join(' | ')}`);
+          assert.deepEqual(eventually, predictAmounts(p.mode, videoOf(p.v), p.keys, p.end, rules, sizing, { later: true }), `${p.tag}: what the mint saw, the key server's later closes included (what the catalogue counts)`);
         }
         assert.deepEqual(r, none, `links: ${JSON.stringify(r)}`);
       });

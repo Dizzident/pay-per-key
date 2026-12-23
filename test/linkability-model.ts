@@ -597,8 +597,9 @@ export interface Video {
  * How a viewing ends: watched to the end; left in the app (its channels
  * settled at what was bought); cut short (tab closed: each channel with
  * something left given away whole; a full one is forgotten with nothing sent,
- * and the key server closes it at its capacity later, at a moment of its own:
- * audit F5).
+ * and the key server closes it itself about 5 minutes before it expires, at
+ * its capacity; that close shows the funding's locktime, so the mint can still
+ * tie it to the viewing: audit F5).
  */
 export type Ending = 'end' | 'left' | 'given';
 /**
@@ -675,15 +676,19 @@ export function viewingObservation(mode: 'online' | 'channel', v: Video, keys: n
  * The same, as the sorted list `viewingAmounts` gives for a recorded viewing:
  * what the mint sees while the viewing ends. Cut short (`given`), only the
  * channel with something left is closed then (its give-away, at its
- * capacity); the full ones are closed by the key server later, at their
- * capacity, so the same amounts as `viewingObservation` counts, but not
- * during the viewing (audit F5). With nothing left in the last channel either,
- * nothing is sent.
+ * capacity); the full ones are forgotten with nothing sent, and the key
+ * server closes them itself before they expire, at their capacity (audit
+ * F5). With nothing left in the last channel either, nothing is sent then.
+ * `later`: also count those later closes, as `viewingObservation` does: the
+ * same amounts, and still the viewing's for the mint, which saw each full
+ * channel funded during the viewing and sees, in its close, the funding
+ * proofs' locktime (the channel's expiry: the key server's time when it was
+ * set up, plus its lifetime). So the catalogue counts them with the viewing.
  */
-export function predictAmounts(mode: 'online' | 'channel', v: Video, keys: number, end: Ending, rules: AmountRules, sizing: Sizing): string[] {
+export function predictAmounts(mode: 'online' | 'channel', v: Video, keys: number, end: Ending, rules: AmountRules, sizing: Sizing, opts: { later?: boolean } = {}): string[] {
   if (mode === 'online') return Array.from({ length: keys }, () => `pay ${tokenTotal(v.price, rules)}`);
   const o = viewingObservation(mode, v, keys, end, rules, sizing) as ReturnType<typeof viewingObservation> & { full: number; fullUnits: string[]; last: string[] };
-  if (end === 'given') return o.extra > 0 ? [...o.last].sort() : [];
+  if (end === 'given' && !opts.later) return o.extra > 0 ? [...o.last].sort() : [];
   return [...Array.from({ length: o.full }, () => o.fullUnits).flat(), ...o.last].sort();
 }
 
