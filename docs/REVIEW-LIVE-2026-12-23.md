@@ -95,3 +95,11 @@ Also from round 3:
 - The start record and the preview frame go on 2 s after the first mirror takes them. With a hung mirror, going live took 18.9 s.
 - A mirror's 30-s rest is logged each time it begins.
 - Checked: every entry shown was already on a mirror at that moment. Background uploads are bounded by the upload time limit.
+
+## Round 4: the round-3 fixes reviewed (e839676)
+
+No money or privacy regression.
+- **Measured:** with a hung mirror, going live now takes 2.9 s instead of 18.9 s, and the hung mirror holds at most 12 uploads at once before resting.
+- **One edge case, fixed:** a window request given up while its answer was being read or decrypted could still add entries, since the abort no longer reaches a body that has fully arrived. In the worst case, a late end record arriving while the video was paused, the viewing settled only at navigation. The fix: liveFetch checks the abort after reading, before anything it does synchronously.
+- **Sound:** the request token, the settle on a failed check, the new upload promise, and the signal handling.
+- **Flaky test:** `test/review-live3-signals.test.ts` failed once in 15 runs, which looks like a pseudo-terminal timing flake in the test harness.

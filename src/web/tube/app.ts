@@ -607,6 +607,9 @@ async function liveFetch(m: Manifest, st: LiveState, from: number | undefined, a
   const date = Date.parse(res.headers.get('Date') ?? '');
   st.serverNow = Number.isFinite(date) ? date / 1000 : Date.now() / 1000;
   const w = (await res.json()) as LiveWindow;
+  // Given up while its answer was read (an aborted request's body may already be in): it changes nothing. What
+  // follows is synchronous (review round 4).
+  if (signal?.aborted) throw signal.reason;
   for (const e of w.entries ?? []) {
     const ok = verifyLiveEntry(e, st.start);
     if (!ok.ok) throw new LiveRejected(`segment entry ${e?.body?.index}: ${ok.reason}`);
