@@ -34,6 +34,12 @@ interface Stored extends SenderState {
   /** Value of the items actually bought. `balance` (signed) can be higher when signing ahead. */
   used?: number;
   /**
+   * The receiver's clock minus this device's when the channel opened (seconds). The expiry is in the receiver's
+   * time, so it is judged in that time: a device clock up to an hour off must not make a channel look expired
+   * from its start (review R2). Absent: 0 (channels opened before 2026-12-23).
+   */
+  skew?: number;
+  /**
    * closed-remote: the receiver closed it; our change is still to be collected.
    * given: given away at pagehide and kept for the viewer's opt-in check
    * (`checkGiven`, from `checkAfter`); never paid from, settled or left over.
@@ -458,7 +464,7 @@ export class ChannelPayer {
   }
 
   private usable(c: Stored, server: string, price: number, margin: number, scope: string | undefined, now = Math.floor(Date.now() / 1000)) {
-    return c.keyServer === server && c.scope === scope && c.state === 'open' && c.status === 'open' && c.params.capacity - this.used(c) >= price && c.params.expiry_timestamp - now > margin;
+    return c.keyServer === server && c.scope === scope && c.state === 'open' && c.status === 'open' && c.params.capacity - this.used(c) >= price && c.params.expiry_timestamp - (now + (c.skew ?? 0)) > margin;
   }
 
   /** Is there an open channel to `server` (in `scope`) with room for `price` more? */
@@ -524,7 +530,7 @@ export class ChannelPayer {
     if (!w.canSend(sender.state.params.funding_token_amount)) throw new ShortOfFunds(`insufficient balance for this key server's channel: paying per key`);
     // Kept (with its key) before any money moves: if the funding swap's answer
     // is lost, settle() restores the funding from the mint and refunds it.
-    const s = Object.assign(sender.state, { keyServer, used: 0, state: 'open' as const, ...(want.scope !== undefined && { scope: want.scope }) }) as Stored;
+    const s = Object.assign(sender.state, { keyServer, used: 0, state: 'open' as const, skew: now - local, ...(want.scope !== undefined && { scope: want.scope }) }) as Stored;
     this.channels.push(s);
     this.senders.set(s.channel_id, sender);
     await this.save();
@@ -563,6 +569,10 @@ export class ChannelPayer {
     let s = this.channels.find((c) => this.usable(c, keyServer, price, want.margin ?? 120, want.scope));
     let opened: { capacity: number } | undefined;
     if (!s) {
+      // This viewing's channels to this receiver too near their expiry to pay from (a short lifetime offered,
+      // or a long viewing) are closed here, within the viewing, before the next one opens: what is left in them
+      // comes back now, and a closed tab never gives away more than one channel to a receiver (review R2).
+      if (want.scope !== undefined) await this.settleNow(keyServer, { scope: want.scope, dueWithin: want.margin ?? 120 });
       try {
         s = await this.open(keyServer, price, want);
       } catch (e) {
@@ -948,7 +958,7 @@ export class ChannelPayer {
     let returned = 0;
     const now = Math.floor(Date.now() / 1000);
     const w = this.wallet;
-    const due = (c: Stored) => opts.dueWithin === undefined || c.params.expiry_timestamp - now <= opts.dueWithin;
+    const due = (c: Stored) => opts.dueWithin === undefined || c.params.expiry_timestamp - (now + (c.skew ?? 0)) <= opts.dueWithin;
     // "Close all": not the channels of a viewing that plays now, in any tab (its lock is held).
     const live = opts.scope === undefined && opts.includeScoped !== false && opts.only === undefined ? await liveViewings() : undefined;
     const inScope = (c: Stored) => (opts.scope !== undefined ? c.scope === opts.scope : c.scope === undefined || (opts.includeScoped !== false && !live?.has(c.scope)));
@@ -1014,9 +1024,13 @@ export class ChannelPayer {
           })
             .then((r) => (r.ok ? (r.json() as Promise<CloseReply>) : undefined))
             .catch(() => undefined); // no answer (or none in time, FS6): ask the mint (2.)
-          if (reply?.executed) {
+          // Believed only for a balance we signed (above it, the receiver claims money we never gave), and, when it
+          // leaves us no outputs to check, only once the mint shows the funding spent: a reply of "closed at the
+          // whole capacity" with nothing in it would otherwise have us forget a channel whose change is still
+          // there (review R3; the draft: "do not infer ... successful settlement from absent close signatures").
+          if (reply?.executed && Number.isSafeInteger(reply.balance) && reply.balance >= 0 && reply.balance <= s.balance) {
             const mine = sender.channel.commitmentOutputs(reply.balance).filter((o) => o.context === 'sender').length;
-            if (reply.sender_signatures.length === mine) {
+            if (reply.sender_signatures.length === mine && (mine > 0 || (await sender.fundingState(w.wallet).catch(() => 'unknown')) === 'spent')) {
               proofs = await sender.acceptCloseNotice(w.wallet, reply as CloseNotice);
               noticed = true;
             }

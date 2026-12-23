@@ -692,6 +692,9 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       const codeOk = p.code !== undefined && p.code === codeFor(p.channel_id, path, p.balance);
       if (codeOk || (u.coded === false && p.code === undefined)) return { retry: true };
     }
+    // A close of this channel has begun (its balance is fixed, then checked at the mint): nothing new is sold on it,
+    // or the key would go out unpaid (review R1). A payment repeated after a lost answer still gets its item, above.
+    if (closing.has(p.channel_id)) return { error: 'channel closed' };
     if (p.balance > rec.params.capacity) return { error: 'balance above capacity' };
     if (p.balance < u.consumed + price) return { error: `balance must cover ${u.consumed + price} ${o.unit}` };
     const newBalance = p.balance > rec.balance;
