@@ -968,6 +968,10 @@ async function watch(pk: string, d: string, live = false) {
     maxBufferLength: 8,
     maxMaxBufferLength: 12,
     startLevel: 0, // lowest quality first, then up: much faster first frame on slow links (docs/PERFORMANCE.md)
+    // A stream: play two segments behind the newest (hls.js's default is 3 target durations, 9 s here).
+    // Behind by more after a stall, it catches up by playing a little faster: never by jumping ahead, which
+    // would skip segments whose keys are already bought (docs/LIVE.md, "Delay").
+    ...(stream && { liveSyncDuration: stream.start.segmentSeconds * 2, maxLiveSyncPlaybackRate: 1.1 }),
     keyLoadPolicy: { default: { maxTimeToFirstByteMs: 20_000, maxLoadTimeMs: 30_000, timeoutRetry: null, errorRetry: null } },
   });
   hls.on(Hls.Events.ERROR, (_e, data) => {
@@ -1049,7 +1053,7 @@ async function watch(pk: string, d: string, live = false) {
     // Finished: its change comes back, nothing is given away (if every key was bought, this settle began then).
     void settleOnce?.();
   };
-  // A stream: its next entries, each checked, as they are made. hls.js reloads the playlist on its own.
+  // A stream: its next entries, each checked, as they are made (polled every quarter segment). hls.js reloads the playlist on its own.
   let livePoll: ReturnType<typeof setInterval> | undefined;
   if (stream) {
     let busy = false;
@@ -1080,7 +1084,7 @@ async function watch(pk: string, d: string, live = false) {
           }
         })
         .finally(() => (busy = false));
-    }, Math.max(1000, stream.start.segmentSeconds * 500));
+    }, Math.max(500, stream.start.segmentSeconds * 250));
   }
   cleanup = () => {
     stopOffers();

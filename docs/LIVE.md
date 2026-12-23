@@ -67,13 +67,19 @@ The linkability model checks this (`test/linkability.test.ts`, on the plain and 
   - **Closing the tab** gives what is left in the open channel to the creator, up to 16 keys' worth, as for a video left part-way: taking it back later would link the return to the viewing. For live, almost every viewer leaves mid-stream, so this happens far more often than for videos. On average about half a channel is given away: 8 keys, 16 s of a 2-s-segment stream, 32 s of a 4-s one.
   - A viewer who minds can turn on "Check later" (CHANNELS.md), which links that check instead.
 - **Mint fees:** about 4 sat per channel (open, close and sweeps on the test mints), so about 4 sat per 16 segments watched.
-- **Delay:** in the smoke, the player ran about 10 s behind the newest segment with 2-s segments. It played 3 s after the announcement. The delay comes from segment length and hls.js's live buffer, not from paying: a key costs about 5 ms by channel.
+- **Delay:** about 5 s from the camera to the viewer's screen with 2-s segments (measured below). Paying adds almost nothing: a key costs about 5 ms by channel, and pressing play to the first picture took 0.2–0.3 s. Where the delay comes from:
+  - **The segment itself:** a frame waits for its segment to be cut, up to one segment length.
+  - **Learning of it:** new entries are polled every quarter segment, and hls.js reloads the playlist once per segment.
+  - **Where the player sits:** two segments behind the newest. hls.js's default is three target durations, 9 s here, which gave 10 s in all.
+  - **Shorter is worse:** one segment plus 1 s gave 3.9 s, but with 4 stalls in 40 s.
+  - **After a stall:** the player catches up by playing up to 10% faster, never by jumping ahead, which would skip segments whose keys are already bought.
 
 ## Measured (scripts/live-smoke.ts, 2-s segments, 1 sat per segment)
 
 | | |
 |---|---|
 | Announcement to playing | 3.0 s |
+| Camera to screen (webcam, 640×480; a headless viewer for 40 s, same demo) | before the fix, 10.2 s (10.0–10.4); after, 4.9–5.2 s (4.7–5.7), no stalls after the start |
 | Joined at | segment 2, with 6 segments out (the newest few) |
 | Keys bought before the stream ended | yes, every segment as it appeared |
 | 18 keys | 25 sat: 18 for keys, 7 in fees for 2 channels |
