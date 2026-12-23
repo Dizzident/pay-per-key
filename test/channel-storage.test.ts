@@ -109,6 +109,78 @@ describe('closed channels are forgotten (audit Q1; needs the test mint)', { skip
     assert.deepEqual([...d.cs.m.keys()], [], 'the wallet stored the change: the channel is forgotten');
   });
 
+  it('an earlier sweep settled again with no room: the channel stays, the mint is not asked about the proofs; with room, "Close all" takes the change (audit round 3, A1)', async () => {
+    const d = await device();
+    assert.equal((await d.p.buy(ks.url, keyUrl(0), 1, { ...WANT, scope: 'viewing' })).res.status, 200);
+    // The page goes while the sweep is at the mint: the mint sweeps, the wallet never hears.
+    (d.w as unknown as { add: (ps: Proof[]) => Promise<void> }).add = async () => {
+      throw new Error('the page went');
+    };
+    await d.p.settle();
+    d.w.pageGone();
+    d.p.pageGone();
+    const w = await ViewerWallet.open(MINT, { store: d.ws });
+    const p = await ChannelPayer.load(w, d.cs);
+    const before = w.balance;
+    let nut07 = 0;
+    const check = w.wallet.checkProofsStates.bind(w.wallet);
+    w.wallet.checkProofsStates = ((ps: Proof[]) => (nut07++, check(ps))) as typeof check;
+    d.q.full(300);
+    await p.settle();
+    assert.equal(p.list().length, 1, 'kept: the only record of the sweep');
+    assert.equal(nut07, 0, 'no room is not a spent proof: nothing asked');
+    d.q.limit = Infinity;
+    const r = await p.settle();
+    w.wallet.checkProofsStates = check;
+    assert.ok(r.returned > 0 && w.balance === before + r.returned, `the change, taken in: ${r.returned}`);
+    assert.deepEqual([...d.cs.m.keys()].filter((k) => k !== '!moved'), [], 'then forgotten');
+    assert.equal(nut07, 0);
+  });
+
+  it('a channel another tab kept for its wallet, then stored, forgot and spent the change of while this tab waited for its lock: not fetched again (audit round 3, suspected)', async () => {
+    const l = await device();
+    assert.equal((await l.p.buy(ks.url, keyUrl(0), 1, { ...WANT, scope: 'viewing' })).res.status, 200);
+    await settleFull(l); // tab L: closed, its change held in memory, the channel kept (unstored) under L's lock
+    const id = [...l.cs.m.keys()].find((k) => k !== '!moved')!;
+    l.q.limit = Infinity;
+    // Tab N loads the same stores, and sees the kept channel.
+    const wn = await ViewerWallet.open(MINT, { store: l.ws });
+    const pn = await ChannelPayer.load(wn, l.cs);
+    assert.equal(pn.list().length, 1, 'precondition');
+    // N's "Close all" asks the channel's lock; just then L stores the change, forgets the channel, and spends the change.
+    const locks = navigator.locks;
+    const request = locks.request.bind(locks);
+    (locks as unknown as { request: unknown }).request = (async (name: string, ...rest: unknown[]) => {
+      if (name === `ppk-unstored:${id}`) {
+        (locks as unknown as { request: unknown }).request = request;
+        assert.equal(await l.w.saveUnsaved(), true);
+        assert.equal(l.cs.m.has(id), false, 'L forgot it');
+        await (await ViewerWallet.open(MINT)).receive(await l.w.withdraw());
+      }
+      return (request as (...x: unknown[]) => Promise<unknown>)(name, ...rest);
+    }) as unknown;
+    const native = globalThis.fetch;
+    let restores = 0;
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      if ((input instanceof Request ? input.url : String(input)).endsWith('/v1/restore')) restores++;
+      return native(input, init);
+    }) as typeof fetch;
+    try {
+      await pn.settle();
+    } finally {
+      globalThis.fetch = native;
+      (locks as unknown as { request: unknown }).request = request;
+    }
+    const next = await ViewerWallet.open(MINT, { store: l.ws });
+    const held = (next as unknown as { proofs: Proof[] }).proofs;
+    const states = await next.wallet.checkProofsStates(held);
+    assert.deepEqual(
+      { restoresAtTheMint: restores, spentProofsInWallet: states.filter((x) => x.state === 'SPENT').length },
+      { restoresAtTheMint: 0, spentProofsInWallet: 0 },
+      'N decides from storage as it is under the lock: the channel is gone, so nothing is asked of the mint and nothing is added',
+    );
+  });
+
   it('storage full when the change comes back and the page goes before it is stored: kept; "Close all" fetches the change from the mint, not the load by itself', async () => {
     const d = await device();
     assert.equal((await d.p.buy(ks.url, keyUrl(0), 1, { ...WANT, scope: 'viewing' })).res.status, 200);

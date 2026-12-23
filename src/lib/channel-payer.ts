@@ -760,6 +760,18 @@ export class ChannelPayer {
     let fetched = 0;
     for (const s of this.channels.filter((c) => c.state === 'closed' && c.unstored !== undefined && !this.awaiting.has(c.channel_id) && (scoped || c.scope === undefined))) {
       const fetchBack = async () => {
+        // Decided under its lock, from storage as it is then (audit round 3): the tab that kept it may have
+        // stored the change, forgotten the channel and spent the change while this one waited for the lock.
+        const now = this.storedNow()?.(s.channel_id);
+        if (now === null) {
+          this.drop(s);
+          this.base.delete(s.channel_id);
+          return;
+        }
+        if (now !== undefined && now !== this.base.get(s.channel_id)) {
+          const next = JSON.parse(now) as Stored;
+          if (next.state !== 'closed' || next.unstored === undefined) return;
+        }
         const sender = this.sender(s);
         const proofs = s.status === 'refunded' ? await sender.refundProofs(this.wallet.wallet) : await sender.sweptProofs(this.wallet.wallet);
         const before = this.wallet.balance + (this.wallet.unsavedBalance ?? 0);
@@ -955,7 +967,11 @@ export class ChannelPayer {
       await w.add(proofs);
       return held() - before;
     };
-    /** Proofs restored from the mint after a crash (perhaps taken, even spent, already): swapped for fresh ones. */
+    /**
+     * Proofs restored from the mint after a crash (perhaps taken, even spent, already): swapped for fresh ones.
+     * adopt() returns only once each is taken in or known spent, and throws otherwise (no room, the mint not
+     * answering): the channel, the only record of these outputs, then stays for later (audit round 3, A1).
+     */
     const restored = async (proofs: Proof[]) => {
       const before = held();
       if (proofs.length) await w.adopt(proofs);
