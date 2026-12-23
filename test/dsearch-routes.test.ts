@@ -180,7 +180,7 @@ describe('distributed search through relays the nodes run (needs a local test mi
     const c = new DSearchClient({ commitment: parseIndexEvent(event)!, nodes: [offers.get('B')!], wallet: spy, mode: 'query', fetch: through(a.url, '127.0.0.32') });
     for (const q of ['fractal', 'piano', 'chess opening']) await c.search(q);
     assert.ok((B.relayCredits().get(HOST.A) ?? 0) >= 3, `B owes A for the paid searches A brought: ${[...B.relayCredits()]}`);
-    await B.purse.topUp(50); // (its earnings would do; topped up so the channel can open at once)
+    await B.purse.topUp(100); // (its earnings would do; topped up so the channel can open at once: every channel is 16 keys' worth, here 64 sat and its fees)
     nodeRecs.length = 0;
     const paid = await B.settleRelays([...offers.values()]);
     assert.deepEqual(paid.map((p) => p.relay), [a.url]);

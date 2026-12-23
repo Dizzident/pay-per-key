@@ -642,11 +642,15 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
       /** How the app sizes channels: CHANNEL_SEGMENTS keys each, whatever is left of the video ("fixed"; until 2026-12-22, the rest of the video). */
       const appSizing = (): Sizing => ({ segments: CHANNEL_SEGMENTS, fixed: channelCapacity(1) === CHANNEL_SEGMENTS });
       const videoOf = (v: PackageResult) => ({ segments: v.signed.manifest.segments.length, price: v.signed.manifest.segments[0]!.price });
-      /** The tab closes: every open channel of the viewing is given away (twice), and both copies are answered before anything is analysed. */
+      /**
+       * The tab closes: every channel of the viewing with something left is given away (twice), and both copies are
+       * answered before anything is analysed. A full channel is forgotten with nothing sent (audit F5): the key server
+       * closes it later, at its capacity (`predictAmounts`).
+       */
       async function giveAway(d: Device, tag: string, s: KeySession) {
         const ga = new GiveAway(s, directPrepare);
         await ga.arm();
-        const n = s.viewingChannels().length;
+        const n = s.viewingChannels().filter((c) => c.left > 0).length;
         await d.run(tag, async () => assert.equal(ga.fire(), n));
         const full = d.name === 'me' ? tag : `${d.name}:${tag}`;
         await until(() => state.events.filter((e) => e.tag === full && e.what.endsWith('/close')).length >= 2 * n, 30_000, () => `the give-away of ${full} was not answered; key server log:\n${ksTail.join('\n')}`);

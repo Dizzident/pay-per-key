@@ -102,7 +102,7 @@ describe('full channels at pagehide (needs the test mint)', { skip: !mintUp && `
     root = await mkdtemp(join(tmpdir(), 'ppk-giveaway-full-'));
     ks = await startKeyServer({ outDir: root, mintUrl: MINT, stateFile: ':memory:', referralEpochSec: 0, channels: { privkey: newSecpKey().sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000 } });
     files = await startSeeder({ roots: { '/content': join(root, 'public') } });
-    // 40 one-second segments at 1 sat: three channels (16, 16, 8 keys).
+    // 40 one-second segments at 1 sat: 37 keys take three channels of 16 keys each (every channel holds 16 keys, CHANNELS.md "Amounts and denominations").
     video = await packageContent({ generateSeconds: 40, segmentSeconds: 1, unit: 'sat', keyServer: ks.url, mints: [MINT], creator: generateCreatorKeys(), outDir: root, pricePerSegment: 1, title: 'full channels' });
   });
   after(async () => {
@@ -119,7 +119,7 @@ describe('full channels at pagehide (needs the test mint)', { skip: !mintUp && `
       const s = new KeySession({ ...video.signed.manifest, keyServer: ks.url }, `${files.url}/content/${video.contentId}/manifest.json`, wallet, { budget: 1000, mode: 'channel', channels: payer, onEvent: () => undefined });
       for (let i = 0; i < 37; i++) await s.buyKey(i);
       const listed = s.viewingChannels();
-      assert.deepEqual(listed.map((c) => c.left), [0, 0, 3]);
+      assert.deepEqual(listed.map((c) => c.left), [0, 0, 11]);
       const sent: string[] = [];
       const counting: Prepare = async (url, init) => {
         const p = (await directPrepare(url, init))!;
@@ -140,7 +140,7 @@ describe('full channels at pagehide (needs the test mint)', { skip: !mintUp && `
         st = (await (await fetch(`${ks.url}/channel/${last}`)).json()) as typeof st;
         if (!st.closed) await new Promise((r) => setTimeout(r, 100));
       }
-      assert.equal(st.closed?.balance, 8, 'closed at its whole capacity');
+      assert.equal(st.closed?.balance, 16, 'closed at its whole capacity');
       for (const c of listed.slice(0, 2)) {
         const full = (await (await fetch(`${ks.url}/channel/${c.channelId}`)).json()) as { closed: unknown; balance: number; capacity: number };
         assert.deepEqual([full.closed, full.balance], [null, full.capacity], 'a full channel: left for the key server to close, at its capacity');

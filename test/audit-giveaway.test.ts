@@ -46,7 +46,7 @@ describe('audit: give-away (needs the test mint)', { skip: !mintUp && `no mint a
     root = await mkdtemp(join(tmpdir(), 'ppk-audit-giveaway-'));
     ks = await startKeyServer({ outDir: root, mintUrl: MINT, stateFile: ':memory:', referralEpochSec: 0, channels: { privkey: newSecpKey().sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000 } });
     files = await startSeeder({ roots: { '/content': join(root, 'public') } });
-    // 40 one-second segments at 1 sat: three channels (16, 16, 8 keys).
+    // 40 one-second segments at 1 sat: three channels of 16 keys (since 24e92ce every channel holds 16 keys; it was 16, 16, 8).
     video = await packageContent({ generateSeconds: 40, segmentSeconds: 1, unit: 'sat', keyServer: ks.url, mints: [MINT], creator: generateCreatorKeys(), outDir: root, pricePerSegment: 1, title: 'audit long' });
   });
   after(async () => {
@@ -70,7 +70,7 @@ describe('audit: give-away (needs the test mint)', { skip: !mintUp && `no mint a
       [
         [16, 16],
         [16, 16],
-        [8, 5],
+        [16, 5],
       ],
       'every channel of the viewing is armed and fired at pagehide, the full ones first',
     );
