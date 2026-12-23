@@ -54,14 +54,15 @@ describe('round 10: "Restore from words" (needs the test mint)', { skip: !mintUp
     two.pageGone();
     // "Restore from words", as the vault does it now: open on the same store, then restoreFromWords.
     const restored = await open();
-    const found = await restored.restoreFromWords(c2);
+    await restored.restoreFromWords(c2);
     const states = await restored.wallet.checkProofsStates(proofsOf(restored));
     assert.deepEqual(
-      { spentListed: states.filter((x) => x.state !== 'UNSPENT').length, balance: restored.balance, setAside: restored.interruptedBalance },
-      { spentListed: 0, balance: found, setAside: 64 },
+      { spentListed: states.filter((x) => x.state !== 'UNSPENT').length, setAside: restored.interruptedBalance },
+      { spentListed: 0, setAside: 64 },
       'only unspent proofs listed; the top-up left unfinished still set aside',
     );
+    const balance = restored.balance;
     assert.equal(await restored.takeBackInterrupted(), 64, '"Take it back" claims the paid quote');
-    assert.equal(restored.balance, found + 64);
+    assert.equal(restored.balance, balance + 64);
   });
 });

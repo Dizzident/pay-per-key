@@ -1648,8 +1648,9 @@ export class ViewerWallet {
    * claim after a collision, round 9 E1), proofs from other words. What a
    * record sets aside (its inputs, its own outputs) is left to its
    * take-back, even when the scan finds it unspent (round 11, G2): taken in
-   * here as well, it would be counted twice, and spent twice. Returns the
-   * value taken in.
+   * here as well, it would be counted twice, and spent twice. Nor is it
+   * taken out (round 12, H1). Returns the value the words held that this
+   * wallet did not.
    */
   restoreFromWords(counters: CounterSource): Promise<number> {
     if (!this.fromWords) return Promise.reject(new Error('this wallet has no words'));
@@ -1659,13 +1660,18 @@ export class ViewerWallet {
       const e = this.store?.entries;
       const recs = [...(e ? readOps(e).values() : []), ...[...this.unwritten.values()].map((json) => JSON.parse(json) as OpRecord)];
       const aside = new Set(recs.flatMap((rec) => [...rec.inputs, ...ownSecrets(rec)]));
-      this.proofs = this.proofs.filter((p) => !signed.has(p.secret));
-      this.held = this.held.filter((p) => !signed.has(p.secret));
+      // Neither taken out nor put in: what a record sets aside is its take-back's, both ways (round 12, H1). Proofs held
+      // in this tab (no room) for a record are its operation's result: taken out here, the save would end that
+      // operation with nothing left to write, and its record would go with them.
+      const before = new Set([...this.proofs, ...this.held].map((p) => p.secret));
+      this.proofs = this.proofs.filter((p) => !signed.has(p.secret) || aside.has(p.secret));
+      this.held = this.held.filter((p) => !signed.has(p.secret) || aside.has(p.secret));
       const have = new Set([...this.proofs, ...this.held].map((p) => p.secret));
       const add = unspent.filter((p) => !have.has(p.secret) && !aside.has(p.secret));
       this.proofs.push(...add);
       await this.persist();
-      return total(add);
+      // What the words held that this wallet did not (a proof dropped and put back is not new).
+      return total(add.filter((p) => !before.has(p.secret)));
     });
   }
 
