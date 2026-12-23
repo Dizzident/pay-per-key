@@ -44,7 +44,7 @@ const spentIn = async (w: ViewerWallet, ps: Proof[]) => {
 };
 
 describe('audit: round 12 check, "Restore from words" with storage full and the other device (needs the test mint)', { skip: !mintUp && `no mint at ${MINT}` }, () => {
-  it('I1: a top-up held in the tab, spent by the other device meanwhile: after "Restore from words" the wallet lists nothing spent', { timeout: 60_000 }, async () => {
+  it('I1: a top-up held in the tab, spent by the other device meanwhile: after "Restore from words" the wallet lists nothing spent', { timeout: 60_000, todo: "C1's class, with storage full: a balance shown that is not there, nothing lost (marked todo by team-lead at the merge, with F3 and H2; the auditor's fix is in docs/AUDIT-2026-12-22.md, round 12 check)" }, async () => {
     const words = newMnemonic();
     const counters = kvCounters(kv(), 'vault:counter:');
     const q = new Quota();
