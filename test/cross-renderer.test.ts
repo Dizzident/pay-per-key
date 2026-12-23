@@ -18,6 +18,7 @@ import assert from 'node:assert/strict';
 import type { Proof } from '@cashu/cashu-ts';
 import { ViewerWallet, type ProofStore } from '../src/lib/viewer-wallet.ts';
 import { Origin, type Tab } from './renderers.ts';
+import { holdLock } from '../src/lib/viewing-lock.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
 const mintUp = await fetch(`${MINT}/v1/info`).then((r) => r.ok, () => false);
@@ -172,5 +173,96 @@ describe('two renderers, one lock manager (audit round 3, A3 and take-backs; nee
       if (states.some((x) => x.state === 'SPENT')) stale.push(k);
     }
     assert.deepEqual(stale, [], `loads after which B counts a spent proof as spendable, of A's writes ${writes.join(' ')}`);
+  });
+
+  /** A store over a tab's copy whose proof writes fail while `full.on` (no room for them). */
+  const fullFor = (t: Tab, full: { on: boolean }): ProofStore => {
+    const st = t.store(KEY);
+    const e = st.entries!;
+    return {
+      ...st,
+      entries: {
+        ...e,
+        set: (id, d) => {
+          if (full.on && id.startsWith('p:')) throw Object.assign(new Error('the quota has been exceeded'), { name: 'QuotaExceededError' });
+          e.set(id, d);
+        },
+      },
+    };
+  };
+  /** A payment whose answer is lost, the mint not answering after: left recorded, and the page goes. */
+  const leftBehind = async (a: ViewerWallet) => {
+    const m = mintHooks({
+      '/v1/swap': async (go) => (await go(), Promise.reject(new TypeError('fetch failed (the answer was lost)'))),
+      '/v1/restore': () => Promise.reject(new TypeError('fetch failed')),
+    });
+    try {
+      await assert.rejects(a.pay(20));
+    } finally {
+      m.restore();
+    }
+    a.pageGone();
+  };
+  /** Rooms (r:) without their record (o:) in a copy of storage. */
+  const orphans = (m: Map<string, string>) => [...m.keys()].filter((k) => k.startsWith(`${KEY}#r:`) && !m.has(`${KEY}#o:${k.slice(KEY.length + 3)}`));
+
+  it('no copy of storage, at any point of the writes, shows a room without its record: a payment finished, one left behind and taken back in another renderer, a take-back whose writes fail (item 8)', async () => {
+    const o = new Origin();
+    const seen = o.tab(); // gets every write, in the order the browser applied them
+    const tA = o.tab();
+    const a = await ViewerWallet.open(MINT, { store: tA.store(KEY) });
+    await a.topUp(100);
+    await a.pay(10);
+    await leftBehind(a);
+    const tB = o.tab();
+    const full = { on: true };
+    const b = await ViewerWallet.open(MINT, { store: fullFor(tB, full) });
+    assert.ok(b.interruptedBalance > 0, 'precondition: left behind');
+    assert.equal(await b.takeBackInterrupted(), 0, 'precondition: no room for its proofs');
+    full.on = false;
+    assert.ok((await b.takeBackInterrupted()) > 0);
+    const writes = seen.inbox.map(([k, v]) => `${v === null ? '-' : '+'}${k.slice(KEY.length + 1, KEY.length + 3)}`);
+    assert.ok(writes.join(' ').includes('-r: +r:'), `precondition: a take-back put its room back, of ${writes.join(' ')}`);
+    const bad: number[] = [];
+    const m = new Map(seen.copy);
+    seen.inbox.forEach(([k, v], i) => {
+      v === null ? m.delete(k) : m.set(k, v);
+      if (orphans(m).length) bad.push(i + 1);
+    });
+    assert.deepEqual(bad, [], `points at which a copy shows a room without its record, of the writes ${writes.join(' ')}`);
+  });
+
+  it('a take-back acting on a copy behind another renderer\'s, whose writes then fail, puts back a room whose record is gone: the next load frees it (item 8)', async () => {
+    const o = new Origin();
+    const tA = o.tab();
+    const a = await ViewerWallet.open(MINT, { store: tA.store(KEY) });
+    await a.topUp(100);
+    await leftBehind(a);
+    o.settle();
+    const tB = o.tab();
+    const tC = o.tab();
+    const full = { on: true };
+    const b = await ViewerWallet.open(MINT, { store: tB.store(KEY) });
+    const c = await ViewerWallet.open(MINT, { store: fullFor(tC, full) });
+    o.settle();
+    // B takes it back; C's copy does not get B's writes (B4), and C has no room for the proofs.
+    assert.ok((await b.takeBackInterrupted()) > 0);
+    await c.takeBackInterrupted();
+    assert.equal(orphans(o.shared).length, 1, 'precondition: a room without its record, as the auditor suspected');
+    o.settle();
+    await ViewerWallet.open(MINT, { store: o.tab().store(KEY) });
+    assert.deepEqual(orphans(o.shared), [], 'freed by the next load');
+  });
+
+  it('a room without its record is freed at load only when no tab holds its operation\'s lock (item 8)', async () => {
+    const o = new Origin();
+    const op = 'ab'.repeat(12);
+    o.shared.set(`${KEY}#r:${op}`, '.'.repeat(700));
+    const release = await holdLock(`ppk-op:${op}`);
+    await ViewerWallet.open(MINT, { store: o.tab().store(KEY) });
+    assert.equal(orphans(o.shared).length, 1, 'kept: its tab may still free it itself');
+    release?.();
+    await ViewerWallet.open(MINT, { store: o.tab().store(KEY) });
+    assert.deepEqual(orphans(o.shared), [], 'freed');
   });
 });

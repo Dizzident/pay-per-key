@@ -397,7 +397,9 @@ async function settleOp(wallet: Wallet, e: Entries, id: string, fromWords = fals
     });
   } catch (err) {
     for (const k of wrote) e.remove(k);
-    if (padding !== null)
+    // Its room back only with its record (item 8): a room without one is kept by nothing and freed by nothing but
+    // the load (open). This copy may still show a record another renderer has removed (B4); the load frees that.
+    if (padding !== null && e.get(id) !== null)
       try {
         e.set(room, padding);
       } catch {
@@ -560,6 +562,18 @@ export class ViewerWallet {
         const left = held === undefined ? (now - rec.at > ORPHAN_AFTER ? leftBehind(id) : undefined) : held.ran ? held.value : undefined;
         if (!left) continue;
         interrupted.set(id, { rec: left, inputs: deserializeProofs(list).filter((p) => left.inputs.includes(p.secret)) });
+      }
+      // A room whose record is gone is freed (item 8): a take-back that acted on a copy of storage behind another
+      // renderer's can put it back after that one finished the operation (B4), and nothing else would free it. A
+      // record is written before its room and removed after it, and never written again, so no copy, however far
+      // behind, shows a room without its record otherwise; only while the operation's tab holds its lock can it put
+      // the room back (saveEntries) and free it later itself.
+      for (const id of [...e.all().keys()].filter((k) => k.startsWith('r:'))) {
+        const op = id.slice(2);
+        if (e.get(opEntry(op)) !== null) continue;
+        await ifFree(OP_LOCK + op, async () => {
+          if (e.get(opEntry(op)) === null) e.remove(id);
+        }).catch(() => undefined);
       }
       const w = new ViewerWallet(
         wallet,
@@ -1005,7 +1019,7 @@ export class ViewerWallet {
       for (const s of written) e.remove(proofEntry(s));
       for (const id of done) {
         const room = this.ops.get(id)!.room;
-        if (room)
+        if (room && e.get(opEntry(id)) !== null)
           try {
             e.set(roomEntry(id), room);
           } catch {
