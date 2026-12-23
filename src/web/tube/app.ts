@@ -1088,6 +1088,17 @@ function network() {
     tubeMints && tubeMints.mints.length > 1
       ? tubeMints.panel(() => (refreshBalance(), network()))
       : h('p', {}, `Mint: ${config.mint} (test mint; its Lightning invoices settle themselves). Balance: ${wallet?.balance ?? '–'} sat. `, h('button', { class: 'secondary', onclick: async () => (await wallet?.clear(), refreshBalance(), network()) }, 'Empty wallet')),
+    // Payments or top-ups a page left unfinished (audit Q2): they wait, as left-over channels do, until the viewer says.
+    ...(tubeMints?.interrupted
+      ? [
+          h(
+            'p',
+            { class: 'muted small' },
+            `${tubeMints.interrupted} sat are set aside by a payment or top-up that was interrupted (the page went, or the mint did not answer, before its result was saved). They are not taken back by themselves: taking them back asks the mint what became of that payment, which tells the mint that whoever made it is back now.`,
+          ),
+          h('button', { class: 'secondary', onclick: async () => (await tubeMints?.takeBackInterrupted(), refreshBalance(), network()) }, 'Take it back'),
+        ]
+      : []),
     h('h2', {}, 'Paying'),
     mode('online', 'Per segment', '(a fresh ecash token for each key)'),
     mode('locked', 'Prepaid batch', '(one swap up front, locked to the creator; fewer fees, but unused keys stay locked for an hour)'),

@@ -59,6 +59,18 @@ export class TubeMints {
     for (const p of this.payers.values()) await p.settleOnLoad().catch(() => undefined);
   }
 
+  /** Set aside by payments or top-ups a page left unfinished (audit Q2), at every mint: taken back only at the viewer's word. */
+  get interrupted() {
+    return this.mints.reduce((t, m) => t + this.wallets.get(m)!.interruptedBalance, 0);
+  }
+
+  /** Take back every interrupted payment or top-up, at every mint (ViewerWallet.takeBackInterrupted). */
+  async takeBackInterrupted() {
+    let back = 0;
+    for (const m of this.mints) back += await this.wallets.get(m)!.takeBackInterrupted().catch(() => 0);
+    return back;
+  }
+
   get inChannels() {
     return [...this.payers.values()].reduce((t, p) => t + p.lockedRemaining, 0);
   }
@@ -69,7 +81,8 @@ export class TubeMints {
     const spread = this.mints.filter((m) => this.wallets.get(m)!.balance > 0).length;
     // Given by the mint, not stored yet (storage full, audit Q2): in this tab only until there is room.
     const unsaved = this.mints.reduce((t, m) => t + this.wallets.get(m)!.unsavedBalance, 0);
-    return `${this.wallets.balance}${held ? ` (+${held} in channels)` : ''}${unsaved ? ` (+${unsaved} not saved yet: storage full)` : ''}${spread > 1 ? ` at ${spread} mints` : ''}`;
+    const aside = this.interrupted;
+    return `${this.wallets.balance}${held ? ` (+${held} in channels)` : ''}${unsaved ? ` (+${unsaved} not saved yet: storage full)` : ''}${aside ? ` (+${aside} set aside by an interrupted payment)` : ''}${spread > 1 ? ` at ${spread} mints` : ''}`;
   }
 
   get prefer() {

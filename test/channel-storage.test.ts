@@ -3,8 +3,10 @@
  * forgotten, as one given away is; nothing about the viewing stays on the
  * device, and storage does not fill with closed channels. Kept only while
  * a later recovery needs it: when the wallet could not store the change
- * (storage full, Q2), until it has, or, if the page goes first, until the
- * next load has fetched the change from the mint again.
+ * (storage full, Q2), until it has, or, if the page goes first, until
+ * "Close all" has fetched the change from the mint again (not the next load
+ * by itself: that would tell the mint the viewer is back, as a left-over
+ * channel's would).
  * Needs the test mint.
  */
 import { describe, it, before, after } from 'node:test';
@@ -77,7 +79,7 @@ describe('closed channels are forgotten (audit Q1; needs the test mint)', { skip
     await cs.save(`[${rec('c', 'closed')},${rec('d', 'open')}]`);
     const w = await ViewerWallet.open(MINT, { store: q.store() });
     const p = await ChannelPayer.load(w, cs);
-    assert.deepEqual([...cs.m.keys()].sort(), ['b'.repeat(64), 'd'.repeat(64)]);
+    assert.deepEqual([...cs.m.keys()].filter((k) => k !== '!moved').sort(), ['b'.repeat(64), 'd'.repeat(64)], 'the one moved from the single entry recorded as moved (M1)');
     assert.deepEqual(p.list().map((c) => c.state), ['open', 'open']);
   });
 
@@ -107,9 +109,9 @@ describe('closed channels are forgotten (audit Q1; needs the test mint)', { skip
     assert.deepEqual([...d.cs.m.keys()], [], 'the wallet stored the change: the channel is forgotten');
   });
 
-  it('storage full when the change comes back and the page goes before it is stored: the next load fetches the change from the mint', async () => {
+  it('storage full when the change comes back and the page goes before it is stored: kept; "Close all" fetches the change from the mint, not the load by itself', async () => {
     const d = await device();
-    assert.equal((await d.p.buy(ks.url, keyUrl(0), 1, WANT)).res.status, 200);
+    assert.equal((await d.p.buy(ks.url, keyUrl(0), 1, { ...WANT, scope: 'viewing' })).res.status, 200);
     await settleFull(d);
     const expected = d.w.balance + d.w.unsavedBalance;
     d.w.pageGone();
@@ -118,8 +120,14 @@ describe('closed channels are forgotten (audit Q1; needs the test mint)', { skip
     const w = await ViewerWallet.open(MINT, { store: d.ws });
     const p = await ChannelPayer.load(w, d.cs);
     assert.equal(p.list().length, 1, 'kept for this');
+    assert.ok(p.leftOver > 0, 'counted as left over');
+    const before = w.balance;
     await p.settleOnLoad();
+    assert.equal(w.balance, before, 'not fetched at load: that would tell the mint and the key server the viewer of that viewing is back');
+    assert.equal(p.list().length, 1);
+    const r = await p.settle(); // "Close all"
     assert.equal(w.balance, expected, 'the change, from the mint');
+    assert.equal(r.returned, expected - before);
     assert.deepEqual([...d.cs.m.keys()], [], 'then forgotten');
     const states = await w.wallet.checkProofsStates((w as unknown as { proofs: Proof[] }).proofs);
     assert.ok(states.every((x) => x.state === 'UNSPENT'));

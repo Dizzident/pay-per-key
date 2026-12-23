@@ -680,10 +680,16 @@ export class ChannelPayer {
    * channels, nothing else). `includeScoped: false`: leave every scoped
    * channel alone (see settleOnLoad). Without either ("Close all"), the
    * channels of viewings live now, in this tab or another, are left alone
-   * (their Web Locks are held: lib/viewing-lock.ts).
+   * (their Web Locks are held: lib/viewing-lock.ts), and change a page could
+   * not store before it went is fetched from the mint again (`unstored`).
    */
   settle(keyServer?: string, opts: { dueWithin?: number; scope?: string; includeScoped?: boolean } = {}): Promise<{ closed: number; returned: number; peers: string[] }> {
-    return this.serial(() => this.settleNow(keyServer, opts));
+    return this.serial(async () => {
+      const all = keyServer === undefined && opts.scope === undefined && opts.includeScoped !== false && opts.dueWithin === undefined;
+      const fetched = all ? await this.recoverUnstored(true) : 0;
+      const r = await this.settleNow(keyServer, opts);
+      return { ...r, returned: r.returned + fetched };
+    });
   }
 
   /**
@@ -698,7 +704,7 @@ export class ChannelPayer {
    */
   settleOnLoad(): Promise<{ closed: number; returned: number }> {
     return this.serial(async () => {
-      await this.recoverUnstored();
+      await this.recoverUnstored(false);
       await this.refreshNow({ includeScoped: false });
       return this.settleNow(undefined, { includeScoped: false });
     });
@@ -710,8 +716,9 @@ export class ChannelPayer {
    * the device. If the wallet could not store that money (storage full,
    * audit Q2), the channel is kept, closed and marked `unstored`, with the
    * outputs it takes to fetch the money from the mint again, until the
-   * wallet has stored it (walletStored); if the page goes first, the next
-   * load fetches it (recoverUnstored).
+   * wallet has stored it (walletStored); if the page goes first, it is
+   * fetched from the mint again later (recoverUnstored): a viewing's only
+   * by "Close all", as its left-over channels are.
    */
   private async retire(s: Stored) {
     s.state = 'closed';
@@ -741,22 +748,29 @@ export class ChannelPayer {
    * wallet stored their money: it is fetched from the mint again (NUT-09
    * restore of the sweep's or refund's own outputs: the mint sees only
    * blinded messages it signed in that sweep), added as it is (it was never
-   * spendable, so never spent), and the channel forgotten. Not one a live
-   * tab keeps (its lock is held); without Web Locks, only one a day old.
-   * The mint not answering leaves it for the next load.
+   * spendable, so never spent), and the channel forgotten. That tells the
+   * mint, and the key server with it, that the viewer of that viewing is
+   * back: a viewing's (`scoped`) only by "Close all", as for its left-over
+   * channels. Not one a live tab keeps (its lock is held); without Web
+   * Locks, only one a day old. The mint not answering leaves it. Returns the
+   * value fetched.
    */
-  private async recoverUnstored() {
+  private async recoverUnstored(scoped: boolean): Promise<number> {
     const now = Math.floor(Date.now() / 1000);
-    for (const s of this.channels.filter((c) => c.state === 'closed' && c.unstored !== undefined && !this.awaiting.has(c.channel_id))) {
+    let fetched = 0;
+    for (const s of this.channels.filter((c) => c.state === 'closed' && c.unstored !== undefined && !this.awaiting.has(c.channel_id) && (scoped || c.scope === undefined))) {
       const fetchBack = async () => {
         const sender = this.sender(s);
         const proofs = s.status === 'refunded' ? await sender.refundProofs(this.wallet.wallet) : await sender.sweptProofs(this.wallet.wallet);
+        const before = this.wallet.balance + (this.wallet.unsavedBalance ?? 0);
         if (proofs?.length) await this.wallet.add(proofs);
+        fetched += this.wallet.balance + (this.wallet.unsavedBalance ?? 0) - before;
         await this.retire(s);
       };
       const free = await ifFree(UNSTORED_LOCK + s.channel_id, () => fetchBack().catch(() => undefined)).catch(() => undefined);
       if (free === undefined && now - s.unstored! > UNSTORED_ORPHAN_AFTER) await fetchBack().catch(() => undefined);
     }
+    return fetched;
   }
 
   /** Open channels of a scope (a viewing), by id, oldest first. */
@@ -907,7 +921,10 @@ export class ChannelPayer {
    * since (audit R4).
    */
   get leftOver() {
-    return this.current().filter((s) => (s.state === 'open' || s.state === 'closed-remote') && s.scope !== undefined).reduce((t, s) => t + s.params.capacity - this.used(s), 0);
+    // (And a closed one whose change a page could not store before it went: "Close all" fetches it.)
+    return this.current()
+      .filter((s) => (s.state === 'open' || s.state === 'closed-remote' || (s.state === 'closed' && s.unstored !== undefined && !this.awaiting.has(s.channel_id))) && s.scope !== undefined)
+      .reduce((t, s) => t + s.params.capacity - this.used(s), 0);
   }
 
   /** `only`: one given channel (checkGiven): the mint alone is asked, never the receiver. */

@@ -260,7 +260,8 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           // (Half of A: its channel, sized for the rest of A, has room left for B.)
           await watch(me, 'A', videos[0]!, { scope: 'creator', keys: 2 });
           await watch(me, 'B', videos[1]!, { scope: 'creator', keys: 2, settle: true });
-          assert.equal(me.payer().list().length, 1, 'one channel for both');
+          assert.equal(me.store.ever.size, 1, 'one channel for both');
+          assert.deepEqual(me.payer().list(), [], 'closed at the end of B, then forgotten (audit Q1)');
         });
         assert.deepEqual(r.ks, ['A-B']);
         assert.deepEqual(r['ks+mint'], ['A-B']);
@@ -273,7 +274,9 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           await watch(me, 'A', videos[0]!, { keys: 1, settle: true });
           await ks.uploadToTower();
           await watch(me, 'B', videos[1]!, { settle: true });
-          assert.deepEqual(me.payer().list().map((c) => c.mode), rerandomized ? ['rerandomized', 'rerandomized'] : ['ordinary', 'ordinary']);
+          // Closed and forgotten (audit Q1): every channel the device ever stored.
+          assert.deepEqual([...me.store.ever.values()].map((c) => c.params.commitment_mode ?? 'ordinary'), rerandomized ? ['rerandomized', 'rerandomized'] : ['ordinary', 'ordinary']);
+          assert.deepEqual(me.payer().list(), []);
           // Past the idle time: a closed channel is still never handed over.
           await sleep(TOWER_IDLE_SEC * 1000 + 100);
           await ks.uploadToTower();

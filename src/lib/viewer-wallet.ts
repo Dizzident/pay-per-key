@@ -164,8 +164,8 @@ const meltEntry = (quote: string) => `m:${quote}`;
  * a channel's: only to ask the mint whether it signed them), the inputs it
  * spends, and room for its result. Written before the request, so a full
  * storage stops the operation before the mint acts; removed once its
- * proofs are stored. One left behind by a page that went is settled with
- * the mint at the next load (recoverOps).
+ * proofs are stored. One left behind by a page that went waits, its
+ * inputs set aside, until the viewer takes it back (takeBackInterrupted).
  */
 interface OpRecord {
   at: number;
@@ -224,49 +224,49 @@ async function restoreSigned(wallet: Wallet, own: OutputData[], probe: Serialize
   return { own: proofs, signed: byB.size };
 }
 
-/**
- * Operations written down whose page went before they were finished
- * (audit Q2): the mint says what happened. Signed: the operation happened,
- * so its outputs are this wallet's (added as they are: the mint has seen
- * only their blinded messages) and its inputs are spent. Not signed: it
- * never happened, and its inputs are still ours. Only one whose lock is
- * free (its page has gone); without Web Locks, only one a day old. The
- * mint not answering leaves it for the next load.
- */
-async function recoverOps(wallet: Wallet, e: Entries) {
-  const now = Math.floor(Date.now() / 1000);
+/** Every operation written down in the store (OpRecord), by entry id. */
+function readOps(e: Entries): Map<string, OpRecord> {
+  const out = new Map<string, OpRecord>();
   for (const [id, data] of e.all()) {
     if (!id.startsWith('o:')) continue;
-    let rec: OpRecord;
     try {
-      rec = JSON.parse(data) as OpRecord;
+      out.set(id, JSON.parse(data) as OpRecord);
     } catch {
-      continue;
+      /* unreadable: skipped */
     }
-    const settle = async () => {
-      if (e.get(id) === null) return; // another tab settled it
-      const r = await restoreSigned(
-        wallet,
-        rec.outputs.map((o) => OutputData.deserialize(o)),
-        rec.others,
-      );
-      if (r.signed) {
-        if (r.own.some((p) => !p)) throw new Error('the mint signed only some of the outputs');
-        // Its room is let go of, then its proofs written, then it goes: a crash in between leaves it to settle again.
-        e.set(id, JSON.stringify({ ...rec, room: undefined }));
-        const proofs = r.own as Proof[];
-        const one = serializeProofs(proofs);
-        proofs.forEach((p, i) => e.get(proofEntry(p.secret)) === null && e.set(proofEntry(p.secret), one[i]!));
-        for (const s of rec.inputs) e.remove(proofEntry(s));
-      }
-      e.remove(id);
-    };
-    const free = await ifFree(OP_LOCK + id.slice(2), () => settle().catch(() => undefined)).catch(() => undefined);
-    if (free === undefined && now - rec.at > ORPHAN_AFTER) await settle().catch(() => undefined);
   }
+  return out;
 }
 
-/** A wallet's proofs and Lightning payments in flight, from its entries. */
+/**
+ * Settle an operation a page left unfinished, with the mint (audit Q2).
+ * Signed: it happened, so its outputs are this wallet's (stored as they
+ * are: the mint has seen only their blinded messages) and its inputs are
+ * spent. Not signed: it never happened, and its inputs are still ours.
+ * Undefined: another tab has settled it already. Throws if the mint does
+ * not answer (it stays for later).
+ */
+async function settleOp(wallet: Wallet, e: Entries, id: string, rec: OpRecord): Promise<{ signed: Proof[] } | { unsigned: true } | undefined> {
+  if (e.get(id) === null) return undefined;
+  const r = await restoreSigned(
+    wallet,
+    rec.outputs.map((o) => OutputData.deserialize(o)),
+    rec.others,
+  );
+  if (!r.signed) {
+    e.remove(id);
+    return { unsigned: true };
+  }
+  if (r.own.some((p) => !p)) throw new Error('the mint signed only some of the outputs');
+  // Its proofs written, then its inputs and it go: a crash in between leaves it to settle again.
+  const proofs = r.own as Proof[];
+  const one = serializeProofs(proofs);
+  proofs.forEach((p, i) => e.get(proofEntry(p.secret)) === null && e.set(proofEntry(p.secret), one[i]!));
+  for (const s of rec.inputs) e.remove(proofEntry(s));
+  e.remove(id);
+  return { signed: proofs };
+}
+
 /** The entry that records what was moved from the single entry into entries (moveOnce). */
 export const MOVED_ENTRY = '!moved';
 /** An item's mark in MOVED_ENTRY: 64 bits of SHA-256 of its entry id, not the id (a proof's secret) itself. */
@@ -340,6 +340,8 @@ export class ViewerWallet {
   private readonly writes = { last: Promise.resolve() as Promise<unknown> };
   /** The mint's answers not stored yet (storage full, audit Q2): kept aside in this tab, never spent, written as soon as there is room. */
   private held: Proof[] = [];
+  /** Operations a page left unfinished, with their inputs (set aside: not in `proofs`), until takeBackInterrupted. */
+  private readonly interrupted = new Map<string, { rec: OpRecord; inputs: Proof[] }>();
   /** This tab's operations written down (OpRecord): the record without and with its room, and its lock. */
   private readonly ops = new Map<string, { bare: string; json: string; release?: () => void }>();
   /** Operations done: their records go once their proofs are written. */
@@ -382,10 +384,76 @@ export class ViewerWallet {
       const one = serializeProofs(old);
       const moved = moveOnce(e, [...old.map((p, i) => ({ id: proofEntry(p.secret), data: one[i]! })), ...pending.map((m) => ({ id: meltEntry(m.quote), data: JSON.stringify(m) }))]);
       if (saved && moved) await opts.store.save('');
-      await recoverOps(wallet, e);
       ({ list, pending } = readEntries(e));
+      // Operations written down and not finished (audit Q2): their inputs are not spendable here, whether another tab
+      // is doing one now or a page left it behind. One left behind (its tab's lock is free; without Web Locks, a day
+      // old) waits until the viewer takes it back: settling it at once would tell the mint that whoever made it is
+      // back now (as a viewing's left-over channel waits for "Close all"). Its room is let go of meanwhile.
+      const now = Math.floor(Date.now() / 1000);
+      const interrupted = new Map<string, { rec: OpRecord; inputs: Proof[] }>();
+      const aside = new Set<string>();
+      for (const [id, rec] of readOps(e)) {
+        for (const s of rec.inputs) aside.add(s);
+        const left = await ifFree(OP_LOCK + id.slice(2), async () => true).catch(() => undefined);
+        if (!(left?.ran ?? now - rec.at > ORPHAN_AFTER)) continue;
+        const inputs = deserializeProofs(list).filter((p) => rec.inputs.includes(p.secret));
+        interrupted.set(id, { rec, inputs });
+        if (rec.room !== undefined)
+          try {
+            e.set(id, JSON.stringify({ ...rec, room: undefined }));
+          } catch {
+            /* smaller: cannot fail for room */
+          }
+      }
+      const w = new ViewerWallet(
+        wallet,
+        mintUrl,
+        unit,
+        deserializeProofs(list).filter((p) => !aside.has(p.secret)),
+        opts.store,
+        pending,
+      );
+      for (const [id, x] of interrupted) w.interrupted.set(id, x);
+      return w;
     }
     return new ViewerWallet(wallet, mintUrl, unit, deserializeProofs(list), opts.store, pending);
+  }
+
+  /**
+   * Value set aside by payments or top-ups a page left unfinished (audit
+   * Q2): their inputs, until the viewer takes them back.
+   */
+  get interruptedBalance(): number {
+    return [...this.interrupted.values()].reduce((t, x) => t + total(x.inputs), 0);
+  }
+
+  /**
+   * Settle, with the mint, every payment or top-up a page left unfinished:
+   * what the mint signed (NUT-09 restore of that operation's own outputs)
+   * comes back, or, if it never acted, the inputs do. Only at the viewer's
+   * word: it tells the mint that whoever made those operations is back now,
+   * and that they are one viewer. The mint not answering leaves them.
+   * Returns the value back.
+   */
+  takeBackInterrupted(): Promise<number> {
+    return this.serial(async () => {
+      const e = this.store?.entries;
+      if (!e) return 0;
+      let back = 0;
+      for (const [id, { rec, inputs }] of [...this.interrupted]) {
+        const settle = async () => {
+          const r = await settleOp(this.wallet, e, id, rec);
+          this.interrupted.delete(id);
+          const add = r && 'signed' in r ? r.signed : r ? inputs : [];
+          for (const p of add) this.baseProofs.add(p.secret);
+          this.proofs.push(...add);
+          back += total(add);
+        };
+        const free = await ifFree(OP_LOCK + id.slice(2), () => settle().catch(() => undefined)).catch(() => undefined);
+        if (free === undefined) await settle().catch(() => undefined); // no Web Locks: a day old already
+      }
+      return back;
+    });
   }
 
   /** Value held aside in Lightning payments the mint has not settled or failed yet (see settlePending). */
@@ -460,9 +528,9 @@ export class ViewerWallet {
 
   /**
    * Whether the mint acted cannot be told now (it does not answer, even
-   * asked again): the record stays for the next load to settle with the
-   * mint (recoverOps), and its inputs are set aside here (not spent again,
-   * not removed from storage). Without a record (a file store), they stay
+   * asked again): the record stays, for the viewer to take back later
+   * (takeBackInterrupted, from the next load), and its inputs are set aside
+   * here (not spent again, not removed from storage). Without a record (a file store), they stay
    * spendable, as before.
    */
   private leaveOp(op: string | undefined, inputs: Proof[]) {
@@ -576,7 +644,7 @@ export class ViewerWallet {
 
   /**
    * The page goes (a browser drops its locks with it): this tab's
-   * operations not finished are left to the next load (recoverOps), and
+   * operations not finished are left behind (takeBackInterrupted), and
    * nothing more is retried. For Node, where a test or script that models a
    * page load has no page to lose (as KeySession.pageGone).
    */
@@ -668,6 +736,8 @@ export class ViewerWallet {
     const e = this.store?.entries;
     if (!e) return;
     const gone = new Set([...this.baseProofs].filter((s) => e.get(proofEntry(s)) === null));
+    // Inputs of another tab's operation written down since (being spent now, or left behind): not ours to spend or remove.
+    for (const [id, rec] of readOps(e)) if (!this.ops.has(id.slice(2)) && !this.done.has(id.slice(2))) for (const s of rec.inputs) if (this.baseProofs.has(s)) gone.add(s);
     if (gone.size) {
       this.proofs = this.proofs.filter((p) => !gone.has(p.secret));
       for (const s of gone) this.baseProofs.delete(s);

@@ -6,8 +6,11 @@
  *  - the room kept is enough for its result;
  *  - if the room was taken after all, its result stays in the tab (not
  *    spent), the viewer is told, and it is written once there is room;
- *  - an answer lost, or a page that goes before the write: the next load
- *    asks the mint (NUT-09) and takes what it signed.
+ *  - an answer lost: the same call asks the mint (NUT-09) and takes what
+ *    it signed; if the mint does not answer, or the page goes before the
+ *    write, the operation's inputs are set aside and it waits until the
+ *    viewer takes it back (asking the mint later tells it that whoever made
+ *    it is back, as a left-over channel's "Close all" does).
  * Needs the test mint.
  */
 import { describe, it } from 'node:test';
@@ -104,7 +107,8 @@ describe('a full storage and lost answers (audit Q2; needs the test mint)', { sk
     // Another tab loads meanwhile: the live tab's record is left alone.
     const other = await ViewerWallet.open(MINT, { store: st });
     assert.equal(records(st).length, 1, "another tab does not settle a live tab's operation");
-    void other;
+    assert.equal(other.interruptedBalance, 0, 'nor offer it as interrupted');
+    assert.equal(other.balance, w.balance, 'and does not count its inputs as spendable');
     // Room again.
     st.limit = Infinity;
     assert.equal(await w.saveUnsaved(), true);
@@ -118,7 +122,7 @@ describe('a full storage and lost answers (audit Q2; needs the test mint)', { sk
     assert.ok(st2.every((x) => x.state === 'UNSPENT'));
   });
 
-  it('the page goes after the mint acted, before its result could be stored: the next load takes the change from the mint', async () => {
+  it('the page goes after the mint acted, before its result could be stored: the next load sets it aside; taken back from the mint at the viewer’s word', async () => {
     const st = quotaStore();
     const w = await ViewerWallet.open(MINT, { store: st });
     await w.topUp(200);
@@ -129,14 +133,20 @@ describe('a full storage and lost answers (audit Q2; needs the test mint)', { sk
     w.pageGone();
     st.limit = Infinity;
     const next = await ViewerWallet.open(MINT, { store: st });
+    assert.equal(records(st).length, 1, 'not settled by itself: that would tell the mint its maker is back');
+    assert.equal(next.balance, w.balance, 'its inputs set aside');
+    assert.ok(next.interruptedBalance > 0);
+    assert.equal(await next.takeBackInterrupted(), change, 'the viewer takes it back');
     assert.deepEqual(records(st), [], 'settled with the mint');
+    assert.equal(next.interruptedBalance, 0);
     assert.equal(next.balance, w.balance + change, 'the change is back, from the mint');
+    assert.equal((await ViewerWallet.open(MINT, { store: st })).balance, next.balance, 'and stored');
     assert.ok(next.balance + sum(paid) < 200 && next.balance + sum(paid) >= 200 - 2, `200 = what is left + the payment + the swap's fee: ${next.balance} + ${sum(paid)}`);
     const states = await next.wallet.checkProofsStates((next as unknown as { proofs: Proof[] }).proofs);
     assert.ok(states.every((x) => x.state === 'UNSPENT'), 'and no spent input listed');
   });
 
-  it('the answer lost and the mint not answering after: the inputs are set aside, and the next load takes the change from the mint', async () => {
+  it('the answer lost and the mint not answering after: the inputs are set aside, and the change is taken back from the mint later', async () => {
     const st = quotaStore();
     const w = await ViewerWallet.open(MINT, { store: st });
     await w.topUp(200);
@@ -146,6 +156,8 @@ describe('a full storage and lost answers (audit Q2; needs the test mint)', { sk
     assert.ok(w.balance < 200, 'its inputs are set aside here (not offered again)');
     // The next load: the mint signed it, so the change is ours and the inputs are spent.
     const next = await ViewerWallet.open(MINT, { store: st });
+    assert.ok(next.interruptedBalance > 0, 'set aside at the next load too');
+    assert.ok((await next.takeBackInterrupted()) > 0);
     assert.deepEqual(records(st), []);
     const held = (next as unknown as { proofs: Proof[] }).proofs;
     const states = await next.wallet.checkProofsStates(held);
@@ -155,12 +167,15 @@ describe('a full storage and lost answers (audit Q2; needs the test mint)', { sk
     assert.equal(stored(st), held.length);
   });
 
-  it('the request never reached the mint, and it cannot be asked: the next load finds nothing signed, and the inputs are still there', async () => {
+  it('the request never reached the mint, and it cannot be asked: taken back later, the mint signed nothing, and the inputs are still there', async () => {
     const st = quotaStore();
     const w = await ViewerWallet.open(MINT, { store: st });
     await w.topUp(200);
     await assert.rejects(withMint({ '/v1/swap': lost, '/v1/restore': lost }, () => w.pay(20)));
     const next = await ViewerWallet.open(MINT, { store: st });
+    const aside = next.interruptedBalance;
+    assert.ok(aside > 0 && next.balance === 200 - aside);
+    assert.equal(await next.takeBackInterrupted(), aside);
     assert.deepEqual(records(st), []);
     assert.equal(next.balance, 200, 'nothing was spent');
   });
