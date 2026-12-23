@@ -32,7 +32,7 @@ import { StateDb, deterministicWallet } from '../../lib/state-db.ts';
 import { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import { attachOhttpGateway } from '../../lib/ohttp-gateway.ts';
 import { startOhttpRelay } from '../../lib/ohttp-relay.ts';
-import { ChannelPayer } from '../../lib/channel-payer.ts';
+import { ChannelPayer, ShortOfFunds } from '../../lib/channel-payer.ts';
 import { pinTags } from '../../lib/ohttp.ts';
 import { pubkeyOf, sign, type NostrEvent, type RelayPool } from '../nostr.ts';
 import { startStorage } from '../storage.ts';
@@ -469,7 +469,9 @@ export async function startSearchNode(o: SearchNodeOptions) {
      * Pay each relay owed at least 1 sat, by channel from this node's purse,
      * to the node whose offer names that relay (`offers`). Meant to run in
      * batches (hourly, say), so a payment's timing says nothing of any one
-     * search. Returns what was paid.
+     * search. Returns what was paid. A relay whose channel this node's
+     * purse cannot fund now (ShortOfFunds) is skipped and logged: what this
+     * node owes it waits for the next batch, and the batch goes on.
      */
     settleRelays: async (offers: { url: string; event: NostrEvent }[]): Promise<{ relay: string; paid: number }[]> => {
       payer ??= await ChannelPayer.load(purse);
@@ -483,7 +485,16 @@ export async function startSearchNode(o: SearchNodeOptions) {
         });
         if (!to) continue;
         const relayUrl = to.event.tags.find((t) => t[0] === 'relay')![1]!;
-        const { res } = await payer.buy(to.url, `${to.url}/dsearch/relay-fee/${amount}/${randomBytes(8).toString('hex')}`, amount, { capacity: Math.max(64, amount * 16), lifetime: 7 * 86_400 });
+        let res: Response;
+        try {
+          ({ res } = await payer.buy(to.url, `${to.url}/dsearch/relay-fee/${amount}/${randomBytes(8).toString('hex')}`, amount, { capacity: Math.max(64, amount * 16), lifetime: 7 * 86_400 }));
+        } catch (e) {
+          // This node's purse cannot open that relay's channel: nothing was paid or signed. What it owes
+          // that relay waits for the next batch; the other relays are paid now.
+          if (!(e instanceof ShortOfFunds)) throw e;
+          log(`${o.name}: could not pay relay ${relayUrl} now: ${e.message}; ${amount} sat kept for the next batch`);
+          continue;
+        }
         if (!res.ok) {
           log(`${o.name}: could not pay relay ${relayUrl}: ${res.status} ${await res.text()}`);
           continue;
