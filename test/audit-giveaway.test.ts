@@ -58,29 +58,36 @@ describe('audit: give-away (needs the test mint)', { skip: !mintUp && `no mint a
     new KeySession({ ...video.signed.manifest, keyServer: ks.url }, `${files.url}/content/${video.contentId}/manifest.json`, wallet, { budget: 1000, mode: 'channel', channels: payer, onEvent: () => undefined });
 
   it('G1: in a long viewing cut short, the give-away of the channel with money left in it reaches the key server', { skip: !browserThere && `no browser at ${BROWSER}` }, async () => {
-    // (a) Full channels stay on the give-away list for the whole viewing (the app's own KeySession and ChannelPayer).
+    // (a) A long viewing cut short (the app's own KeySession and ChannelPayer): several channels, all of
+    // them full but the newest, which still has keys left, the only one whose give-away matters. The
+    // property, not the channel sizes (16, 16, 8 on b9aa5a3; 16, 16, 16 since 24e92ce). Since ef5017c (F5)
+    // the full ones are forgotten at pagehide with nothing sent; on b9aa5a3 every one was sent.
     const wallet = await ViewerWallet.open(MINT);
     await wallet.topUp(80);
     const payer = await ChannelPayer.load(wallet, memoryStore());
     const s = session(wallet, payer);
     for (let i = 0; i < 37; i++) await s.buyKey(i);
     const listed = s.viewingChannels().map((c) => payer.list().find((x) => x.channelId === c.channelId)!);
+    const last = listed.at(-1)!;
     assert.deepEqual(
-      listed.map((c) => [c.capacity, c.used]),
-      [
-        [16, 16],
-        [16, 16],
-        [16, 5],
-      ],
-      'every channel of the viewing is armed and fired at pagehide, the full ones first',
+      {
+        channels: listed.length > 1,
+        allButLastFull: listed.slice(0, -1).every((c) => c.used === c.capacity),
+        lastHasKeysLeft: last.used < last.capacity,
+        keysUsed: listed.reduce((t, c) => t + c.used, 0),
+      },
+      { channels: true, allButLastFull: true, lastHasKeysLeft: true, keysUsed: 37 },
+      `the viewing's channels (capacity, used): ${JSON.stringify(listed.map((c) => [c.capacity, c.used]))}`,
     );
-    const real = s.viewingChannels()[2]!;
+    const real = s.viewingChannels().at(-1)!;
     const [, init] = real.payer.giveAwayRequest(real.channelId);
     const realBody = String(init.body);
 
     // (b) At pagehide, in a real browser, the app's GiveAway and OHTTP client fire the give-aways of a
     // viewing with 31 channels (31 x 16 keys: about 33 minutes of 4-second segments, fewer with seeder
     // channels). Each request body is the size of a real one. Keepalive requests share a 64 KiB budget.
+    // Every modelled channel counts as having something left (no `left`), as b9aa5a3 treated them all:
+    // since F5 the app sends only channels with something left, so this is the budget's worst case.
     const N = 31;
     const closes: string[] = [];
     const target = createServer((req, res) => {
