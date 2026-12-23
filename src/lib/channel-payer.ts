@@ -1,6 +1,8 @@
 import type { Proof } from '@cashu/cashu-ts';
 import {
+  AmountRules,
   SpilmanSender,
+  keysetAmounts,
   keysetInfoFromWallet,
   normalizeMint,
   type CloseNotice,
@@ -16,7 +18,8 @@ import {
   type CloseReply,
   type CloseRequest,
 } from './channel-wire.ts';
-import type { ProofStore, ViewerWallet } from './viewer-wallet.ts';
+import { moveOnce, writeMerged, type Entries, type Merged, type ProofStore, type ViewerWallet } from './viewer-wallet.ts';
+import { holdLock, ifFree, lateWrites, liveViewings } from './viewing-lock.ts';
 
 export { closeMessage, verifyCloseRequest, type CloseReply } from './channel-wire.ts';
 
@@ -38,7 +41,26 @@ interface Stored extends SenderState {
   state: 'open' | 'closed-remote' | 'closed' | 'given';
   /** A given channel's check: not before this (unix seconds), after the channel's lifetime. */
   checkAfter?: number;
+  /**
+   * The last payment's request got no answer (a network error): the receiver
+   * may not have it. Its value counts as left (valueLeft), so a give-away
+   * still pays it: a full channel is given away rather than forgotten
+   * (audit RS4).
+   */
+  unconfirmed?: number;
+  /**
+   * Closed, but the wallet could not store what came back (storage full,
+   * audit Q2), since this moment (unix seconds): kept, with what it takes
+   * to fetch that money from the mint again, until the wallet has stored it
+   * (see retire). Every other closed channel is forgotten (audit Q1).
+   */
+  unstored?: number;
 }
+
+/** The Web Lock a tab holds on a channel it keeps for its wallet (unstored), so another tab leaves it alone (lib/viewing-lock.ts). */
+const UNSTORED_LOCK = 'ppk-unstored:';
+/** Without Web Locks, a channel kept for a wallet is taken for its page's only after this long (seconds). */
+const UNSTORED_ORPHAN_AFTER = 86_400;
 
 /** How a viewer wants a channel: its size, its lifetime, and how much to prepay with each signature. */
 export interface ChannelWant {
@@ -69,7 +91,19 @@ export interface ChannelPayerOptions {
    * or the receiver cannot do it).
    */
   commitmentMode?: 'auto' | CommitmentMode;
+  /**
+   * How long to wait for a key server's answer (ms, default 30 s) on what the
+   * payer's queue waits for: a channel's offer, its open, its status, its
+   * close. No answer counts as none (as a network error): a close then asks
+   * the mint, and what is left is for a later settle. So a key server that
+   * never answers cannot hold a viewing's settle, and its lock, for the
+   * page's life (audit FS6).
+   */
+  timeoutMs?: number;
 }
+
+/** ChannelPayerOptions.timeoutMs's default. */
+const KEY_SERVER_TIMEOUT_MS = 30_000;
 
 /**
  * The commitment mode for a new channel: what we want, what the mint
@@ -107,6 +141,18 @@ const MAX_CLOCK_GAP = 3600;
  */
 export class ChannelRefused extends Error {}
 
+const isCurrent = (x: unknown): x is Stored => typeof x === 'object' && x !== null && 'channel_id' in x && 'sender_secret_key' in x;
+/** Closed, and its money stored in the wallet: nothing about it is needed again (audit Q1). */
+const settled = (c: Stored) => c.state === 'closed' && c.unstored === undefined;
+
+/**
+ * The wallet cannot fund a whole channel (ChannelWant.capacity). Found
+ * before any request to the receiver, so it learns nothing: the viewing pays
+ * per key, as an online viewer does. A smaller channel ("halving", until
+ * 2026-12-22) would show the receiver and the mint a low balance.
+ */
+export class ShortOfFunds extends ChannelRefused {}
+
 /**
  * The viewer's side of payment channels (NUT-XX Spilman channels, see
  * src/lib/spilman): at most one open channel per receiver, opened on first
@@ -116,33 +162,261 @@ export class ChannelRefused extends Error {}
  */
 export class ChannelPayer {
   private readonly senders = new Map<string, SpilmanSender>();
+  /** Each channel as this payer last read or wrote it (JSON): one that differs now was changed here. */
+  private base = new Map<string, string>();
+  /** Channels this payer forgot (given away, checked, never funded): dropped from the store whoever else wrote them. */
+  private readonly forgotten = new Set<string>();
+  /** Set by forgetGiven until written: every channel kept for a check is dropped from the store, whichever tab kept it. */
+  private dropGiven = false;
+  /** Channels this payer keeps until its wallet has stored their money (unstored), with their locks' release. */
+  private readonly awaiting = new Map<string, (() => void) | undefined>();
+  private readonly writes = { last: Promise.resolve() as Promise<unknown> };
 
   private constructor(
     readonly wallet: ViewerWallet,
     private readonly channels: Stored[],
-    /** Entries in an older format, kept untouched (they are not used). */
-    private readonly legacy: unknown[],
     private readonly store?: ProofStore,
     private readonly opts: ChannelPayerOptions = {},
-  ) {}
+  ) {
+    for (const c of channels) this.base.set(c.channel_id, JSON.stringify(c));
+    // The wallet has stored everything again: the channels kept for it go (retire).
+    // (Tests that model only the store pass no wallet.)
+    wallet?.onStorage?.((problem) => problem === undefined && this.walletStored());
+  }
 
+  /**
+   * Entries in an older format are left in the store as they are (they are
+   * not used). With `entries` (the browser), each channel is an entry of its
+   * own; channels kept in the single entry (before entries) are moved into
+   * theirs first.
+   */
   static async load(wallet: ViewerWallet, store?: ProofStore, opts: ChannelPayerOptions = {}): Promise<ChannelPayer> {
     const saved = await store?.load();
     const all = saved ? (JSON.parse(saved) as unknown[]) : [];
-    const isCurrent = (x: unknown): x is Stored => typeof x === 'object' && x !== null && 'channel_id' in x && 'sender_secret_key' in x;
-    return new ChannelPayer(wallet, all.filter(isCurrent), all.filter((x) => !isCurrent(x)), store, opts);
+    const e = store?.entries;
+    if (!e || !store) {
+      // Closed channels from before (audit Q1) go at the first write.
+      const current = all.filter(isCurrent);
+      const p = new ChannelPayer(wallet, current.filter((c) => !settled(c)), store, opts);
+      for (const c of current.filter(settled)) p.forgotten.add(c.channel_id);
+      if (current.some(settled)) await p.save().catch(() => undefined);
+      return p;
+    }
+    // Channels kept in the single entry (before entries): each into its own entry, once (moveOnce, audit FS1): a tab
+    // still running the code from before cannot bring back one given away or forgotten since. A closed one is only marked.
+    const older = all.filter((c) => !isCurrent(c));
+    const moved = moveOnce(e, all.filter(isCurrent).map((c) => ({ id: c.channel_id, data: settled(c) ? undefined : JSON.stringify(c) })));
+    if (moved && all.length > older.length) await store.save(older.length ? JSON.stringify(older) : '');
+    const channels: Stored[] = [];
+    for (const [id, data] of e.all()) {
+      try {
+        const c = JSON.parse(data) as unknown;
+        if (!isCurrent(c)) continue;
+        // Closed and its money back (kept by an older version, or by a page that went mid-way): nothing left to keep (audit Q1).
+        if (settled(c)) e.remove(id);
+        else channels.push(c);
+      } catch {
+        /* unreadable: left as it is */
+      }
+    }
+    return new ChannelPayer(wallet, channels, store, opts);
   }
 
   private queue: Promise<unknown> = Promise.resolve();
-  /** Channel state changes run one at a time (two payments must not sign from the same old balance). */
+  /**
+   * Channel state changes run one at a time (two payments must not sign from
+   * the same old balance). Each starts from the store as it is now (see sync).
+   */
   private serial<T>(fn: () => Promise<T>): Promise<T> {
-    const p = this.queue.then(fn);
+    const p = this.queue.then(() => {
+      this.sync();
+      return fn();
+    });
     this.queue = p.catch(() => undefined);
     return p;
   }
 
-  private async save() {
-    await this.store?.save(JSON.stringify([...this.legacy, ...this.channels]));
+  /**
+   * How each channel this payer knows is stored now, if the store can be read
+   * at once (`entries`, or `read`): its JSON, or null if it is not stored any
+   * more (another tab forgot it: given away, checked). Undefined: cannot tell.
+   */
+  private storedNow(): ((id: string) => string | null) | undefined {
+    const e = this.store?.entries;
+    if (e) return (id) => e.get(id);
+    if (!this.store?.read) return undefined;
+    const byId = new Map<string, string>();
+    try {
+      const all = JSON.parse(this.store.read() ?? '[]') as unknown;
+      if (Array.isArray(all)) for (const c of all) if (isCurrent(c)) byId.set(c.channel_id, JSON.stringify(c));
+    } catch {
+      return undefined;
+    }
+    return (id) => byId.get(id) ?? null;
+  }
+
+  /**
+   * Take other tabs' changes to the channels this payer knows (audit
+   * 2026-12-22, R4): one another tab forgot (gave away, checked) is forgotten
+   * here too, and one it changed (given away and kept for a check, closed)
+   * takes that tab's version, unless this payer has changed it too. So no
+   * stale copy is shown, closed again or written back. Channels other tabs
+   * opened since this page loaded stay theirs.
+   */
+  private sync() {
+    const stored = this.storedNow();
+    if (!stored) return;
+    for (const c of [...this.channels]) {
+      const id = c.channel_id;
+      const was = this.base.get(id);
+      if (was === undefined) continue; // not written yet
+      const now = stored(id);
+      if (now === null) {
+        this.drop(c);
+        this.base.delete(id);
+      } else if (now !== was && JSON.stringify(c) === was) {
+        let next: unknown;
+        try {
+          next = JSON.parse(now);
+        } catch {
+          continue;
+        }
+        if (!isCurrent(next)) continue;
+        for (const k of Object.keys(c)) delete (c as unknown as Record<string, unknown>)[k];
+        Object.assign(c, next);
+        this.senders.delete(id); // rebuilt from the new state when next needed
+        this.base.set(id, now);
+      }
+    }
+  }
+
+  /** This payer's channels as stored now (see sync), without changing what it holds: for counting, outside its queue. */
+  private current(): Stored[] {
+    const stored = this.storedNow();
+    if (!stored) return this.channels;
+    return this.channels.flatMap((c) => {
+      const was = this.base.get(c.channel_id);
+      if (was === undefined) return [c];
+      const now = stored(c.channel_id);
+      if (now === null) return [];
+      if (now === was) return [c];
+      try {
+        const s = JSON.parse(now) as unknown;
+        return isCurrent(s) ? [s] : [c];
+      } catch {
+        return [c];
+      }
+    });
+  }
+
+  /** Forget a channel here (its keys too), whoever forgot it in the store. */
+  private drop(c: Stored) {
+    const i = this.channels.indexOf(c);
+    if (i >= 0) this.channels.splice(i, 1);
+    this.senders.delete(c.channel_id);
+    this.forgotten.add(c.channel_id);
+  }
+
+  /**
+   * Write this payer's changes to the store, never its whole list: other
+   * tabs keep their channels in the same entry (audit 2026-12-22, F6). What
+   * is stored now is read again; the channels this payer changed since it
+   * last read or wrote them replace their stored copies; the ones it opened
+   * are added; the ones it forgot are dropped; everything else stays as
+   * stored. With localStorage this all happens before save() returns, so a
+   * channel given away at pagehide leaves storage before its request goes.
+   */
+  private save(): Promise<void> {
+    if (!this.store) return Promise.resolve();
+    if (this.store.entries) {
+      try {
+        this.saveEntries(this.store.entries);
+        return Promise.resolve();
+      } catch (e) {
+        return Promise.reject(e);
+      }
+    }
+    return writeMerged(this.store, (current) => this.merged(current), this.writes);
+  }
+
+  /**
+   * With `entries`: each channel this payer changed is written to its own
+   * entry, each it forgot is removed; nothing else is touched. A channel
+   * another tab has forgotten since this payer last read or wrote it is not
+   * written back (R4): it is forgotten here too.
+   */
+  private saveEntries(e: Entries) {
+    const now = new Set<string>();
+    for (const c of [...this.channels]) {
+      const id = c.channel_id;
+      const json = JSON.stringify(c);
+      const was = this.base.get(id);
+      now.add(id);
+      if (json === was) continue;
+      if (was !== undefined && e.get(id) === null) {
+        this.drop(c);
+        this.base.delete(id);
+        now.delete(id);
+        continue;
+      }
+      e.set(id, json);
+      this.base.set(id, json);
+    }
+    for (const id of [...this.base.keys()])
+      if (!now.has(id)) {
+        e.remove(id);
+        this.base.delete(id);
+      }
+  }
+
+  private merged(current: string | null): Merged {
+    let stored: unknown[] = [];
+    try {
+      const all = current ? (JSON.parse(current) as unknown) : [];
+      if (Array.isArray(all)) stored = all;
+    } catch {
+      /* unreadable: what this payer holds is all there is */
+    }
+    const now = new Map(this.channels.map((c) => [c.channel_id, JSON.stringify(c)]));
+    const changed = (id: string) => now.has(id) && this.base.get(id) !== now.get(id);
+    const out: unknown[] = [];
+    const seen = new Set<string>();
+    const dropped: string[] = [];
+    for (const e of stored) {
+      if (!isCurrent(e)) {
+        out.push(e);
+        continue;
+      }
+      seen.add(e.channel_id);
+      if (this.forgotten.has(e.channel_id)) continue;
+      // Every record kept for a check goes, whichever tab kept it, and so does this payer's stale copy of it (audit R2).
+      if (this.dropGiven && e.state === 'given') {
+        dropped.push(e.channel_id);
+        continue;
+      }
+      out.push(changed(e.channel_id) ? this.channels.find((c) => c.channel_id === e.channel_id) : e);
+    }
+    // Opened here (or changed here after another tab dropped it): added. Unchanged and gone from the store: another tab forgot it.
+    for (const c of this.channels) if (!seen.has(c.channel_id) && changed(c.channel_id)) out.push(c);
+    const dropping = this.dropGiven;
+    return {
+      data: JSON.stringify(out),
+      written: () => {
+        for (const id of dropped) {
+          const c = this.channels.find((x) => x.channel_id === id);
+          if (c) this.drop(c);
+          this.forgotten.add(id);
+          now.delete(id);
+        }
+        this.base = now;
+        if (dropping) this.dropGiven = false;
+      },
+    };
+  }
+
+  /** A request to a key server that the queue waits for: given up after timeoutMs (FS6). */
+  private ksFetch(url: string, init: RequestInit = {}): Promise<Response> {
+    return fetch(url, { ...init, signal: AbortSignal.timeout(this.opts.timeoutMs ?? KEY_SERVER_TIMEOUT_MS) });
   }
 
   /** The NUT-XX sender for a stored channel; it reads and writes the stored object itself. */
@@ -180,7 +454,7 @@ export class ChannelPayer {
    * cooperative close).
    */
   get lockedRemaining() {
-    return this.channels.filter((s) => s.state === 'open' || s.state === 'closed-remote').reduce((t, s) => t + s.params.capacity - this.used(s), 0);
+    return this.current().filter((s) => s.state === 'open' || s.state === 'closed-remote').reduce((t, s) => t + s.params.capacity - this.used(s), 0);
   }
 
   private usable(c: Stored, server: string, price: number, margin: number, scope: string | undefined, now = Math.floor(Date.now() / 1000)) {
@@ -202,11 +476,20 @@ export class ChannelPayer {
   }
 
   /** Define, fund and announce a new channel to `keyServer`. */
+  /** What funding a channel of `capacity` takes in this wallet's keyset (no limit on one output's amount). */
+  private fundingFor(capacity: number) {
+    const k = keysetInfoFromWallet(this.wallet.wallet, this.wallet.wallet.keysetId);
+    return new AmountRules(keysetAmounts(k.keys), 0, k.input_fee_ppk).minimumFundingAmount(capacity);
+  }
+
   private async open(keyServer: string, price: number, want: ChannelWant): Promise<Stored> {
-    // A receiver taking several mints answers for the one named; others ignore the query (and the mint check below catches it).
-    const offer = (await fetch(`${keyServer}/channel/info?mint=${encodeURIComponent(this.wallet.mintUrl)}`).then((r) => (r.ok ? r.json() : undefined), () => undefined)) as ChannelOffer | undefined;
-    if (!offer?.receiver_pubkey) throw new Error('this key server does not take channel payments');
     const w = this.wallet;
+    // Short of a whole channel: say so before asking the receiver anything (see ShortOfFunds).
+    const wanted = Math.max(want.capacity, price);
+    if (!w.canSend(this.fundingFor(wanted))) throw new ShortOfFunds(`insufficient balance for a channel of ${wanted} ${w.unit}: paying per key`);
+    // A receiver taking several mints answers for the one named; others ignore the query (and the mint check below catches it).
+    const offer = (await this.ksFetch(`${keyServer}/channel/info?mint=${encodeURIComponent(this.wallet.mintUrl)}`).then((r) => (r.ok ? r.json() : undefined), () => undefined)) as ChannelOffer | undefined;
+    if (!offer?.receiver_pubkey) throw new Error('this key server does not take channel payments');
     if (normalizeMint(offer.mint) !== normalizeMint(w.mintUrl) || offer.unit !== w.unit) throw new Error('the key server takes another mint or unit');
     // The keyset this wallet pays tokens in, never one the receiver picks: a channel in a
     // keyset few wallets use would mark its change wherever it is spent.
@@ -235,14 +518,10 @@ export class ChannelPayer {
         },
         { persist: () => this.save() },
       );
-    let capacity = Math.min(Math.max(want.capacity, price), offer.max_capacity);
-    let sender = await create(capacity);
-    // Short of cash: halve the capacity until the wallet covers it (down to one item). Halving, not
-    // "what the wallet holds", so the size shows the receiver and the mint little about the balance.
-    while (!w.canSend(sender.state.params.funding_token_amount) && capacity > price) {
-      capacity = Math.max(price, Math.floor(capacity / 2));
-      sender = await create(capacity);
-    }
+    // The receiver's limits are the same for every viewer: a smaller maximum, or a limit on one output's
+    // amount (which can raise the funding), may leave this wallet short after all; it pays per key then.
+    const sender = await create(Math.min(wanted, offer.max_capacity));
+    if (!w.canSend(sender.state.params.funding_token_amount)) throw new ShortOfFunds(`insufficient balance for this key server's channel: paying per key`);
     // Kept (with its key) before any money moves: if the funding swap's answer
     // is lost, settle() restores the funding from the mint and refunds it.
     const s = Object.assign(sender.state, { keyServer, used: 0, state: 'open' as const, ...(want.scope !== undefined && { scope: want.scope }) }) as Stored;
@@ -260,12 +539,13 @@ export class ChannelPayer {
           // The mint signed nothing: nothing is locked; forget the channel.
           this.channels.splice(this.channels.indexOf(s), 1);
           this.senders.delete(s.channel_id);
+          this.forgotten.add(s.channel_id);
         } else s.state = 'closed-remote'; // unknown: settle() finds out (and refunds after expiry)
         await this.save();
         throw e;
       }
     }
-    const res = await fetch(`${keyServer}/channel/open`, {
+    const res = await this.ksFetch(`${keyServer}/channel/open`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(sender.openMessage()),
@@ -291,6 +571,7 @@ export class ChannelPayer {
         // Only this scope's (or unscoped ones): another viewing's left-over channel stays put, as on load.
         const freed = await this.settleNow(undefined, { except: keyServer, ...(want.scope !== undefined ? { scope: want.scope } : { includeScoped: false }) });
         if (freed.returned === 0) throw e;
+        // Still short: ShortOfFunds again, and the viewing pays per key.
         s = await this.open(keyServer, price, want);
       }
       opened = { capacity: s.params.capacity };
@@ -323,7 +604,7 @@ export class ChannelPayer {
   private async refreshNow(opts: { includeScoped?: boolean } = {}): Promise<number> {
     let found = 0;
     for (const s of this.channels.filter((c) => c.state === 'open' && c.status === 'open' && (opts.includeScoped !== false || c.scope === undefined))) {
-      const st = await fetch(`${s.keyServer}/channel/${s.channel_id}`)
+      const st = await this.ksFetch(`${s.keyServer}/channel/${s.channel_id}`)
         .then((r) => (r.ok ? (r.json() as Promise<ChannelStatus>) : undefined))
         .catch(() => undefined);
       if (st?.closed) {
@@ -353,7 +634,15 @@ export class ChannelPayer {
     for (let attempt = 0; ; attempt++) {
       const p = await this.pay(keyServer, price, want, path);
       opened ??= p.opened;
-      const res = await fetch(keyUrl, { headers: { ...headers, 'X-PPK-Channel': p.header } });
+      let res: Response;
+      try {
+        res = await fetch(keyUrl, { headers: { ...headers, 'X-PPK-Channel': p.header } });
+      } catch (e) {
+        // No answer: the receiver may or may not have this payment (RS4). Any later answer on the channel settles it.
+        await this.note(p.channelId, price);
+        throw e;
+      }
+      await this.note(p.channelId, undefined);
       if (res.status === 400 && attempt === 0) {
         const why = await res.text();
         if (/channel closed|channel blocked|unknown channel|too close to expiry/.test(why)) {
@@ -389,10 +678,18 @@ export class ChannelPayer {
    *
    * `scope`: only that scope's channels (the end of a viewing settles its own
    * channels, nothing else). `includeScoped: false`: leave every scoped
-   * channel alone (see settleOnLoad).
+   * channel alone (see settleOnLoad). Without either ("Close all"), the
+   * channels of viewings live now, in this tab or another, are left alone
+   * (their Web Locks are held: lib/viewing-lock.ts), and change a page could
+   * not store before it went is fetched from the mint again (`unstored`).
    */
   settle(keyServer?: string, opts: { dueWithin?: number; scope?: string; includeScoped?: boolean } = {}): Promise<{ closed: number; returned: number; peers: string[] }> {
-    return this.serial(() => this.settleNow(keyServer, opts));
+    return this.serial(async () => {
+      const all = keyServer === undefined && opts.scope === undefined && opts.includeScoped !== false && opts.dueWithin === undefined;
+      const fetched = all ? await this.recoverUnstored(true) : 0;
+      const r = await this.settleNow(keyServer, opts);
+      return { ...r, returned: r.returned + fetched };
+    });
   }
 
   /**
@@ -407,14 +704,114 @@ export class ChannelPayer {
    */
   settleOnLoad(): Promise<{ closed: number; returned: number }> {
     return this.serial(async () => {
+      await this.recoverUnstored(false);
       await this.refreshNow({ includeScoped: false });
       return this.settleNow(undefined, { includeScoped: false });
     });
   }
 
-  /** Open channels of a scope (a viewing), by id. */
+  /**
+   * A channel is closed and its money back in the wallet (audit Q1): it is
+   * forgotten, as one given away is, so nothing about the viewing stays on
+   * the device. If the wallet could not store that money (storage full,
+   * audit Q2), the channel is kept, closed and marked `unstored`, with the
+   * outputs it takes to fetch the money from the mint again, until the
+   * wallet has stored it (walletStored); if the page goes first, it is
+   * fetched from the mint again later (recoverUnstored): a viewing's only
+   * by "Close all", as its left-over channels are.
+   */
+  private async retire(s: Stored) {
+    s.state = 'closed';
+    if (this.wallet.allStored !== false) return this.forget(s.channel_id);
+    s.unstored ??= Math.floor(Date.now() / 1000);
+    if (!this.awaiting.has(s.channel_id)) this.awaiting.set(s.channel_id, await holdLock(UNSTORED_LOCK + s.channel_id));
+    await this.save();
+  }
+
+  /** The page goes (a browser drops its locks with it): the channels kept for the wallet are left to the next load. For Node models (as KeySession.pageGone). */
+  pageGone() {
+    for (const release of this.awaiting.values()) release?.();
+    this.awaiting.clear();
+  }
+
+  /** The wallet has stored everything: the channels kept for it go. */
+  private walletStored() {
+    for (const [id, release] of this.awaiting) {
+      this.forget(id);
+      release?.();
+    }
+    this.awaiting.clear();
+  }
+
+  /**
+   * Channels kept for a wallet (`unstored`) whose page went before the
+   * wallet stored their money: it is fetched from the mint again (NUT-09
+   * restore of the sweep's or refund's own outputs: the mint sees only
+   * blinded messages it signed in that sweep), added as it is (it was never
+   * spendable, so never spent), and the channel forgotten. That tells the
+   * mint, and the key server with it, that the viewer of that viewing is
+   * back: a viewing's (`scoped`) only by "Close all", as for its left-over
+   * channels. Not one a live tab keeps (its lock is held); without Web
+   * Locks, only one a day old. The mint not answering leaves it. Returns the
+   * value fetched.
+   */
+  private async recoverUnstored(scoped: boolean): Promise<number> {
+    const now = Math.floor(Date.now() / 1000);
+    let fetched = 0;
+    for (const s of this.channels.filter((c) => c.state === 'closed' && c.unstored !== undefined && !this.awaiting.has(c.channel_id) && (scoped || c.scope === undefined))) {
+      const fetchBack = async () => {
+        // Decided under its lock, from storage as it is then (audit round 3): the tab that kept it may have
+        // stored the change, forgotten the channel and spent the change while this one waited for the lock;
+        // its writes may reach this tab's copy of storage later than the lock (another renderer: lateWrites).
+        await lateWrites();
+        const now = this.storedNow()?.(s.channel_id);
+        if (now === null) {
+          this.drop(s);
+          this.base.delete(s.channel_id);
+          return;
+        }
+        if (now !== undefined && now !== this.base.get(s.channel_id)) {
+          const next = JSON.parse(now) as Stored;
+          if (next.state !== 'closed' || next.unstored === undefined) return;
+        }
+        const sender = this.sender(s);
+        const proofs = s.status === 'refunded' ? await sender.refundProofs(this.wallet.wallet) : await sender.sweptProofs(this.wallet.wallet);
+        const before = this.wallet.balance + (this.wallet.unsavedBalance ?? 0);
+        if (proofs?.length) await this.wallet.add(proofs);
+        fetched += this.wallet.balance + (this.wallet.unsavedBalance ?? 0) - before;
+        await this.retire(s);
+      };
+      const free = await ifFree(UNSTORED_LOCK + s.channel_id, () => fetchBack().catch(() => undefined)).catch(() => undefined);
+      if (free === undefined && now - s.unstored! > UNSTORED_ORPHAN_AFTER) await fetchBack().catch(() => undefined);
+    }
+    return fetched;
+  }
+
+  /** Open channels of a scope (a viewing), by id, oldest first. */
   openIn(scope: string): string[] {
     return this.channels.filter((c) => c.scope === scope && c.state === 'open' && c.status === 'open').map((c) => c.channel_id);
+  }
+
+  /**
+   * What is left of an open channel for items not bought yet (capacity less
+   * used), plus a last payment whose request got no answer (the receiver may
+   * not have it: RS4); 0 if it is full or not open.
+   */
+  valueLeft(channelId: string): number {
+    const c = this.channels.find((x) => x.channel_id === channelId && x.state === 'open' && x.status === 'open');
+    return c ? Math.max(0, c.params.capacity - this.used(c) + (c.unconfirmed ?? 0)) : 0;
+  }
+
+  /** Note (or clear) a payment on a channel whose request got no answer. */
+  private note(channelId: string, unconfirmed: number | undefined): Promise<void> {
+    if (unconfirmed === undefined && !this.channels.some((x) => x.channel_id === channelId && x.unconfirmed !== undefined)) return Promise.resolve();
+    return this.serial(async () => {
+      const c = this.channels.find((x) => x.channel_id === channelId);
+      if (!c || c.unconfirmed === unconfirmed) return;
+      if (unconfirmed === undefined) delete c.unconfirmed;
+      else c.unconfirmed = unconfirmed;
+      await this.save();
+    });
   }
 
   /**
@@ -442,12 +839,58 @@ export class ChannelPayer {
     const spread = crypto.getRandomValues(new Uint32Array(1))[0]! % CHECK_SPREAD;
     c.state = 'given';
     c.checkAfter = c.params.expiry_timestamp + CHECK_MARGIN + spread;
-    void this.save();
+    void this.save().catch(() => undefined);
   }
 
-  /** Given channels whose check is due. */
+  /**
+   * Given channels whose check is due, as stored now: not one another tab has
+   * checked or forgotten since, and also one this payer knew as open that
+   * another tab has since given away and kept for its check.
+   */
   givenDue(now = Math.floor(Date.now() / 1000)): string[] {
-    return this.channels.filter((c) => c.state === 'given' && (c.checkAfter ?? 0) <= now).map((c) => c.channel_id);
+    return this.current().filter((c) => c.state === 'given' && (c.checkAfter ?? 0) <= now).map((c) => c.channel_id);
+  }
+
+  /**
+   * The viewer turned the opt-in check off: forget every channel kept for a
+   * check, in this payer and in the store, whichever tab kept it, and this
+   * payer's stale copy of one another tab kept (it may still hold it as
+   * open: audit R2). Nothing about them is kept on the device. With
+   * `entries` it is done before this returns; a check under way finishes.
+   * Returns how many were forgotten.
+   */
+  async forgetGiven(): Promise<number> {
+    const ids = new Set(this.channels.filter((c) => c.state === 'given').map((c) => c.channel_id));
+    const e = this.store?.entries;
+    if (e) {
+      for (const [id, data] of e.all()) {
+        try {
+          const c = JSON.parse(data) as unknown;
+          if (isCurrent(c) && c.state === 'given') ids.add(id);
+        } catch {
+          /* not a channel */
+        }
+      }
+      for (const id of ids) e.remove(id);
+    } else for (const id of this.storedGiven()) ids.add(id);
+    for (const c of this.channels.filter((x) => ids.has(x.channel_id))) {
+      this.drop(c);
+      if (e) this.base.delete(c.channel_id);
+    }
+    if (e) return ids.size;
+    this.dropGiven = true;
+    await this.save();
+    return ids.size;
+  }
+
+  /** Ids of channels kept for a check in the single entry (empty if it cannot be read at once). */
+  private storedGiven(): string[] {
+    try {
+      const all = JSON.parse(this.store?.read?.() ?? '[]') as unknown;
+      return Array.isArray(all) ? all.filter(isCurrent).filter((c) => c.state === 'given').map((c) => c.channel_id) : [];
+    } catch {
+      return [];
+    }
   }
 
   /**
@@ -462,11 +905,12 @@ export class ChannelPayer {
    */
   checkGiven(channelId: string): Promise<{ returned: number; done: boolean }> {
     return this.serial(async () => {
+      // (sync has run:) checked by another tab, or forgotten when the viewer turned the check off: nothing to ask.
+      if (!this.channels.some((c) => c.channel_id === channelId && c.state === 'given')) return { returned: 0, done: true };
       const r = await this.settleNow(undefined, { only: channelId });
+      // Settled: forgotten already (or kept until the wallet stores its money: see retire).
       const c = this.channels.find((x) => x.channel_id === channelId);
-      if (c?.state !== 'closed') return { returned: r.returned, done: false };
-      this.forget(channelId);
-      return { returned: r.returned, done: true };
+      return { returned: r.returned, done: !c || c.state === 'closed' };
     });
   }
 
@@ -481,12 +925,20 @@ export class ChannelPayer {
     if (i < 0) return;
     this.channels.splice(i, 1);
     this.senders.delete(channelId);
-    void this.save();
+    this.forgotten.add(channelId);
+    void this.save().catch(() => undefined);
   }
 
-  /** Value waiting in scoped channels left by interrupted viewings (not settled on load). */
+  /**
+   * Value waiting in scoped channels left by interrupted viewings (not
+   * settled on load), as stored now: not one another tab has given away
+   * since (audit R4).
+   */
   get leftOver() {
-    return this.channels.filter((s) => (s.state === 'open' || s.state === 'closed-remote') && s.scope !== undefined).reduce((t, s) => t + s.params.capacity - this.used(s), 0);
+    // (And a closed one whose change a page could not store before it went: "Close all" fetches it.)
+    return this.current()
+      .filter((s) => (s.state === 'open' || s.state === 'closed-remote' || (s.state === 'closed' && s.unstored !== undefined && !this.awaiting.has(s.channel_id))) && s.scope !== undefined)
+      .reduce((t, s) => t + s.params.capacity - this.used(s), 0);
   }
 
   /** `only`: one given channel (checkGiven): the mint alone is asked, never the receiver. */
@@ -497,7 +949,9 @@ export class ChannelPayer {
     const now = Math.floor(Date.now() / 1000);
     const w = this.wallet;
     const due = (c: Stored) => opts.dueWithin === undefined || c.params.expiry_timestamp - now <= opts.dueWithin;
-    const inScope = (c: Stored) => (opts.scope !== undefined ? c.scope === opts.scope : opts.includeScoped !== false || c.scope === undefined);
+    // "Close all": not the channels of a viewing that plays now, in any tab (its lock is held).
+    const live = opts.scope === undefined && opts.includeScoped !== false && opts.only === undefined ? await liveViewings() : undefined;
+    const inScope = (c: Stored) => (opts.scope !== undefined ? c.scope === opts.scope : c.scope === undefined || (opts.includeScoped !== false && !live?.has(c.scope)));
     const candidates =
       opts.only !== undefined
         ? this.channels.filter((c) => c.channel_id === opts.only && c.state === 'given')
@@ -508,13 +962,23 @@ export class ChannelPayer {
      * their Ys, and it would recognise them when we spend them, linking this
      * channel to whatever they pay for next (test/linkability.test.ts).
      */
+    // (Counting what the wallet holds unsaved too: storage full, it is back all the same.)
+    const held = () => w.balance + (w.unsavedBalance ?? 0);
     const fresh = async (proofs: Proof[]) => {
-      const before = w.balance;
+      const before = held();
       await w.add(proofs);
-      return w.balance - before;
+      return held() - before;
     };
-    /** Proofs restored from the mint after a crash (perhaps taken, even spent, already): swapped for fresh ones. */
-    const restored = async (proofs: Proof[]) => (proofs.length ? w.adopt(proofs) : 0);
+    /**
+     * Proofs restored from the mint after a crash (perhaps taken, even spent, already): swapped for fresh ones.
+     * adopt() returns only once each is taken in or known spent, and throws otherwise (no room, the mint not
+     * answering): the channel, the only record of these outputs, then stays for later (audit round 3, A1).
+     */
+    const restored = async (proofs: Proof[]) => {
+      const before = held();
+      if (proofs.length) await w.adopt(proofs);
+      return Math.max(0, held() - before);
+    };
     for (const s of candidates) {
       try {
         const sender = this.sender(s);
@@ -523,9 +987,8 @@ export class ChannelPayer {
           const restored = await sender.restoreFunding(w.wallet).catch(() => undefined);
           if (restored === undefined) continue; // the mint did not answer: try again later
           if (!restored) {
-            // The funding swap never happened: nothing is locked.
-            s.state = 'closed';
-            await this.save();
+            // The funding swap never happened: nothing is locked, nothing to keep.
+            this.forget(s.channel_id);
             continue;
           }
         }
@@ -544,11 +1007,13 @@ export class ChannelPayer {
             sig: signCloseRequest(s.channel_id, s.sender_secret_key),
             ...((used < s.balance || s.balance === 0) && { final: sender.signBalance(used) }),
           };
-          const reply = await fetch(`${s.keyServer}/channel/${s.channel_id}/close`, {
+          const reply = await this.ksFetch(`${s.keyServer}/channel/${s.channel_id}/close`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body),
-          }).then((r) => (r.ok ? (r.json() as Promise<CloseReply>) : undefined), () => undefined);
+          })
+            .then((r) => (r.ok ? (r.json() as Promise<CloseReply>) : undefined))
+            .catch(() => undefined); // no answer (or none in time, FS6): ask the mint (2.)
           if (reply?.executed) {
             const mine = sender.channel.commitmentOutputs(reply.balance).filter((o) => o.context === 'sender').length;
             if (reply.sender_signatures.length === mine) {
@@ -588,10 +1053,9 @@ export class ChannelPayer {
             if (proofs.length && sum(proofs) - w.wallet.getFeesForProofs(proofs).toNumber() > 0) returned += await fresh(await sender.sweep(w.wallet, proofs));
           }
         }
-        s.state = 'closed';
         closed++;
         peers.push(s.keyServer);
-        await this.save();
+        await this.retire(s);
       } catch {
         // The mint or the receiver failed mid-way: the channel is still ours; try again later.
       }

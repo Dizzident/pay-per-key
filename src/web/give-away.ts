@@ -20,6 +20,15 @@
  * replay): a copy lost to a transient failure is covered by the other, and
  * the key server closes once.
  *
+ * Only channels with something left in them are given away: a full channel
+ * holds nothing of the viewer's (its last balance is its capacity), so it is
+ * forgotten at pagehide with nothing sent, and its receiver closes it before
+ * it expires, as it closes any channel. The bodies sent at pagehide stay
+ * within the page's keepalive budget (64 KiB in flight, Fetch standard), the
+ * newest channels first: second copies are dropped before any channel is.
+ * A channel that does not fit at all stays on the device, as one not armed
+ * yet does.
+ *
  * Opt-in (`keep`, "Check later that money left in a closed tab reached the
  * creator"): the channel's record stays on the device until a check after its
  * lifetime (`scheduleChecks`), which asks the mint, alone, whether change was
@@ -28,7 +37,7 @@
  * together.
  */
 import type { ChannelPayer } from '../lib/channel-payer.ts';
-import type { Prepared } from '../lib/ohttp.ts';
+import { bodySize, type Prepared } from '../lib/ohttp.ts';
 import type { KeySession } from './session.ts';
 
 /** Make a request ready to send later in one synchronous call (undefined: it cannot be sent, e.g. OHTTP is required and the server has no gateway). */
@@ -36,8 +45,24 @@ export type Prepare = (url: string, init: RequestInit) => Promise<Prepared | und
 
 /** Without OHTTP (the site names no relay, or the viewer turned it off): the request as it is, sent with keepalive and no credentials. */
 export const directPrepare: Prepare = async (url, init) => ({
+  size: bodySize(init.body),
   send: () => void fetch(url, { ...init, keepalive: true, credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' }).then((r) => void r.body?.cancel(), () => undefined),
 });
+
+/**
+ * Body bytes the give-aways may send as a page goes. Keepalive requests in
+ * flight from one page share 64 KiB (Fetch standard; measured in Brave); a
+ * request past it fails silently. 4 KiB are left for anything else the page
+ * has in flight.
+ */
+export const KEEPALIVE_BUDGET = 60 * 1024;
+/** A prepared request whose size is not known is counted as this many bytes (a give-away through OHTTP is about 1.1 KB). */
+const UNKNOWN_SIZE = 2048;
+/** Requests sent this recently by an earlier fire() (a freeze, then pagehide) may still be in flight: their bytes count. */
+const IN_FLIGHT_MS = 30_000;
+
+/** A channel known to be full (a session that does not say what is left is taken to have something left). */
+const full = (c: { left?: number }) => c.left !== undefined && c.left <= 0;
 
 export interface GiveAwayOptions {
   /** The viewer's opt-in check: keep the record of a channel given away (read at pagehide). */
@@ -49,6 +74,8 @@ export interface GiveAwayOptions {
 export class GiveAway {
   private readonly ready = new Map<string, Prepared[]>();
   private arming: Promise<void> = Promise.resolve();
+  /** What earlier fire() calls sent, and when (their bytes may still be in flight). */
+  private sent: { at: number; size: number }[] = [];
 
   constructor(
     private readonly session: KeySession,
@@ -56,10 +83,14 @@ export class GiveAway {
     private readonly opts: GiveAwayOptions = {},
   ) {}
 
-  /** Make the give-away of this viewing's channels ready (those opened since the last call; nothing to do otherwise). */
+  /** Make the give-away of this viewing's channels ready (those with something left, opened since the last call; nothing to do otherwise). */
   arm(): Promise<void> {
     const run = async () => {
       for (const c of this.session.viewingChannels()) {
+        if (full(c)) {
+          this.ready.delete(c.channelId); // nothing to give
+          continue;
+        }
         if (this.ready.has(c.channelId)) continue;
         const req = c.payer.giveAwayRequest(c.channelId);
         const copies: Prepared[] = [];
@@ -75,18 +106,58 @@ export class GiveAway {
 
   /**
    * The page is going (pagehide, freeze): give every open channel of this
-   * viewing away and forget it. Synchronous. A channel opened a moment ago,
-   * whose give-away is not ready yet, stays (for "Close all", which links).
-   * Returns how many were given.
+   * viewing with something left in it away, and forget it. Full channels are
+   * forgotten with nothing sent (nothing of the viewer's is left in them;
+   * their receivers close them). Synchronous. The bodies sent stay within
+   * KEEPALIVE_BUDGET, less what an earlier call may still have in flight:
+   * one copy of each channel first, newest first, then second copies, newest
+   * first, while they fit. A channel that does not fit (the oldest), or was
+   * opened a moment ago and is not ready yet, stays (for "Close all", which
+   * links). Returns how many were given.
    */
   fire(): number {
-    let n = 0;
     const keep = !!this.opts.keep?.();
-    for (const c of this.session.viewingChannels()) {
-      const p = this.ready.get(c.channelId);
+    const now = Date.now();
+    const channels = this.session.viewingChannels();
+    for (const c of channels)
+      if (full(c)) {
+        // Full: its last balance is its capacity, so the viewer has no change in it, and a check would find none.
+        this.ready.delete(c.channelId);
+        try {
+          c.payer.giveUp(c.channelId, false);
+        } catch {
+          /* kept: its receiver closes it all the same */
+        }
+      }
+    // Room goes to the newest first (each payer lists its channels oldest first).
+    const toGive = channels.filter((c) => !full(c) && this.ready.has(c.channelId)).reverse();
+    this.sent = this.sent.filter((s) => now - s.at < IN_FLIGHT_MS);
+    let budget = KEEPALIVE_BUDGET - this.sent.reduce((t, s) => t + s.size, 0);
+    const plan = new Map<string, Prepared[]>();
+    const copies = Math.max(0, ...toGive.map((c) => this.ready.get(c.channelId)!.length));
+    for (let i = 0; i < copies; i++)
+      for (const c of toGive) {
+        if (i > 0 && !plan.has(c.channelId)) continue; // a second copy only for a channel whose first went
+        const p = this.ready.get(c.channelId)![i];
+        const size = p?.size ?? UNKNOWN_SIZE;
+        if (!p || size > budget) continue;
+        budget -= size;
+        plan.set(c.channelId, [...(plan.get(c.channelId) ?? []), p]);
+      }
+    // Sent in the viewing's order, all in this one task: the budget, not the order, decides what the browser takes.
+    let n = 0;
+    for (const c of [...toGive].reverse()) {
+      const p = plan.get(c.channelId);
       if (!p) continue;
-      c.payer.giveUp(c.channelId, keep); // first: written to storage before anything is sent
-      for (const copy of p) copy.send();
+      try {
+        c.payer.giveUp(c.channelId, keep); // first: written to storage before anything is sent
+      } catch {
+        continue; // not forgotten: not sent either (it stays for "Close all")
+      }
+      for (const copy of p) {
+        copy.send();
+        this.sent.push({ at: now, size: copy.size ?? UNKNOWN_SIZE });
+      }
       this.ready.delete(c.channelId);
       n++;
     }
@@ -97,6 +168,75 @@ export class GiveAway {
 /** A random whole number of milliseconds in [lo, hi) minutes. */
 const minutes = (lo: number, hi: number) => (lo + (crypto.getRandomValues(new Uint32Array(1))[0]! / 2 ** 32) * (hi - lo)) * 60_000;
 
+/** No check starts less than this after the last one ended, in any tab. */
+const CHECK_GAP = 10 * 60_000;
+/** A check in flight longer than this was cut short (its tab died): its channel may be checked again. */
+const IN_FLIGHT_STALE = 30 * 60_000;
+
+/** What the tabs of an origin share about the opt-in checks: when the last one ran, and which channels are being checked. */
+export interface CheckState {
+  /** When the last check started or ended (ms), whichever is later. */
+  last: number;
+  inFlight: { id: string; at: number }[];
+}
+
+/**
+ * How the tabs of an origin keep their checks apart: a lock held around each
+ * check, and the CheckState, read before each check and written around it.
+ */
+export interface CheckCoordination {
+  /** Run `fn` holding the lock; undefined at once, without running it, if another tab holds it. */
+  tryLock<T>(fn: () => Promise<T>): Promise<T | undefined>;
+  read(): CheckState;
+  write(s: CheckState): void;
+  /** Leave nothing behind (the setting was turned off). */
+  clear(): void;
+}
+
+/** Web Locks: shared by the tabs and workers of an origin, in a secure context (and in Node 24). */
+const webLocks = (): LockManager | undefined => (typeof navigator === 'undefined' ? undefined : navigator.locks);
+
+/**
+ * Can checks run here? Only with Web Locks (see sharedChecks). Browsers
+ * give them only to pages in a secure context (https, or localhost).
+ */
+export const checksPossible = () => !!webLocks();
+
+/** The CheckState within one JavaScript realm (Node, or a page without localStorage), by key. */
+const local = new Map<string, { state: CheckState }>();
+
+/**
+ * The coordination of all tabs of this origin: a Web Lock
+ * (`navigator.locks`, shared by the origin's tabs and workers) and one
+ * localStorage entry (where it is missing, a stand-in shared by this realm
+ * only; in Node, the process).
+ *
+ * Without Web Locks (a page not in a secure context), nothing can keep two
+ * tabs' checks apart: the shared time alone leaves a race in which two tabs
+ * check at the same moment, and two checks together link their viewings.
+ * So no check runs there at all: the lock is never taken (audit RS1).
+ */
+export function sharedChecks(key = 'ppk-check-later'): CheckCoordination {
+  const mem = local.get(key) ?? { state: { last: 0, inFlight: [] } };
+  local.set(key, mem);
+  const ls = typeof localStorage === 'undefined' ? undefined : localStorage;
+  const locks = webLocks();
+  return {
+    tryLock: async <T>(fn: () => Promise<T>) => (locks ? locks.request(key, { ifAvailable: true }, async (lock) => (lock ? fn() : undefined)) : undefined),
+    read: () => {
+      if (!ls) return structuredClone(mem.state);
+      try {
+        const s = JSON.parse(ls.getItem(key) ?? 'null') as CheckState | null;
+        return s && typeof s.last === 'number' && Array.isArray(s.inFlight) ? s : { last: 0, inFlight: [] };
+      } catch {
+        return { last: 0, inFlight: [] };
+      }
+    },
+    write: (s) => (ls ? ls.setItem(key, JSON.stringify(s)) : void (mem.state = structuredClone(s))),
+    clear: () => (ls ? ls.removeItem(key) : void (mem.state = { last: 0, inFlight: [] })),
+  };
+}
+
 /**
  * Run the opt-in checks of channels given away (ChannelPayer.checkGiven), one
  * at a time while the page is open: each alone, at its own random moment
@@ -104,23 +244,90 @@ const minutes = (lo: number, hi: number) => (lo + (crypto.getRandomValues(new Ui
  * check), never while a video plays (`busy`), never two together: checks
  * batched would link their viewings to each other, as "Close all" does.
  * Requests go through the page's fetch (OHTTP). Returns a stop function.
+ *
+ * Every tab of the app runs this over the same stored channels, so the tabs
+ * coordinate (`shared`, default sharedChecks()): each check runs holding a
+ * lock no other tab can hold meanwhile, after reading when the last check
+ * (in any tab) ran and which channels are being checked. No check starts
+ * less than 10 minutes after the last one ended, whatever the number of tabs.
+ *
+ * `enabled` (the viewer's setting, read fresh each time): while it is off,
+ * nothing is checked (and nothing is sent), and `off` runs at each tick: the
+ * app forgets there any record kept for a check that a tab closing at the
+ * moment the setting went off wrote all the same (audit RS2).
+ *
+ * Without Web Locks (checksPossible), and no other `shared`, nothing is
+ * scheduled at all: no check runs (audit RS1).
  */
-export function scheduleChecks(payers: () => ChannelPayer[], o: { busy: () => boolean; done?: (returned: number) => void }): () => void {
+export function scheduleChecks(
+  payers: () => ChannelPayer[],
+  o: { busy: () => boolean; enabled?: () => boolean; off?: () => void; done?: (returned: number) => void; shared?: CheckCoordination },
+): () => void {
+  if (!o.shared && !checksPossible()) return () => {};
+  const shared = o.shared ?? sharedChecks();
+  const on = () => !o.enabled || o.enabled();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   const next = (ms: number) => void (stopped || (timer = setTimeout(() => void tick(), ms)));
+  /** One check, holding the lock: how long to wait before the next try (0: the usual wait). */
+  const checkOne = async (due: { p: ChannelPayer; id: string }[]): Promise<number> => {
+    const now = Date.now();
+    const st = shared.read();
+    const since = now - st.last;
+    if (since < 0) {
+      // The clock was set back: count the gap from now.
+      shared.write({ ...st, last: now });
+      return CHECK_GAP;
+    }
+    if (since < CHECK_GAP) return CHECK_GAP - since; // a check (in this tab or another) ended a moment ago
+    const inFlight = st.inFlight.filter((f) => now - f.at < IN_FLIGHT_STALE);
+    const free = due.filter((d) => !inFlight.some((f) => f.id === d.id));
+    if (!free.length || stopped || !on() || o.busy()) return 0;
+    const pick = free[crypto.getRandomValues(new Uint32Array(1))[0]! % free.length]!;
+    shared.write({ last: now, inFlight: [...inFlight, { id: pick.id, at: now }] });
+    let r: { returned: number; done: boolean } | undefined;
+    try {
+      r = await pick.p.checkGiven(pick.id).catch(() => undefined);
+    } finally {
+      if (!on()) shared.clear();
+      else {
+        const after = shared.read();
+        shared.write({ last: Math.max(after.last, Date.now()), inFlight: after.inFlight.filter((f) => f.id !== pick.id) });
+      }
+    }
+    if (r?.done) o.done?.(r.returned);
+    return 0;
+  };
   const tick = async () => {
+    if (stopped) return;
+    if (!on()) {
+      o.off?.();
+      return next(minutes(20, 60));
+    }
     if (o.busy()) return next(minutes(5, 20));
     const due = payers().flatMap((p) => p.givenDue().map((id) => ({ p, id })));
     if (!due.length) return next(minutes(20, 60));
-    const pick = due[crypto.getRandomValues(new Uint32Array(1))[0]! % due.length]!;
-    const r = await pick.p.checkGiven(pick.id).catch(() => undefined);
-    if (r?.done) o.done?.(r.returned);
-    next(minutes(10, 40));
+    const wait = await shared.tryLock(() => checkOne(due)).catch(() => 0);
+    // undefined: another tab is checking now.
+    next(wait === undefined ? minutes(10, 40) : wait > 0 ? wait + minutes(0, 30) : minutes(10, 40));
   };
   next(minutes(2, 15));
   return () => {
     stopped = true;
     clearTimeout(timer);
   };
+}
+
+/**
+ * The viewer turned "Check later" off: forget every channel kept for a check
+ * (ChannelPayer.forgetGiven: in these payers, and every such record in their
+ * stores, whichever tab kept it) and what the tabs share about the checks.
+ * Nothing about those channels is kept or sent any more; a check already
+ * under way finishes. Returns how many records were forgotten.
+ */
+export async function checkLaterOff(payers: ChannelPayer[], shared: CheckCoordination = sharedChecks()): Promise<number> {
+  let n = 0;
+  for (const p of payers) n += await p.forgetGiven();
+  shared.clear();
+  return n;
 }

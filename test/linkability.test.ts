@@ -45,20 +45,29 @@ import { startSeeder } from '../src/lib/seeder.ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { ChannelPayer } from '../src/lib/channel-payer.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
-import { KeySession } from '../src/web/session.ts';
+import { CHANNEL_SEGMENTS, KeySession, channelCapacity } from '../src/web/session.ts';
 import { GiveAway, directPrepare, type Prepare } from '../src/web/give-away.ts';
 import { createServer } from 'node:http';
 import { writeFile } from 'node:fs/promises';
 import { startWatchtower } from '../src/tube/watchtower.ts';
-import { SpilmanSender, keysetInfoFromWallet, outputKeysetId } from '../src/lib/spilman/index.ts';
+import { AmountRules, SpilmanSender, keysetAmounts, keysetInfoFromWallet, outputKeysetId } from '../src/lib/spilman/index.ts';
 import { signCloseRequest, type ChannelOffer } from '../src/lib/channel-wire.ts';
 import type { Manifest } from '../src/lib/manifest.ts';
 import {
-  analyse, device, learnKeysets, mintLoad, observe, shape, skews, state, tampers, why,
-  type Device, type Ev, type StoredChannel, type View,
+  amountFlow, amountShape, analyse, anonymitySets, catalogue, device, learnKeysets, mintLoad, observe, predictAmounts, shape, skews, state, summarise, tampers, viewingAmounts, why,
+  type Device, type Ending, type Ev, type Sizing, type StoredChannel, type View,
 } from './linkability-model.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
+/**
+ * Promise.all that lets every one settle before it fails: a viewing that fails must not leave the others
+ * writing into the next test's log. Throws the first failure.
+ */
+async function settled<T extends readonly unknown[] | []>(ps: T): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+  const r = (await Promise.allSettled(ps)) as PromiseSettledResult<unknown>[];
+  for (const x of r) if (x.status === 'rejected') throw x.reason;
+  return r.map((x) => (x as PromiseFulfilledResult<unknown>).value) as { -readonly [K in keyof T]: Awaited<T[K]> };
+}
 /** A mint that does NUT-03 PR #463 rerandomized swaps (npm run mint:start:rr), for rerandomized channels. */
 const MINT_RR = process.env.PPK_MINT_RR ?? 'http://127.0.0.1:3341';
 /** A mint with two active keysets in one unit (npm run mint:start:2ks), for keyset games. */
@@ -132,6 +141,8 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         await packageContent({ ...common, generateSeconds: 16, title: 'A' }),
         await packageContent({ ...common, generateSeconds: 16, title: 'B' }),
         await packageContent({ ...common, generateSeconds: 32, title: 'C' }),
+        // Two channels' worth, at another price (amounts, below).
+        await packageContent({ ...common, generateSeconds: 80, title: 'D', pricePerSegment: 2 }),
       ];
       observe(MINT, 'mint');
       for (const k of [ks, ksCloser, ksShort]) observe(k.url, 'ks');
@@ -168,10 +179,13 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         // Through the site: the viewer loads its page, and every key request names it (10% commission).
         if (o.viaSite) void (await fetch(`${site.url}/`)).body?.cancel();
         const s = new KeySession(v.signed.manifest, manifestUrl(v), d.wallet, { budget: o.budget ?? 100, mode, channels: d.payer(), aheadSegments: o.ahead, onEvent: () => undefined, channelScope: o.scope, ...(o.viaSite && { referral: { pubkey: SITE, percent: 10 } }) });
+        // Not settled here: the viewing is live (its Web Lock held) until the page goes, at the next reload.
+        d.onPageGone(() => s.pageGone());
         const n = o.keys ?? v.signed.manifest.segments.length;
         for (let i = 0; i < n; i++) await s.buyKey(i);
         assert.equal(s.keys.size, n);
-        if (o.settle && mode === 'channel') assert.equal((await d.payer().settle(v.signed.manifest.keyServer, { scope: s.scope })).closed, 1, 'its channel closed and the change swept');
+        // A wallet short of a whole channel paid per key (ShortOfFunds): nothing to close.
+        if (o.settle && mode === 'channel') assert.equal((await d.payer().settle(v.signed.manifest.keyServer, { scope: s.scope })).closed, s.channelRefused ? 0 : 1, 'its channel closed and the change swept');
         return s;
       });
     }
@@ -255,7 +269,8 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           // (Half of A: its channel, sized for the rest of A, has room left for B.)
           await watch(me, 'A', videos[0]!, { scope: 'creator', keys: 2 });
           await watch(me, 'B', videos[1]!, { scope: 'creator', keys: 2, settle: true });
-          assert.equal(me.payer().list().length, 1, 'one channel for both');
+          assert.equal(me.store.ever.size, 1, 'one channel for both');
+          assert.deepEqual(me.payer().list(), [], 'closed at the end of B, then forgotten (audit Q1)');
         });
         assert.deepEqual(r.ks, ['A-B']);
         assert.deepEqual(r['ks+mint'], ['A-B']);
@@ -268,7 +283,9 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           await watch(me, 'A', videos[0]!, { keys: 1, settle: true });
           await ks.uploadToTower();
           await watch(me, 'B', videos[1]!, { settle: true });
-          assert.deepEqual(me.payer().list().map((c) => c.mode), rerandomized ? ['rerandomized', 'rerandomized'] : ['ordinary', 'ordinary']);
+          // Closed and forgotten (audit Q1): every channel the device ever stored.
+          assert.deepEqual([...me.store.ever.values()].map((c) => c.params.commitment_mode ?? 'ordinary'), rerandomized ? ['rerandomized', 'rerandomized'] : ['ordinary', 'ordinary']);
+          assert.deepEqual(me.payer().list(), []);
           // Past the idle time: a closed channel is still never handed over.
           await sleep(TOWER_IDLE_SEC * 1000 + 100);
           await ks.uploadToTower();
@@ -374,7 +391,7 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           const a = await cutShort(me, 'A', videos[0]!, { viaSite: true });
           await poll();
           const b = await cutShort(me, 'B', videos[1]!, { viaSite: true });
-          await until(async () => (await poll()) - owed0 >= 800, 30_000, () => `the site was not credited 10% of both channels; key server log:\n${ksTail.join('\n')}`);
+          await until(async () => (await poll()) - owed0 >= 2 * 100 * CHANNEL_SEGMENTS, 30_000, () => `the site was not credited 10% of both channels; key server log:\n${ksTail.join('\n')}`);
           credited = (await poll()) - owed0;
           await me.reload();
           await me.run('later', async () => void (await fetch(`${site.url}/`)).body?.cancel());
@@ -382,7 +399,7 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           await poll();
           assert.ok(a.id !== b.id);
         }, { crowdView: (d) => watch(d, 'A', videos[0]!, { viaSite: true, settle: true }), views });
-        assert.equal(credited, 800, '10% of 4 sat, for each of the two channels: on the keys sold and on what was given');
+        assert.equal(credited, 2 * 100 * CHANNEL_SEGMENTS, '10% of a channel of 16 keys at 1 sat, for each of the two: on the keys sold and on what was given');
         assert.deepEqual(r, Object.fromEntries(views.map((v) => [v, []])), `links: ${JSON.stringify(r)}`);
       });
 
@@ -504,7 +521,8 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         try {
           const { r } = await scenario('dishonest key server: close ignored', async (me) => {
             const a = await watch(me, 'A', videos[0]!, { keys: 2 });
-            await me.run('A', async () => assert.equal((await me.payer().settle(ks.url, { scope: a.scope })).closed, 0, 'still open'));
+            // The viewing ends (settleViewing in the app): the close is ignored, and the viewing is over.
+            await me.run('A', async () => assert.equal((await a.settleChannels()).closed, 0, 'still open'));
             await watch(me, 'B', videos[1]!, { settle: true });
             await me.run('later', async () => assert.equal((await me.payer().settle()).closed, 1));
           });
@@ -522,10 +540,11 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           const { r, me } = await scenario('leftovers: refund after expiry', async (me) => {
             await watch(me, 'A', at(videos[0]!, ksShort), { keys: 1 });
             await sleep(5500);
+            await me.reload();
             await me.run('later', async () => assert.equal((await me.payer().settle()).closed, 1));
           });
           assert.ok(state.events.some((e) => e.tag === 'later' && e.to === 'mint' && e.what.endsWith('/swap')), 'refunded with the refund key');
-          assert.equal(me.payer().list()[0]!.state, 'closed');
+          assert.deepEqual(me.payer().list(), [], 'refunded, then forgotten (audit Q1)');
           assert.deepEqual(r.ks, []);
           assert.deepEqual(r.mint, []);
           assert.deepEqual(r['ks+mint'], ['A-later'], 'the refund spends the funding proofs, whose Ys the key server knows');
@@ -546,12 +565,22 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
 
       // ---------------------------------------------------------------- other paths
 
-      it('halving: a wallet too short for the channel opens a smaller one; no identifier links, but its size shows a low balance', async () => {
-        const { r, me } = await scenario('halving (wallet short)', async (me) => {
+      it('amounts (c): a wallet too short for a full channel does not show it: it opens no smaller channel and pays per key, as an online viewer does', async () => {
+        state.events = [];
+        const [short, on] = await settled([device('short', MINT, { topUp: 10 }), device('on', MINT, { topUp: 10 })]);
+        await watch(short, 'A', videos[2]!, { keys: 3 });
+        await watch(on, 'A', videos[2]!, { keys: 3, mode: 'online' });
+        console.log(`    short wallet, channel mode: ${short.payer().list().map((c) => `a channel of ${c.capacity}`).join(', ') || 'no channel'}`);
+        assert.deepEqual(short.payer().list(), [], 'no channel opened');
+        assert.deepEqual(shape(state.events, 'short:A', 'ks'), shape(state.events, 'on:A', 'ks'), 'the key server receives what it receives from an online viewer');
+      });
+
+      it('a wallet short of a whole channel pays per key (it used to open a smaller channel, "halving"): no identifier links', async () => {
+        const { r, me } = await scenario('wallet short of a channel: pays per key', async (me) => {
           await watch(me, 'A', videos[2]!, { keys: 2, settle: true });
           await watch(me, 'B', videos[1]!, { keys: 1, settle: true });
         }, { topUp: 10 });
-        assert.ok(me.payer().list()[0]!.capacity < 8, `halved: ${me.payer().list()[0]!.capacity}`);
+        assert.deepEqual(me.payer().list(), [], 'no channel');
         assert.deepEqual(r, none);
       });
 
@@ -577,8 +606,8 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         const kinds: Record<string, { skew?: number; ahead?: number; budget?: number; topUp?: number }> = {
           p1: {}, p2: {}, p3: {}, skewed: { skew: 23_000 }, aheadLow: { ahead: 3, budget: 5 }, aheadHigh: { ahead: 3, budget: 100 }, short: { topUp: 10 },
         };
-        const devs = await Promise.all(Object.entries(kinds).map(async ([name, k]) => ({ name, k, d: await device(name, MINT, { skew: k.skew, topUp: k.topUp ?? 60 }) })));
-        await Promise.all(devs.map(({ d, k }) => watch(d, 'A', v, { keys: 4, ahead: k.ahead, budget: k.budget, settle: true })));
+        const devs = await settled(Object.entries(kinds).map(async ([name, k]) => ({ name, k, d: await device(name, MINT, { skew: k.skew, topUp: k.topUp ?? 60 }) })));
+        await settled(devs.map(({ d, k }) => watch(d, 'A', v, { keys: 4, ahead: k.ahead, budget: k.budget, settle: true })));
         skews.clear();
         const shapes = (to: 'ks' | 'mint') => Object.fromEntries(devs.map(({ name }) => [name, shape(state.events, `${name}:A`, to)]));
         const ks = shapes('ks');
@@ -599,10 +628,10 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           console.log(`    skewed vs p1 (ks):\n${diff(ks.skewed, ks.p1)}\n    aheadLow vs aheadHigh (ks):\n${diff(ks.aheadLow, ks.aheadHigh)}`);
         }
         assert.deepEqual(failed, []);
-        assert.deepEqual(apart.sort(), ['aheadHigh', 'aheadLow', 'short'], 'only signing ahead (an opt-in setting) and a wallet short of the channel (halving) set a viewer apart');
+        assert.deepEqual(apart.sort(), ['aheadHigh', 'aheadLow', 'short'], 'only signing ahead (an opt-in setting) sets a viewer apart from channel viewers; a wallet short of a channel pays per key, so it looks like an online viewer (amounts (c))');
       });
 
-      it("a channel's size depends on the video alone, not on the viewer's budget (which would set viewers apart)", async () => {
+      it("a channel's size is the same for every viewer and every video (16 keys at the price), not the viewer's budget or the rest of the video (which would set viewers or videos apart)", async () => {
         state.events = [];
         const caps: number[] = [];
         for (const budget of [2, 100]) {
@@ -612,10 +641,181 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           const s = new KeySession(videos[0]!.signed.manifest, manifestUrl(videos[0]!), wallet, { budget, mode: 'channel', channels: payer, onEvent: () => undefined });
           await s.buyKey(0);
           caps.push(payer.list()[0]!.capacity);
-          await payer.settle();
+          await s.settleChannels();
         }
-        assert.deepEqual(caps, [4, 4], 'the rest of the video, for both');
+        assert.deepEqual(caps, [CHANNEL_SEGMENTS, CHANNEL_SEGMENTS], '16 keys, for both, though the video has 4');
       });
+
+      // ---------------------------------------------------------------- amounts (CHANNELS.md, independent review items 4 and 5)
+
+      /** The mint's denominations and fee, as a channel's amounts use them (asked once). */
+      let rulesP: Promise<AmountRules> | undefined;
+      const mintRules = () =>
+        (rulesP ??= ViewerWallet.open(MINT).then((w) => {
+          const k = keysetInfoFromWallet(w.wallet);
+          return new AmountRules(keysetAmounts(k.keys), 0, k.input_fee_ppk);
+        }));
+      /** How the app sizes channels: CHANNEL_SEGMENTS keys each, whatever is left of the video ("fixed"; until 2026-12-22, the rest of the video). */
+      const appSizing = (): Sizing => ({ segments: CHANNEL_SEGMENTS, fixed: channelCapacity(1) === CHANNEL_SEGMENTS });
+      const videoOf = (v: PackageResult) => ({ segments: v.signed.manifest.segments.length, price: v.signed.manifest.segments[0]!.price });
+      /**
+       * The tab closes: every channel of the viewing with something left is given away (twice), and both copies are
+       * answered before anything is analysed. A full channel is forgotten with nothing sent (audit F5): the key server
+       * closes it later, at its capacity (`predictAmounts`).
+       */
+      async function giveAway(d: Device, tag: string, s: KeySession) {
+        const ga = new GiveAway(s, directPrepare);
+        await ga.arm();
+        const n = s.viewingChannels().filter((c) => c.left > 0).length;
+        await d.run(tag, async () => assert.equal(ga.fire(), n));
+        const full = d.name === 'me' ? tag : `${d.name}:${tag}`;
+        await until(() => state.events.filter((e) => e.tag === full && e.what.endsWith('/close')).length >= 2 * n, 30_000, () => `the give-away of ${full} was not answered; key server log:\n${ksTail.join('\n')}`);
+      }
+
+      it("amounts (a): what the mint sees of a viewing's payments is what the model predicts, in both modes and every ending", async () => {
+        const rules = await mintRules();
+        const sizing = appSizing();
+        const D = videos[3]!; // 20 keys at 2 sat: two channels
+        const plan: { tag: string; v: PackageResult; mode: 'online' | 'channel'; keys: number; end: Ending }[] = [
+          { tag: 'onA', v: videos[0]!, mode: 'online', keys: 4, end: 'end' },
+          { tag: 'onD', v: D, mode: 'online', keys: 7, end: 'left' },
+          { tag: 'endA', v: videos[0]!, mode: 'channel', keys: 4, end: 'end' },
+          { tag: 'endD', v: D, mode: 'channel', keys: 20, end: 'end' },
+          { tag: 'leftC', v: videos[2]!, mode: 'channel', keys: 3, end: 'left' },
+          { tag: 'leftD', v: D, mode: 'channel', keys: 19, end: 'left' },
+          { tag: 'givenC', v: videos[2]!, mode: 'channel', keys: 2, end: 'given' },
+          // Its full channel is left to the key server (F5): watched at the one that closes channels on request
+          // (closeExpiringChannels, below), so that its later close is recorded too. Only this viewing uses it here,
+          // so its key server's own key ties it to nothing else.
+          { tag: 'givenD', v: at(D, ksCloser), mode: 'channel', keys: 18, end: 'given' },
+        ];
+        let ended = 0;
+        const { r, events: evs } = await scenario('amounts: recorded viewings', async (me) => {
+          for (const p of plan) {
+            const s = await watch(me, p.tag, p.v, { mode: p.mode, keys: p.keys });
+            if (p.mode !== 'channel') continue;
+            if (p.end === 'given') await giveAway(me, p.tag, s);
+            else await me.run(p.tag, () => s.settleChannels());
+          }
+          // Later, the key server closes the full channels the give-aways left (F5), as it would before their expiry.
+          ended = performance.now();
+          await ksCloser.closeExpiringChannels();
+        }, { topUp: 1000 });
+        const whileEnding = evs.filter((e) => e.t <= ended);
+        for (const p of plan) {
+          const seen = viewingAmounts(whileEnding, p.tag);
+          console.log(`    ${p.tag.padEnd(7)} ${seen.join(' | ')}`);
+          assert.deepEqual(seen, predictAmounts(p.mode, videoOf(p.v), p.keys, p.end, rules, sizing), `${p.tag}: what the mint saw while the viewing ended`);
+          const eventually = viewingAmounts(evs, p.tag);
+          if (p.end === 'given') console.log(`    ${''.padEnd(7)} with the key server's later closes: ${eventually.join(' | ')}`);
+          assert.deepEqual(eventually, predictAmounts(p.mode, videoOf(p.v), p.keys, p.end, rules, sizing, { later: true }), `${p.tag}: what the mint saw, the key server's later closes included (what the catalogue counts)`);
+        }
+        assert.deepEqual(r, none, `links: ${JSON.stringify(r)}`);
+      });
+
+      if (kind === 'plain') {
+        /** Over the synthetic catalogue (linkability-model.ts `catalogue`), per ending: channel against online, viewing by viewing. */
+        /** Let the event loop run: the catalogue's sums block it for seconds, and a mint connection it closed meanwhile must be noticed before the next request. */
+        const breathe = () => new Promise((r) => setTimeout(r, 50));
+        const compare = async (sizing: Sizing) => {
+          const rules = await mintRules();
+          const cat = catalogue();
+          await breathe();
+          const out: Record<Ending, { online: ReturnType<typeof anonymitySets>; channel: ReturnType<typeof anonymitySets>; unitWorse: number; groupedWorse: number }> = {} as never;
+          for (const end of ['end', 'left', 'given'] as const) {
+            const online = anonymitySets(cat, 'online', end, rules, sizing);
+            await breathe();
+            const channel = anonymitySets(cat, 'channel', end, rules, sizing);
+            await breathe();
+            const total = online.weights.reduce((t, w) => t + w, 0);
+            const share = (worse: (i: number) => boolean) => Math.round((1000 * online.weights.reduce((t, w, i) => t + (worse(i) ? w : 0), 0)) / total) / 10;
+            out[end] = { online, channel, unitWorse: share((i) => channel.perUnit[i]! < online.perUnit[i]!), groupedWorse: share((i) => channel.grouped[i]! < online.grouped[i]!) };
+          }
+          return out;
+        };
+        const row = (name: string, x: ReturnType<typeof anonymitySets>) => {
+          const u = summarise(x.perUnit, x.weights);
+          const g = summarise(x.grouped, x.weights);
+          const extra = x.extra.reduce((t, e, i) => t + e * x.weights[i]!, 0) / x.weights.reduce((t, w) => t + w, 0);
+          return `      ${name.padEnd(34)} per request: p10 ${String(u.p10).padStart(4)}, median ${String(u.median).padStart(4)}, ≤10 videos ${String(u.few).padStart(4)}%   grouped: p10 ${String(g.p10).padStart(4)}, median ${String(g.median).padStart(4)}, ≤10 videos ${String(g.few).padStart(4)}%   keys paid unbought ${extra.toFixed(2)}`;
+        };
+        let cmp: Awaited<ReturnType<typeof compare>>;
+
+        it('amounts (a): over a catalogue of 10,000 videos, what a viewing pays narrows the videos it could be no more in channel mode than in online mode (grouped by viewing; a viewing cut short, request by request)', async () => {
+          cmp = await compare(appSizing());
+          const lines: string[] = [];
+          for (const [end, c] of Object.entries(cmp)) {
+            lines.push(`    ${end}:`, row('online', c.online), row(`channel (${appSizing().fixed ? 'fixed size' : 'sized by the rest'})`, c.channel), `      channel narrower than online for ${c.unitWorse}% of viewings request by request, ${c.groupedWorse}% grouped`);
+          }
+          // What paying up the last channel would buy (not built: the viewer pays for keys it did not watch).
+          const rules = await mintRules();
+          const cat = catalogue();
+          for (const roundUp of ['pow2', 'full'] as const)
+            for (const end of ['end', 'left'] as const) {
+              lines.push(row(`channel, fixed, paid up (${roundUp}), ${end}`, anonymitySets(cat, 'channel', end, rules, { segments: CHANNEL_SEGMENTS, fixed: true, roundUp })));
+              await breathe();
+            }
+          // What the key server sweeping later (not at the close) would buy (not built).
+          for (const end of ['end', 'left'] as const) {
+            lines.push(row(`channel, fixed, swept later, ${end}`, anonymitySets(cat, 'channel', end, rules, { segments: CHANNEL_SEGMENTS, fixed: true, sweepLater: true })));
+            await breathe();
+          }
+          console.log(`    anonymity sets (videos of 10,000 the mint cannot tell apart):\n${lines.join('\n')}`);
+          assert.deepEqual(Object.fromEntries(Object.entries(cmp).map(([e, c]) => [e, c.groupedWorse])), { end: 0, left: 0, given: 0 }, 'grouped by viewing: no viewing narrower than online');
+          assert.equal(cmp.given.unitWorse, 0, 'a viewing cut short (given away), request by request: no narrower than online');
+        });
+
+        /**
+         * The crowd for following amounts: 16 wallets topped up with round amounts people pick
+         * (a mix: most 500 to 2,000 sat, a few 200, 3,000, 5,000 and 10,000), all before any viewing,
+         * as on a mint that is already in use. With 2 devices (the other scenarios' crowd) nearly every
+         * denomination is held by one or two activities, so the measure is capped by the crowd, not by
+         * the amounts; with 16, an amount every wallet makes (an 8, a 32) has a set of 8 to 17
+         * activities, and one few wallets make (a 4,096) stands out at 1 or 2.
+         */
+        const CROWD_TOPUPS = [1000, 2000, 500, 5000, 1000, 200, 10000, 1000, 2000, 500, 1000, 3000, 1000, 2000, 500, 1000];
+        for (const mode of ['channel', 'online'] as const)
+          it(`amounts (b), (c), ${mode}: in a crowd of 16 wallets, a viewer's amounts neither follow its money from the top-up or one viewing to the next, nor show its wallet`, async () => {
+            state.events = [];
+            const crowd = await settled(CROWD_TOPUPS.map((t, i) => device(`c${i + 1}`, MINT, { topUp: t })));
+            // The device under test holds one large proof (topped up with 4,096 sat): a denomination few hold.
+            const me = await device('me', MINT, { topUp: 4096 });
+            const all = [...crowd, me];
+            for (const [tag, v] of [['A', videos[2]!], ['B', videos[0]!]] as const)
+              await settled(all.map((d) => watch(d, tag, v, { mode, settle: mode === 'channel' })));
+            const { events: evs } = await analyse(`amounts in a crowd, ${mode}`, all, []);
+            const flow = amountFlow(evs);
+            const tagOf = (d: Device, t: string) => (d.name === 'me' ? t : `${d.name}:${t}`);
+            const setOf = (d: Device) => Math.min(...['A', 'B'].map((t) => flow.sets[tagOf(d, t)] ?? Infinity));
+            const crowdSets = crowd.map(setOf).sort((a, b) => a - b);
+            const median = crowdSets[Math.floor(crowdSets.length / 2)]!;
+            const shapes = (t: string) => new Set(all.map((d) => JSON.stringify(amountShape(evs, tagOf(d, t))))).size;
+            const mine = flow.links.filter((l) => l.split('-').some((x) => !x.includes(':')));
+            console.log(`    ${mode}: follow sets (fewest activities that could have made a proof it spends): me A ${flow.sets.A}, B ${flow.sets.B} (joint ${flow.joint.A}, ${flow.joint.B}); crowd per device ${crowdSets.join(',')}, median ${median}; links ${flow.links.join(',') || 'none'}`);
+            console.log(`    ${mode}: distinct amount shapes among 17 viewers of the same video: A ${shapes('A')}, B ${shapes('B')}`);
+            for (const d of all.slice(0, 4).concat(me)) console.log(`      ${d.name} A: ${amountShape(evs, tagOf(d, 'A')).join(' ; ') || '(no request of its own)'}`);
+            // Whole viewings: how many of the other 16 viewers' requests, in order, look the same.
+            const seq = (d: Device, t: string) => JSON.stringify(amountShape(evs, tagOf(d, t)));
+            const like = (d: Device, t: string) => all.filter((x) => x !== d && seq(x, t) === seq(d, t)).length;
+            const leastAlike = (t: string) => Math.min(...crowd.map((d) => like(d, t)));
+            // Request by request: does every request of the viewing look like some ordinary viewer's?
+            const unmatched = (t: string) => amountShape(evs, t).filter((r) => !crowd.some((d) => amountShape(evs, tagOf(d, t)).includes(r)));
+            console.log(`    ${mode}: viewers whose whole viewing looks like the device under test's: A ${like(me, 'A')}, B ${like(me, 'B')} of 16 (the crowd's least alike: A ${leastAlike('A')}, B ${leastAlike('B')}); its requests no ordinary viewer makes: ${[...unmatched('A'), ...unmatched('B')].join(' ; ') || 'none'}`);
+            // (b) An ordinary wallet in this crowd is followed to 3 to 16 activities (measured); 4 is the floor asked of the device under test.
+            assert.deepEqual(mine, [], 'the device under test is linked to nothing by amounts');
+            assert.deepEqual(flow.links, [], 'nor is any wallet of the crowd (a top-up\'s odd amount, spent in pieces together, can show which top-up they came from)');
+            assert.ok(setOf(me) >= 4, `(b) the device under test is followed to at least 4 activities (it was ${setOf(me)})`);
+            // (c) Its wallet (topped up with 4,096 sat) does not set it apart: each request looks like an
+            // ordinary viewer's, and its whole viewing is no less like the others' than an ordinary viewer's is.
+            assert.deepEqual([...unmatched('A'), ...unmatched('B')], [], '(c) requests no ordinary viewer makes');
+            for (const t of ['A', 'B']) assert.ok(like(me, t) >= leastAlike(t), `(c) ${t}: its whole viewing is less like the others' than any ordinary viewer's`);
+          });
+
+        it('amounts (a), open: request by request, a channel that ends below its capacity shows the mint how many keys it sold (the close and the key server\'s sweep)', { todo: 'inherent to closing at the balance: hidden only by paying up to the capacity, or by a mint that hides amounts; a later sweep narrows it less' }, async () => {
+          cmp ??= await compare(appSizing());
+          assert.deepEqual({ end: cmp.end.unitWorse, left: cmp.left.unitWorse }, { end: 0, left: 0 });
+        });
+      }
     } else {
       // ---------------------------------------------------------------- keyset games (a mint with two active keysets)
 

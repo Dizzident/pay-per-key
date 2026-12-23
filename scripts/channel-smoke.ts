@@ -1,7 +1,8 @@
 /**
  * Browser walk-through of payment channels in ppk·tube:
  *   1. On Commons, a viewer switches to channel payments, watches a video:
- *      one mint swap to open, a signature per key, change back on close.
+ *      one mint swap to open, a signature per key, change back on close; the
+ *      channel is then forgotten, its change stored in the wallet (audit Q1).
  *      Leaving mid-video gives the rest of the channel to the creator; only
  *      a crash leaves one for "Close all".
  *   2. On GameHub, a viewer with an empty wallet watches a sponsored video;
@@ -33,11 +34,42 @@ async function newPage() {
 }
 const ledger = (page: Page) =>
   page.$$eval('.ledger dt', (dts) => Object.fromEntries(dts.map((dt) => [dt.textContent!, dt.nextElementSibling!.textContent!])));
-const allClosed = (page: Page) =>
-  page.waitForFunction(() => {
-    const raw = Object.entries(localStorage).find(([k]) => k.startsWith('tube-channels:'))?.[1];
-    return raw !== undefined && (JSON.parse(raw) as { state: string }[]).every((c) => c.state === 'closed');
-  }, null, { timeout: 20_000 }).catch(() => {});
+// The app's store (src/web/local-store.ts): one localStorage key per item, `tube-channels:<mint>#<channel id>` per
+// channel, `tube-wallet:<mint>#p:<secret>` per proof, `#o:<id>` per mint operation not finished (audit R1, Q2).
+type Saved = { channel_id: string; keyServer: string; scope?: string; state: string; balance: number; used: number; params: { capacity: number } }[];
+const channelsIn = (p: Page) =>
+  p.evaluate(() => Object.entries(localStorage).filter(([k]) => /^tube-channels:.*#[0-9a-f]+$/.test(k)).map(([, v]) => JSON.parse(v))) as Promise<Saved>;
+/** What the wallet has stored: the sum of its proofs' entries, and how many mint operations are not finished. */
+const storedWallet = (p: Page) =>
+  p.evaluate(() => {
+    let sum = 0;
+    let ops = 0;
+    for (const [k, v] of Object.entries(localStorage)) {
+      if (!k.startsWith('tube-wallet:')) continue;
+      if (k.includes('#p:')) sum += Number((JSON.parse(v) as { amount: number }).amount);
+      if (k.includes('#o:')) ops++;
+    }
+    return { sum, ops };
+  });
+/** Every channel record gone: closed and forgotten once its change is in the wallet (audit Q1). */
+const allForgotten = (page: Page) =>
+  page.waitForFunction(() => !Object.keys(localStorage).some((k) => /^tube-channels:.*#[0-9a-f]+$/.test(k)), null, { timeout: 20_000 }).catch(() => {});
+/**
+ * Keep, in the page, the last value the app wrote for each channel record:
+ * a closed channel is forgotten (audit Q1), so what it was when it closed
+ * can be read only from what was written before.
+ */
+const recordChannelWrites = (page: Page) =>
+  page.evaluate(() => {
+    const last: Record<string, string> = ((window as unknown as { lastChannels: Record<string, string> }).lastChannels = {});
+    const set = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (this: Storage, k: string, v: string) {
+      if (this === localStorage && /^tube-channels:.*#[0-9a-f]+$/.test(k)) last[k] = v;
+      return set.call(this, k, v);
+    };
+  });
+const lastChannelWrites = (page: Page) =>
+  page.evaluate(() => Object.values((window as unknown as { lastChannels: Record<string, string> }).lastChannels).map((v) => JSON.parse(v))) as Promise<Saved>;
 async function watch(page: Page, title: string) {
   await page.locator('.grid .card', { hasText: title }).click();
   await page.waitForSelector('.checks li:has-text("signature is valid")', { timeout: 15_000 });
@@ -63,6 +95,7 @@ async function watch(page: Page, title: string) {
   const start = parseInt(await page.locator('#balance').innerText());
   await page.goto(COMMONS);
   await page.waitForSelector('.grid .card');
+  await recordChannelWrites(page); // (a card opens the video in the same page: #/watch/…)
   await watch(page, 'Slow gradients for focus');
   const status = await page.locator('.status').innerText();
   const strip = await page.$$eval('.strip .cell', (cs) => cs.map((c) => c.className.replace('cell ', '')[0]).join(''));
@@ -79,8 +112,13 @@ async function watch(page: Page, title: string) {
   const end = parseInt(await page.locator('#balance').innerText());
   expect(paid === keys * 2, `paid ${paid} sat for ${keys} keys at 2 sat`);
   expect(start - end - paid <= 4, `fees: ${start - end - paid} sat for the whole video (a whole sat per swap: open, close, sweeps), not per key`);
-  const saved = await page.evaluate(() => JSON.parse(Object.entries(localStorage).find(([k]) => k.startsWith('tube-channels:'))?.[1] ?? '[]') as { state: string }[]);
-  expect(saved.length === 1 && saved[0]!.state === 'closed', 'the channel is recorded as closed');
+  // Closed, its change in the wallet, then forgotten (audit Q1): before, it stayed in storage as 'closed' for good.
+  await allForgotten(page);
+  const written = (await lastChannelWrites(page)).length; // every channel is written when it opens, a seeder's too
+  const left = await channelsIn(page);
+  const stored = await storedWallet(page);
+  expect(written === 1 && left.length === 0, `one channel, forgotten once closed: ${written} written, ${left.length} channel records left`);
+  expect(stored.sum === end && stored.ops === 0, `its change is stored in the wallet: ${stored.sum} sat stored, ${end} sat shown${stored.ops ? `, ${stored.ops} mint operations not finished` : ''}`);
   await page.screenshot({ path: `${shots}/channel-watch.png`, fullPage: true });
   await page.close();
 }
@@ -98,6 +136,7 @@ async function watch(page: Page, title: string) {
   const start = parseInt(await page.locator('#balance').innerText());
   await page.goto(COMMONS);
   await page.waitForSelector('.grid .card');
+  await recordChannelWrites(page);
   await page.locator('.grid .card', { hasText: 'Zone plate' }).click();
   await page.waitForSelector('.checks li:has-text("signature is valid")', { timeout: 15_000 });
   await page.waitForSelector('video[data-ready]', { timeout: 60_000 }); // the player is ready: play now works
@@ -108,19 +147,24 @@ async function watch(page: Page, title: string) {
   });
   await page.waitForFunction(() => document.querySelectorAll('.strip .cell.verified').length >= 2, null, { timeout: 30_000 });
   const total = await page.$$eval('.strip .cell', (cs) => cs.length);
-  await page.click('nav a:has-text("Home")'); // leave part-way: the channel is settled for what was used
-  await allClosed(page);
+  await page.click('nav a:has-text("Home")'); // leave part-way (same page): the channel is settled for what was used
+  await allForgotten(page);
+  await page.waitForFunction(() => /change back in your wallet/.test(document.querySelector('.panel ol.log')?.textContent ?? ''), null, { timeout: 20_000 }).catch(() => {});
   const end = parseInt(await page.locator('#balance').innerText());
-  const saved = await page.evaluate(() => JSON.parse(Object.entries(localStorage).find(([k]) => k.startsWith('tube-channels:'))?.[1] ?? '[]') as { state: string; balance: number; used: number; params: { capacity: number } }[]);
-  const ch = saved[0]!;
-  expect(ch.params.capacity === total * 2 && ch.balance === ch.params.capacity, `one signature prepaid the whole video (${ch.balance} sat for ${total} keys)`);
-  expect(ch.state === 'closed' && ch.used < ch.balance, `left after ${ch.used / 2} keys; the channel closed`);
+  // The channel as last written before it closed (it is forgotten once its change is stored: audit Q1).
+  const written = await lastChannelWrites(page);
+  // The first channel written (the key server's, as the first in the stored list was before).
+  const ch = written[0] ?? { balance: NaN, used: NaN, params: { capacity: NaN } };
+  const remains = await channelsIn(page);
+  const kept = await storedWallet(page);
+  // Every channel holds 16 keys, however short the video (24e92ce: its size must not point to the video).
+  expect(ch.params.capacity === 16 * 2 && ch.balance === ch.params.capacity && total <= 16, `one signature prepaid a whole 16-key channel, so the whole ${total}-key video (${ch.balance} of ${ch.params.capacity} sat)`);
+  expect(ch.used < ch.balance && remains.length === 0, `left after ${ch.used / 2} keys; the channel closed and was forgotten (${remains.length} channel records left)`);
   expect(start - end <= ch.used + 4, `paid ${start - end} sat: the ${ch.used} sat used plus fees, not the ${ch.balance} sat prepaid`);
+  expect(kept.sum === end && kept.ops === 0, `the change is stored in the wallet: ${kept.sum} sat stored, ${end} sat shown`);
   // Leaving the page mid-video instead (closing the tab, or going elsewhere): the rest of the
   // channel goes to the creator at pagehide (CHANNELS.md, "Leftover channels"), and the device
   // forgets it. Nothing is left to take back, so the next visit links nothing.
-  type Saved = { channel_id: string; keyServer: string; scope?: string; state: string; params: { capacity: number } }[];
-  const channelsIn = (p: Page) => p.evaluate(() => JSON.parse(Object.entries(localStorage).find(([k]) => k.startsWith('tube-channels:'))?.[1] ?? '[]')) as Promise<Saved>;
   const playSome = async (p: Page) => {
     await p.locator('.grid .card', { hasText: 'Zone plate' }).click();
     await p.waitForSelector('.checks li:has-text("signature is valid")', { timeout: 15_000 });
@@ -180,6 +224,11 @@ async function watch(page: Page, title: string) {
     .waitForFunction((b) => parseInt(document.querySelector('#balance')?.textContent ?? '0') > b, beforeCrash, { timeout: 30_000 })
     .then(() => again.locator('#balance').innerText().then((t) => parseInt(t)), () => stayed);
   expect(back > beforeCrash, `the viewer's click took the unused credit back (${beforeCrash} -> ${back} sat)`);
+  await allForgotten(again);
+  const afterClose = await channelsIn(again);
+  const inWallet = await storedWallet(again);
+  const shown = parseInt(await again.locator('#balance').innerText());
+  expect(afterClose.length === 0 && inWallet.sum === shown && inWallet.ops === 0, `then the channel is forgotten, its change stored (${afterClose.length} channel records left; ${inWallet.sum} sat stored, ${shown} shown)`);
   await again.close();
 }
 

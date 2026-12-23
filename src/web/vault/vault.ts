@@ -15,7 +15,8 @@
  *   vault → opener  { type: 'ppk-vault-reply', id, ok, token?, amount?, error? }
  */
 import { ViewerWallet } from '../../lib/viewer-wallet.ts';
-import { isMnemonic, kvCounters, newMnemonic, restoreFromSeed, seedOptions } from '../../lib/seed-wallet.ts';
+import { localStore } from '../local-store.ts';
+import { isMnemonic, kvCounters, newMnemonic, seedOptions } from '../../lib/seed-wallet.ts';
 import { setupNetworkPrivacy, type OhttpConfig } from '../network-privacy.ts';
 
 type Child = Node | string | number | null | undefined | false;
@@ -45,7 +46,7 @@ const open = (w: string) =>
   ViewerWallet.open(config.mint, {
     unit,
     walletOptions: seedOptions(w, counters),
-    store: { load: async () => localStorage.getItem(`${P}proofs`), save: async (d) => localStorage.setItem(`${P}proofs`, d) },
+    store: localStore(`${P}proofs`),
   });
 let wallet = await open(words);
 
@@ -59,7 +60,8 @@ interface Allowance {
 const allowances = (): Record<string, Allowance> => JSON.parse(localStorage.getItem(`${P}allowances`) ?? '{}');
 const saveAllowances = (a: Record<string, Allowance>) => localStorage.setItem(`${P}allowances`, JSON.stringify(a));
 const today = () => new Date().toISOString().slice(0, 10);
-function record(origin: string, amount: number, perDay?: number) {
+/** Count `amount` as given to `origin` (and set its daily allowance, if `perDay`). Returns what gives it back. */
+function record(origin: string, amount: number, perDay?: number): () => void {
   const all = allowances();
   const a = all[origin] ?? { perDay: 0, day: today(), usedToday: 0, total: 0 };
   if (a.day !== today()) Object.assign(a, { day: today(), usedToday: 0 });
@@ -68,6 +70,15 @@ function record(origin: string, amount: number, perDay?: number) {
   a.total += amount;
   all[origin] = a;
   saveAllowances(all);
+  const day = a.day;
+  return () => {
+    const now = allowances();
+    const b = now[origin];
+    if (!b) return;
+    if (b.day === day) b.usedToday = Math.max(0, b.usedToday - amount);
+    b.total = Math.max(0, b.total - amount);
+    saveAllowances(now);
+  };
 }
 const withinAllowance = (origin: string, amount: number) => {
   const a = allowances()[origin];
@@ -78,6 +89,7 @@ const app = document.getElementById('app')!;
 const popup = !!window.opener && location.hash === '#popup';
 const pending: { origin: string; id: string; amount: number; purpose: string }[] = [];
 let note = '';
+let problem = '';
 
 function render() {
   const rows = Object.entries(allowances());
@@ -86,6 +98,17 @@ function render() {
     h('div', { class: 'muted small' }, `Ecash from ${config.mint}. Kept here, on its own origin: video sites see only what you give them.`),
     h('div', { class: 'balance', id: 'vault-balance' }, `${wallet.balance} ${unit}`),
     ...(note ? [h('p', { class: 'ok', id: 'vault-note' }, note)] : []),
+    ...(problem ? [h('p', { class: 'bad', id: 'vault-problem' }, problem)] : []),
+    ...(wallet.interruptedBalance
+      ? [
+          h(
+            'p',
+            { class: 'small' },
+            `${wallet.interruptedBalance} ${unit} are set aside by a top-up or payment that was interrupted (the page went, or the mint did not answer, before its result was saved). They are not taken back by themselves: taking them back asks the mint what became of it, which tells the mint that whoever made it is back now. `,
+            h('button', { class: 'secondary', id: 'vault-take-back', onclick: () => void takeBack() }, 'Take it back'),
+          ),
+        ]
+      : []),
     ...pending.map((r) =>
       h(
         'div',
@@ -109,8 +132,23 @@ function render() {
 }
 
 async function topUp() {
-  await wallet.topUp(100);
-  note = 'Topped up 100.';
+  try {
+    await wallet.topUp(100);
+    note = 'Topped up 100.';
+    problem = '';
+  } catch (e) {
+    // Paid, not received yet (PaidNotReceived): kept, and "Take it back" below claims it. Anything else: as it says.
+    note = '';
+    problem = (e as Error).name === 'PaidNotReceived' ? (e as Error).message : `Top-up failed: ${(e as Error).message}`;
+  }
+  render();
+}
+
+/** Settle, with the mint, top-ups (and payments) a page left unfinished (ViewerWallet.takeBackInterrupted). */
+async function takeBack() {
+  const back = await wallet.takeBackInterrupted();
+  note = back ? `Took back ${back} ${unit}.` : '';
+  problem = wallet.interruptedBalance ? `${wallet.interruptedBalance} ${unit} are still set aside: the mint could not tell yet. Try again later.` : '';
   render();
 }
 
@@ -128,13 +166,17 @@ async function restore() {
     app.prepend(h('p', { class: 'bad' }, 'Those are not 12 valid words (the last word is a checksum).'));
     return;
   }
-  words = w.trim().toLowerCase().split(/\s+/).join(' ');
-  localStorage.setItem(`${P}words`, words);
-  localStorage.removeItem(`${P}proofs`);
-  wallet = await open(words);
-  const found = await restoreFromSeed(wallet.wallet, counters, unit);
-  await wallet.add(found);
-  note = `Restored ${found.reduce((t, p) => t + p.amount.toNumber(), 0)} ${unit} from the words.`;
+  const next = w.trim().toLowerCase().split(/\s+/).join(' ');
+  // Nothing is cleared (round 10, F2): what the words derive is rebuilt from the mint, and everything else stays (a
+  // top-up claimed on random outputs after a collision, a record of one left unfinished, proofs from other words).
+  // The same words: this wallet, not a second one on the same store.
+  if (next !== words) {
+    words = next;
+    localStorage.setItem(`${P}words`, words);
+    wallet = await open(words);
+  }
+  const found = await wallet.restoreFromWords(counters);
+  note = `Restored ${found} ${unit} from the words.`;
   render();
 }
 
@@ -144,12 +186,16 @@ function reply(origin: string, msg: Record<string, unknown>) {
 const closeSoon = () => popup && !pending.length && setTimeout(() => window.close(), 400);
 
 async function grant(origin: string, id: string, amount: number, perDay?: number) {
+  // Counted before anything is awaited (audit round 6, C2): of requests posted at once, each is checked against
+  // what those before it took (withinAllowance), not only against what was taken before they all arrived. Given
+  // back if the withdrawal fails.
+  const giveBack = record(origin, amount, perDay);
   try {
     const token = await wallet.withdraw(amount);
-    record(origin, amount, perDay);
     reply(origin, { id, ok: true, token, amount });
     note = `Gave ${amount} ${unit} to ${origin}.`;
   } catch (e) {
+    giveBack();
     reply(origin, { id, ok: false, error: (e as Error).message });
   }
   render();

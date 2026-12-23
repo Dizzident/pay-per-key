@@ -13,13 +13,15 @@
  */
 import { decodePaymentRequest } from '@cashu/cashu-ts';
 import { ChannelPayer } from '../../lib/channel-payer.ts';
+import { localStore } from '../local-store.ts';
 import { MultiMintWallet, chooseMint, normalizeMint } from '../../lib/multi-mint.ts';
 import type { Manifest } from '../../lib/manifest.ts';
 import type { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import { IdentityBook, asIdentity, type Querier } from '../../tube/identity.ts';
 import type { VideoInfo } from '../../tube/nostr.ts';
 
-const ls = (k: string) => ({ load: async () => localStorage.getItem(k), save: async (d: string) => localStorage.setItem(k, d) });
+/** Shared by the app's tabs, one key per proof or channel, so each tab writes only its own changes (local-store.ts). */
+const ls = localStore;
 const PREFER = 'ppkPreferMint';
 
 export class TubeMints {
@@ -57,6 +59,18 @@ export class TubeMints {
     for (const p of this.payers.values()) await p.settleOnLoad().catch(() => undefined);
   }
 
+  /** Set aside by payments or top-ups a page left unfinished (audit Q2), at every mint: taken back only at the viewer's word. */
+  get interrupted() {
+    return this.mints.reduce((t, m) => t + this.wallets.get(m)!.interruptedBalance, 0);
+  }
+
+  /** Take back every interrupted payment or top-up, at every mint (ViewerWallet.takeBackInterrupted). */
+  async takeBackInterrupted() {
+    let back = 0;
+    for (const m of this.mints) back += await this.wallets.get(m)!.takeBackInterrupted().catch(() => 0);
+    return back;
+  }
+
   get inChannels() {
     return [...this.payers.values()].reduce((t, p) => t + p.lockedRemaining, 0);
   }
@@ -65,7 +79,10 @@ export class TubeMints {
   balanceText(): string {
     const held = this.inChannels;
     const spread = this.mints.filter((m) => this.wallets.get(m)!.balance > 0).length;
-    return `${this.wallets.balance}${held ? ` (+${held} in channels)` : ''}${spread > 1 ? ` at ${spread} mints` : ''}`;
+    // Given by the mint, not stored yet (storage full, audit Q2): in this tab only until there is room.
+    const unsaved = this.mints.reduce((t, m) => t + this.wallets.get(m)!.unsavedBalance, 0);
+    const aside = this.interrupted;
+    return `${this.wallets.balance}${held ? ` (+${held} in channels)` : ''}${unsaved ? ` (+${unsaved} not saved yet: storage full)` : ''}${aside ? ` (+${aside} set aside by an interrupted payment)` : ''}${spread > 1 ? ` at ${spread} mints` : ''}`;
   }
 
   get prefer() {

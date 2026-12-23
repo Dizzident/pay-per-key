@@ -29,9 +29,7 @@ import { CHANNEL_SEGMENTS, channelCapacity } from '../src/web/session.ts';
 describe('leftover channels', () => {
   it('a channel holds at most 16 keys, so a tab closed mid-video leaves at most 16 keys’ worth (scripts/bench-channel-size.ts: no rebuffering added)', () => {
     assert.equal(CHANNEL_SEGMENTS, 16);
-    assert.equal(channelCapacity(1000, 3), 16 * 3, 'a long video: 16 keys per channel');
-    assert.equal(channelCapacity(5, 3), 5 * 3, 'the rest of a short video');
-    assert.equal(channelCapacity(0, 3), 3, 'at least one key');
+    assert.equal(channelCapacity(3), 16 * 3, 'a channel: 16 keys at the price, for any video (linkability.test.ts, amounts (a))');
   });
 
   it('the give-away goes through the OHTTP relay as a request encapsulated in advance, sent at once with keepalive and no credentials', async () => {
@@ -139,9 +137,9 @@ describe('leftover channels at the key server (needs the test mint)', { skip: !m
     const before = await owed(ks);
     const { id } = await cutShort(ks);
     const st = await closed(ks, id);
-    assert.deepEqual([st.closed!.balance, st.consumed], [4, 1], 'closed at the whole capacity, one key sold');
-    for (let i = 0; i < 20 && (await owed(ks)) - before < 400; i++) await new Promise((r) => setTimeout(r, 100));
-    assert.equal((await owed(ks)) - before, 400, '10% of 4 sat: 100 msat for the key sold, 300 for the 3 sat given');
+    assert.deepEqual([st.closed!.balance, st.consumed], [CHANNEL_SEGMENTS, 1], 'closed at the whole capacity (16 keys, though the video has 4), one key sold');
+    for (let i = 0; i < 20 && (await owed(ks)) - before < 1600; i++) await new Promise((r) => setTimeout(r, 100));
+    assert.equal((await owed(ks)) - before, 1600, '10% of 16 sat: 100 msat for the key sold, 1,500 for the 15 sat given');
   });
 
   it('the give-away goes twice (two encapsulations); the key server closes once and credits once', async () => {
@@ -153,7 +151,7 @@ describe('leftover channels at the key server (needs the test mint)', { skip: !m
     await closed(ks, id);
     await new Promise((r) => setTimeout(r, 500)); // the second copy, too
     assert.equal(ks.stats.channelsClosed - closes, 1, 'one close');
-    assert.equal((await owed(ks)) - before, 400, 'credited once');
+    assert.equal((await owed(ks)) - before, 1600, 'credited once');
   });
 
   it('opt-in check: the record is kept (not left over, not "Close all"); a give-away that arrived leaves nothing to find', async () => {

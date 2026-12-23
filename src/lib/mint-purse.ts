@@ -119,6 +119,14 @@ export class MintPurse {
     return p;
   }
 
+  /** Resolves once no operation is queued or running (a service closing waits for it before its db closes). */
+  async idle(): Promise<void> {
+    for (let c = this.chain; ; c = this.chain) {
+      await c;
+      if (c === this.chain) return;
+    }
+  }
+
   /** Redeemed ecash held here. */
   get balance(): number {
     return sum(this.proofs);
@@ -192,8 +200,9 @@ export class MintPurse {
   /**
    * Pay `amount` out of the purse as a token (optionally P2PK-locked), the
    * swap fee included. `also` runs in the same transaction as the purse
-   * update (e.g. recording what was paid). Returns undefined if the purse
-   * cannot cover it.
+   * update (e.g. recording what was paid); if it throws, its writes are
+   * undone and payOut throws, with the purse's change kept and the token
+   * not returned. Returns undefined if the purse cannot cover it.
    */
   payOut(amount: number, opts: { lock?: P2PKOptions; also?: (token: string) => void } = {}): Promise<string | undefined> {
     return this.serial(async () => {
@@ -202,7 +211,15 @@ export class MintPurse {
       if (opts.lock) op = op.asP2PK(opts.lock);
       const { keep, send } = await op.includeFees(true).run();
       const token = getEncodedToken({ mint: this.url, unit: this.unit, proofs: send });
-      this.commit(keep, () => opts.also?.(token));
+      try {
+        this.commit(keep, () => opts.also?.(token));
+      } catch (e) {
+        // `also` refused (its writes are undone): the token is not handed out. The swap took
+        // place, so the purse still keeps its change; `send`, locked to the payee, is lost to both.
+        this.commit(keep);
+        this.hooks.log(`error: a payout of ${amount} ${this.unit} was made at the mint but not recorded, and not handed out: ${(e as Error).message}`);
+        throw e;
+      }
       return token;
     });
   }

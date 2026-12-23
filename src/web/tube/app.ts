@@ -43,7 +43,7 @@ import { cheapestFor, plan, videoValue } from '../../lib/backup-math.ts';
 import { TubeMints, authorsFor, followCreators, forSiteRules, identities } from './resilience.ts';
 import { discovery } from './discover-ui.ts';
 import { networkPrivacyPanel, setupNetworkPrivacy, type OhttpConfig } from '../network-privacy.ts';
-import { GiveAway, scheduleChecks } from '../give-away.ts';
+import { GiveAway, checkLaterOff, checksPossible, scheduleChecks } from '../give-away.ts';
 
 // ------------------------------------------------------------------ helpers
 
@@ -133,13 +133,38 @@ const settings = {
   // A channel per viewing: links nothing more than per-segment tokens (test/linkability.test.ts) at ~4 mint swaps per video instead of 2 per key.
   mode: store.get<'online' | 'locked' | 'channel'>('mode', 'online'), // privacy first: channels stay opt-in until shown to link nothing more (GAPS V2)
   budget: store.get<number>('budget', 40),
-  /** Channel mode: keys prepaid per signature (1, 8, or 0 for the whole video). */
+  /** Channel mode: keys prepaid per signature (1, 8, or 0 for a whole channel). */
   ahead: store.get<number>('ahead', 1),
   /** Buy encrypted bytes from paid seeders when no free mirror can serve them. */
   seeders: store.get<boolean>('seeders', true),
   /** Opt-in: keep channels given away at pagehide, and check later (alone, at random moments) that the give-away arrived. */
   checkGiven: store.get<boolean>('checkGiven', false),
 };
+/**
+ * "Check later" needs Web Locks to keep the tabs' checks apart (sharedChecks):
+ * where this page has none (not a secure context), it is off whatever is
+ * stored, nothing is kept for a check and none runs (audit RS1).
+ */
+const checkable = checksPossible();
+/** The setting as stored now (another tab may have changed it), and only where checks can run. */
+const checkOn = () => checkable && store.get<boolean>('checkGiven', false);
+/**
+ * The opt-in check, turned on or off. Off: every channel kept for a check is
+ * forgotten (in every tab's storage), and nothing more is checked or sent.
+ * Once more a moment later: a tab closing at the very moment it went off may
+ * still have kept its channel, its write not yet seen here (audit RS2).
+ */
+function setCheckGiven(on: boolean) {
+  settings.checkGiven = on;
+  saveSettings();
+  if (!on) forgetKept();
+}
+function forgetKept() {
+  const all = () => (tubeMints ? [...tubeMints.payers.values()] : []);
+  void checkLaterOff(all()).catch(() => undefined);
+  setTimeout(() => void (checkOn() || checkLaterOff(all()).catch(() => undefined)), 3000);
+}
+
 function saveSettings() {
   store.set('disabledRelays', [...settings.disabledRelays]);
   store.set('disabledMirrors', [...settings.disabledMirrors]);
@@ -280,6 +305,12 @@ async function openWallet() {
   try {
     tubeMints = await TubeMints.open(config.mints ?? [config.mint], config.mint);
     ({ wallet, channels } = tubeMints.active());
+    // Storage full (audit Q2): say so, plainly, as it happens; the header shows what is not saved yet.
+    for (const m of tubeMints.mints)
+      tubeMints.wallets.get(m)!.onStorage((problem) => {
+        if (problem) alertBar(problem);
+        refreshBalance();
+      });
     // Nothing is playing yet, so settle every channel left from an earlier
     // visit (e.g. a closed tab): unused prepaid credit and change come back.
     void tubeMints.settleAll().then(refreshBalance, () => undefined);
@@ -318,7 +349,8 @@ $('topup').addEventListener('click', async (e) => {
       await wallet.receive(r.token);
     } else await wallet.topUp(100);
   } catch (err) {
-    alertBar(`${vault ? 'Your wallet gave nothing' : 'Top-up failed'}: ${(err as Error).message}`);
+    // Paid, not received yet (PaidNotReceived): kept on this device, not failed; its message says so.
+    alertBar((err as Error).name === 'PaidNotReceived' ? (err as Error).message : `${vault ? 'Your wallet gave nothing' : 'Top-up failed'}: ${(err as Error).message}`);
   } finally {
     btn.disabled = false;
     btn.textContent = topupLabel;
@@ -755,7 +787,8 @@ async function watch(pk: string, d: string) {
       : undefined,
   });
   const s = session;
-  giveAway = new GiveAway(s, privacy.prepare, { keep: () => settings.checkGiven });
+  // The setting as stored now: another tab may have turned it off since this page loaded.
+  giveAway = new GiveAway(s, privacy.prepare, { keep: checkOn });
   // pagehide: the tab closes or the page is left. freeze (Chromium): a hidden page is about to be
   // frozen, and may then be discarded with no pagehide. Not visibilitychange: a tab switch is not leaving.
   const leave = () => void giveAway?.fire();
@@ -1056,13 +1089,24 @@ function network() {
     tubeMints && tubeMints.mints.length > 1
       ? tubeMints.panel(() => (refreshBalance(), network()))
       : h('p', {}, `Mint: ${config.mint} (test mint; its Lightning invoices settle themselves). Balance: ${wallet?.balance ?? '–'} sat. `, h('button', { class: 'secondary', onclick: async () => (await wallet?.clear(), refreshBalance(), network()) }, 'Empty wallet')),
+    // Payments or top-ups a page left unfinished (audit Q2): they wait, as left-over channels do, until the viewer says.
+    ...(tubeMints?.interrupted
+      ? [
+          h(
+            'p',
+            { class: 'muted small' },
+            `${tubeMints.interrupted} sat are set aside by a payment or top-up that was interrupted (the page went, or the mint did not answer, before its result was saved). They are not taken back by themselves: taking them back asks the mint what became of that payment, which tells the mint that whoever made it is back now.`,
+          ),
+          h('button', { class: 'secondary', onclick: async () => (await tubeMints?.takeBackInterrupted(), refreshBalance(), network()) }, 'Take it back'),
+        ]
+      : []),
     h('h2', {}, 'Paying'),
     mode('online', 'Per segment', '(a fresh ecash token for each key)'),
     mode('locked', 'Prepaid batch', '(one swap up front, locked to the creator; fewer fees, but unused keys stay locked for an hour)'),
     mode(
       'channel',
       'Payment channel',
-      `(a new channel for each video, of up to ${CHANNEL_SEGMENTS} keys: one swap to open each, a signature per key and no mint call, closed when you leave the video, change back. Closing the tab mid-video gives what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, to the creator: taking it back later would tell the creator and the mint that the viewer of that video is back. Far fewer mint operations, but a few links per-segment tokens do not allow: see GAPS V2)`,
+      `(a new channel for each video, of ${CHANNEL_SEGMENTS} keys: one swap to open each, a signature per key and no mint call, closed when you leave the video, change back. Closing the tab mid-video gives what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, to the creator: taking it back later would tell the creator and the mint that the viewer of that video is back. Far fewer mint operations, but a few links per-segment tokens do not allow: see GAPS V2)`,
     ),
     ...(channels?.list().length
       ? [
@@ -1078,7 +1122,8 @@ function network() {
               ),
             ),
           ),
-          h('button', { class: 'secondary', onclick: async () => (await channels?.settle(), refreshBalance(), network()) }, 'Close all and take the change back'),
+          // Not the channels of a video playing now, in this tab or another (its viewing's Web Lock is held: lib/viewing-lock.ts).
+          h('button', { class: 'secondary', title: 'Channels of videos playing now, in this tab or another, are left alone until those videos end.', onclick: async () => (await channels?.settle(), refreshBalance(), network()) }, 'Close all and take the change back'),
           channels.leftOver
             ? h(
                 'p',
@@ -1091,12 +1136,12 @@ function network() {
     h(
       'label',
       { class: 'radio' },
-      h('input', { type: 'checkbox', checked: settings.checkGiven, onchange: (e: Event) => ((settings.checkGiven = (e.target as HTMLInputElement).checked), saveSettings()) }),
+      h('input', { type: 'checkbox', checked: checkable && settings.checkGiven, disabled: !checkable, onchange: (e: Event) => setCheckGiven((e.target as HTMLInputElement).checked) }),
       ' Check later that money left in a closed tab reached the creator ',
       h(
         'span',
         { class: 'muted small' },
-        `(off by default. When you close a tab mid-video, what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, goes to the creator; if that message is lost on the way, the change stays at the mint and is lost to you. With this on, this device keeps a record of each video you left that way until its check, which comes at a random moment over an hour after you left, alone, and asks the mint about that channel: if change was left, it comes back. Each check tells the mint, and the creator if the two compare notes, that the viewer of that video is back at that moment. It does not link two videos to each other.)`,
+        `(off by default. When you close a tab mid-video, what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, goes to the creator; if that message is lost on the way, the change stays at the mint and is lost to you. With this on, this device keeps a record of each video you left that way until its check, which comes at a random moment over an hour after you left, alone, and asks the mint about that channel: if change was left, it comes back. Each check tells the mint, and the creator if the two compare notes, that the viewer of that video is back at that moment. It does not link two videos to each other. Turning this off forgets at once, on this device, every video kept for a check, and nothing more is checked or sent about them; a check already under way finishes. ${checkable ? 'It needs' : 'Not available on this page: it needs'} Web Locks, which browsers give only to secure pages (https or localhost), to keep the checks of two tabs apart; where a page has none, no check runs at all and nothing is kept for one, since two tabs checking at the same moment would link their videos.)`,
       ),
     ),
     h(
@@ -1110,7 +1155,7 @@ function network() {
           [
             [1, 'one key (4 s): you risk the least'],
             [8, 'about 30 seconds: 8× fewer signatures'],
-            [0, 'the whole video: one signature'],
+            [0, `a whole channel (${CHANNEL_SEGMENTS} keys, about a minute): one signature`],
           ] as const
         ).map(([val, label]) => h('option', { value: String(val), ...(settings.ahead === val ? { selected: '' } : {}) }, label)),
       ),
@@ -1398,12 +1443,26 @@ async function route() {
 
 window.addEventListener('hashchange', () => void route());
 await openWallet();
-// Channels given away and kept for the viewer's check (opt-in): each checked alone, at its own moment, never while a video plays.
-scheduleChecks(() => (tubeMints ? [...tubeMints.payers.values()] : []), {
+// Channels given away and kept for the viewer's check (opt-in): each checked alone, at its own moment, never while a video plays,
+// and only while the setting is on (read as stored: another tab may have turned it off). Every tab runs this; they keep their
+// checks apart through a Web Lock and localStorage (sharedChecks).
+const allPayers = () => (tubeMints ? [...tubeMints.payers.values()] : []);
+// Off: any record kept for a check is forgotten (at load, and at each of the scheduler's ticks).
+if (!checkOn()) void checkLaterOff(allPayers()).catch(() => undefined);
+// Without Web Locks, nothing is scheduled at all (scheduleChecks; audit RS1).
+scheduleChecks(allPayers, {
+  enabled: checkOn,
+  off: () => void checkLaterOff(allPayers()).catch(() => undefined),
   busy: () => {
     const v = document.querySelector('video');
     return !!v && !v.paused && !v.ended;
   },
   done: (returned) => void (returned > 0 && (refreshBalance(), alertBar(`A give-away from a closed tab never reached its creator: ${returned} sat of change came back.`))),
+});
+// Turned off in another tab: forget here too what this tab still holds in memory.
+addEventListener('storage', (e) => {
+  if (e.key !== 'tube:checkGiven') return;
+  settings.checkGiven = store.get<boolean>('checkGiven', false);
+  if (!checkOn()) forgetKept();
 });
 await route();

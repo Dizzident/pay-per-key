@@ -28,6 +28,7 @@ import { loadOrCreateCurator, publishList } from '../tube/curator.ts';
 import { POW, RelayPool, pubkeyOf } from '../tube/nostr.ts';
 import { creatorDir, entrustKeys, listCreators, loadOrCreateCreator, publishProfile, publishVideo, refreshOhttpPins } from '../tube/publish.ts';
 import { fetchGatewayPins, type PinnedKey } from '../lib/ohttp.ts';
+import { answersOk, probe } from './probe.ts';
 import { startReleaseAgent } from '../tube/release-agent.ts';
 import { startWatchtower } from '../tube/watchtower.ts';
 import type { SignedManifest } from '../lib/manifest.ts';
@@ -61,8 +62,8 @@ const mint = a.mint!.replace(/\/$/, '');
 const extraMints = a['extra-mints']!.split(',').map((m) => m.trim().replace(/\/$/, '')).filter((m) => m && m !== mint);
 const allMints = [mint, ...extraMints];
 
-if (!(await fetch(`${mint}/v1/info`).then((r) => r.ok, () => false))) {
-  console.error(`No mint at ${mint}. Start the test mint first: npm run mint:start`);
+if (!(await answersOk(`${mint}/v1/info`, 5000))) {
+  console.error(`No mint at ${mint} (or it did not answer within 5 s). Start the test mint first: npm run mint:start`);
   process.exit(1);
 }
 if (a.fresh) await rm(root, { recursive: true, force: true });
@@ -84,14 +85,19 @@ const say = (m: string) => console.log(m);
 // seeders serve their own gateways. Viewers' requests reach them through the
 // relay, so none of them sees a viewer's address, and the relay sees no request.
 const children: ChildProcess[] = [];
+/** Each probe of a service's ready URL gives up after this: a process that takes the connection and never answers must not hang the demo. */
+const PROBE_MS = 2000;
 async function service(name: string, script: string, args: string[], ready: string) {
   // Something already answering here (a copy left by an earlier run) would pass the ready check
   // below while our child dies on EADDRINUSE: the demo would then run someone else's old service.
-  if (await fetch(ready).then(() => true, () => false)) throw new Error(`${name}: ${ready} already answers (a copy left running by an earlier demo?); stop it first`);
+  // Something that takes the connection and never answers holds the port just the same.
+  const there = await probe(ready, PROBE_MS);
+  if (there === 'answers') throw new Error(`${name}: ${ready} already answers (a copy left running by an earlier demo?); stop it first`);
+  if (there === 'silent') throw new Error(`${name}: something holds ${ready} and does not answer within ${PROBE_MS} ms; stop it first`);
   const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(new URL(script, import.meta.url)), ...args], { stdio: ['ignore', 'inherit', 'inherit'] });
   children.push(child);
   for (let i = 0; i < 100; i++) {
-    if (await fetch(ready).then((r) => r.ok, () => false)) return;
+    if (await answersOk(ready, PROBE_MS)) return;
     if (child.exitCode !== null) break;
     await new Promise((r) => setTimeout(r, 100));
   }

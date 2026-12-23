@@ -11,6 +11,7 @@ import { KIND, now, parseSeedOffer, parseStorageRequest, pubkeyOf, seedOfferEven
 import { loadPrice } from '../lib/market.ts';
 import { startStorage } from './storage.ts';
 import { StateDb, deterministicWallet } from '../lib/state-db.ts';
+import { InFlight, endConnections } from '../lib/in-flight.ts';
 import { Wallet } from '@cashu/cashu-ts';
 import { DemandBook } from './demand.ts';
 import { attachOhttpGateway } from '../lib/ohttp-gateway.ts';
@@ -140,6 +141,8 @@ export interface SeederStats extends ChannelStats {
  */
 export async function startSeeder(o: SeederOptions) {
   const log = o.log ?? (() => {});
+  /** Requests and the timer's pass in flight: close() waits for them before the db closes (lib/in-flight.ts). */
+  const work = new InFlight((m) => log(`${o.name}: ${m}`));
   const unit = o.unit ?? 'sat';
   const threshold = o.wantThreshold ?? 2;
   const windowMs = (o.wantWindowSec ?? 60) * 1000;
@@ -413,7 +416,7 @@ export async function startSeeder(o: SeederOptions) {
 
   const storage = o.storage
     ? await startStorage({
-        ...o.storage, dir: join(o.dir, 'storage'), unit, mintUrl: o.mintUrl, pay: (h, p, item, price) => receiver.pay(h, p, item, price), log: (m) => log(`${o.name}: ${m}`),
+        ...o.storage, dir: join(o.dir, 'storage'), unit, mintUrl: o.mintUrl, pay: async (h, p, item, price) => (await receiver.pay(h, p, item, price)).error, log: (m) => log(`${o.name}: ${m}`),
         // Endowment periods are claimed into the seeder's wallet, like channel earnings.
         endowment: { wallet: collector, deposit: (proofs) => vw.add(proofs) },
       })
@@ -456,10 +459,10 @@ export async function startSeeder(o: SeederOptions) {
     demandBook.prune();
     for (const [sha, w] of wantSources) if (Date.now() - w.at > windowMs) wantSources.delete(sha);
   }
-  const timer = setInterval(() => void tick(), o.checkMs ?? 5_000);
+  const timer = setInterval(work.job('housekeeping', tick), o.checkMs ?? 5_000);
   timer.unref();
 
-  const server: Server = createServer(async (req, res) => {
+  const server: Server = createServer(work.serve(async (req, res) => {
     const headers: Record<string, string> = {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Headers': 'X-PPK-Channel, X-PPK-Bid, Content-Type',
@@ -501,17 +504,20 @@ export async function startSeeder(o: SeederOptions) {
           return send(402, `payment required: ${price} ${unit} per segment, by payment channel`, { 'X-PPK-Channels': '/channel/info', 'X-PPK-Price': `${price} ${unit}` });
         }
         let charge = price;
-        let err = await receiver.pay(header, path, sha, charge);
-        if (err?.startsWith('balance must cover') && Date.now() < previous.until && previous.price < price) {
+        let paid = await receiver.pay(header, path, sha, charge);
+        if (paid.error?.startsWith('balance must cover') && Date.now() < previous.until && previous.price < price) {
           charge = previous.price; // paid at the price it last saw advertised
-          err = await receiver.pay(header, path, sha, charge);
+          paid = await receiver.pay(header, path, sha, charge);
         }
-        if (err) return send(400, err);
-        stats.segmentsSold++;
+        if (paid.error !== undefined) return send(400, paid.error);
         stats.bytesServed += bytes.length;
-        v.sales++;
-        v.earned += charge;
-        v.lastUseful = v.lastSale = Date.now();
+        // An exact retry of the latest payment (its answer was lost) gets the bytes again, and is not a sale.
+        if (!paid.retry) {
+          stats.segmentsSold++;
+          v.sales++;
+          v.earned += charge;
+          v.lastUseful = v.lastSale = Date.now();
+        }
         return send(200, bytes, { 'Content-Type': 'video/mp2t', 'Content-Length': String(bytes.length) });
       }
       if (path === '/') return send(200, `${o.name}: paid seeder (${price} ${unit} per segment)\n`, { 'Content-Type': 'text/plain' });
@@ -519,7 +525,7 @@ export async function startSeeder(o: SeederOptions) {
     } catch (e) {
       return send(500, (e as Error).message);
     }
-  });
+  }));
   await new Promise<void>((r) => server.listen(o.port ?? 0, o.host ?? '127.0.0.1', r));
   base = `http://${o.host ?? '127.0.0.1'}:${(server.address() as { port: number }).port}`;
   if (o.ohttp !== false) gateway = await attachOhttpGateway(server, { keyFile: join(o.dir, 'ohttp-gateway.key') });
@@ -539,20 +545,25 @@ export async function startSeeder(o: SeederOptions) {
     /** Seed a video now, without waiting for demand (e.g. a creator paying to pre-seed). */
     seed,
     /** Run the housekeeping pass now (drop idle videos, refresh offers). */
-    tick,
+    tick: () => work.track(tick()),
     /** Close every channel (to us and from us) and return the spendable balance. */
     cashOut: async () => {
       await receiver.closeAll();
       await payer.settle().catch(() => undefined);
       return vw.balance;
     },
+    /** Take nothing new; wait for what is in flight (requests, closes, the timer's pass); then close the db. */
     close: async () => {
+      work.stop();
       unsubscribe();
       stopBids();
       clearInterval(timer);
-      receiver.stop();
-      await new Promise<void>((r) => server.close(() => r()));
+      const listening = new Promise<void>((r) => server.close(() => r()));
+      await work.drain();
+      await receiver.stop();
+      await work.drain();
       db.close();
+      await endConnections(server, listening);
     },
   };
 }

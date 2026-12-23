@@ -179,7 +179,7 @@ async function watch(id: number): Promise<void> {
     await sleep(Math.max(0, SEGMENT_MS - (Date.now() - t)));
   }
   stage.set(id, 'settling');
-  await payer.settle();
+  await s.settleChannels(); // the end of the viewing, as the app settles it
   results.push({ cost: s.cost, bandwidth: s.bandwidth, stalls, fromSeeders, ok });
 }
 

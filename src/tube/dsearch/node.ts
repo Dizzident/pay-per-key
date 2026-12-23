@@ -29,10 +29,11 @@ import { PaymentRequest, Wallet, getTokenMetadata } from '@cashu/cashu-ts';
 import { readBody } from '../../lib/channel-receiver.ts';
 import { startChannelReceiver, type ChannelStats } from '../../lib/channel-receiver.ts';
 import { StateDb, deterministicWallet } from '../../lib/state-db.ts';
+import { InFlight, endConnections } from '../../lib/in-flight.ts';
 import { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import { attachOhttpGateway } from '../../lib/ohttp-gateway.ts';
 import { startOhttpRelay } from '../../lib/ohttp-relay.ts';
-import { ChannelPayer } from '../../lib/channel-payer.ts';
+import { ChannelPayer, ShortOfFunds } from '../../lib/channel-payer.ts';
 import { pinTags } from '../../lib/ohttp.ts';
 import { pubkeyOf, sign, type NostrEvent, type RelayPool } from '../nostr.ts';
 import { startStorage } from '../storage.ts';
@@ -132,6 +133,8 @@ const sum = (ps: { amount: { toNumber(): number } }[]) => ps.reduce((t, p) => t 
 
 export async function startSearchNode(o: SearchNodeOptions) {
   const log = o.log ?? (() => {});
+  /** Requests and the timer's pass in flight: close() waits for them before the db closes (lib/in-flight.ts). */
+  const work = new InFlight((m) => log(`${o.name}: ${m}`));
   const unit = o.unit ?? 'sat';
   await mkdir(o.dir, { recursive: true });
   const stats: SearchNodeStats = { channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0, mintRedemptions: 0, rejected: 0, lookups: 0, docRequests: 0, shards: 0, packs: 0, earned: 0, unpaid: 0, refused: 0, relayEarned: 0 };
@@ -155,7 +158,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
   });
   const storage = await startStorage({
     ...o.storage, dir: join(o.dir, 'storage'), unit, mintUrl: o.mintUrl,
-    pay: (h, p, item, price) => receiver.pay(h, p, item, price), log: (m) => log(`${o.name}: ${m}`),
+    pay: async (h, p, item, price) => (await receiver.pay(h, p, item, price)).error, log: (m) => log(`${o.name}: ${m}`),
   });
   const pieceFile = (sha: string) => join(o.dir, 'storage', 'pieces', sha);
 
@@ -307,9 +310,10 @@ export async function startSearchNode(o: SearchNodeOptions) {
       const header = req.headers['x-ppk-channel'];
       if (typeof header !== 'string') return send(402, 'pay by channel', { 'X-PPK-Channels': '/channel/info' });
       const amount = Number(fee[1]);
-      const err = await receiver.pay(header, path, `relay-fee/${fee[2]}`, amount);
-      if (err) return send(400, err);
-      stats.relayEarned += amount;
+      const paid = await receiver.pay(header, path, `relay-fee/${fee[2]}`, amount);
+      if (paid.error) return send(400, paid.error);
+      // An exact retry is served again, not paid again (docs/CHANNELS.md, "Retries are safe").
+      if (!paid.retry) stats.relayEarned += amount;
       return send(200, JSON.stringify({ paid: amount }), json);
     }
     const m = /^\/dsearch\/([0-9a-f]{64})\/(manifest|lookup|docs|shard\/([td])\/(\d+)|pack\/(\d+))$/.exec(path);
@@ -385,7 +389,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
     return send(405, 'method not allowed');
   }
 
-  const server: Server = createServer(async (req, res) => {
+  const server: Server = createServer(work.serve(async (req, res) => {
     const send = async (status: number, body: string | Uint8Array, h: Record<string, string> = {}) => {
       await db.durable();
       res.writeHead(status, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-Cashu, X-PPK-Pad, X-PPK-Channel, Content-Type', 'Access-Control-Expose-Headers': 'X-Cashu, X-PPK-Price', ...h });
@@ -408,7 +412,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
     } catch (e) {
       if (!res.headersSent) await send(500, (e as Error).message);
     }
-  });
+  }));
   async function route(req: IncomingMessage, path: string, send: (s: number, b: string | Uint8Array, h?: Record<string, string>) => Promise<void>) {
     if (path.startsWith('/channel/') && (await receiver.route(req, path, send))) return;
     if (path.startsWith('/storage/') && (await storage.route(req, path, send))) return;
@@ -451,7 +455,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
   }
   let payer: ChannelPayer | undefined;
   await announce();
-  const timer = setInterval(() => void storage.tick(), 5_000);
+  const timer = setInterval(work.job('storage housekeeping', () => storage.tick()), 5_000);
   timer.unref();
   log(`${o.name}: search node on ${base}`);
 
@@ -468,7 +472,9 @@ export async function startSearchNode(o: SearchNodeOptions) {
      * Pay each relay owed at least 1 sat, by channel from this node's purse,
      * to the node whose offer names that relay (`offers`). Meant to run in
      * batches (hourly, say), so a payment's timing says nothing of any one
-     * search. Returns what was paid.
+     * search. Returns what was paid. A relay whose channel this node's
+     * purse cannot fund now (ShortOfFunds) is skipped and logged: what this
+     * node owes it waits for the next batch, and the batch goes on.
      */
     settleRelays: async (offers: { url: string; event: NostrEvent }[]): Promise<{ relay: string; paid: number }[]> => {
       payer ??= await ChannelPayer.load(purse);
@@ -482,7 +488,16 @@ export async function startSearchNode(o: SearchNodeOptions) {
         });
         if (!to) continue;
         const relayUrl = to.event.tags.find((t) => t[0] === 'relay')![1]!;
-        const { res } = await payer.buy(to.url, `${to.url}/dsearch/relay-fee/${amount}/${randomBytes(8).toString('hex')}`, amount, { capacity: Math.max(64, amount * 16), lifetime: 7 * 86_400 });
+        let res: Response;
+        try {
+          ({ res } = await payer.buy(to.url, `${to.url}/dsearch/relay-fee/${amount}/${randomBytes(8).toString('hex')}`, amount, { capacity: Math.max(64, amount * 16), lifetime: 7 * 86_400 }));
+        } catch (e) {
+          // This node's purse cannot open that relay's channel: nothing was paid or signed. What it owes
+          // that relay waits for the next batch; the other relays are paid now.
+          if (!(e instanceof ShortOfFunds)) throw e;
+          log(`${o.name}: could not pay relay ${relayUrl} now: ${e.message}; ${amount} sat kept for the next batch`);
+          continue;
+        }
         if (!res.ok) {
           log(`${o.name}: could not pay relay ${relayUrl}: ${res.status} ${await res.text()}`);
           continue;
@@ -493,12 +508,17 @@ export async function startSearchNode(o: SearchNodeOptions) {
       return out;
     },
     tick: () => storage.tick(),
+    /** Take nothing new; wait for what is in flight (requests, closes, the timer's pass); then close the db. */
     close: async () => {
+      work.stop();
       clearInterval(timer);
+      const listening = new Promise<void>((r) => server.close(() => r()));
       await relay?.close();
-      receiver.stop();
-      await new Promise<void>((r) => server.close(() => r()));
+      await work.drain();
+      await receiver.stop();
+      await work.drain();
       db.close();
+      await endConnections(server, listening);
     },
   };
 }

@@ -51,14 +51,25 @@ export function seedOptions(words: string, counters: CounterSource) {
  * unspent; counters move past what was found, so new secrets never collide.
  */
 export async function restoreFromSeed(wallet: Wallet, counters: CounterSource, unit: string): Promise<Proof[]> {
-  const out: Proof[] = [];
+  return (await scanSeed(wallet, counters, unit)).unspent;
+}
+
+/**
+ * As restoreFromSeed, and also the secrets of every proof the scan found
+ * signed, spent or not: the proofs these words derive (within the scan's
+ * reach). ViewerWallet.restoreFromWords replaces only those.
+ */
+export async function scanSeed(wallet: Wallet, counters: CounterSource, unit: string): Promise<{ unspent: Proof[]; signed: Set<string> }> {
+  const unspent: Proof[] = [];
+  const signed = new Set<string>();
   for (const ks of await wallet.keyChain.getKeysets()) {
     if (ks.unit !== unit) continue;
     const { proofs, lastCounterWithSignature } = await wallet.batchRestore(300, 100, 0, ks.id);
     if (lastCounterWithSignature !== undefined) await counters.advanceToAtLeast(ks.id, lastCounterWithSignature + 1);
     if (!proofs.length) continue;
+    for (const p of proofs) signed.add(p.secret);
     const states = await wallet.checkProofsStates(proofs);
-    out.push(...proofs.filter((_, i) => states[i]?.state === 'UNSPENT'));
+    unspent.push(...proofs.filter((_, i) => states[i]?.state === 'UNSPENT'));
   }
-  return out;
+  return { unspent, signed };
 }

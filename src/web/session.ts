@@ -7,17 +7,23 @@ import { prepayLocked, spendFromPurse, type PrepaidPurse } from '../lib/locked.t
 import { levelCount, segmentAt, type Manifest } from '../lib/manifest.ts';
 import type { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { ChannelRefused, type ChannelPayer } from '../lib/channel-payer.ts';
+import { holdViewing } from '../lib/viewing-lock.ts';
 import { buyKeyFromAgents, prepayAgent, releaseKeyPrice, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../lib/release.ts';
 
 /** Verified encrypted bytes of one segment at one quality level. */
 type Cipher = { index: number; level: number; bytes: ArrayBuffer };
 
 /**
- * A channel's capacity: the rest of the video, at most CHANNEL_SEGMENTS
- * items. It depends on the video alone, never on the viewer's budget or
- * balance, so it tells the receiver and the mint nothing about the viewer
- * (the budget is enforced key by key instead; what is not used comes back
- * at the close). ChannelPayer halves it if the wallet cannot cover it.
+ * A channel's capacity: always CHANNEL_SEGMENTS items at the price, however
+ * much of the video is left. Its funding (seen by the mint) and its capacity
+ * (signed in the give-away) then say nothing about the video's length or
+ * how far into it the viewer is, and nothing about the viewer's budget or
+ * balance (the budget is enforced key by key; what is not used comes back
+ * at the close). It was "the rest of the video, at most 16" until
+ * 2026-12-22: that narrowed a viewing cut short to fewer videos than online
+ * mode does (test/linkability.test.ts, "amounts (a)"). A wallet that cannot
+ * fund a whole channel pays that viewing per key (ChannelPayer), as an
+ * online viewer does; it opens no smaller channel.
  *
  * 16: a viewing cut short gives what is left in its channel to the creator
  * (give-away.ts), so this is the most a closed tab costs, in keys. Smaller
@@ -26,7 +32,7 @@ type Cipher = { index: number; level: number; bytes: ArrayBuffer };
  * rebuffering compared with 64 (scripts/bench-channel-size.ts, CHANNELS.md).
  */
 export const CHANNEL_SEGMENTS = 16;
-export const channelCapacity = (remaining: number, price: number, max = CHANNEL_SEGMENTS) => Math.max(1, Math.min(remaining, max)) * price;
+export const channelCapacity = (price: number, max = CHANNEL_SEGMENTS) => max * price;
 
 /** Every source was busy (none refused or tampered): worth waiting and trying again. */
 class BusyError extends Error {}
@@ -54,7 +60,7 @@ export interface SessionOptions {
   mode: 'online' | 'locked' | 'channel';
   /** Channel state (mode 'channel'); falls back to per-segment tokens if the key server offers no channels. */
   channels?: ChannelPayer;
-  /** Keys to prepay with each channel signature (1: sign every key; 0: the whole rest of the video at once). */
+  /** Keys to prepay with each channel signature (1: sign every key; 0: a whole channel, 16 keys, at once). */
   aheadSegments?: number;
   /**
    * Channels used by this session pay for nothing else (ChannelWant.scope).
@@ -148,6 +154,12 @@ export class KeySession {
   readonly scope: string;
   /** Why the key server's channel was refused (ChannelRefused): this viewing pays per key instead. */
   channelRefused?: string;
+  /**
+   * This viewing's Web Lock (lib/viewing-lock.ts), taken before its first
+   * channel payment and let go once it has settled (or with the page): while
+   * it is held, "Close all" in any tab leaves this viewing's channels alone.
+   */
+  private live?: Promise<() => void>;
 
   constructor(
     readonly manifest: Manifest,
@@ -272,10 +284,9 @@ export class KeySession {
             continue;
           }
         }
-        // Lock only what the rest of the video needs: a viewer may move between
-        // seeders, and each channel's unused money is tied up until it closes.
-        const remaining = this.manifest.segments.length - index;
-        const capacity = channelCapacity(remaining, sd.price, this.opts.channelSegments);
+        // The same size as any channel (its unused money is tied up until it closes).
+        const capacity = channelCapacity(sd.price, this.opts.channelSegments);
+        await this.holdLive();
         const { res, opened } = await payer!.buy(sd.url, url, sd.price, { capacity, lifetime: 3600, scope: this.scope });
         if (opened) this.seederChannels.add(sd.url);
         if (!res.ok) {
@@ -305,10 +316,15 @@ export class KeySession {
     throw new Error(tampered ? 'mirror served tampered data (nothing paid)' : `no mirror could serve segment ${index} (nothing paid)`);
   }
 
-  /** This viewing's open channels (to the key server and to seeders), with the payer holding each. */
-  viewingChannels(): { channelId: string; payer: ChannelPayer }[] {
-    const out: { channelId: string; payer: ChannelPayer }[] = [];
-    for (const p of new Set([this.opts.channels, this.opts.seedPayer])) if (p) for (const id of p.openIn(this.scope)) out.push({ channelId: id, payer: p });
+  /**
+   * This viewing's open channels (to the key server and to seeders), oldest
+   * first for each payer, with the payer holding each and what is left in it
+   * for items not bought yet (0: full; it stays open until its receiver
+   * closes it).
+   */
+  viewingChannels(): { channelId: string; payer: ChannelPayer; left: number }[] {
+    const out: { channelId: string; payer: ChannelPayer; left: number }[] = [];
+    for (const p of new Set([this.opts.channels, this.opts.seedPayer])) if (p) for (const id of p.openIn(this.scope)) out.push({ channelId: id, payer: p, left: p.valueLeft(id) });
     return out;
   }
 
@@ -319,14 +335,38 @@ export class KeySession {
    */
   async settleChannels(): Promise<{ closed: number; returned: number; peers: string[] }> {
     const out = { closed: 0, returned: 0, peers: [] as string[] };
-    for (const p of new Set([this.opts.channels, this.opts.seedPayer]))
-      if (p) {
-        const r = await p.settle(undefined, { scope: this.scope });
-        out.closed += r.closed;
-        out.returned += r.returned;
-        out.peers.push(...r.peers);
-      }
+    try {
+      for (const p of new Set([this.opts.channels, this.opts.seedPayer]))
+        if (p) {
+          const r = await p.settle(undefined, { scope: this.scope });
+          out.closed += r.closed;
+          out.returned += r.returned;
+          out.peers.push(...r.peers);
+        }
+    } finally {
+      // Settled (or tried to: what is left is for "Close all"): the viewing is over.
+      const live = this.live;
+      this.live = undefined;
+      if (live) (await live)();
+    }
     return out;
+  }
+
+  /** Hold this viewing's lock (once): before any of its channels can exist. */
+  private holdLive() {
+    return (this.live ??= holdViewing(this.scope));
+  }
+
+  /**
+   * The page goes with this viewing not settled (a give-away, or a crash):
+   * let its lock go, so "Close all" may take its channels as left over. A
+   * browser does this itself as the page goes; this is for Node, where a
+   * test or script that models a page load has no page to lose.
+   */
+  pageGone() {
+    const live = this.live;
+    this.live = undefined;
+    void live?.then((release) => release());
   }
 
   /**
@@ -434,10 +474,10 @@ export class KeySession {
       const ref = this.opts.referral;
       const refHeaders: Record<string, string> = ref && ref.percent > 0 ? { 'X-PPK-Referrer': ref.pubkey, 'X-PPK-Commission': String(ref.percent) } : {};
       const price = known.price;
-      const remaining = this.manifest.segments.length - index;
-      const capacity = channelCapacity(remaining, price, this.opts.channelSegments);
+      const capacity = channelCapacity(price, this.opts.channelSegments);
       let r: Awaited<ReturnType<NonNullable<SessionOptions['channels']>['buy']>> | undefined;
       try {
+        await this.holdLive();
         r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope }, refHeaders);
       } catch (e) {
         if (e instanceof ChannelRefused) this.channelRefused = e.message;
@@ -471,10 +511,10 @@ export class KeySession {
 
     // 3a. A payment channel: one signature, no mint call (one swap the first time, to open it).
     if (this.opts.mode === 'channel' && this.opts.channels && !this.channelRefused && challenge.headers.get('X-PPK-Channels')) {
-      const remaining = this.manifest.segments.length - index;
-      const capacity = channelCapacity(remaining, price, this.opts.channelSegments);
+      const capacity = channelCapacity(price, this.opts.channelSegments);
       let res: Response | undefined;
       try {
+        await this.holdLive();
         const r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope }, refHeaders);
         res = r.res;
         if (r.opened) this.opts.onEvent({ type: 'channel', capacity: r.opened.capacity });

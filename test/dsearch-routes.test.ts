@@ -180,7 +180,7 @@ describe('distributed search through relays the nodes run (needs a local test mi
     const c = new DSearchClient({ commitment: parseIndexEvent(event)!, nodes: [offers.get('B')!], wallet: spy, mode: 'query', fetch: through(a.url, '127.0.0.32') });
     for (const q of ['fractal', 'piano', 'chess opening']) await c.search(q);
     assert.ok((B.relayCredits().get(HOST.A) ?? 0) >= 3, `B owes A for the paid searches A brought: ${[...B.relayCredits()]}`);
-    await B.purse.topUp(50); // (its earnings would do; topped up so the channel can open at once)
+    await B.purse.topUp(100); // (its earnings would do; topped up so the channel can open at once: every channel is 16 keys' worth, here 64 sat and its fees)
     nodeRecs.length = 0;
     const paid = await B.settleRelays([...offers.values()]);
     assert.deepEqual(paid.map((p) => p.relay), [a.url]);
@@ -193,6 +193,29 @@ describe('distributed search through relays the nodes run (needs a local test mi
       for (const t of tokens) assert.ok(!r.headers.includes(t.slice(10, 60)) && !r.body.includes(t.slice(10, 60)), 'no token of the searcher');
       assert.ok(!/fractal|piano|chess/.test(r.body + r.path + r.headers), 'no words');
     }
+  });
+
+  it("a node short of funds for one relay's channel still pays the others in the batch, and keeps what it owes that one", async () => {
+    const C = nodes.get('C')!;
+    const [a, b] = [relayOf(offers.get('A')!)!, relayOf(offers.get('B')!)!];
+    const wallet = await ViewerWallet.open(MINT);
+    await wallet.topUp(120);
+    // C comes to owe B's relay at least 7 sat (a channel of 16 times that: 112), then A's relay a little (a channel of 64).
+    const viaB = new DSearchClient({ commitment: parseIndexEvent(event)!, nodes: [offers.get('C')!], wallet, mode: 'query', fetch: through(b.url, '127.0.0.33') });
+    const words = ['fractal', 'piano', 'chess opening', 'river', 'garden', 'violin', 'harbour', 'comet', 'lantern', 'meadow'];
+    for (let i = 0; (C.relayCredits().get(HOST.B!) ?? 0) < 7 && i < 30; i++) await viaB.search(words[i % words.length]!);
+    const viaA = new DSearchClient({ commitment: parseIndexEvent(event)!, nodes: [offers.get('C')!], wallet, mode: 'query', fetch: through(a.url, '127.0.0.33') });
+    await viaA.search('piano');
+    const owedB = C.relayCredits().get(HOST.B!) ?? 0;
+    const owedA = C.relayCredits().get(HOST.A) ?? 0;
+    assert.ok(owedB >= 7 && owedB < 30 && owedA >= 1 && owedA < 4, `owed: ${[...C.relayCredits()]}`);
+    // C's purse holds enough for A's channel, not for B's.
+    if (C.purse.balance < 90) await C.purse.topUp(90 - C.purse.balance);
+    assert.ok(C.purse.balance < 16 * 7, `C holds ${C.purse.balance}`);
+    const paid = await C.settleRelays([...offers.values()]);
+    assert.deepEqual(paid.map((p) => p.relay), [a.url], "A's relay is paid; B's, first in the batch, could not be");
+    assert.equal(C.relayCredits().get(HOST.B!), owedB, "what C owes B's relay waits for the next batch");
+    assert.ok((C.relayCredits().get(HOST.A) ?? 0) < 1);
   });
 
   // ---------------------------------------------------------------- collusion, measured

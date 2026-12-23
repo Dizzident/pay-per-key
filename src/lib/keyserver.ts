@@ -11,6 +11,7 @@ import { StateDb } from './state-db.ts';
 import { MintPurse, type PurseMoveResult } from './mint-purse.ts';
 import { normalizeMint } from './multi-mint.ts';
 import { attachOhttpGateway } from './ohttp-gateway.ts';
+import { InFlight, endConnections } from './in-flight.ts';
 import { Readable } from 'node:stream';
 import type { SignedManifest } from './manifest.ts';
 
@@ -171,7 +172,10 @@ function lockExpiry(secret: string): number {
   return Math.floor(Date.now() / 1000) + 7 * 86_400;
 }
 
-/** NIP-98-style HTTP auth: a fresh signed event naming the URL path and method. */
+/** How far an auth event's time may be from ours (seconds). */
+const AUTH_WINDOW = 120;
+
+/** NIP-98-style HTTP auth: a fresh signed event naming the URL path and method (the caller accepts each event once). */
 function httpAuth(header: string | undefined, method: string, path: string): NostrEvent | string {
   if (!header?.startsWith('Nostr ')) return 'missing Nostr authorization';
   let ev: NostrEvent;
@@ -182,7 +186,7 @@ function httpAuth(header: string | undefined, method: string, path: string): Nos
   }
   const tag = (n: string) => ev.tags.find((t) => t[0] === n)?.[1];
   if (ev.kind !== 27235 || !verifyEvent(ev)) return 'invalid authorization event';
-  if (Math.abs(Date.now() / 1000 - ev.created_at) > 120) return 'authorization too old';
+  if (Math.abs(Date.now() / 1000 - ev.created_at) > AUTH_WINDOW) return 'authorization too old';
   if (tag('method') !== method) return 'authorization is for another method';
   try {
     if (new URL(tag('u') ?? '').pathname !== path) return 'authorization is for another URL';
@@ -203,476 +207,586 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
   const stateFile = opts.stateFile ?? join(opts.outDir, 'private', 'state.db');
   if (stateFile !== ':memory:') await mkdir(dirname(stateFile), { recursive: true, mode: 0o700 });
   const db = new StateDb(stateFile, { groupCommitMs: opts.groupCommitMs ?? 2 });
-  db.prune();
-  let crashOnce = opts.crashAfterMintOnce ?? false;
-  const stats: KeyServerStats = { releaseCollected: 0, keysSold: 0, earned: 0, rejected: 0, mintRedemptions: 0, pendingLocked: 0, commissionCreditedMsat: 0, commissionPaid: 0, channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0, mintMoves: 0, moveFees: 0 };
-  // One purse per accepted mint (mint-purse.ts): each keeps its own ecash,
-  // locked proofs and deterministic secrets. The first is the primary, with
-  // the table names a single-mint key server always used.
-  const hooks = {
-    log,
-    stats,
-    onRedeemed: opts.earningsFile ? (received: Proof[]) => appendFile(opts.earningsFile!, JSON.stringify(serializeProofs(received)) + '\n', { mode: 0o600 }) : undefined,
-    crashNow: () => (crashOnce ? !(crashOnce = false) : false),
-  };
-  const mintUrls = [...new Set([opts.mintUrl, ...(opts.mints ?? [])].map(normalizeMint))];
-  const purses: MintPurse[] = [];
-  for (const [i, url] of mintUrls.entries()) purses.push(await MintPurse.open(db, url, { unit, primary: i === 0, hooks }));
-  const primary = purses[0]!;
-  const purseAt = (mint: string) => purses.find((p) => p.url === normalizeMint(mint));
-  const seenT = db.table<1>('locked-seen');
-  /** Commission owed per referring site (by Nostr pubkey), and the last payout (locked to the site, so safe to show again). */
-  const referrals = db.table<{ owedMsat: number; paid: number; lastPayout?: string; pendingMsat?: number; epoch?: number }>('referrals');
-  const epochSec = opts.referralEpochSec ?? 3600;
-  const epochNow = () => (epochSec > 0 ? Math.floor(Date.now() / 1000 / epochSec) : 0);
-  /** A referrer's record with credits from finished epochs moved into what it can see and claim. */
-  const referralNow = (pubkey: string) => {
-    const r = referrals.get(pubkey) ?? { owedMsat: 0, paid: 0 };
-    if (r.pendingMsat && (r.epoch ?? 0) < epochNow()) {
-      r.owedMsat += r.pendingMsat;
-      r.pendingMsat = 0;
-      referrals.put(pubkey, r);
-    }
-    return r;
-  };
-  /** Credit a referring site (millisats), in the current epoch. */
-  const creditReferrer = (referrer: string, msat: number) => {
-    const r = referralNow(referrer);
-    if (epochSec > 0) {
-      r.pendingMsat = (r.pendingMsat ?? 0) + msat;
-      r.epoch = epochNow();
-    } else r.owedMsat += msat;
-    referrals.put(referrer, r);
-    stats.commissionCreditedMsat += msat;
-  };
   /**
-   * The site that referred each channel's viewer, and its percent, from the
-   * channel's first paid key: a close that keeps more than the keys sold (a
-   * viewing cut short gives the rest of its channel away, maybe after the page
-   * is gone) credits the site its share of that too. Kept until the close.
+   * One key server per state db (audit RS3): it keeps channel usage, its
+   * purses and its claim chains in memory, so a second one on the same db
+   * could pay what the first already paid. The lease is taken before
+   * anything is read; a second key server is refused while this one runs.
+   * In this process, one that no longer listens (stopped, or a crash
+   * simulated in a test) counts as gone.
    */
-  const channelReferral = db.table<{ referrer: string; percent: number }>('channel-referral');
-  const lockedPubkey = opts.locked ? secpPublicKey(opts.locked.privkey) : undefined;
-  /** Secrets of locked proofs already accepted, kept until their lock expires (after that they are refused anyway). */
-  const seen = {
-    has: (secret: string) => seenT.has(secret),
-    add: (secret: string) => seenT.put(secret, 1, lockExpiry(secret) + 86_400),
-  };
-  const pendingCount = () => purses.reduce((t, p) => t + p.pendingCount, 0);
-  stats.pendingLocked = pendingCount();
-  for (const p of purses)
-    if (p.balance || p.pendingCount) log(`restored from ${db.path}: ${p.balance} ${unit} in the purse at ${p.url}, ${p.pendingCount} locked proofs to redeem there`);
-  if (referrals.size()) log(`restored commission owed to ${referrals.size()} sites`);
-  // Moves between mints left in flight (by a crash, or a slow Lightning payment): finished as the mints settle them.
-  let settling: Promise<PurseMoveResult[]> | undefined;
-  const settleMoves = () =>
-    (settling ??= MintPurse.resumeMoves(purses)
-      .catch(() => [] as PurseMoveResult[])
-      .finally(() => (settling = undefined)));
-  await settleMoves();
-  const movesTimer = purses.length > 1 ? setInterval(() => void settleMoves(), opts.settleMovesMs ?? 30_000) : undefined;
-  movesTimer?.unref();
-
-  // ---- exposure: how much one mint may hold (GAPS P6)
-  const hasRoom = (p: MintPurse, amount = 0) => opts.maxPerMint === undefined || p.held + amount <= opts.maxPerMint;
-  /** Mints to offer a payer for `amount`: those with room, least held first (without a cap: all, primary first). */
-  const offerMints = (amount: number) =>
-    opts.maxPerMint === undefined ? mintUrls : purses.filter((p) => hasRoom(p, amount)).sort((a, b) => a.held - b.held).map((p) => p.url);
-  let rebalancing: Promise<PurseMoveResult[]> | undefined;
-  /** Move each full mint's excess (down to half the cap) to the mint holding least, over Lightning. */
-  function rebalance(): Promise<PurseMoveResult[]> {
-    if (rebalancing) return rebalancing;
-    rebalancing = (async () => {
-      const out: PurseMoveResult[] = [];
-      const max = opts.maxPerMint;
-      if (max === undefined) return out;
-      for (const from of purses) {
-        if (from.held < max) continue;
-        const to = purses.filter((p) => p !== from).sort((a, b) => a.held - b.held)[0];
-        if (!to) break;
-        const amount = Math.min(from.balance - Math.floor(max / 2), max - to.held);
-        if (amount < (opts.minMove ?? 10)) continue;
-        out.push(await from.moveTo(to, amount).catch((e: Error) => ({ state: 'failed' as const, amount, fee: 0, detail: e.message })));
-      }
-      return out;
-    })().finally(() => (rebalancing = undefined));
-    return rebalancing;
-  }
-  const afterIncome = () => {
-    if (opts.overflow === 'move' && opts.maxPerMint !== undefined && purses.some((p) => p.held >= opts.maxPerMint!)) void rebalance();
-  };
-
-  /** Redeem queued locked proofs, one swap per mint. Must run well before their refund locktimes. */
-  async function flush() {
-    if (!opts.locked) return;
-    for (const p of purses) await p.flushLocked(opts.locked.privkey);
-    stats.pendingLocked = pendingCount();
-    afterIncome();
-  }
-  const flushTimer = opts.locked ? setInterval(() => void flush(), opts.locked.flushMs ?? 30_000) : undefined;
-  flushTimer?.unref();
-
-  // ---- what release agents sold for us
-  const collectedT = db.table<1>('release-collected');
-  async function collectRelease() {
-    if (!opts.releaseAgents || !opts.locked || !lockedPubkey) return;
-    for (const url of opts.releaseAgents.urls()) {
-      try {
-        const r = (await (await fetch(`${url}/release/owed/${lockedPubkey}`, { signal: AbortSignal.timeout(5000) })).json()) as { proofs: string[] };
-        const proofs = deserializeProofs(r.proofs).filter((p) => !collectedT.has(p.secret));
-        if (!proofs.length) continue;
-        const amount = await primary.redeem(proofs, opts.locked.privkey);
-        db.atomic(() => proofs.forEach((p) => collectedT.put(p.secret, 1, lockExpiry(p.secret) + 86_400)));
-        stats.releaseCollected += amount;
-        log(`collected ${proofs.length} payments for key shares from release agent ${url}: +${amount} ${unit}`);
-      } catch (e) {
-        log(`error: collecting from release agent ${url}: ${(e as Error).message}`);
-      }
-    }
-  }
-  const releaseTimer = opts.releaseAgents ? setInterval(() => void collectRelease(), opts.releaseAgents.everyMs ?? 60_000) : undefined;
-  releaseTimer?.unref();
-
-  // ---- payment channels (shared with any service that sells per request)
-  const channelSk = opts.channels ? (opts.channels.privkey ?? opts.locked?.privkey) : undefined;
-  if (opts.channels && !channelSk) throw new Error('channels need a receiver key (channels.privkey or locked.privkey)');
-  /** Pay a watchtower's fee from the primary purse (undefined if the purse cannot cover it). */
-  const payTowerFee = async (amount: number) => {
-    const token = await primary.payOut(amount);
-    if (token) log(`paid a watchtower ${amount} ${unit} to watch a channel`);
-    return token;
-  };
-  const watchtower = opts.channels?.watchtower && { ...opts.channels.watchtower, payFee: payTowerFee };
-  /**
-   * One channel receiver per mint, each with its own tables (the primary's
-   * keep the old names). Only the primary's channels are handed to the
-   * watchtower, which closes at one mint.
-   */
-  const receivers = new Map(
-    opts.channels && channelSk
-      ? purses.map((p) => [
-          p.url,
-          startChannelReceiver({
-            ...opts.channels!,
-            watchtower: p.primary ? watchtower : undefined,
-            wallet: p.wallet,
-            mintUrl: p.url,
-            unit,
-            privkey: channelSk,
-            stats,
-            items: 'keys',
-            log,
-            db: p.db,
-            collect: (proofs, sk) => p.redeem(proofs, sk).finally(afterIncome),
-            onClosed: (id, c) => {
-              const ref = channelReferral.get(id);
-              if (!ref) return;
-              channelReferral.delete(id);
-              const surplus = c.balance - c.consumed;
-              if (surplus <= 0) return;
-              const msat = Math.floor((surplus * 1000 * ref.percent) / 100);
-              creditReferrer(ref.referrer, msat);
-              log(`credited ${msat} msat (${ref.percent}%) to referring site ${ref.referrer.slice(0, 8)} on ${surplus} ${unit} closed beyond the keys sold`);
-            },
-          }),
-        ])
-      : [],
-  );
-  const receiver = receivers.get(primary.url);
-  /** Which mint each channel is at (channels opened before this table existed are the primary's). */
-  const channelMint = db.table<string>('channel-mint');
-  const receiverFor = (channelId: string) => receivers.get(channelMint.get(channelId) ?? primary.url);
-
-  /**
-   * Channel routes for several mints on one key server: /channel/info?mint=
-   * names the mint (default: the primary); an open goes to the receiver of
-   * the mint its params name; everything else by channel id.
-   */
-  async function routeChannel(req: IncomingMessage, path: string, query: URLSearchParams, send: (s: number, b: string, h?: Record<string, string>) => void): Promise<boolean> {
-    const json = { 'Content-Type': 'application/json' };
-    if (path === '/channel/info' && req.method === 'GET') {
-      const p = purseAt(query.get('mint') ?? primary.url);
-      const r = p && receivers.get(p.url);
-      if (!p || !r) return send(404, JSON.stringify({ error: 'no channels at that mint', mints: mintUrls }), json), true;
-      if (!hasRoom(p)) return send(404, JSON.stringify({ error: 'this key server holds its limit at that mint', mints: offerMints(1) }), json), true;
-      return r.route(req, path, send);
-    }
-    if (path === '/channel/open' && req.method === 'POST') {
-      let raw: Buffer;
-      try {
-        raw = await readBytes(req, 1 << 20);
-      } catch {
-        return send(400, JSON.stringify({ error: 'malformed request' }), json), true;
-      }
-      let mint = primary.url;
-      try {
-        mint = normalizeMint(String((JSON.parse(raw.toString('utf8')) as { params?: { mint?: string } }).params?.mint ?? primary.url));
-      } catch {
-        /* the receiver says what is wrong */
-      }
-      const p = purseAt(mint);
-      const r = p && receivers.get(p.url);
-      if (!p || !r) return send(400, JSON.stringify({ error: `this key server does not take ${mint}` }), json), true;
-      if (!hasRoom(p, 1)) return send(400, JSON.stringify({ error: `this key server holds its limit at ${mint}; open at one of ${offerMints(1).join(', ')}` }), json), true;
-      // The receiver reads the body itself: hand it the bytes again.
-      const again = Object.assign(Readable.from([raw]), { method: req.method, headers: req.headers, url: req.url }) as unknown as IncomingMessage;
-      return r.route(again, path, (status, body, headers) => {
-        if (status === 200) {
-          try {
-            const id = (JSON.parse(body) as { channel_id?: string }).channel_id;
-            if (id) channelMint.put(id, p.url, Math.floor(Date.now() / 1000) + 8 * 86_400 + (opts.channels?.maxLifetime ?? 7 * 86_400));
-          } catch {
-            /* not ours to judge */
-          }
-        }
-        return send(status, body, headers);
-      });
-    }
-    const m = /^\/channel\/([0-9a-f]{64})/.exec(path);
-    const r = m ? receiverFor(m[1]!) : receiver;
-    return r ? r.route(req, path, send) : false;
-  }
-
-  const cache = new Map<string, { manifest: SignedManifest['manifest']; keys: string[]; terms: ContentTerms }>();
-  async function load(contentId: string) {
-    if (!/^[0-9a-f]{32}$/.test(contentId)) return undefined;
-    if (cache.has(contentId)) return cache.get(contentId);
+  let httpServer: Server | undefined;
+  let halt = () => {};
+  let lease: Awaited<ReturnType<StateDb['takeLease']>> | undefined;
+  if (stateFile !== ':memory:')
     try {
-      const signed = JSON.parse(await readFile(join(opts.outDir, 'public', contentId, 'manifest.json'), 'utf8')) as SignedManifest;
-      const { keys } = JSON.parse(await readFile(join(opts.outDir, 'private', contentId, 'keys.json'), 'utf8')) as { keys: string[] };
-      const terms = await readFile(join(opts.outDir, 'private', contentId, 'terms.json'), 'utf8').then((t) => JSON.parse(t) as ContentTerms, (): ContentTerms => ({}));
-      const entry = { manifest: signed.manifest, keys, terms };
-      cache.set(contentId, entry);
-      return entry;
-    } catch {
-      return undefined;
-    }
-  }
-
-  async function handle(req: IncomingMessage, res: ServerResponse) {
-    // Nothing leaves before the state it depends on is on disk (group commit: one flush per few ms, not per key).
-    const send = async (status: number, body: string | Buffer, headers: Record<string, string> = {}) => {
-      await db.durable();
-      res.writeHead(status, { ...CORS, ...headers });
-      res.end(body);
-    };
-    if (req.method === 'OPTIONS') return send(204, '');
-    const reqUrl = new URL(req.url ?? '/', 'http://x');
-    const path = reqUrl.pathname;
-    if (path.startsWith('/channel/') && receivers.size && (await routeChannel(req, path, reqUrl.searchParams, send))) return;
-    if (path === '/channel/info') return send(404, 'no channels here');
-    if (path === '/referrals/claim' && req.method === 'POST') return claim(req, send);
-    const owed = /^\/referrals\/([0-9a-f]{64})$/.exec(path);
-    if (owed && req.method === 'GET') {
-      // Only what was credited before the current epoch began (referralEpochSec).
-      const { owedMsat, paid, lastPayout } = referralNow(owed[1]!);
-      return send(200, JSON.stringify({ owedMsat, paid, ...(lastPayout ? { lastPayout } : {}) }), { 'Content-Type': 'application/json' });
-    }
-    const m = /^\/content\/([^/]+)\/key\/(\d+)$/.exec(new URL(req.url ?? '/', 'http://x').pathname);
-    if (req.method !== 'GET' || !m) return send(404, 'not found');
-    const content = await load(m[1]!);
-    const index = Number(m[2]);
-    const seg = content?.manifest.segments[index];
-    const key = content?.keys[index];
-    if (!content || !seg || !key) return send(404, 'unknown content or segment');
-
-    // Every accepted mint with room for this payment, least held first (GAPS P6).
-    const offered = offerMints(seg.price);
-    const request = new PaymentRequest(
-      undefined,
-      `${m[1]}:${index}:${randomBytes(4).toString('hex')}`,
-      seg.price,
-      unit,
-      offered,
-      `key ${index} of ${content.manifest.title}`,
-      true,
-      // Advertise that proofs locked to us are accepted (and preferred).
-      lockedPubkey ? { kind: 'P2PK', data: lockedPubkey } : undefined,
-    );
-
-    const channelHeader = req.headers['x-ppk-channel'];
-    if (typeof channelHeader === 'string' && receivers.size) {
-      // Channel payment: one signature, checked offline; no mint call. The channel's own mint's receiver takes it.
-      const chRecv = receiverFor(parsePaymentHeader(channelHeader)?.channel_id ?? '') ?? receiver!;
-      const err = await chRecv.pay(channelHeader, path, `${m[1]}/${index}`, seg.price);
-      if (err) {
-        stats.rejected++;
-        return send(400, err);
-      }
-      stats.keysSold++;
-      log(`sold key ${m[1]!.slice(0, 8)}…/${index} for ${seg.price} ${unit} by channel signature (offline)`);
-    } else {
-      const tokenHeader = req.headers['x-cashu'];
-      const token = Array.isArray(tokenHeader) ? tokenHeader[0] : tokenHeader;
-      if (!token) {
-        if (!offered.length) return send(503, `this key server holds its limit at every mint it accepts; try later`);
-        return send(402, 'payment required', { 'X-Cashu': request.toEncodedCreqA(), ...(receivers.size ? { 'X-PPK-Channels': '/channel/info' } : {}) });
-      }
-
-      // NUT-24: wrong mint, wrong unit or insufficient amount => 400.
-      let meta;
-      try {
-        meta = getTokenMetadata(token);
-      } catch {
-        stats.rejected++;
-        return send(400, 'malformed token');
-      }
-      const at = purseAt(meta.mint);
-      if (!at || meta.unit !== unit) {
-        stats.rejected++;
-        return send(400, 'token from unaccepted mint or unit');
-      }
-      if (!hasRoom(at, seg.price)) {
-        stats.rejected++;
-        return send(400, `this key server holds its limit at ${at.url}; pay at ${offered.join(' or ') || 'another mint later'}`);
-      }
-      const unlockedRequest = new PaymentRequest(undefined, request.id, seg.price, unit, [at.url], undefined, true);
-      try {
-        const decoded = at.wallet.decodeToken(token);
-        const allLocked = decoded.proofs.length > 0 && decoded.proofs.every((p) => p.secret.startsWith('["P2PK"'));
-        if (opts.locked && lockedPubkey && allLocked) {
-          // Offline path: no mint call now; the proof is only spendable by us.
-          const check = await acceptLockedProofs(at.wallet, decoded.proofs, {
-            creatorPubkey: lockedPubkey,
-            minLockSeconds: opts.locked.minLockSeconds ?? 600,
-            seen,
-          });
-          if (!check.ok || check.amount < seg.price) {
-            stats.rejected++;
-            return send(400, check.ok ? 'insufficient amount' : check.reason);
-          }
-          // Stored before the key goes out: these proofs are the payment.
-          at.enqueueLocked(decoded.proofs);
-          stats.pendingLocked = pendingCount();
-          stats.keysSold++;
-          log(`sold key ${m[1]!.slice(0, 8)}…/${index} for a locked ${check.amount} ${unit} proof (offline)`);
-          if (at.pendingCount >= (opts.locked.batchSize ?? 50)) void flush();
-        } else {
-          if (!at.wallet.isPaymentRequestSatisfied(unlockedRequest, decoded.proofs)) {
-            stats.rejected++;
-            return send(400, 'insufficient amount');
-          }
-          // Online path: redeeming now is what makes the payment final and makes
-          // a replayed or double-spent token fail.
-          const amount = await at.redeem(decoded);
-          stats.keysSold++;
-          log(`sold key ${m[1]!.slice(0, 8)}…/${index} for ${amount} ${unit}${at.primary ? '' : ` at ${at.url}`}`);
-          afterIncome();
-        }
-      } catch (e) {
-        stats.rejected++;
-        return send(400, `payment rejected: ${(e as Error).message}`);
-      }
-    }
-
-    // Referral commission: credited only if the creator's terms for this video
-    // allow it for this site, and never more than the creator's maximum.
-    const extra: Record<string, string> = {};
-    const referrer = String(req.headers['x-ppk-referrer'] ?? '');
-    const asked = Number(req.headers['x-ppk-commission'] ?? 0);
-    const terms = content.terms.commission;
-    if (/^[0-9a-f]{64}$/.test(referrer) && asked > 0 && terms && terms.max > 0 && (!terms.sites?.length || terms.sites.includes(referrer))) {
-      const percent = Math.min(asked, terms.max);
-      const msat = Math.floor((seg.price * 1000 * percent) / 100);
-      creditReferrer(referrer, msat);
-      // Paid by channel: the rest of the channel, if it closes above what was sold, is shared the same way.
-      const chId = typeof channelHeader === 'string' ? parsePaymentHeader(channelHeader)?.channel_id : undefined;
-      if (chId && !channelReferral.has(chId)) channelReferral.put(chId, { referrer, percent }, Math.floor(Date.now() / 1000) + 7 * 86_400);
-      extra['X-PPK-Commission-Credited'] = String(msat);
-      log(`credited ${msat} msat (${percent}%) to referring site ${referrer.slice(0, 8)}`);
-    }
-
-    let keyBytes = Buffer.from(key, 'hex');
-    if (opts.cheatFromSegment !== undefined && index >= opts.cheatFromSegment) keyBytes = randomBytes(16);
-    return send(200, keyBytes, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', ...extra });
-  }
-
-  /**
-   * A site collects what it is owed. It proves it is the site (a signed event
-   * from its Nostr key) and names a key to lock the payout to, so the payout
-   * is useless to anyone who intercepts it. The creator pays the swap fees.
-   */
-  async function claim(req: IncomingMessage, send: (s: number, b: string, h?: Record<string, string>) => void) {
-    const json = { 'Content-Type': 'application/json' };
-    const auth = httpAuth(req.headers.authorization, 'POST', '/referrals/claim');
-    if (typeof auth === 'string') return send(401, JSON.stringify({ error: auth }), json);
-    const payout = auth.tags.find((t) => t[0] === 'payout')?.[1] ?? '';
-    if (!/^0[23][0-9a-f]{64}$/.test(payout)) return send(400, JSON.stringify({ error: 'payout must be a compressed secp256k1 public key' }), json);
-    const r = referralNow(auth.pubkey);
-    const sats = Math.floor(r.owedMsat / 1000);
-    if (sats < 1) return send(200, JSON.stringify({ paid: 0, owedMsat: r.owedMsat }), json);
-    await flush();
-    // Paid from the primary mint (the one sites are told about). Channel
-    // income is only cash once a channel closes. If we are short, close idle
-    // channels (largest first) to raise it; otherwise the commission stays
-    // owed until the next close.
-    await receiver?.closeIdle(() => primary.balance > sats, (opts.channels?.idleSec ?? 20) * 1000);
-    try {
-      const lock = new P2PKBuilder().addLockPubkey(payout).toOptions();
-      const token = await primary.payOut(sats, {
-        lock,
-        also: (t) => {
-          r.owedMsat -= sats * 1000;
-          r.paid += sats;
-          // The payout is kept with the debt: if this answer never reaches the
-          // site, GET /referrals/<site> shows it again (only the site can spend it).
-          r.lastPayout = t;
-          referrals.put(auth.pubkey, r);
-        },
+      lease = await db.takeLease('key-server', {
+        alive: () => !httpServer || httpServer.listening,
+        onLost: () => halt(),
       });
-      if (!token) throw new Error(`the purse holds ${primary.balance} ${unit}`);
-      stats.commissionPaid += sats;
-      log(`paid ${sats} ${unit} commission to site ${auth.pubkey.slice(0, 8)}, locked to its payout key`);
-      return send(200, JSON.stringify({ paid: sats, token, owedMsat: r.owedMsat }), json);
     } catch (e) {
-      return send(503, JSON.stringify({ error: `cannot pay out yet: ${(e as Error).message}`, owedMsat: r.owedMsat }), json);
-    }
-  }
-
-  const server = createServer((req, res) => {
-    handle(req, res).catch((e) => {
-      log(`error: ${(e as Error).message}`);
-      if (!res.headersSent) res.writeHead(500, CORS);
-      res.end();
-    });
-  });
-  const host = opts.host ?? '127.0.0.1';
-  await new Promise<void>((r) => server.listen(opts.port ?? 0, host, r));
-  const addr = server.address();
-  const url = `http://${host}:${typeof addr === 'object' && addr ? addr.port : opts.port}`;
-  if (opts.ohttp !== false) await attachOhttpGateway(server, { keyFile: stateFile === ':memory:' ? undefined : join(dirname(stateFile), 'ohttp-gateway.key') });
-  return {
-    server,
-    url,
-    stats,
-    /** Ecash the key server holds (redeemed earnings not yet paid out), in its unit, at all its mints. */
-    purse: () => purses.reduce((t, p) => t + p.balance, 0),
-    /** Per mint: redeemed ecash, and locked proofs accepted but not yet redeemed. */
-    balances: () => Object.fromEntries(purses.map((p) => [p.url, { balance: p.balance, pending: p.pending }])),
-    /** Move `amount` from one accepted mint to another over Lightning (NUT-05 melt, NUT-04 mint). */
-    moveBetweenMints: (from: string, to: string, amount: number, o?: { invoiceDescription?: string; waitMs?: number }) => {
-      const a = purseAt(from);
-      const b = purseAt(to);
-      if (!a || !b) throw new Error('both mints must be accepted by this key server');
-      return a.moveTo(b, amount, o);
-    },
-    rebalance,
-    /** Finish moves still in flight now, rather than at the next timer tick. */
-    settleMoves,
-    flush,
-    collectRelease,
-    closeExpiringChannels: async () => receiver?.closeExpiring(),
-    checkChannelOutputs: async () => receiver?.checkOutputs(),
-    uploadToTower: async () => receiver?.uploadToTower(),
-    close: async () => {
-      if (flushTimer) clearInterval(flushTimer);
-      if (movesTimer) clearInterval(movesTimer);
-      await settling;
-      if (releaseTimer) clearInterval(releaseTimer);
-      for (const r of receivers.values()) r.stop();
-      await flush();
-      await new Promise<void>((r) => server.close(() => r()));
       db.close();
-    },
-  };
+      throw e;
+    }
+  /**
+   * What the start has set going so far, undone if it fails (audit L1): a
+   * start that throws after taking the lease (its mint unreachable, its
+   * port taken) stops what it started, lets the lease go and closes the db,
+   * so the next start on this db is not refused for the life of the process.
+   */
+  const started: (() => unknown)[] = [];
+  try {
+    db.prune();
+    /**
+     * Everything in flight (requests, timers' jobs, background work), so
+     * close() can refuse new work and wait for all of it before the db closes:
+     * a key server shutting down mid-write must not lose money that reached
+     * the mint but not the db (test/shutdown.test.ts).
+     */
+    const work = new InFlight(log);
+    started.push(() => work.stop());
+    let crashOnce = opts.crashAfterMintOnce ?? false;
+    const stats: KeyServerStats = { releaseCollected: 0, keysSold: 0, earned: 0, rejected: 0, mintRedemptions: 0, pendingLocked: 0, commissionCreditedMsat: 0, commissionPaid: 0, channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0, mintMoves: 0, moveFees: 0 };
+    // One purse per accepted mint (mint-purse.ts): each keeps its own ecash,
+    // locked proofs and deterministic secrets. The first is the primary, with
+    // the table names a single-mint key server always used.
+    const hooks = {
+      log,
+      stats,
+      onRedeemed: opts.earningsFile ? (received: Proof[]) => appendFile(opts.earningsFile!, JSON.stringify(serializeProofs(received)) + '\n', { mode: 0o600 }) : undefined,
+      crashNow: () => (crashOnce ? !(crashOnce = false) : false),
+    };
+    const mintUrls = [...new Set([opts.mintUrl, ...(opts.mints ?? [])].map(normalizeMint))];
+    const purses: MintPurse[] = [];
+    for (const [i, url] of mintUrls.entries()) purses.push(await MintPurse.open(db, url, { unit, primary: i === 0, hooks }));
+    const primary = purses[0]!;
+    const purseAt = (mint: string) => purses.find((p) => p.url === normalizeMint(mint));
+    const seenT = db.table<1>('locked-seen');
+    /** Commission owed per referring site (by Nostr pubkey), and the last payout (locked to the site, so safe to show again). */
+    const referrals = db.table<{ owedMsat: number; paid: number; lastPayout?: string; pendingMsat?: number; epoch?: number }>('referrals');
+    const epochSec = opts.referralEpochSec ?? 3600;
+    const epochNow = () => (epochSec > 0 ? Math.floor(Date.now() / 1000 / epochSec) : 0);
+    /** A referrer's record with credits from finished epochs moved into what it can see and claim. */
+    const referralNow = (pubkey: string) => {
+      const r = referrals.get(pubkey) ?? { owedMsat: 0, paid: 0 };
+      if (r.pendingMsat && (r.epoch ?? 0) < epochNow()) {
+        r.owedMsat += r.pendingMsat;
+        r.pendingMsat = 0;
+        referrals.put(pubkey, r);
+      }
+      return r;
+    };
+    /** Credit a referring site (millisats), in the current epoch. */
+    const creditReferrer = (referrer: string, msat: number) => {
+      const r = referralNow(referrer);
+      if (epochSec > 0) {
+        r.pendingMsat = (r.pendingMsat ?? 0) + msat;
+        r.epoch = epochNow();
+      } else r.owedMsat += msat;
+      referrals.put(referrer, r);
+      stats.commissionCreditedMsat += msat;
+    };
+    /**
+     * The site that referred each channel's viewer, and its percent, from the
+     * channel's first paid key: a close that keeps more than the keys sold (a
+     * viewing cut short gives the rest of its channel away, maybe after the page
+     * is gone) credits the site its share of that too. Kept until the close.
+     */
+    const channelReferral = db.table<{ referrer: string; percent: number }>('channel-referral');
+    /** Auth events already accepted (by id), kept until they are too old to be accepted anyway: each is good for one claim. */
+    const authSeen = db.table<1>('auth-seen');
+    const lockedPubkey = opts.locked ? secpPublicKey(opts.locked.privkey) : undefined;
+    /** Secrets of locked proofs already accepted, kept until their lock expires (after that they are refused anyway). */
+    const seen = {
+      has: (secret: string) => seenT.has(secret),
+      add: (secret: string) => seenT.put(secret, 1, lockExpiry(secret) + 86_400),
+    };
+    const pendingCount = () => purses.reduce((t, p) => t + p.pendingCount, 0);
+    stats.pendingLocked = pendingCount();
+    for (const p of purses)
+      if (p.balance || p.pendingCount) log(`restored from ${db.path}: ${p.balance} ${unit} in the purse at ${p.url}, ${p.pendingCount} locked proofs to redeem there`);
+    if (referrals.size()) log(`restored commission owed to ${referrals.size()} sites`);
+    // Moves between mints left in flight (by a crash, or a slow Lightning payment): finished as the mints settle them.
+    let settling: Promise<PurseMoveResult[]> | undefined;
+    const settleMoves = () =>
+      (settling ??= MintPurse.resumeMoves(purses)
+        .catch(() => [] as PurseMoveResult[])
+        .finally(() => (settling = undefined)));
+    await settleMoves();
+    const movesTimer = purses.length > 1 ? setInterval(work.job('settling moves between mints', settleMoves), opts.settleMovesMs ?? 30_000) : undefined;
+    movesTimer?.unref();
+    started.push(() => movesTimer && clearInterval(movesTimer));
+
+    // ---- exposure: how much one mint may hold (GAPS P6)
+    const hasRoom = (p: MintPurse, amount = 0) => opts.maxPerMint === undefined || p.held + amount <= opts.maxPerMint;
+    /** Mints to offer a payer for `amount`: those with room, least held first (without a cap: all, primary first). */
+    const offerMints = (amount: number) =>
+      opts.maxPerMint === undefined ? mintUrls : purses.filter((p) => hasRoom(p, amount)).sort((a, b) => a.held - b.held).map((p) => p.url);
+    let rebalancing: Promise<PurseMoveResult[]> | undefined;
+    /** Move each full mint's excess (down to half the cap) to the mint holding least, over Lightning. */
+    function rebalance(): Promise<PurseMoveResult[]> {
+      if (rebalancing) return rebalancing;
+      rebalancing = (async () => {
+        const out: PurseMoveResult[] = [];
+        const max = opts.maxPerMint;
+        if (max === undefined) return out;
+        for (const from of purses) {
+          if (from.held < max) continue;
+          const to = purses.filter((p) => p !== from).sort((a, b) => a.held - b.held)[0];
+          if (!to) break;
+          const amount = Math.min(from.balance - Math.floor(max / 2), max - to.held);
+          if (amount < (opts.minMove ?? 10)) continue;
+          out.push(await from.moveTo(to, amount).catch((e: Error) => ({ state: 'failed' as const, amount, fee: 0, detail: e.message })));
+        }
+        return out;
+      })().finally(() => (rebalancing = undefined));
+      return rebalancing;
+    }
+    const afterIncome = () => {
+      if (opts.overflow === 'move' && opts.maxPerMint !== undefined && purses.some((p) => p.held >= opts.maxPerMint!)) work.job('moving the excess between mints', rebalance)();
+    };
+
+    /** Redeem queued locked proofs, one swap per mint. Must run well before their refund locktimes. */
+    async function flush() {
+      if (!opts.locked) return;
+      for (const p of purses) await p.flushLocked(opts.locked.privkey);
+      stats.pendingLocked = pendingCount();
+      afterIncome();
+    }
+    const flushTimer = opts.locked ? setInterval(work.job('redeeming locked proofs', flush), opts.locked.flushMs ?? 30_000) : undefined;
+    flushTimer?.unref();
+    started.push(() => flushTimer && clearInterval(flushTimer));
+
+    // ---- what release agents sold for us
+    const collectedT = db.table<1>('release-collected');
+    async function collectRelease() {
+      if (!opts.releaseAgents || !opts.locked || !lockedPubkey) return;
+      for (const url of opts.releaseAgents.urls()) {
+        try {
+          const r = (await (await fetch(`${url}/release/owed/${lockedPubkey}`, { signal: AbortSignal.timeout(5000) })).json()) as { proofs: string[] };
+          const proofs = deserializeProofs(r.proofs).filter((p) => !collectedT.has(p.secret));
+          if (!proofs.length) continue;
+          const amount = await primary.redeem(proofs, opts.locked.privkey);
+          db.atomic(() => proofs.forEach((p) => collectedT.put(p.secret, 1, lockExpiry(p.secret) + 86_400)));
+          stats.releaseCollected += amount;
+          log(`collected ${proofs.length} payments for key shares from release agent ${url}: +${amount} ${unit}`);
+        } catch (e) {
+          log(`error: collecting from release agent ${url}: ${(e as Error).message}`);
+        }
+      }
+    }
+    const releaseTimer = opts.releaseAgents ? setInterval(work.job('collecting from release agents', collectRelease), opts.releaseAgents.everyMs ?? 60_000) : undefined;
+    releaseTimer?.unref();
+    started.push(() => releaseTimer && clearInterval(releaseTimer));
+
+    // ---- payment channels (shared with any service that sells per request)
+    const channelSk = opts.channels ? (opts.channels.privkey ?? opts.locked?.privkey) : undefined;
+    if (opts.channels && !channelSk) throw new Error('channels need a receiver key (channels.privkey or locked.privkey)');
+    /** Pay a watchtower's fee from the primary purse (undefined if the purse cannot cover it). */
+    const payTowerFee = async (amount: number) => {
+      const token = await primary.payOut(amount);
+      if (token) log(`paid a watchtower ${amount} ${unit} to watch a channel`);
+      return token;
+    };
+    const watchtower = opts.channels?.watchtower && { ...opts.channels.watchtower, payFee: payTowerFee };
+    /**
+     * One channel receiver per mint, each with its own tables (the primary's
+     * keep the old names). Only the primary's channels are handed to the
+     * watchtower, which closes at one mint.
+     */
+    const receivers = new Map(
+      opts.channels && channelSk
+        ? purses.map((p) => [
+            p.url,
+            startChannelReceiver({
+              ...opts.channels!,
+              watchtower: p.primary ? watchtower : undefined,
+              wallet: p.wallet,
+              mintUrl: p.url,
+              unit,
+              privkey: channelSk,
+              stats,
+              items: 'keys',
+              log,
+              db: p.db,
+              collect: (proofs, sk) => p.redeem(proofs, sk).finally(afterIncome),
+              onClosed: (id, c) => {
+                const ref = channelReferral.get(id);
+                if (!ref) return;
+                channelReferral.delete(id);
+                const surplus = c.balance - c.consumed;
+                if (surplus <= 0) return;
+                const msat = Math.floor((surplus * 1000 * ref.percent) / 100);
+                creditReferrer(ref.referrer, msat);
+                log(`credited ${msat} msat (${ref.percent}%) to referring site ${ref.referrer.slice(0, 8)} on ${surplus} ${unit} closed beyond the keys sold`);
+              },
+            }),
+          ])
+        : [],
+    );
+    started.push(() => Promise.all([...receivers.values()].map((r) => r.stop())));
+    const receiver = receivers.get(primary.url);
+    /** Which mint each channel is at (channels opened before this table existed are the primary's). */
+    const channelMint = db.table<string>('channel-mint');
+    const receiverFor = (channelId: string) => receivers.get(channelMint.get(channelId) ?? primary.url);
+
+    /**
+     * Channel routes for several mints on one key server: /channel/info?mint=
+     * names the mint (default: the primary); an open goes to the receiver of
+     * the mint its params name; everything else by channel id.
+     */
+    async function routeChannel(req: IncomingMessage, path: string, query: URLSearchParams, send: (s: number, b: string, h?: Record<string, string>) => void): Promise<boolean> {
+      const json = { 'Content-Type': 'application/json' };
+      if (path === '/channel/info' && req.method === 'GET') {
+        const p = purseAt(query.get('mint') ?? primary.url);
+        const r = p && receivers.get(p.url);
+        if (!p || !r) return send(404, JSON.stringify({ error: 'no channels at that mint', mints: mintUrls }), json), true;
+        if (!hasRoom(p)) return send(404, JSON.stringify({ error: 'this key server holds its limit at that mint', mints: offerMints(1) }), json), true;
+        return r.route(req, path, send);
+      }
+      if (path === '/channel/open' && req.method === 'POST') {
+        let raw: Buffer;
+        try {
+          raw = await readBytes(req, 1 << 20);
+        } catch {
+          return send(400, JSON.stringify({ error: 'malformed request' }), json), true;
+        }
+        let mint = primary.url;
+        try {
+          mint = normalizeMint(String((JSON.parse(raw.toString('utf8')) as { params?: { mint?: string } }).params?.mint ?? primary.url));
+        } catch {
+          /* the receiver says what is wrong */
+        }
+        const p = purseAt(mint);
+        const r = p && receivers.get(p.url);
+        if (!p || !r) return send(400, JSON.stringify({ error: `this key server does not take ${mint}` }), json), true;
+        if (!hasRoom(p, 1)) return send(400, JSON.stringify({ error: `this key server holds its limit at ${mint}; open at one of ${offerMints(1).join(', ')}` }), json), true;
+        // The receiver reads the body itself: hand it the bytes again.
+        const again = Object.assign(Readable.from([raw]), { method: req.method, headers: req.headers, url: req.url }) as unknown as IncomingMessage;
+        return r.route(again, path, (status, body, headers) => {
+          if (status === 200) {
+            try {
+              const id = (JSON.parse(body) as { channel_id?: string }).channel_id;
+              if (id) channelMint.put(id, p.url, Math.floor(Date.now() / 1000) + 8 * 86_400 + (opts.channels?.maxLifetime ?? 7 * 86_400));
+            } catch {
+              /* not ours to judge */
+            }
+          }
+          return send(status, body, headers);
+        });
+      }
+      const m = /^\/channel\/([0-9a-f]{64})/.exec(path);
+      const r = m ? receiverFor(m[1]!) : receiver;
+      return r ? r.route(req, path, send) : false;
+    }
+
+    const cache = new Map<string, { manifest: SignedManifest['manifest']; keys: string[]; terms: ContentTerms }>();
+    async function load(contentId: string) {
+      if (!/^[0-9a-f]{32}$/.test(contentId)) return undefined;
+      if (cache.has(contentId)) return cache.get(contentId);
+      try {
+        const signed = JSON.parse(await readFile(join(opts.outDir, 'public', contentId, 'manifest.json'), 'utf8')) as SignedManifest;
+        const { keys } = JSON.parse(await readFile(join(opts.outDir, 'private', contentId, 'keys.json'), 'utf8')) as { keys: string[] };
+        const terms = await readFile(join(opts.outDir, 'private', contentId, 'terms.json'), 'utf8').then((t) => JSON.parse(t) as ContentTerms, (): ContentTerms => ({}));
+        const entry = { manifest: signed.manifest, keys, terms };
+        cache.set(contentId, entry);
+        return entry;
+      } catch {
+        return undefined;
+      }
+    }
+
+    async function handle(req: IncomingMessage, res: ServerResponse) {
+      // Nothing leaves before the state it depends on is on disk (group commit: one flush per few ms, not per key).
+      const send = async (status: number, body: string | Buffer, headers: Record<string, string> = {}) => {
+        await db.durable();
+        res.writeHead(status, { ...CORS, ...headers });
+        res.end(body);
+      };
+      if (req.method === 'OPTIONS') return send(204, '');
+      const reqUrl = new URL(req.url ?? '/', 'http://x');
+      const path = reqUrl.pathname;
+      if (path.startsWith('/channel/') && receivers.size && (await routeChannel(req, path, reqUrl.searchParams, send))) return;
+      if (path === '/channel/info') return send(404, 'no channels here');
+      if (path === '/referrals/claim' && req.method === 'POST') return claim(req, send);
+      const owed = /^\/referrals\/([0-9a-f]{64})$/.exec(path);
+      if (owed && req.method === 'GET') {
+        // Only what was credited before the current epoch began (referralEpochSec).
+        const { owedMsat, paid, lastPayout } = referralNow(owed[1]!);
+        return send(200, JSON.stringify({ owedMsat, paid, ...(lastPayout ? { lastPayout } : {}) }), { 'Content-Type': 'application/json' });
+      }
+      const m = /^\/content\/([^/]+)\/key\/(\d+)$/.exec(new URL(req.url ?? '/', 'http://x').pathname);
+      if (req.method !== 'GET' || !m) return send(404, 'not found');
+      const content = await load(m[1]!);
+      const index = Number(m[2]);
+      const seg = content?.manifest.segments[index];
+      const key = content?.keys[index];
+      if (!content || !seg || !key) return send(404, 'unknown content or segment');
+
+      // Every accepted mint with room for this payment, least held first (GAPS P6).
+      const offered = offerMints(seg.price);
+      const request = new PaymentRequest(
+        undefined,
+        `${m[1]}:${index}:${randomBytes(4).toString('hex')}`,
+        seg.price,
+        unit,
+        offered,
+        `key ${index} of ${content.manifest.title}`,
+        true,
+        // Advertise that proofs locked to us are accepted (and preferred).
+        lockedPubkey ? { kind: 'P2PK', data: lockedPubkey } : undefined,
+      );
+
+      const channelHeader = req.headers['x-ppk-channel'];
+      /** An exact retry of the latest channel payment (its answer was lost): the key again, but no sale, no commission, no referral. */
+      let retry = false;
+      if (typeof channelHeader === 'string' && receivers.size) {
+        // Channel payment: one signature, checked offline; no mint call. The channel's own mint's receiver takes it.
+        const chRecv = receiverFor(parsePaymentHeader(channelHeader)?.channel_id ?? '') ?? receiver!;
+        const paid = await chRecv.pay(channelHeader, path, `${m[1]}/${index}`, seg.price);
+        if (paid.error !== undefined) {
+          stats.rejected++;
+          return send(400, paid.error);
+        }
+        retry = paid.retry;
+        if (retry) log(`served key ${m[1]!.slice(0, 8)}…/${index} again: an exact retry of the latest channel payment (not sold again)`);
+        else {
+          stats.keysSold++;
+          log(`sold key ${m[1]!.slice(0, 8)}…/${index} for ${seg.price} ${unit} by channel signature (offline)`);
+        }
+      } else {
+        const tokenHeader = req.headers['x-cashu'];
+        const token = Array.isArray(tokenHeader) ? tokenHeader[0] : tokenHeader;
+        if (!token) {
+          if (!offered.length) return send(503, `this key server holds its limit at every mint it accepts; try later`);
+          return send(402, 'payment required', { 'X-Cashu': request.toEncodedCreqA(), ...(receivers.size ? { 'X-PPK-Channels': '/channel/info' } : {}) });
+        }
+
+        // NUT-24: wrong mint, wrong unit or insufficient amount => 400.
+        let meta;
+        try {
+          meta = getTokenMetadata(token);
+        } catch {
+          stats.rejected++;
+          return send(400, 'malformed token');
+        }
+        const at = purseAt(meta.mint);
+        if (!at || meta.unit !== unit) {
+          stats.rejected++;
+          return send(400, 'token from unaccepted mint or unit');
+        }
+        if (!hasRoom(at, seg.price)) {
+          stats.rejected++;
+          return send(400, `this key server holds its limit at ${at.url}; pay at ${offered.join(' or ') || 'another mint later'}`);
+        }
+        const unlockedRequest = new PaymentRequest(undefined, request.id, seg.price, unit, [at.url], undefined, true);
+        try {
+          const decoded = at.wallet.decodeToken(token);
+          const allLocked = decoded.proofs.length > 0 && decoded.proofs.every((p) => p.secret.startsWith('["P2PK"'));
+          if (opts.locked && lockedPubkey && allLocked) {
+            // Offline path: no mint call now; the proof is only spendable by us.
+            const check = await acceptLockedProofs(at.wallet, decoded.proofs, {
+              creatorPubkey: lockedPubkey,
+              minLockSeconds: opts.locked.minLockSeconds ?? 600,
+              seen,
+            });
+            if (!check.ok || check.amount < seg.price) {
+              stats.rejected++;
+              return send(400, check.ok ? 'insufficient amount' : check.reason);
+            }
+            // Stored before the key goes out: these proofs are the payment.
+            at.enqueueLocked(decoded.proofs);
+            stats.pendingLocked = pendingCount();
+            stats.keysSold++;
+            log(`sold key ${m[1]!.slice(0, 8)}…/${index} for a locked ${check.amount} ${unit} proof (offline)`);
+            if (at.pendingCount >= (opts.locked.batchSize ?? 50)) work.job('redeeming locked proofs', flush)();
+          } else {
+            if (!at.wallet.isPaymentRequestSatisfied(unlockedRequest, decoded.proofs)) {
+              stats.rejected++;
+              return send(400, 'insufficient amount');
+            }
+            // Online path: redeeming now is what makes the payment final and makes
+            // a replayed or double-spent token fail.
+            const amount = await at.redeem(decoded);
+            stats.keysSold++;
+            log(`sold key ${m[1]!.slice(0, 8)}…/${index} for ${amount} ${unit}${at.primary ? '' : ` at ${at.url}`}`);
+            afterIncome();
+          }
+        } catch (e) {
+          stats.rejected++;
+          return send(400, `payment rejected: ${(e as Error).message}`);
+        }
+      }
+
+      // Referral commission: credited only if the creator's terms for this video
+      // allow it for this site, and never more than the creator's maximum. Only
+      // on a sale: a retry pays nothing, so it credits nothing and names no
+      // channel referrer.
+      const extra: Record<string, string> = {};
+      const referrer = String(req.headers['x-ppk-referrer'] ?? '');
+      const asked = Number(req.headers['x-ppk-commission'] ?? 0);
+      const terms = content.terms.commission;
+      if (!retry && /^[0-9a-f]{64}$/.test(referrer) && asked > 0 && terms && terms.max > 0 && (!terms.sites?.length || terms.sites.includes(referrer))) {
+        const percent = Math.min(asked, terms.max);
+        const msat = Math.floor((seg.price * 1000 * percent) / 100);
+        creditReferrer(referrer, msat);
+        // Paid by channel: the rest of the channel, if it closes above what was sold, is shared the same way.
+        const chId = typeof channelHeader === 'string' ? parsePaymentHeader(channelHeader)?.channel_id : undefined;
+        if (chId && !channelReferral.has(chId)) channelReferral.put(chId, { referrer, percent }, Math.floor(Date.now() / 1000) + 7 * 86_400);
+        extra['X-PPK-Commission-Credited'] = String(msat);
+        log(`credited ${msat} msat (${percent}%) to referring site ${referrer.slice(0, 8)}`);
+      }
+
+      let keyBytes = Buffer.from(key, 'hex');
+      if (opts.cheatFromSegment !== undefined && index >= opts.cheatFromSegment) keyBytes = randomBytes(16);
+      return send(200, keyBytes, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', ...extra });
+    }
+
+    /** Claims run one at a time per site: each reads what is owed after the last one has debited it. */
+    const claiming = new Map<string, Promise<void>>();
+    function oneClaimAtATime(site: string, fn: () => Promise<void>): Promise<void> {
+      const p = (claiming.get(site) ?? Promise.resolve()).then(fn, fn);
+      claiming.set(site, p);
+      const done = () => void (claiming.get(site) === p && claiming.delete(site));
+      p.then(done, done);
+      return p;
+    }
+
+    /**
+     * A site collects what it is owed. It proves it is the site (a signed event
+     * from its Nostr key, accepted once) and names a key to lock the payout to,
+     * so the payout is useless to anyone who intercepts it. The creator pays the
+     * swap fees. A site's claims run one at a time, and the payout is debited
+     * from the record as it is when the payout is made, so a credit that lands
+     * during the claim (the surplus of a channel it closes, say) is kept.
+     */
+    async function claim(req: IncomingMessage, send: (s: number, b: string, h?: Record<string, string>) => void) {
+      const json = { 'Content-Type': 'application/json' };
+      const auth = httpAuth(req.headers.authorization, 'POST', '/referrals/claim');
+      if (typeof auth === 'string') return send(401, JSON.stringify({ error: auth }), json);
+      // Events too old to be accepted again go now, not only at the next start: any key can add one (audit R3).
+      authSeen.prune();
+      // Checked and remembered in one statement: accepted only if this call inserted it (audit RS3).
+      if (!authSeen.insertNew(auth.id, 1, auth.created_at + AUTH_WINDOW + 60)) return send(401, JSON.stringify({ error: 'authorization already used' }), json);
+      const payout = auth.tags.find((t) => t[0] === 'payout')?.[1] ?? '';
+      if (!/^0[23][0-9a-f]{64}$/.test(payout)) return send(400, JSON.stringify({ error: 'payout must be a compressed secp256k1 public key' }), json);
+      const site = auth.pubkey;
+      return oneClaimAtATime(site, async () => {
+        const sats = Math.floor(referralNow(site).owedMsat / 1000);
+        if (sats < 1) return send(200, JSON.stringify({ paid: 0, owedMsat: referralNow(site).owedMsat }), json);
+        await flush();
+        // Paid from the primary mint (the one sites are told about). Channel
+        // income is only cash once a channel closes. If we are short, close idle
+        // channels (largest first) to raise it; otherwise the commission stays
+        // owed until the next close.
+        await receiver?.closeIdle(() => primary.balance > sats, (opts.channels?.idleSec ?? 20) * 1000);
+        let owedMsat: number | undefined;
+        try {
+          const lock = new P2PKBuilder().addLockPubkey(payout).toOptions();
+          const token = await primary.payOut(sats, {
+            lock,
+            also: (t) => {
+              // Read again here, in the payout's transaction: credits made since the claim began stay owed.
+              const r = referralNow(site);
+              // And the debt must still cover it (audit RS3): if not, the transaction is undone and
+              // nothing is paid or recorded (MintPurse.payOut keeps its change; the payout is not handed out).
+              if (r.owedMsat < sats * 1000) throw new Error(`the debt (${r.owedMsat} msat) no longer covers ${sats} ${unit}`);
+              r.owedMsat -= sats * 1000;
+              r.paid += sats;
+              // The payout is kept with the debt: if this answer never reaches the
+              // site, GET /referrals/<site> shows it again (only the site can spend it).
+              r.lastPayout = t;
+              referrals.put(site, r);
+              owedMsat = r.owedMsat;
+            },
+          });
+          if (!token) throw new Error(`the purse holds ${primary.balance} ${unit}`);
+          stats.commissionPaid += sats;
+          log(`paid ${sats} ${unit} commission to site ${site.slice(0, 8)}, locked to its payout key`);
+          return send(200, JSON.stringify({ paid: sats, token, owedMsat: owedMsat ?? referralNow(site).owedMsat }), json);
+        } catch (e) {
+          return send(503, JSON.stringify({ error: `cannot pay out yet: ${(e as Error).message}`, owedMsat: referralNow(site).owedMsat }), json);
+        }
+      });
+    }
+
+    // Once close() has begun: 503 (a request through the OHTTP gateway comes back in here, and is refused the same).
+    const server = createServer(work.serve(handle, CORS));
+    httpServer = server;
+    const stopTimers = () => {
+      for (const t of [flushTimer, movesTimer, releaseTimer]) if (t) clearInterval(t);
+    };
+    // Another key server took the lease (this one was taken for gone): stop serving and writing, at once.
+    halt = () => {
+      log(`error: another key server took the lease on ${stateFile}: this one stops`);
+      work.stop();
+      stopTimers();
+      for (const r of receivers.values()) void r.stop();
+      server.close(() => {});
+      server.closeAllConnections();
+    };
+    /**
+     * Stop: take no new request or job, then wait for everything in flight
+     * (requests being answered, even if their clients have gone; timers' jobs;
+     * the channel receivers' closes and checks), redeem the locked batch, and
+     * only then close the db.
+     */
+    let closed: Promise<void> | undefined;
+    const close = () =>
+      (closed ??= (async () => {
+        work.stop();
+        stopTimers();
+        const listening = new Promise<void>((r) => server.close(() => r())); // no new connections; idle ones close
+        await work.drain();
+        for (const r of receivers.values()) await r.stop();
+        await work.drain();
+        await flush().catch((e: Error) => log(`error: redeeming locked proofs: ${e.message}`));
+        await settling;
+        for (const p of purses) await p.idle();
+        lease?.release();
+        db.close();
+        await endConnections(server, listening);
+      })());
+    started.push(() => (server.close(), server.closeAllConnections()));
+    const host = opts.host ?? '127.0.0.1';
+    // A port in use is an error of the start (not an 'error' event nobody hears).
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(opts.port ?? 0, host, () => (server.off('error', reject), resolve()));
+    });
+    const addr = server.address();
+    const url = `http://${host}:${typeof addr === 'object' && addr ? addr.port : opts.port}`;
+    if (opts.ohttp !== false) await attachOhttpGateway(server, { keyFile: stateFile === ':memory:' ? undefined : join(dirname(stateFile), 'ohttp-gateway.key') });
+    return {
+      server,
+      url,
+      stats,
+      /** Ecash the key server holds (redeemed earnings not yet paid out), in its unit, at all its mints. */
+      purse: () => purses.reduce((t, p) => t + p.balance, 0),
+      /** Per mint: redeemed ecash, and locked proofs accepted but not yet redeemed. */
+      balances: () => Object.fromEntries(purses.map((p) => [p.url, { balance: p.balance, pending: p.pending }])),
+      /** Move `amount` from one accepted mint to another over Lightning (NUT-05 melt, NUT-04 mint). */
+      moveBetweenMints: (from: string, to: string, amount: number, o?: { invoiceDescription?: string; waitMs?: number }) => {
+        const a = purseAt(from);
+        const b = purseAt(to);
+        if (!a || !b) throw new Error('both mints must be accepted by this key server');
+        return work.track(a.moveTo(b, amount, o));
+      },
+      // (Each counted in flight: close() waits for it.)
+      rebalance: () => work.track(rebalance()),
+      /** Finish moves still in flight now, rather than at the next timer tick. */
+      settleMoves: () => work.track(settleMoves()),
+      flush: () => work.track(flush()),
+      collectRelease: () => work.track(collectRelease()),
+      closeExpiringChannels: async () => work.track((async () => receiver?.closeExpiring())()),
+      checkChannelOutputs: async () => work.track((async () => receiver?.checkOutputs())()),
+      uploadToTower: async () => work.track((async () => receiver?.uploadToTower())()),
+      close,
+    };
+  } catch (e) {
+    for (const undo of started.reverse()) await Promise.resolve().then(undo).catch(() => undefined);
+    lease?.release();
+    db.close();
+    throw e;
+  }
 }

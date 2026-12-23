@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { Wallet, deserializeProofs, getDecodedToken, serializeProofs, signP2PKProof, type Proof } from '@cashu/cashu-ts';
 import { verifyEvent, type Event as NostrEvent } from 'nostr-tools/pure';
 import { StateDb, deterministicWallet } from '../lib/state-db.ts';
+import { InFlight, endConnections } from '../lib/in-flight.ts';
 import { secpPublicKey } from '../lib/locked.ts';
 import { checkSharePayment, type ReleaseTerms } from '../lib/release.ts';
 import { parseKeyRelease } from './nostr.ts';
@@ -58,6 +59,8 @@ const lockExpiry = (secret: string) => {
 export async function startReleaseAgent(o: ReleaseAgentOptions) {
   const unit = o.unit ?? 'sat';
   const log = o.log ?? (() => {});
+  /** Requests and the timer's flush in flight: close() waits for them before the db closes (lib/in-flight.ts). */
+  const work = new InFlight(log);
   const pubkey = secpPublicKey(o.sk);
   await mkdir(o.dir, { recursive: true, mode: 0o700 });
   const db = new StateDb(join(o.dir, 'state.db'));
@@ -111,7 +114,7 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
       }
       stats.owedNow = owed.size();
     });
-  const timer = setInterval(() => void flush(), o.flushMs ?? 30_000);
+  const timer = setInterval(work.job('redeeming fees', flush), o.flushMs ?? 30_000);
   timer.unref();
 
   const body = (req: IncomingMessage) =>
@@ -196,13 +199,7 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
     return send(200, o.cheat ? share.replace(/^../, (x) => ((parseInt(x, 16) ^ 1) & 0xff).toString(16).padStart(2, '0')) : share, { 'Content-Type': 'text/plain' });
   }
 
-  const server = createServer((req, res) =>
-    void handle(req, res).catch((e) => {
-      log(`error: ${(e as Error).message}`);
-      if (!res.headersSent) res.writeHead(500, CORS);
-      res.end('internal error');
-    }),
-  );
+  const server = createServer(work.serve(handle, CORS));
   await new Promise<void>((r) => server.listen(o.port ?? 0, o.host ?? '127.0.0.1', r));
   const addr = server.address() as { port: number };
   const url = `http://${o.host ?? '127.0.0.1'}:${addr.port}`;
@@ -214,12 +211,15 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
     stats,
     flush,
     purse: () => purseT.all().reduce((t, [, v]) => t + deserializeProofs([v])[0]!.amount.toNumber(), 0),
+    /** Take nothing new; wait for what is in flight; redeem the fees queued; then close the db. */
     close: async () => {
+      work.stop();
       clearInterval(timer);
-      await flush().catch(() => undefined);
-      server.closeAllConnections();
-      await new Promise<void>((r) => server.close(() => r()));
+      const listening = new Promise<void>((r) => server.close(() => r()));
+      await work.drain();
+      await flush().catch((e: Error) => log(`error: redeeming fees: ${e.message}`));
       db.close();
+      await endConnections(server, listening);
     },
   };
 }

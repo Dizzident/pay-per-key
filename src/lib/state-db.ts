@@ -20,6 +20,7 @@
  */
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
+import { hostname } from 'node:os';
 import type { CounterRange, CounterSource, Proof, Wallet } from '@cashu/cashu-ts';
 
 export interface Table<T> {
@@ -30,13 +31,51 @@ export interface Table<T> {
   delete(key: string): void;
   all(): [string, T][];
   size(): number;
+  /** Remove this table's rows whose `expires` has passed; returns how many. */
+  prune(now?: number): number;
+  /**
+   * Insert only if `key` is not there yet, in one statement (INSERT … ON
+   * CONFLICT DO NOTHING): true if this call inserted it. No other writer,
+   * in this process or another, can come between a check and the insert.
+   */
+  insertNew(key: string, value: T, expires?: number): boolean;
 }
+
+/** An exclusive lease on a database (StateDb.takeLease). */
+export interface Lease {
+  readonly id: string;
+  /** Let it go (and stop renewing it): another holder may take it at once. */
+  release(): void;
+}
+
+/** Another holder has the lease: refused. */
+export class LeaseHeld extends Error {}
+
+/** What a lease row holds: who holds it, and when it was last renewed (unix seconds). */
+interface LeaseRow {
+  id: string;
+  host: string;
+  pid: number;
+  renewed: number;
+}
+
+/** Leases held in this process, by id: does the holder still run? */
+const heldHere = new Map<string, () => boolean>();
+
+const pidAlive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM'; // there, but not ours
+  }
+};
 
 export class StateDb {
   /** Process-wide counters (scripts/bench-keyserver.ts): commits that reached the disk, and time spent writing. */
   static readonly counters = { commits: 0, writeMs: 0 };
   private readonly db: DatabaseSync;
-  private readonly st: Record<'get' | 'put' | 'del' | 'all' | 'count' | 'prune', StatementSync>;
+  private readonly st: Record<'get' | 'put' | 'insertNew' | 'del' | 'all' | 'count' | 'prune' | 'pruneNs', StatementSync>;
 
   private readonly groupMs: number | undefined;
   private group = false;
@@ -59,10 +98,12 @@ export class StateDb {
     this.st = {
       get: this.db.prepare('SELECT v FROM state WHERE ns = ? AND k = ?'),
       put: this.db.prepare('INSERT INTO state (ns, k, v, expires) VALUES (?, ?, ?, ?) ON CONFLICT (ns, k) DO UPDATE SET v = excluded.v, expires = excluded.expires'),
+      insertNew: this.db.prepare('INSERT INTO state (ns, k, v, expires) VALUES (?, ?, ?, ?) ON CONFLICT (ns, k) DO NOTHING'),
       del: this.db.prepare('DELETE FROM state WHERE ns = ? AND k = ?'),
       all: this.db.prepare('SELECT k, v FROM state WHERE ns = ? ORDER BY k'),
       count: this.db.prepare('SELECT count(*) AS n FROM state WHERE ns = ?'),
       prune: this.db.prepare('DELETE FROM state WHERE expires IS NOT NULL AND expires < ?'),
+      pruneNs: this.db.prepare('DELETE FROM state WHERE ns = ? AND expires IS NOT NULL AND expires < ?'),
     };
   }
 
@@ -78,6 +119,96 @@ export class StateDb {
       delete: (k) => this.timed(() => st.del.run(ns, k)),
       all: () => (st.all.all(ns) as { k: string; v: string }[]).map((r) => [r.k, JSON.parse(r.v) as T]),
       size: () => (st.count.get(ns) as { n: number }).n,
+      prune: (now = Math.floor(Date.now() / 1000)) => {
+        let n = 0;
+        this.timed(() => (n = Number(st.pruneNs.run(ns, now).changes)));
+        return n;
+      },
+      insertNew: (k, v, expires) => {
+        let n = 0;
+        this.timed(() => (n = Number(st.insertNew.run(ns, k, JSON.stringify(v), expires ?? null).changes)));
+        return n === 1;
+      },
+    };
+  }
+
+  /**
+   * Take the exclusive lease `name` on this database, or throw LeaseHeld if
+   * another holder has it and still runs. A lease row names its holder (a
+   * random id, the host and the process id) and when it was last renewed;
+   * the holder renews it every `ttlSec / 3` while it runs. A holder counts
+   * as gone, and its lease is taken over, when:
+   *   - it was not renewed for `ttlSec` (a crash anywhere, or a holder on
+   *     another host that stopped);
+   *   - on this host, its process is gone (a crash: taken over at once);
+   *   - in this process, its `alive` says it stopped (or it was released).
+   * `onLost`: another holder took it over (this one was taken for gone): stop.
+   * Throws LeaseHeld too if the database stays locked by another writer.
+   */
+  async takeLease(name: string, o: { alive?: () => boolean; ttlSec?: number; onLost?: () => void } = {}): Promise<Lease> {
+    const ttl = o.ttlSec ?? 30;
+    const t = this.table<LeaseRow>('lease');
+    const id = randomBytes(16).toString('hex');
+    const me = (): LeaseRow => ({ id, host: hostname(), pid: process.pid, renewed: Math.floor(Date.now() / 1000) });
+    const live = (r: LeaseRow) => {
+      if (Math.floor(Date.now() / 1000) - r.renewed > ttl) return false;
+      if (r.host !== hostname()) return true;
+      if (r.pid !== process.pid) return pidAlive(r.pid);
+      return heldHere.get(r.id)?.() ?? false;
+    };
+    for (let tries = 0; ; tries++) {
+      try {
+        const held = this.atomic(() => {
+          const r = t.get(name);
+          if (r && r.id !== id && live(r)) return r;
+          t.put(name, me());
+          return undefined;
+        });
+        if (held) throw new LeaseHeld(`another holder has the lease "${name}" on ${this.path} (process ${held.pid} on ${held.host}, renewed ${Math.floor(Date.now() / 1000) - held.renewed} s ago)`);
+        break;
+      } catch (e) {
+        // Locked by another connection's write (another process, say): wait a little, then refuse.
+        if (e instanceof LeaseHeld || !/locked|busy/i.test((e as Error).message) || tries >= 40) throw e instanceof LeaseHeld ? e : new LeaseHeld(`${this.path} stays locked by another writer: ${(e as Error).message}`);
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+    this.commitGroup(); // on disk now: another process sees it
+    let released = false;
+    heldHere.set(id, () => !released && (o.alive?.() ?? true));
+    const stop = () => {
+      released = true;
+      clearInterval(timer);
+      heldHere.delete(id);
+    };
+    const timer = setInterval(() => {
+      // A holder that stopped (o.alive) is not renewed: after `ttlSec`, another process may take over.
+      if (o.alive && !o.alive()) return;
+      try {
+        const lost = this.atomic(() => {
+          if (t.get(name)?.id !== id) return true;
+          t.put(name, me());
+          return false;
+        });
+        if (lost) {
+          stop();
+          o.onLost?.();
+        }
+      } catch {
+        // Busy or closed: try again at the next renewal.
+      }
+    }, (ttl * 1000) / 3);
+    timer.unref();
+    return {
+      id,
+      release: () => {
+        if (released) return;
+        stop();
+        if (!this.db.isOpen) return;
+        this.atomic(() => {
+          if (t.get(name)?.id === id) t.delete(name);
+        });
+        this.commitGroup();
+      },
     };
   }
 
