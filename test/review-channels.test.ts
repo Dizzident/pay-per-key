@@ -385,7 +385,9 @@ describe('R4: the default mode ("Per segment": a fresh token per key) opens paym
       seeders: () => [{ url: seeder.url, price: 1 }],
     });
     const give = new GiveAway(s, directPrepare);
-    await s.buyKey(0);
+    // Since the fix (paid seeders only in channel mode), no seeder is paid here, so with every free mirror down
+    // the key is not bought at all: "no mirror could serve segment 0 (nothing paid)".
+    await s.buyKey(0).catch(() => undefined);
     await give.arm();
     const opened = payer.list().length;
     const given = give.fire();
@@ -428,11 +430,14 @@ describe('R5: a video that ends, and its tab closed while its channels settle (n
       await give.arm();
     }
     const id = [...page.items.keys()][0]!;
-    // video.onended (app.ts): stay() takes the give-away off pagehide, then settleViewing() starts.
+    // video.onended (app.ts): settleViewing() starts; since the fix, stay() comes only once it is done (review R5),
+    // so the give-away is still on pagehide while the channels settle. (Before the fix, stay() came first, and the
+    // tab's close sent nothing: this test then called no fire(), and found the change left for "Close all".)
     const settling = s.settleChannels().catch(() => undefined);
     await sleep(300);
-    // The viewer closes the tab, 0.3 s after the end. pagehide no longer gives anything away (stay()),
-    // and the page's settle dies with it: nothing it would have written is stored.
+    // The viewer closes the tab, 0.3 s after the end: pagehide gives what is still open away, and the page's
+    // settle dies with it: nothing it would have written after that is stored.
+    give.fire();
     page.die();
     s.pageGone();
     // The close reaches the key server all the same.
@@ -650,7 +655,10 @@ describe('R9: a wallet that funds one channel but not the next pays the rest of 
     const sold = logs.filter((l) => l.startsWith('sold key'));
     const byChannel = sold.filter((l) => l.includes('by channel signature')).length;
     const byToken = sold.length - byChannel;
-    assert.ok(sold.length >= 17, `bought past the first channel (${sold.length} keys)`);
+    // Before the fix this viewing bought 16 keys by channel, then went on by token (17 or more in all). Since the
+    // fix (its first channel opens only if the wallet can fund all it may need) it pays per key from the start, and
+    // this wallet runs dry sooner (a mint swap per key): what is asserted is that it never switches.
+    assert.ok(sold.length >= 1, `bought keys (${sold.length})`);
     assert.ok(
       byChannel === 0 || byToken === 0,
       `one viewing, ${byChannel} keys by channel then ${byToken} by token (${s.channelRefused}): the switch at the channel's end tells the key server ` +

@@ -134,7 +134,8 @@ export interface ChannelReceiverOptions {
    * It sees what it is given, so it is given little: a channel's close only
    * once the channel has been idle for `idleSec` (default 60: a per-viewing
    * channel's final balance, if the viewer left without closing it), or once
-   * its deadline is within `nearSec` (default 600). It never sees a channel's
+   * its deadline is within `nearSec` (default 600). A full channel waits for
+   * its deadline: its payer may still be watching, on its next channel. It never sees a channel's
    * balance grow payment by payment (the viewer's pace). Channels closed while
    * active (the usual case) never reach it.
    */
@@ -508,7 +509,11 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       const closeBy = rec.params.expiry_timestamp - leadSec;
       if (closeBy <= now) continue;
       // Not while it is being paid (that would show the tower the viewer's pace), unless its deadline is near.
-      const idle = Date.now() - u.lastPaid >= (tower.idleSec ?? 60) * 1000;
+      // A full channel is not idle either: its payer has gone on to its next channel, perhaps in a viewing still
+      // going on, so it too waits for its deadline (review R10). We hold a signature for its whole capacity, and
+      // the payer settles it at the viewing's end: the tower adds nothing for it before then.
+      const full = rec.balance >= rec.params.capacity;
+      const idle = !full && Date.now() - u.lastPaid >= (tower.idleSec ?? 60) * 1000;
       if (!idle && closeBy - now > (tower.nearSec ?? 600)) continue;
       try {
         const { balance, swap } = rcv.closeSwapRequest(id);

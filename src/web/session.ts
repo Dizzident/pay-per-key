@@ -6,7 +6,7 @@ const sha256Hex = async (data: ArrayBuffer | Uint8Array): Promise<string> => byt
 import { prepayLocked, spendFromPurse, type PrepaidPurse } from '../lib/locked.ts';
 import { levelCount, segmentAt, type Manifest } from '../lib/manifest.ts';
 import type { ViewerWallet } from '../lib/viewer-wallet.ts';
-import { ChannelRefused, type ChannelPayer } from '../lib/channel-payer.ts';
+import { ChannelRefused, ShortOfFunds, ViewingEnded, type ChannelPayer } from '../lib/channel-payer.ts';
 import { holdViewing } from '../lib/viewing-lock.ts';
 import { buyKeyFromAgents, prepayAgent, releaseKeyPrice, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../lib/release.ts';
 
@@ -33,6 +33,13 @@ type Cipher = { index: number; level: number; bytes: ArrayBuffer };
  */
 export const CHANNEL_SEGMENTS = 16;
 export const channelCapacity = (price: number, max = CHANNEL_SEGMENTS) => max * price;
+
+/**
+ * A viewing that paid by channel and cannot fund its next one stops, as an online viewer who runs out does: it does
+ * not go on in per-key tokens, which would show the key server a balance threshold (review R9). Rare: its first
+ * channel opened only once the wallet could fund all it might need; this is money spent elsewhere since.
+ */
+const SHORT_MIDWAY = 'not enough in the wallet for this viewing\'s next payment channel';
 
 /** Every source was busy (none refused or tampered): worth waiting and trying again. */
 class BusyError extends Error {}
@@ -168,6 +175,8 @@ export class KeySession {
    * at the merge, 2026-12-23).
    */
   private ending = false;
+  /** Some key of this viewing was paid through a channel: it never switches to per-key tokens after that (review R9). */
+  private paidByChannel = false;
 
   constructor(
     readonly manifest: Manifest,
@@ -272,10 +281,12 @@ export class KeySession {
     if (busy) this.opts.onEvent({ type: 'busy', index });
     const freeBusy = busy;
     busy = false;
-    // No free source: buy the bytes from a seeder.
-    const payer = this.opts.seedPayer;
-    // Stay with a seeder that served us (its channel is already open), else the given order.
-    const offered = payer && !this.stopped ? (this.opts.seeders?.() ?? []) : [];
+    // No free source: buy the bytes from a seeder. Seeders take only payment channels, so only in channel mode,
+    // which the viewer chose knowing what a channel links: "Per segment" opens no channel (review R4).
+    const payer = this.opts.mode === 'channel' ? this.opts.seedPayer : undefined;
+    // Stay with a seeder that served us (its channel is already open), else the given order. Nothing once the
+    // viewing has ended: a segment asked for as the viewer leaves opens no channel (review R7).
+    const offered = payer && !this.stopped && !this.ending ? (this.opts.seeders?.() ?? []) : [];
     const ordered = [...offered.filter((x) => x.url === this.lastSeeder), ...offered.filter((x) => x.url !== this.lastSeeder)];
     for (const sd of ordered) {
       if (this.spent + sd.price > this.opts.budget) break;
@@ -295,6 +306,7 @@ export class KeySession {
         // The same size as any channel (its unused money is tied up until it closes).
         const capacity = channelCapacity(sd.price, this.opts.channelSegments);
         await this.holdLive();
+        if (this.ending) throw new ViewingEnded();
         const { res, opened } = await payer!.buy(sd.url, url, sd.price, { capacity, lifetime: 3600, scope: this.scope });
         if (opened) this.seederChannels.add(sd.url);
         if (!res.ok) {
@@ -316,6 +328,7 @@ export class KeySession {
         this.ciphers.set(`${level}:${index}`, bytes);
         return bytes;
       } catch (e) {
+        if (e instanceof ViewingEnded) throw e;
         this.opts.onEvent({ type: 'mirror', index, url, ok: false, detail: `could not pay: ${(e as Error).message}` });
       }
     }
@@ -343,17 +356,19 @@ export class KeySession {
    */
   async settleChannels(): Promise<{ closed: number; returned: number; peers: string[] }> {
     const out = { closed: 0, returned: 0, peers: [] as string[] };
-    // No purchase starts from here on; one in flight finishes first (purchases are serialised), on its channel.
+    // No purchase starts from here on. Each payer's settle of this viewing goes on its queue now, before anything a
+    // next viewing asks for, so nothing of this viewing happens after the next has begun (review R8); the payer
+    // refuses this viewing's purchases from this call on (one already on its queue runs first, and is closed with it).
     this.ending = true;
-    await this.queue;
+    const runs = [...new Set([this.opts.channels, this.opts.seedPayer])].filter((p): p is ChannelPayer => !!p).map((p) => p.settle(undefined, { scope: this.scope }));
+    for (const run of runs) run.catch(() => undefined); // each is awaited below
     try {
-      for (const p of new Set([this.opts.channels, this.opts.seedPayer]))
-        if (p) {
-          const r = await p.settle(undefined, { scope: this.scope });
-          out.closed += r.closed;
-          out.returned += r.returned;
-          out.peers.push(...r.peers);
-        }
+      for (const run of runs) {
+        const r = await run;
+        out.closed += r.closed;
+        out.returned += r.returned;
+        out.peers.push(...r.peers);
+      }
     } finally {
       // Settled (or tried to: what is left is for "Close all"): the viewing is over.
       const live = this.live;
@@ -363,8 +378,19 @@ export class KeySession {
     return out;
   }
 
+  /**
+   * What this viewing may still spend on keys from `index` on: the rest of
+   * the video, as far as its budget goes. Its first channel opens only if the
+   * wallet can fund every channel that takes (ChannelWant.total, review R9).
+   */
+  private viewingTotal(index: number, price: number) {
+    const keys = Math.min(this.manifest.segments.length - index, Math.floor(Math.max(0, this.opts.budget - this.spent) / price));
+    return Math.max(1, keys) * price;
+  }
+
   /** Hold this viewing's lock (once): before any of its channels can exist. */
   private holdLive() {
+    if (this.ending) return Promise.reject(new ViewingEnded()); // settled: its lock is not taken again (review R7)
     return (this.live ??= holdViewing(this.scope));
   }
 
@@ -436,7 +462,7 @@ export class KeySession {
 
   private async purchase(index: number): Promise<ArrayBuffer> {
     if (this.stopped) throw new Error(this.stopped);
-    if (this.ending) throw new Error('the viewing has ended');
+    if (this.ending) throw new ViewingEnded();
     const seg = this.manifest.segments[index];
     if (!seg) throw new Error(`no segment ${index}`);
     const emit = (state: SegmentState, detail?: string, ms?: number) => this.opts.onEvent({ type: 'segment', index, state, detail, ms });
@@ -460,7 +486,7 @@ export class KeySession {
     }
 
     // Left while the segment was fetched: pay for nothing more.
-    if (this.ending) throw new Error('the viewing has ended');
+    if (this.ending) throw new ViewingEnded();
     // 2a. A sponsoring site may buy the key for us. Its key is checked exactly
     // like one we bought, so a site cannot slip us anything else.
     emit('paying');
@@ -492,8 +518,11 @@ export class KeySession {
       let r: Awaited<ReturnType<NonNullable<SessionOptions['channels']>['buy']>> | undefined;
       try {
         await this.holdLive();
-        r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope }, refHeaders);
+        if (this.ending) throw new ViewingEnded();
+        r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope, total: this.viewingTotal(index, price) }, refHeaders);
       } catch (e) {
+        if (e instanceof ViewingEnded) throw e;
+        if (e instanceof ShortOfFunds && this.paidByChannel) return fail(SHORT_MIDWAY);
         if (e instanceof ChannelRefused) this.channelRefused = e.message;
         // Key server down: with release agents, take the full path below (it routes around it); else stop, as before.
         else if (!rel) return fail(`could not pay through a channel: ${(e as Error).message}`);
@@ -501,6 +530,7 @@ export class KeySession {
       }
       if (r) {
         if (r.opened) this.opts.onEvent({ type: 'channel', capacity: r.opened.capacity });
+        this.paidByChannel = true;
         this.spent += price;
         if (r.res.status === 200) return this.accept(index, r.res, price, cipher, t0, 'by channel signature');
         this.terms = undefined;
@@ -529,10 +559,14 @@ export class KeySession {
       let res: Response | undefined;
       try {
         await this.holdLive();
-        const r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope }, refHeaders);
+        if (this.ending) throw new ViewingEnded();
+        const r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope, total: this.viewingTotal(index, price) }, refHeaders);
         res = r.res;
         if (r.opened) this.opts.onEvent({ type: 'channel', capacity: r.opened.capacity });
+        this.paidByChannel = true;
       } catch (e) {
+        if (e instanceof ViewingEnded) throw e;
+        if (e instanceof ShortOfFunds && this.paidByChannel) return fail(SHORT_MIDWAY);
         // Refused for privacy (nothing spent): pay this viewing per key instead.
         if (!(e instanceof ChannelRefused)) return fail(`could not pay through a channel: ${(e as Error).message}`);
         this.channelRefused = e.message;

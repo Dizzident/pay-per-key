@@ -86,6 +86,14 @@ export interface ChannelWant {
    * much if the key server takes it and stops serving.
    */
   ahead?: number;
+  /**
+   * What the scope (a viewing) may spend at this receiver in all (its rest
+   * and its budget allowing): its first channel opens only if the wallet can
+   * fund every channel that takes, so a viewing never switches from a
+   * channel to per-key tokens part-way, which would show the receiver a
+   * balance threshold (review R9). Default: one channel.
+   */
+  total?: number;
 }
 
 export interface ChannelPayerOptions {
@@ -159,6 +167,13 @@ const settled = (c: Stored) => c.state === 'closed' && c.unstored === undefined;
  */
 export class ShortOfFunds extends ChannelRefused {}
 
+/** The scope (a viewing) has been settled: nothing more is bought for it, and no channel opens for it (review R7, R8). */
+export class ViewingEnded extends Error {
+  constructor() {
+    super('the viewing has ended');
+  }
+}
+
 /**
  * The viewer's side of payment channels (NUT-XX Spilman channels, see
  * src/lib/spilman): at most one open channel per receiver, opened on first
@@ -172,6 +187,13 @@ export class ChannelPayer {
   private base = new Map<string, string>();
   /** Channels this payer forgot (given away, checked, never funded): dropped from the store whoever else wrote them. */
   private readonly forgotten = new Set<string>();
+  /**
+   * Scopes settled here (`settle` with a scope: the end of a viewing). A
+   * purchase for one is refused from that call on, so nothing asked for as
+   * the viewer leaves, or retried after the close, opens a channel the
+   * viewing would leave behind (review R7, R8).
+   */
+  private readonly ended = new Set<string>();
   /** Set by forgetGiven until written: every channel kept for a check is dropped from the store, whichever tab kept it. */
   private dropGiven = false;
   /** Channels this payer keeps until its wallet has stored their money (unstored), with their locks' release. */
@@ -478,6 +500,7 @@ export class ChannelPayer {
    * mint call at all.
    */
   pay(keyServer: string, price: number, want: ChannelWant, path?: string): Promise<{ header: string; channelId: string; opened?: { capacity: number }; undo: () => Promise<void> }> {
+    if (want.scope !== undefined && this.ended.has(want.scope)) return Promise.reject(new ViewingEnded());
     return this.serial(() => this.payNow(keyServer, price, want, path));
   }
 
@@ -527,7 +550,11 @@ export class ChannelPayer {
     // The receiver's limits are the same for every viewer: a smaller maximum, or a limit on one output's
     // amount (which can raise the funding), may leave this wallet short after all; it pays per key then.
     const sender = await create(Math.min(wanted, offer.max_capacity));
-    if (!w.canSend(sender.state.params.funding_token_amount)) throw new ShortOfFunds(`insufficient balance for this key server's channel: paying per key`);
+    // The first channel of a viewing opens only if the wallet can fund every channel it may need (review R9).
+    const first = want.scope === undefined || !this.channels.some((c) => c.scope === want.scope && c.keyServer === keyServer);
+    const count = first && want.total !== undefined ? Math.max(1, Math.ceil(want.total / sender.state.params.capacity)) : 1;
+    const needed = sender.state.params.funding_token_amount * count;
+    if (!w.canSend(needed)) throw new ShortOfFunds(`insufficient balance for this key server's channel: paying per key`);
     // Kept (with its key) before any money moves: if the funding swap's answer
     // is lost, settle() restores the funding from the mint and refunds it.
     const s = Object.assign(sender.state, { keyServer, used: 0, state: 'open' as const, skew: now - local, ...(want.scope !== undefined && { scope: want.scope }) }) as Stored;
@@ -640,6 +667,8 @@ export class ChannelPayer {
     headers: Record<string, string> = {},
   ): Promise<{ res: Response; opened?: { capacity: number } }> {
     let opened: { capacity: number } | undefined;
+    /** A channel the receiver closed under us: its change is collected before this purchase returns (review R6). */
+    let closedUnder: string | undefined;
     const path = new URL(keyUrl).pathname;
     for (let attempt = 0; ; attempt++) {
       const p = await this.pay(keyServer, price, want, path);
@@ -661,6 +690,7 @@ export class ChannelPayer {
           const s = this.channels.find((c) => c.channel_id === p.channelId && c.state === 'open');
           if (s) {
             s.state = 'closed-remote';
+            closedUnder = s.channel_id;
             await this.save();
           }
           continue;
@@ -675,6 +705,12 @@ export class ChannelPayer {
         // payment re-signs the same balance, so nothing is ever paid twice;
         // a server that also counted it as used gains one item at most.
         await p.undo();
+      }
+      // Its change now, within the viewing (which links nothing new), not at the viewing's end: a tab closed
+      // before then would leave it for "Close all" (review R6). Not collected now: the viewing's settle tries again.
+      if (closedUnder !== undefined) {
+        const id = closedUnder;
+        await this.serial(() => this.settleNow(keyServer, { collect: id })).catch(() => undefined);
       }
       return { res, opened };
     }
@@ -694,6 +730,8 @@ export class ChannelPayer {
    * not store before it went is fetched from the mint again (`unstored`).
    */
   settle(keyServer?: string, opts: { dueWithin?: number; scope?: string; includeScoped?: boolean } = {}): Promise<{ closed: number; returned: number; peers: string[] }> {
+    // The end of that viewing: from this call on, nothing more is bought for it (queued ahead of this, it runs first).
+    if (opts.scope !== undefined && opts.dueWithin === undefined) this.ended.add(opts.scope);
     return this.serial(async () => {
       const all = keyServer === undefined && opts.scope === undefined && opts.includeScoped !== false && opts.dueWithin === undefined;
       const fetched = all ? await this.recoverUnstored(true) : 0;
@@ -952,7 +990,7 @@ export class ChannelPayer {
   }
 
   /** `only`: one given channel (checkGiven): the mint alone is asked, never the receiver. */
-  private async settleNow(keyServer?: string, opts: { dueWithin?: number; except?: string; scope?: string; includeScoped?: boolean; only?: string } = {}): Promise<{ closed: number; returned: number; peers: string[] }> {
+  private async settleNow(keyServer?: string, opts: { dueWithin?: number; except?: string; scope?: string; includeScoped?: boolean; only?: string; collect?: string } = {}): Promise<{ closed: number; returned: number; peers: string[] }> {
     let closed = 0;
     const peers: string[] = []; // whose channels were closed, for the viewer's log
     let returned = 0;
@@ -965,6 +1003,8 @@ export class ChannelPayer {
     const candidates =
       opts.only !== undefined
         ? this.channels.filter((c) => c.channel_id === opts.only && c.state === 'given')
+        : opts.collect !== undefined
+        ? this.channels.filter((c) => c.channel_id === opts.collect && c.state === 'closed-remote')
         : this.channels.filter((c) => (c.state === 'closed-remote' || (c.state === 'open' && due(c))) && (!keyServer || c.keyServer === keyServer) && c.keyServer !== opts.except && inScope(c));
     /**
      * Proofs the mint has just made for us (a sweep, a refund): add them as

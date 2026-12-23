@@ -342,3 +342,33 @@ The other labels and docs:
 - **The OHTTP layer, the vault (V5), the dsearch payer, sites' commission paths beyond what R1 and R6 touch, and closeExpiring at scale.**
 - **Two tabs beyond R1's second test.** The audit's R1–R4 and RS items cover cross-tab storage. I did not re-test them.
 - **Fee accounting** in funding and close amounts, beyond R2's totals.
+
+---
+
+## Fixes (team-lead, on `integrate`)
+
+Every finding R1 to R10 is fixed. `test/review-channels.test.ts` passes 13 of 13, 3 runs of 3.
+
+| # | Fix |
+|---|---|
+| R1 | `payNow` (channel-receiver.ts) refuses a new payment while a close of that channel is in progress (`closing`). A payment repeated after a lost answer still gets its item. |
+| R2 | A channel's expiry is judged in the receiver's time: the clock gap at the open is kept with the channel (`skew`), in `usable()` and in `settleNow`'s `dueWithin`. A viewing's channels too near their expiry to pay from are closed within the viewing before the next one opens. A short-lived offer is not refused; `test/linkability.test.ts` uses a 4 s lifetime for its refund-after-expiry case. Such an offer now costs the viewer a channel's open and close per key, but a closed tab gives away at most one channel. |
+| R3 | A close reply is believed only for a balance the viewer signed. One that leaves the viewer no outputs is believed only once the mint shows the funding spent (NUT-07). Otherwise the channel stays, and the mint is asked. |
+| R4 | Paid seeders are used in channel mode only. "Per segment" opens no channel: a video whose free mirrors are all busy waits for one. The online, seeder and channel-mode labels say so. |
+| R5 | `app.ts`: `stay()` comes after the settle, at a video's end and on in-app navigation. A tab closed mid-settle gives away what is still open. |
+| R6 | A channel the receiver closed under the viewing has its change collected before the purchase that found it closed returns. |
+| R7, R8 | `ChannelPayer.settle` with a scope marks it ended at the call: `pay` refuses that scope from then on (`ViewingEnded`), so a retry after the close cannot open a channel. `KeySession.settleChannels` queues each payer's settle at once, before anything a next viewing asks for. The seeder path checks `ending` too, and `holdLive` refuses once the viewing has ended. |
+| R9 | `ChannelWant.total`: a viewing's first channel opens only if the wallet can fund every channel it may need (the rest of the video, as far as the budget goes). Otherwise the whole viewing pays per key. A viewing that paid by channel and cannot fund its next one stops, as an online viewer who runs out does. |
+| R10 | A full channel is not handed to the watchtower before its deadline is near. |
+
+**Tests changed to fit the fixes, with their assertions unchanged:**
+
+- **R4:** `buyKey(0)` now throws ("no mirror could serve segment 0"), because no seeder is paid in online mode. The test catches it.
+- **R5:** the fix is in `app.ts`, which no Node test runs. The test now models the fixed order: the give-away fires at pagehide, during the settle. Before the fix it called no `fire()`, as the app did.
+- **R9:** the precondition "bought past the first channel" no longer holds. A 30-sat wallet now pays per key from the start, and runs dry after 11 keys. The assertion that it never switches is unchanged.
+
+**Costs of these fixes, for the owner:**
+
+- **R4:** a default-mode viewer can no longer buy from paid seeders. With every free mirror busy, the video waits. Token-paid seeders would restore this without a channel.
+- **R9:** a wallet that can fund one channel but not the whole viewing pays per key, with more fees, so it watches less. In the test: 11 keys, not 17 or more.
+- **R2:** a key server offering a lifetime under 2 minutes makes each key cost a channel's open and close.

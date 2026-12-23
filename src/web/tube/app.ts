@@ -884,13 +884,14 @@ async function watch(pk: string, d: string) {
     if (s.commissionMsat) parts.push(`${fmtMsat(s.commissionMsat)} commission credited to ${site.name}`);
     status.textContent = `Finished: ${parts.join(', ')}.`;
     // Every channel of this viewing, whatever offers are current (one dropped since may still hold a channel).
-    stay(); // finished: its change comes back, nothing is given away
-    void settleViewing(s, (msg) => addLog(msg, 'ok')).then(refreshLedger);
+    // Finished: its change comes back, nothing is given away. The give-away stays on pagehide until the settle has
+    // ended: a tab closed while it runs gives the rest away, rather than leave it for "Close all" (review R5).
+    void settleViewing(s, (msg) => addLog(msg, 'ok')).then(refreshLedger).finally(stay);
   };
   cleanup = () => {
-    stay();
     stopOffers();
-    if (!video.ended) void settleViewing(s);
+    // (Ended: onended's settle takes the give-away off pagehide once it is done.)
+    if (!video.ended) void settleViewing(s).finally(stay);
     clearInterval(adTimer);
     hls.destroy();
     URL.revokeObjectURL(playlist);
@@ -1056,8 +1057,8 @@ function network() {
       'label',
       { class: 'radio' },
       h('input', { type: 'checkbox', checked: settings.seeders, onchange: (e: Event) => ((settings.seeders = (e.target as HTMLInputElement).checked), saveSettings()) }),
-      ' Buy from paid seeders when no free mirror can serve a segment ',
-      h('span', { class: 'muted small' }, '(per segment, by channel signature; their bytes are checked like any mirror’s. When free mirrors are busy you post an anonymous “wanted” note, and seeders come in for videos in demand)'),
+      ' Buy from paid seeders when no free mirror can serve a segment (payment-channel mode only) ',
+      h('span', { class: 'muted small' }, `(seeders take only payment channels, so only in payment-channel mode: a channel per seeder per video, and each seeder sees your purchases from it as one payer; closing the tab mid-video gives what is left in it, up to ${CHANNEL_SEGMENTS} segments’ worth, to that seeder. Their bytes are checked like any mirror’s. When free mirrors are busy you post an anonymous “wanted” note, and seeders come in for videos in demand)`),
     ),
     seenSeeders.size
       ? h(
@@ -1101,12 +1102,12 @@ function network() {
         ]
       : []),
     h('h2', {}, 'Paying'),
-    mode('online', 'Per segment', '(a fresh ecash token for each key)'),
+    mode('online', 'Per segment', '(a fresh ecash token for each key; it opens no payment channel, so no paid seeder: when every free mirror is busy, a video waits for one)'),
     mode('locked', 'Prepaid batch', '(one swap up front, locked to the creator; fewer fees, but unused keys stay locked for an hour)'),
     mode(
       'channel',
       'Payment channel',
-      `(a new channel for each video, of ${CHANNEL_SEGMENTS} keys: one swap to open each, a signature per key and no mint call, closed when you leave the video, change back. Closing the tab mid-video gives what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, to the creator: taking it back later would tell the creator and the mint that the viewer of that video is back. Far fewer mint operations, but a few links per-segment tokens do not allow: see GAPS V2)`,
+      `(a new channel for each video, of ${CHANNEL_SEGMENTS} keys: one swap to open each, a signature per key and no mint call, closed when you leave the video, change back. Closing the tab mid-video gives what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, to the creator (and what is left in a paid seeder's channel to that seeder): taking it back later would tell the creator and the mint that the viewer of that video is back. Far fewer mint operations, but it links what per-segment tokens do not: the key server sees one video's keys as one payer, and your pace; the mint sees each channel's funding and close, the close when you leave; each paid seeder sees your purchases from it as one payer; the relay can tell a closed tab from a finished video. See GAPS V2)`,
     ),
     ...(channels?.list().length
       ? [
@@ -1159,7 +1160,7 @@ function network() {
           ] as const
         ).map(([val, label]) => h('option', { value: String(val), ...(settings.ahead === val ? { selected: '' } : {}) }, label)),
       ),
-      h('span', { class: 'muted small' }, ' (unused prepaid keys are refunded when you leave the video; if the key server stops serving, you lose what you prepaid. Prepaying can sign for a few keys past your budget, never past the channel: stopping at exactly your budget would show the key server what it is. Anything but one key sets you apart from viewers who keep the default.)'),
+      h('span', { class: 'muted small' }, ' (unused prepaid keys come back when the video ends or you go elsewhere on this site; closing the tab gives them to the creator with the rest of the channel, and a key server that closes the channel while you pause keeps them. If the key server stops serving, you lose what you prepaid. Prepaying can sign for a few keys past your budget, never past the channel: stopping at exactly your budget would show the key server what it is. Anything but one key sets you apart from viewers who keep the default.)'),
     ),
     h(
       'label',
