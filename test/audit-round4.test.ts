@@ -2,10 +2,10 @@
  * Audit 2026-12-22, check of round 4 (integrate at 00f2508):
  * docs/AUDIT-2026-12-22.md, "Round 4 check (00f2508)".
  *
- * THESE TESTS FAIL ON PURPOSE on 00f2508 (B1 to B3) and on 9e7ea09 (B1,
- * B1b, B2 and B4; B3 passes there, fixed by 9842eba): each one states what
- * should hold and shows, in its failure message, what happens instead. They
- * change nothing in src/.
+ * THESE TESTS FAIL ON PURPOSE on 00f2508 (B1 to B3), and on 9e7ea09 and
+ * 3f1cfd8 (B1, B1b, B2 and B4; B3 passes there, fixed by 9842eba): each one
+ * states what should hold and shows, in its failure message, what happens
+ * instead. They change nothing in src/.
  *
  * - B1: the wallet takes any HttpResponseError below 500 for the mint's
  *   refusal (`refused()` in src/lib/viewer-wallet.ts). cashu-ts also throws
