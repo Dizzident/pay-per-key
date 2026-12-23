@@ -134,8 +134,9 @@ export interface ChannelReceiverOptions {
    * It sees what it is given, so it is given little: a channel's close only
    * once the channel has been idle for `idleSec` (default 60: a per-viewing
    * channel's final balance, if the viewer left without closing it), or once
-   * its deadline is within `nearSec` (default 600). A full channel waits for
-   * its deadline: its payer may still be watching, on its next channel. It never sees a channel's
+   * its deadline is within `nearSec` (default 600). A full channel goes at
+   * half its life, whenever it filled: its payer may still be watching, on
+   * its next channel, and when it filled would show the pace. It never sees a channel's
    * balance grow payment by payment (the viewer's pace). Channels closed while
    * active (the usual case) never reach it.
    */
@@ -330,11 +331,13 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
 
   /** One close at a time per channel (the expiry timer and a payer's request can coincide). */
   const closing = new Map<string, Promise<CloseReply | undefined>>();
+  /** The balance a close in progress executes at (fixed as it begins): what it already pays for (review C4). */
+  const closeAt = new Map<string, number>();
   /** `checked`: the commitment was just checked at the mint (checkCommitments), so the close skips its own pre-check. */
   function closeChannel(id: string, why: string, final?: PaymentUpdate, checked?: boolean) {
     const running = closing.get(id);
     if (running) return running;
-    const p = doClose(id, why, final, checked).finally(() => closing.delete(id));
+    const p = doClose(id, why, final, checked).finally(() => (closing.delete(id), closeAt.delete(id)));
     closing.set(id, p);
     return p;
   }
@@ -360,6 +363,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       o.log(`channel ${id.slice(0, 8)}: closing at ${final.balance} ${o.unit} used instead of ${rec.balance} signed (unused credit back to the payer)`);
       cooperative = final;
     }
+    closeAt.set(id, cooperative ? cooperative.balance : rec.balance);
     if (!rec.signature && rec.status === 'open') {
       if (final?.channel_id === id && final.balance === 0 && u.consumed === 0 && rcv.checkCooperative(final)) {
         // Never used: co-sign the all-to-the-payer commitment, so its money is
@@ -512,8 +516,11 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       // A full channel is not idle either: its payer has gone on to its next channel, perhaps in a viewing still
       // going on, so it too waits for its deadline (review R10). We hold a signature for its whole capacity, and
       // the payer settles it at the viewing's end: the tower adds nothing for it before then.
+      // Uploaded at half its life instead, whenever it filled: the tower learns only "full by then", not the pace,
+      // and the creator's 16 keys' worth is covered for the rest of it if this service dies (review C3).
       const full = rec.balance >= rec.params.capacity;
-      const idle = !full && Date.now() - u.lastPaid >= (tower.idleSec ?? 60) * 1000;
+      const halfLife = rec.params.setup_timestamp + (rec.params.expiry_timestamp - rec.params.setup_timestamp) / 2;
+      const idle = full ? now >= halfLife : Date.now() - u.lastPaid >= (tower.idleSec ?? 60) * 1000;
       if (!idle && closeBy - now > (tower.nearSec ?? 600)) continue;
       try {
         const { balance, swap } = rcv.closeSwapRequest(id);
@@ -697,9 +704,14 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       const codeOk = p.code !== undefined && p.code === codeFor(p.channel_id, path, p.balance);
       if (codeOk || (u.coded === false && p.code === undefined)) return { retry: true };
     }
-    // A close of this channel has begun (its balance is fixed, then checked at the mint): nothing new is sold on it,
-    // or the key would go out unpaid (review R1). A payment repeated after a lost answer still gets its item, above.
-    if (closing.has(p.channel_id)) return { error: 'channel closed' };
+    // A close of this channel has begun (its balance is fixed, then checked at the mint): nothing is sold on it that
+    // the close does not pay for, or the key would go out unpaid (review R1). What it pays for still goes out: an
+    // item paid from credit the close counts (a prepaying viewer's last key, as it leaves: review C4). A payment
+    // repeated after a lost answer still gets its item, above.
+    if (closing.has(p.channel_id)) {
+      const at = closeAt.get(p.channel_id);
+      if (at === undefined || p.balance > rec.balance || u.consumed + price > at) return { error: 'channel closed' };
+    }
     if (p.balance > rec.params.capacity) return { error: 'balance above capacity' };
     if (p.balance < u.consumed + price) return { error: `balance must cover ${u.consumed + price} ${o.unit}` };
     const newBalance = p.balance > rec.balance;

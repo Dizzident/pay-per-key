@@ -684,8 +684,14 @@ async function watch(pk: string, d: string) {
   for (let i = 0; i < m.segments.length; i++) strip.append(h('i', { class: 'cell pending', title: `segment ${i}: not bought` }));
   /** A viewing cut short gives what is left in its channels to the creator (give-away.ts): made ready as it plays, sent as the page goes. */
   let giveAway: GiveAway | undefined;
+  /** Settle this viewing's channels (once), then take the give-away off pagehide. Set once the session exists. */
+  let settleOnce: (() => Promise<void>) | undefined;
   const onEvent = (e: SessionEvent) => {
     if (e.type === 'channel' || (e.type === 'segment' && e.state === 'verified')) void giveAway?.arm();
+    // Every key bought: settle now, a buffer's length before the video ends, not at its end. A tab closed while
+    // the close is under way loses that channel's change (the give-away comes after the close has begun: review
+    // C1), and the viewer is less likely to close it now than in the seconds after the end.
+    if (e.type === 'segment' && e.state === 'verified' && session && session.keys.size === m.segments.length) void settleOnce?.();
     if (e.type === 'segment') {
       const cell = strip.children[e.index] as HTMLElement | undefined;
       if (cell) {
@@ -795,6 +801,10 @@ async function watch(pk: string, d: string) {
   const stay = () => (removeEventListener('pagehide', leave), document.removeEventListener('freeze', leave));
   addEventListener('pagehide', leave);
   document.addEventListener('freeze', leave);
+  // The give-away stays on pagehide until the settle has ended: a tab closed while it runs gives what is still
+  // open away, rather than leave it for "Close all" (review R5).
+  let settled: Promise<void> | undefined;
+  settleOnce = () => (settled ??= settleViewing(s, (msg) => addLog(msg, 'ok')).then(refreshLedger).finally(() => stay()));
 
   // One playlist per quality level (all with the same key URIs), under a master playlist when there is more than one.
   const blobUrl = (text: string) => URL.createObjectURL(new Blob([text], { type: 'application/vnd.apple.mpegurl' }));
@@ -884,14 +894,12 @@ async function watch(pk: string, d: string) {
     if (s.commissionMsat) parts.push(`${fmtMsat(s.commissionMsat)} commission credited to ${site.name}`);
     status.textContent = `Finished: ${parts.join(', ')}.`;
     // Every channel of this viewing, whatever offers are current (one dropped since may still hold a channel).
-    // Finished: its change comes back, nothing is given away. The give-away stays on pagehide until the settle has
-    // ended: a tab closed while it runs gives the rest away, rather than leave it for "Close all" (review R5).
-    void settleViewing(s, (msg) => addLog(msg, 'ok')).then(refreshLedger).finally(stay);
+    // Finished: its change comes back, nothing is given away (if every key was bought, this settle began then).
+    void settleOnce?.();
   };
   cleanup = () => {
     stopOffers();
-    // (Ended: onended's settle takes the give-away off pagehide once it is done.)
-    if (!video.ended) void settleViewing(s).finally(stay);
+    void settleOnce?.();
     clearInterval(adTimer);
     hls.destroy();
     URL.revokeObjectURL(playlist);
@@ -1107,7 +1115,7 @@ function network() {
     mode(
       'channel',
       'Payment channel',
-      `(a new channel for each video, of ${CHANNEL_SEGMENTS} keys: one swap to open each, a signature per key and no mint call, closed when you leave the video, change back. Closing the tab mid-video gives what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, to the creator (and what is left in a paid seeder's channel to that seeder): taking it back later would tell the creator and the mint that the viewer of that video is back. Far fewer mint operations, but it links what per-segment tokens do not: the key server sees one video's keys as one payer, and your pace; the mint sees each channel's funding and close, the close when you leave; each paid seeder sees your purchases from it as one payer; the relay can tell a closed tab from a finished video. See GAPS V2)`,
+      `(a new channel for each video, of ${CHANNEL_SEGMENTS} keys: one swap to open each, a signature per key and no mint call, closed when you leave the video, change back. Closing the tab mid-video gives what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, to the creator (and what is left in a paid seeder's channel to that seeder): taking it back later would tell the creator and the mint that the viewer of that video is back. A tab closed in the moment a channel is being closed (as the last key of a video is bought) loses that channel's change. Far fewer mint operations, but it links what per-segment tokens do not: the key server sees one video's keys as one payer, and your pace; the mint sees each channel's funding and close, the close when you leave; each paid seeder sees your purchases from it as one payer; the relay can tell a closed tab from a finished video. See GAPS V2)`,
     ),
     ...(channels?.list().length
       ? [

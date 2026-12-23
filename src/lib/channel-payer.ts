@@ -106,6 +106,14 @@ export interface ChannelPayerOptions {
    */
   commitmentMode?: 'auto' | CommitmentMode;
   /**
+   * The shortest channel lifetime accepted (seconds, default 900): an offer
+   * whose `max_lifetime` is shorter (and shorter than asked for) is refused,
+   * and the viewing pays per key. A key server offering short lifetimes
+   * would otherwise get a channel per key, each given away at a closed tab
+   * (review R2, C2). Tests of expiry set it lower.
+   */
+  minLifetime?: number;
+  /**
    * How long to wait for a key server's answer (ms, default 30 s) on what the
    * payer's queue waits for: a channel's offer, its open, its status, its
    * close. No answer counts as none (as a network error): a close then asks
@@ -148,6 +156,8 @@ const CHECK_SPREAD = 12 * 3600;
 
 /** Most a receiver's clock may differ from ours (its time sets the channel's expiry). */
 const MAX_CLOCK_GAP = 3600;
+/** How long a key waits for the change of the channel its purchase found closed (review R6, C5). */
+const COLLECT_WAIT_MS = 1000;
 
 /**
  * A channel the payer will not open, for its viewer's privacy (an offer in
@@ -532,6 +542,8 @@ export class ChannelPayer {
     if (typeof offer.now !== 'number') throw new ChannelRefused('the key server does not say its time (an older version)');
     if (Math.abs(offer.now - local) > MAX_CLOCK_GAP) throw new ChannelRefused(`the key server's clock is ${Math.round((offer.now - local) / 60)} min away from this device's`);
     const now = offer.now;
+    const floor = Math.min(want.lifetime, this.opts.minLifetime ?? 900);
+    if (!(offer.max_lifetime >= floor)) throw new ChannelRefused(`the key server's channels last at most ${offer.max_lifetime} s: paying per key`);
     const create = (capacity: number) =>
       SpilmanSender.create(
         {
@@ -599,7 +611,8 @@ export class ChannelPayer {
       // This viewing's channels to this receiver too near their expiry to pay from (a short lifetime offered,
       // or a long viewing) are closed here, within the viewing, before the next one opens: what is left in them
       // comes back now, and a closed tab never gives away more than one channel to a receiver (review R2).
-      if (want.scope !== undefined) await this.settleNow(keyServer, { scope: want.scope, dueWithin: want.margin ?? 120 });
+      // (Not one the receiver closed: its change is collected after this purchase, which does not wait on it: C5.)
+      if (want.scope !== undefined) await this.settleNow(keyServer, { scope: want.scope, dueWithin: want.margin ?? 120, openOnly: true });
       try {
         s = await this.open(keyServer, price, want);
       } catch (e) {
@@ -707,10 +720,13 @@ export class ChannelPayer {
         await p.undo();
       }
       // Its change now, within the viewing (which links nothing new), not at the viewing's end: a tab closed
-      // before then would leave it for "Close all" (review R6). Not collected now: the viewing's settle tries again.
+      // before then would leave it for "Close all" (review R6). The key waits for it a second at most (C5): a slow
+      // mint finishes it in the background, and a tab closed meanwhile leaves it for "Close all". Not collected at
+      // all: the viewing's settle tries again.
       if (closedUnder !== undefined) {
         const id = closedUnder;
-        await this.serial(() => this.settleNow(keyServer, { collect: id })).catch(() => undefined);
+        const collect = this.serial(() => this.settleNow(keyServer, { collect: id })).catch(() => undefined);
+        await Promise.race([collect, new Promise((r) => setTimeout(r, COLLECT_WAIT_MS))]);
       }
       return { res, opened };
     }
@@ -990,7 +1006,7 @@ export class ChannelPayer {
   }
 
   /** `only`: one given channel (checkGiven): the mint alone is asked, never the receiver. */
-  private async settleNow(keyServer?: string, opts: { dueWithin?: number; except?: string; scope?: string; includeScoped?: boolean; only?: string; collect?: string } = {}): Promise<{ closed: number; returned: number; peers: string[] }> {
+  private async settleNow(keyServer?: string, opts: { dueWithin?: number; except?: string; scope?: string; includeScoped?: boolean; only?: string; collect?: string; openOnly?: boolean } = {}): Promise<{ closed: number; returned: number; peers: string[] }> {
     let closed = 0;
     const peers: string[] = []; // whose channels were closed, for the viewer's log
     let returned = 0;
@@ -1005,7 +1021,7 @@ export class ChannelPayer {
         ? this.channels.filter((c) => c.channel_id === opts.only && c.state === 'given')
         : opts.collect !== undefined
         ? this.channels.filter((c) => c.channel_id === opts.collect && c.state === 'closed-remote')
-        : this.channels.filter((c) => (c.state === 'closed-remote' || (c.state === 'open' && due(c))) && (!keyServer || c.keyServer === keyServer) && c.keyServer !== opts.except && inScope(c));
+        : this.channels.filter((c) => ((c.state === 'closed-remote' && !opts.openOnly) || (c.state === 'open' && due(c))) && (!keyServer || c.keyServer === keyServer) && c.keyServer !== opts.except && inScope(c));
     /**
      * Proofs the mint has just made for us (a sweep, a refund): add them as
      * they are. Never ask the mint about them (NUT-07): that would show it
@@ -1070,7 +1086,9 @@ export class ChannelPayer {
           // there (review R3; the draft: "do not infer ... successful settlement from absent close signatures").
           if (reply?.executed && Number.isSafeInteger(reply.balance) && reply.balance >= 0 && reply.balance <= s.balance) {
             const mine = sender.channel.commitmentOutputs(reply.balance).filter((o) => o.context === 'sender').length;
-            if (reply.sender_signatures.length === mine && (mine > 0 || (await sender.fundingState(w.wallet).catch(() => 'unknown')) === 'spent')) {
+            // (Nothing of ours left in it, used to its capacity: nothing to lose, so the mint is not asked: C1's window.)
+            const nothingOurs = this.used(s) >= s.params.capacity;
+            if (reply.sender_signatures.length === mine && (mine > 0 || nothingOurs || (await sender.fundingState(w.wallet).catch(() => 'unknown')) === 'spent')) {
               proofs = await sender.acceptCloseNotice(w.wallet, reply as CloseNotice);
               noticed = true;
             }

@@ -558,3 +558,25 @@ C2 was not caused by the fixes: R2 stays open against a dishonest key server.
 **Privacy: no regression found.** N2 moves an existing leak rather than adding one.
 
 **Liveness: worse in places,** namely C5, N1 and N3.
+
+---
+
+## Fixes, round 2 (team-lead, after the fix check)
+
+| # | Fix |
+|---|---|
+| C1 | `app.ts` settles once every key of the video is bought, a buffer's length before the end (`settleOnce`). The give-away stays on pagehide until that settle is done. **What remains is a trade:** a tab closed while a close is under way loses that channel's change; keeping it would mean taking it back later, which links. The test is marked todo, CHANNELS.md describes the case, and the channel-mode label says it. |
+| C2 | `ChannelPayerOptions.minLifetime` (default 900 s): an offer of channels shorter than that, and shorter than asked for, is refused, and the viewing pays per key. The linkability model's payers set it to 1 s for its 4 s refund case. |
+| C3 | A full channel goes to the watchtower at half its life, whenever it filled. The tower learns "full by then", not the pace. CHANNELS.md states the trade: a key server that dies between a channel filling and its half-life, and stays down past expiry, loses that channel. |
+| C4 | During a close, the receiver serves what the close already pays for. `closeAt` holds the balance the close executes at, and an item paid from credit within it still goes out. |
+| C5 | Close-before-open no longer collects channels the receiver closed (`openOnly`). The R6 collection holds the key for 1 s at most (`COLLECT_WAIT_MS`) and finishes in the background. A tab closed in that time leaves that channel's change for "Close all". |
+| N4 | A zero-output close reply is accepted without the NUT-07 check when the viewer used the channel to its capacity, since nothing of the viewer's is left in it. |
+
+**Tests changed to fit R6 (in round 1):**
+
+- `channel.test.ts`, "carries on through a new channel …": it asserted the in-between state (`closed-remote` listed). It now asserts what the purchase moved: about 7 keys' worth more than a channel's opening, meaning the old change came back.
+- `channel-guard.test.ts`, "closeAbove caps …": the settle closes 1 channel, or 2 if the collection took longer than 1 s. Afterwards nothing is left.
+
+Both failed in the full run of f60c831 only on the in-between state, which R6 removes on purpose.
+
+**N1, N2, N3, N5, N6, N7, N8 are not fixed.** N1 is now stated in CHANNELS.md (a viewing can stop part-way when money was spent elsewhere). N3 and N6 are liveness only. N5 (no purchase after a replay of a finished video) stays as it is.

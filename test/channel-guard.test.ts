@@ -100,7 +100,11 @@ describe('channels under attack and failure (needs a local test mint)', { skip: 
     const third = await payer.buy(ks.url, keyUrl(2), 1, want);
     assert.equal(third.res.status, 200);
     assert.ok(third.opened, 'through a new channel');
-    assert.equal((await payer.settle(ks.url)).closed, 2);
+    // The capped channel's change is collected as that purchase goes through (review R6), or by this settle if the
+    // collection took longer than the purchase waits for it.
+    const closed = (await payer.settle(ks.url)).closed;
+    assert.ok(closed === 1 || closed === 2, `closed ${closed}`);
+    assert.deepEqual(payer.list(), [], 'both channels settled and forgotten');
   });
 
   it('a watchtower closes the channels of a key server that died, and the restarted server recovers its money', async (t) => {

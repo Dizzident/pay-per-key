@@ -242,20 +242,30 @@ for (const [MINT, unit, price] of [
       t.after(() => own.close());
       const payer = await ChannelPayer.load(wallet);
       const want = { capacity: 8 * price, lifetime: 3600 };
+      const a0 = wallet.balance;
       const first = await payer.buy(own.url, keyUrl(0, own.url), price, want);
+      const openCost = a0 - wallet.balance; // funding and the swap's fee (the key is paid by signature)
       assert.equal(first.res.status, 200);
       assert.ok(first.opened);
       await own.closeExpiringChannels(); // the creator collects its earnings early
+      const b0 = wallet.balance;
       const second = await payer.buy(own.url, keyUrl(1, own.url), price, want);
+      const b1 = wallet.balance;
       assert.equal(second.res.status, 200, 'the purchase went through a new channel');
       assert.equal(await hex(second.res), keys[1]);
       assert.ok(second.opened, 'a new channel was opened');
       assert.equal(own.stats.channelsOpened, 2);
-      assert.deepEqual(payer.list().map((c) => [c.state, c.balance]), [['closed-remote', price], ['open', price]]);
+      // The old channel's change is collected as the purchase that found it closed goes through (review R6; it was
+      // left as 'closed-remote' for the settle before): only the new channel is open.
+      assert.deepEqual(payer.list().filter((c) => c.state === 'open').map((c) => c.balance), [price]);
+      // What that purchase moved, less a channel's opening (the same size as the first): about nothing if the old
+      // change had not come back; with it back, about 7 keys' worth less a sweep's fee.
+      assert.ok(b1 - b0 + openCost >= 3 * price, `the old channel's change came back as the purchase went through (${b1 - b0} + ${openCost} ${unit})`);
       const before = wallet.balance;
       const settled = await payer.settle(own.url);
-      assert.equal(settled.closed, 2);
-      assert.ok(wallet.balance > before, 'change from both channels came back');
+      assert.ok(settled.closed >= 1);
+      assert.ok(wallet.balance > before, "the new channel's change came back");
+      assert.deepEqual(payer.list(), [], 'both channels settled and forgotten');
     });
 
     it('lets the viewer take everything back after expiry if the creator never closes', async () => {

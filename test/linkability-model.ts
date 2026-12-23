@@ -449,11 +449,14 @@ export async function device(name: string, mint: string, o: { topUp?: number; sk
     return w;
   });
   const store = memoryStore();
-  let payer = await ChannelPayer.load(wallet, store);
+  // minLifetime 1: the "refund after expiry" scenario uses a key server with 4 s channels, which the app's payer
+  // refuses (review C2); what is linked is measured here, not that floor.
+  const opts = { minLifetime: 1 };
+  let payer = await ChannelPayer.load(wallet, store, opts);
   const gone: (() => void)[] = [];
   const reload = async () => {
     gone.splice(0).forEach((fn) => fn());
-    payer = await ChannelPayer.load(wallet, store);
+    payer = await ChannelPayer.load(wallet, store, opts);
   };
   return { name, wallet, store, payer: () => payer, reload, onPageGone: (fn) => void gone.push(fn), run };
 }
