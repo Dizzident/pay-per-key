@@ -51,6 +51,20 @@ const browserThere = await access(BROWSER).then(() => true, () => false);
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const listen = (s: Server) => new Promise<string>((r) => s.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${(s.address() as { port: number }).port}`)));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/**
+ * Everything stored under the app's store `key` in a tab's localStorage, read
+ * here, not by the app's code: its single entry (data from before R1's fix)
+ * and every entry of its own items (`<key>#<id>`, src/web/local-store.ts).
+ */
+const storedUnder = (p: Page, key: string) =>
+  p.evaluate((k) => {
+    const items: [string, string][] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const x = localStorage.key(i)!;
+      if (x.startsWith(`${k}#`)) items.push([x.slice(k.length + 1), localStorage.getItem(x)!]);
+    }
+    return { single: localStorage.getItem(k), items };
+  }, key);
 const sum = (ps: Proof[]) => ps.reduce((t, p) => t + Number(p.amount.toNumber()), 0);
 
 /** What each tab of the app runs: the app's own classes, over the app's localStorage stores. */
@@ -60,8 +74,10 @@ import { ViewerWallet } from ${JSON.stringify(`${repo}src/lib/viewer-wallet.ts`)
 import { ChannelPayer } from ${JSON.stringify(`${repo}src/lib/channel-payer.ts`)};
 import { GiveAway, directPrepare } from ${JSON.stringify(`${repo}src/web/give-away.ts`)};
 const cfg = (window as any).CFG;
-// The app's stores (src/web/tube/resilience.ts \`ls\`, src/web/main.ts \`localStore\`): one localStorage entry, shared by the tabs, read at once.
-const ls = (k: string) => ({ load: async () => localStorage.getItem(k), save: async (d: string) => localStorage.setItem(k, d), read: () => localStorage.getItem(k) });
+// The app's store (src/web/local-store.ts, which src/web/tube/resilience.ts and src/web/main.ts use), shared by the tabs.
+// (Until the fix of R1 this was a copy of the app's store then: one localStorage entry, read at once.)
+import { localStore } from ${JSON.stringify(`${repo}src/web/local-store.ts`)};
+const ls = localStore;
 const api: any = {};
 api.openWallet = async () => void (api.w = await ViewerWallet.open(cfg.mint, { store: ls('audit:proofs') }));
 api.add = (proofs: string[]) => api.w.add(deserializeProofs(proofs));
@@ -160,8 +176,9 @@ describe('audit: re-audit of the fixes (needs the test mint)', { skip: !mintUp &
         await sleep(100);
 
         const held = deserializeProofs([...(await call<string[]>(a, 'held')), ...(await call<string[]>(b, 'held'))]);
-        const saved = await c.evaluate(() => localStorage.getItem('audit:proofs'));
-        const next = await ViewerWallet.open(MINT, { store: { load: async () => saved, save: async () => undefined } }); // the next page load
+        const saved = await storedUnder(c, 'audit:proofs');
+        const items = new Map(saved.items);
+        const next = await ViewerWallet.open(MINT, { store: { load: async () => saved.single, save: async () => undefined, entries: { all: () => new Map(items), get: (id) => items.get(id) ?? null, set: (id, d) => void items.set(id, d), remove: (id) => void items.delete(id) } } }); // the next page load
         const stored = (next as unknown as { proofs: Proof[] }).proofs;
         const storedSecrets = new Set(stored.map((p) => p.secret));
         const states = await next.wallet.checkProofsStates(stored);
@@ -198,7 +215,8 @@ describe('audit: re-audit of the fixes (needs the test mint)', { skip: !mintUp &
         // The viewer closes both tabs (or the window): pagehide in each, at the same moment.
         await Promise.all([a.close(), b.close()]);
         await sleep(500);
-        const stored = JSON.parse((await c.evaluate(() => localStorage.getItem('audit:channels'))) ?? '[]') as { channel_id: string; state: string }[];
+        const saved = await storedUnder(c, 'audit:channels');
+        const stored = [...(JSON.parse(saved.single ?? '[]') as unknown[]), ...saved.items.map(([, d]) => JSON.parse(d) as unknown)] as { channel_id: string; state: string }[];
         const left = stored.filter((s) => s.channel_id === x || s.channel_id === y).map((s) => `${s.channel_id === x ? 'A' : 'B'}: ${s.state}`);
         assert.deepEqual(left, [], 'each tab forgot its channel as it gave it away, but the other tab’s write, merged into the same old copy, put it back as open: the next page load counts it as left over (for "Close all")');
       } finally {
