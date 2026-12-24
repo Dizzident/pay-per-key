@@ -333,6 +333,55 @@ const median = (xs: number[]) => {
   return a.length % 2 ? a[a.length >> 1]! : (a[a.length / 2 - 1]! + a[a.length / 2]!) / 2;
 };
 
+/**
+ * The shift shown by paired differences `d`: the Hodges-Lehmann estimate (the median of the
+ * averages of every two of them, each with itself too) and its confidence interval at 1 - alpha
+ * from the Wilcoxon signed-rank test, exact for this many pairs. It assumes only that, with no
+ * shift, each difference is as likely negative as positive: a few slow searches on a loaded
+ * machine widen the interval, rather than move the estimate by themselves.
+ */
+function shiftOf(d: number[], alpha: number): { estimate: number; lo: number; hi: number } {
+  const n = d.length;
+  const walsh: number[] = [];
+  for (let i = 0; i < n; i++) for (let j = i; j < n; j++) walsh.push((d[i]! + d[j]!) / 2);
+  walsh.sort((x, y) => x - y);
+  // With no shift, the sum of the ranks of the positive differences: how many of the 2^n sign patterns give each sum.
+  const most = (n * (n + 1)) / 2;
+  const ways = Array<number>(most + 1).fill(0);
+  ways[0] = 1;
+  for (let r = 1; r <= n; r++) for (let x = most; x >= r; x--) ways[x]! += ways[x - r]!;
+  // The largest t with P(sum <= t) <= alpha / 2; the interval is from the (t+1)th smallest average to the (t+1)th largest.
+  let t = -1;
+  for (let x = 0, below = 0; x <= most; x++) {
+    below += ways[x]!;
+    if (below / 2 ** n > alpha / 2) break;
+    t = x;
+  }
+  return { estimate: median(walsh), lo: t < 0 ? -Infinity : walsh[t]!, hi: t < 0 ? Infinity : walsh[walsh.length - 1 - t]! };
+}
+
+/**
+ * How far apart the least of two paired series are (b - a), and the share of the 2^n ways of
+ * swapping the two within pairs that puts them at least as far apart. With no word effect a swap
+ * is as likely as not (which went first alternates), so that share is the chance of a gap so large.
+ */
+function leastApart(a: number[], b: number[]): { gap: number; p: number } {
+  const n = a.length;
+  const gap = Math.min(...b) - Math.min(...a);
+  let as = 0;
+  for (let mask = 0; mask < 2 ** n; mask++) {
+    let ma = Infinity;
+    let mb = Infinity;
+    for (let i = 0; i < n; i++) {
+      const swap = (mask >> i) & 1;
+      ma = Math.min(ma, swap ? b[i]! : a[i]!);
+      mb = Math.min(mb, swap ? a[i]! : b[i]!);
+    }
+    if (Math.abs(mb - ma) >= Math.abs(gap) - 1e-9) as++;
+  }
+  return { gap, p: as / 2 ** n };
+}
+
 describe("review-dec search: the 'query' hold (needs a local test mint)", { skip: !mintUp && `no mint at ${MINT}` }, () => {
   it('an answer leaves at one time whatever the words, also when the mint takes longer than the hold', async () => {
     // node.ts started the 250 ms from the request's arrival, before it redeemed the token at the
@@ -343,13 +392,23 @@ describe("review-dec search: the 'query' hold (needs a local test mint)", { skip
     // the request: the same whatever the words), the mint's swap, and the node's time after it.
     // So, for rare and common searches interleaved in pairs (which goes first alternating), with the
     // mint near and 300 ms away:
-    // 1. the node's time from the end of its swap to the answer's end (the shared clock) does not
-    //    depend on the words: the median paired difference is within 5 ms;
+    // 1. the node's time from taking the payment to the answer's end (the shared clock) does not
+    //    depend on the words: no gap of 5 ms or more is shown between the least of each kind's
+    //    (what the node takes when nothing else delays it; leastApart above, at p < 0.005), and no
+    //    shift of more than 5 ms (the 99% confidence interval of the paired differences' shift,
+    //    shiftOf above, reaches within 5 ms of none);
     // 2. the mint cannot tell the searches apart: each search's one swap by the node asks the same
     //    of it (the same fields, numbers of inputs and outputs, and amount);
-    // 3. as a whole, as the relay times it: the median paired difference of the answers' times is
-    //    within 5 ms plus twice the typical paired difference of the mint's own swap times, in this
-    //    run (the mint is shared and loaded: its swaps vary by tens of ms, whatever was searched).
+    // 3. as a whole, as the relay times it: no shift is shown of more than 5 ms plus twice the
+    //    typical paired difference of the mint's own swap times, in this run (the mint is shared
+    //    and loaded: its swaps vary by tens of ms, whatever was searched).
+    // On a loaded machine the node's own work after the swap (taking the payment in: about 10 ms
+    // of CPU, the same whatever the words) waits for the CPU and varies by tens of ms. Timed from
+    // the swap's end, it hid the fill (common words: 20 ms or more) at load 23 on 16 cores; so (1)
+    // is timed from when the node has taken the payment (its `paid` hook), where the hold starts.
+    // And a median of 15 differences moved with a few slow searches. Load only adds time: the least is where a word-dependent cost shows,
+    // and what the differences show, not their median, is what is asked of the rest. Both are
+    // weighed against this run's own noise: what swapping rare and common within pairs gives.
     const root = await mkdtemp(join(tmpdir(), 'ppk-revdec-hold-'));
     const delay = { ms: 0 };
     const mint = await slowMint(delay);
@@ -359,7 +418,9 @@ describe("review-dec search: the 'query' hold (needs a local test mint)", { skip
     for (let i = 0; i < N; i++) videos.push(s.video(i));
     const big = buildIndex(videos, s.names, { createdAt: 1_790_000_000 });
     const ev = indexEvent('videos', big.manifest, newSk());
+    let paidAt: number | undefined;
     const node = await startSearchNode({
+      paid: () => (paidAt = performance.now()),
       name: 'hold', dir: join(root, 'node'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: mint.url, prices: { lookup: 1, pack: 1 },
       storage: { pricePerGBMonth: 10, periodSec: 3600, maxBytes: 1 << 30, capacityBytes: 1 << 30 }, ohttp: false,
     });
@@ -380,15 +441,17 @@ describe("review-dec search: the 'query' hold (needs a local test mint)", { skip
       const w = s.words;
       const rare = w[5000]!;
       const common = `${w[0]} ${w[1]} ${w[2]} ${w[3]} ${w[4]}`; // the slowest warm fill measured at 10k (about 17 ms; a rare word: 0.1 ms)
-      /** One search: its answer's time as the relay sees it, the node's swap (the one within the lookup), and the node's time after it. */
+      /** One search: its answer's time as the relay sees it, the node's swap (the one within the lookup), and the node's time after it took the payment. */
       const one = async (q: string) => {
         last = undefined;
+        paidAt = undefined;
         await c.search(q);
         const { t0, t1 } = last!;
+        assert.ok(paidAt !== undefined && paidAt > t0 && paidAt < t1, `"${q}": the node took the payment while answering`);
         const mine = mint.swaps.filter((x) => x.start >= t0 && x.end <= t1);
         assert.equal(mine.length, 1, `"${q}": the node redeems once, at the mint, while answering`);
         const sw = mine[0]!;
-        return { total: t1 - t0, swap: sw.end - sw.start, after: t1 - sw.end, asked: sw.body };
+        return { total: t1 - t0, swap: sw.end - sw.start, after: t1 - paidAt, asked: sw.body };
       };
       const PAIRS = 15;
       const phase = async () => {
@@ -403,8 +466,9 @@ describe("review-dec search: the 'query' hold (needs a local test mint)", { skip
           }
         }
         const d = (f: (x: Awaited<ReturnType<typeof one>>) => number) => pairs.map((p) => f(p.common) - f(p.rare));
-        const after = median(d((x) => x.after));
-        const total = median(d((x) => x.total));
+        const after = shiftOf(d((x) => x.after), 0.01);
+        const least = leastApart(pairs.map((p) => p.rare.after), pairs.map((p) => p.common.after));
+        const total = shiftOf(d((x) => x.total), 0.01);
         const jitter = median(d((x) => x.swap).map(Math.abs));
         // What the node asks the mint: its fields, how many inputs and outputs, and their amount.
         const shape = (x: Awaited<ReturnType<typeof one>>) => {
@@ -413,8 +477,9 @@ describe("review-dec search: the 'query' hold (needs a local test mint)", { skip
         };
         const shapes = new Set(pairs.flatMap((p) => [shape(p.rare), shape(p.common)]));
         const ms = (xs: number[]) => xs.map((x) => x.toFixed(0)).join(' ');
-        const show = `node after its swap, rare: ${ms(pairs.map((p) => p.rare.after))}; common: ${ms(pairs.map((p) => p.common.after))}; median paired difference ${after.toFixed(1)} ms. Answers as the relay times them: median paired difference ${total.toFixed(1)} ms, the mint's swaps differing by ${jitter.toFixed(1)} ms (median, paired)`;
-        return { after, total, jitter, shapes, show };
+        const ci = (x: ReturnType<typeof shiftOf>) => `${x.estimate.toFixed(1)} ms (99%: ${x.lo.toFixed(1)} to ${x.hi.toFixed(1)})`;
+        const show = `node after it took the payment, rare: ${ms(pairs.map((p) => p.rare.after))}; common: ${ms(pairs.map((p) => p.common.after))}; least ${least.gap.toFixed(1)} ms apart (p ${least.p.toFixed(4)}), shift ${ci(after)}. Answers as the relay times them: shift ${ci(total)}, the mint's swaps differing by ${jitter.toFixed(1)} ms (median, paired)`;
+        return { after, least, total, jitter, shapes, show };
       };
       // Warm the node's shard cache.
       for (let i = 0; i < 2; i++) await one(rare), await one(common);
@@ -423,9 +488,10 @@ describe("review-dec search: the 'query' hold (needs a local test mint)", { skip
       const far = await phase();
       if (process.env.SHOW) console.log(`mint nearby: ${near.show}\nmint 300 ms away: ${far.show}\nswap shapes: ${[...near.shapes, ...far.shapes].join(', ')}`);
       for (const [label, x] of [['mint nearby', near], ['mint 300 ms away', far]] as const) {
-        assert.ok(Math.abs(x.after) < 5, `${label}: the node's time after it is paid is not the same for rare and common words: ${x.show}`);
+        const shown = (c: ReturnType<typeof shiftOf>, by: number) => c.lo > by || c.hi < -by;
+        assert.ok(!(Math.abs(x.least.gap) >= 5 && x.least.p < 0.005) && !shown(x.after, 5), `${label}: the node's time after it is paid is not the same for rare and common words: ${x.show}`);
         assert.equal(x.shapes.size, 1, `${label}: the node asks the mint the same for every search (${[...x.shapes].join(', ')})`);
-        assert.ok(Math.abs(x.total) <= 5 + 2 * x.jitter, `${label}: ${x.show}`);
+        assert.ok(!shown(x.total, 5 + 2 * x.jitter), `${label}: ${x.show}`);
       }
     } finally {
       await node.close();

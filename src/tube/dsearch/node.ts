@@ -105,6 +105,8 @@ export interface SearchNodeOptions {
    * payment from when it was refused (after the mint, if it was asked).
    */
   answerMs?: number;
+  /** TEST ONLY: called when a lookup's payment has been taken (its hold starts then), to time what follows. */
+  paid?: () => void;
   /** TEST ONLY: everything the node's handler received (path, headers, body), to check what it learns. */
   inspect?: (r: { method: string; path: string; headers: IncomingMessage['headers']; body: string; address?: string }) => void;
   log?: (m: string) => void;
@@ -381,11 +383,18 @@ export async function startSearchNode(o: SearchNodeOptions) {
       // leaves no sooner than answerMs after the payment was taken or refused (a malformed request:
       // after it arrived). (Headers differ, a 402's payment request among them; through OHTTP they
       // are inside the encapsulated response, padded with it, src/lib/ohttp-gateway.ts.)
-      const hold = async (from: number) => {
+      const size = s.manifest.answer;
+      /**
+       * Everything is done before the hold: the answer encoded (its encoding takes longer for some
+       * scripts than others) and every write on disk. After it, only the bytes are sent.
+       */
+      const answerAt = async (from: number, status: number, text: string, h?: Record<string, string>) => {
+        const bytes = Buffer.from(text);
+        await db.durable();
         // (Again until it is so: a timer can fire up to a millisecond early.)
         for (let wait: number; (wait = (o.answerMs ?? DEFAULT_ANSWER_MS) - (performance.now() - from)) > 0; ) await new Promise((r) => setTimeout(r, Math.ceil(wait)));
+        return send(status, bytes, h);
       };
-      const size = s.manifest.answer;
       const arrived = performance.now();
       let body: { terms: string[]; words?: [string, boolean][]; limit?: number; loose?: boolean };
       try {
@@ -394,27 +403,22 @@ export async function startSearchNode(o: SearchNodeOptions) {
         if (body.words !== undefined && (!Array.isArray(body.words) || body.words.length > MAX_WORDS || body.words.some((w) => !Array.isArray(w) || typeof w[0] !== 'string' || !body.terms.includes(w[0]) || typeof w[1] !== 'boolean'))) throw new Error();
         if (body.limit !== undefined && !Number.isSafeInteger(body.limit)) throw new Error();
       } catch {
-        await hold(arrived);
-        return send(400, pad(`expected {"terms": [up to ${MAX_WORDS} words of up to ${MAX_TERM} letters], "words"?: [[word, tag only], …], "limit"?}`, size));
+        return answerAt(arrived, 400, pad(`expected {"terms": [up to ${MAX_WORDS} words of up to ${MAX_TERM} letters], "words"?: [[word, tag only], …], "limit"?}`, size));
       }
       const paid = await takePayment(req, o.prices.lookup);
-      if (paid) {
-        await hold(performance.now());
-        return send(paid[0], pad(paid[1].slice(0, 200), size), paid[2]);
-      }
+      if (paid) return answerAt(performance.now(), paid[0], pad(paid[1].slice(0, 200), size), paid[2]);
       // From here: the mint has been and gone, so how long it took does not use the hold up.
       const at = performance.now();
+      o.paid?.();
       stats.lookups++;
       const words = body.words?.length ? body.words.map(([t, tagOnly]) => ({ t, tagOnly })) : body.terms.map((t) => ({ t, tagOnly: false }));
       let answer: string;
       try {
         answer = await answerQuery(s, words, Math.min(MAX_RESULTS, Math.max(1, body.limit ?? 20)), body.loose === true);
       } catch (e) {
-        await hold(at);
-        return send(500, pad((e as Error).message.slice(0, 200), size));
+        return answerAt(at, 500, pad((e as Error).message.slice(0, 200), size));
       }
-      await hold(at);
-      return send(200, answer, json);
+      return answerAt(at, 200, answer, json);
     }
     if (m[3] && req.method === 'GET') {
       const pack = s.manifest.packs[Number(m[3])];
