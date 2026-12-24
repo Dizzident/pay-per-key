@@ -793,8 +793,9 @@ async function watch(pk: string, d: string, live = false) {
         [
           ['Keys bought', String(session?.keys.size ?? 0)],
           ...(sponsored ? [[`Paid by ${site.name}`, `${session?.sponsored ?? 0} sat`] as const] : []),
-          ['Paid by you to the creator', `${(session?.spent ?? 0) - (session?.bandwidth ?? 0)} sat`],
+          ['Paid by you to the creator', `${(session?.spent ?? 0) - (session?.bandwidth ?? 0) - (session?.seedFees ?? 0)} sat`],
           ...(session?.bandwidth ? [['Paid to seeders for bandwidth', `${session.bandwidth} sat`] as const] : []),
+          ...(session?.seedFees ? [['Mint fees for seeder tokens (in your budget)', `${session.seedFees} sat`] as const] : []),
           ['Your total incl. mint fees', `${session?.cost ?? 0} sat`],
           ...(session?.inChannels ? [['Waiting in a channel (comes back)', `${session.inChannels} sat`] as const] : []),
           [`Commission to ${terms.to}`, terms.percent > 0 ? `${fmtMsat(session?.commissionMsat ?? 0)} (${terms.percent}%)` : 'none'],
@@ -1135,7 +1136,7 @@ async function watch(pk: string, d: string, live = false) {
   video.onended = () => {
     const parts = [`${s.keys.size} keys`];
     if (s.sponsored) parts.push(`${s.sponsored} sat paid by ${site.name}`);
-    parts.push(`${s.spent - s.bandwidth} sat paid by you to ${nameOf(pk)}`);
+    parts.push(`${s.spent - s.bandwidth - s.seedFees} sat paid by you to ${nameOf(pk)}`);
     if (s.bandwidth) parts.push(`${s.bandwidth} sat to seeders for bandwidth`);
     parts.push(`${s.cost} sat from your wallet in total`);
     if (s.commissionMsat) parts.push(`${fmtMsat(s.commissionMsat)} commission credited to ${site.name}`);
@@ -1398,7 +1399,7 @@ function network() {
       h(
         'span',
         { class: 'muted small' },
-        '(off unless you turn it on. No payment channel, and nothing links one viewing to another, but the mint sees the seeder redeem your token a moment after you make it: it learns that this viewing bought bytes from that seeder, and seeders’ offers are public, so that narrows the video to the few that seeder holds. Free mirrors show the mint nothing. While free mirrors are busy, having it on also sets you apart from viewers who left it off. Cost: the seeder’s price, plus the mint’s fee for redeeming each token, which you pay on top (1 sat on this test mint), plus often a swap to make the token: about 2.7 sat for a 1-sat segment here, as for a key. Off: a video whose free mirrors are all busy waits for one)',
+        '(off unless you turn it on. No payment channel, and nothing links one viewing to another, but the mint sees the seeder redeem your token a moment after you make it: it learns that this viewing bought bytes from that seeder, and seeders’ offers are public, so that narrows the video to the few that seeder holds. Free mirrors show the mint nothing. The network-privacy relay sees which seeder you buy from too, as in payment-channel mode, and it knows your address. While free mirrors are busy, having it on also sets you apart from viewers who left it off. A seeder that takes a token and serves nothing, or serves wrong bytes, is not paid again in that viewing, and after two such seeders a viewing pays no more seeders. Cost: the seeder’s price, plus the mint’s fee for redeeming each token, which you pay on top (1 sat on this test mint), plus often a swap to make the token: about 2.7 sat for a 1-sat segment here, as for a key. Off: a video whose free mirrors are all busy waits for one)',
       ),
     ),
     seenSeeders.size

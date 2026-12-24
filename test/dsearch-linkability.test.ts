@@ -82,7 +82,7 @@ describe('linkability with search nodes (needs a local test mint)', { skip: !up 
   });
 
   /** A careless payer, for contrast: plain cashu-ts tokens, which keep the mint's DLEQ proofs (NUT-12). */
-  const careless = (w: ViewerWallet) => ({ pay: async (n: number) => ({ token: await w.withdraw(n + 1 /* the mint's input fee, as ViewerWallet.pay includes it */), refund: async () => false }) });
+  const careless = (w: ViewerWallet) => ({ pay: async (n: number) => ({ token: await w.withdraw(n + 1 /* the mint's input fee, as ViewerWallet.pay includes it */), cost: n + 1, refund: async () => false }) });
   let payWith: (d: Device) => Pick<ViewerWallet, 'pay'> = (d) => d.wallet;
   const search = (d: Device, tag: string, mode: Mode, q: string) =>
     d.run(tag, async () => {
