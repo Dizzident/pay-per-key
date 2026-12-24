@@ -70,13 +70,15 @@ describe('review-dec2 nostrohttp: the fixes', () => {
   const atRelay: { from?: string; gateway: string; req: number; res: number; arrived: number }[] = [];
   /** Addresses the Nostr relay accepted a connection from. */
   const connections: string[] = [];
+  /** What the gateway received, decrypted: each request's body (what the poll's requests carried). */
+  const atGateway: string[] = [];
   let keys: Record<string, Awaited<ReturnType<typeof gw.pins>>>;
   const realWebSocket = globalThis.WebSocket;
 
   before(async () => {
     nostr = await startRelay({ name: 'R' });
     nostr.server.on('connection', (s) => connections.push(s.remoteAddress ?? ''));
-    gw = await startNostrGateway({ relays: [nostr.url] });
+    gw = await startNostrGateway({ relays: [nostr.url], inspect: (_outer, inner) => void inner.clone().text().then((body) => atGateway.push(body)) });
     ohttp = await startOhttpRelay({ inspect: (e) => atRelay.push({ from: e.remoteAddress, gateway: e.gateway, req: e.request.length, res: e.response.length, arrived: e.arrived }) });
     keys = { [gw.gateway]: await gw.pins() };
     const pub = new RelayPool([nostr.url]);
@@ -259,20 +261,72 @@ describe('review-dec2 nostrohttp: the fixes', () => {
   });
 
   it('seed offers: a flood of fresh offers (free to post: no proof of work asked for kind 30065) does not hide an honest seeder\'s offer from the poll (the 64 KiB answer keeps only the newest, and polls never page)', async () => {
+    // Judged on what the requests carried, not on how fast this machine is: the only clock is a generous bound
+    // on the wait (the first round takes well under a second; 33bb30a never brings the older offers at all).
     const d = manifestOf('f');
+    const T = Math.floor(Date.now() / 1000) - 60;
+    const offer = (url: string, created_at: number) => {
+      const sk = bytesToHex(generateSecretKey());
+      const e = seedOfferEvent({ manifestSha256: d, url, price: 1, unit: 'sat', mint: 'http://mint.example', expires: Math.floor(Date.now() / 1000) + 3600 }, sk);
+      return sign({ kind: e.kind, content: e.content, tags: e.tags, created_at }, sk);
+    };
+    // Two honest seeders before the flood, one in its second; the flood: 160 offers all of one second (a signer
+    // chooses its events' times), more than one answer holds.
+    const honest = [offer('http://honest-1.example', T - 2), offer('http://honest-2.example', T - 1), offer('http://honest-3.example', T)];
+    const flood = Array.from({ length: 160 }, (_, i) => offer(`http://thief-${i}.example`, T));
     const pub = new RelayPool([nostr.url]);
-    const honest = seedOfferEvent({ manifestSha256: d, url: 'http://honest.example', price: 1, unit: 'sat', mint: 'http://mint.example', expires: Math.floor(Date.now() / 1000) + 3600 }, bytesToHex(generateSecretKey()));
-    assert.ok([...(await pub.publish(honest)).values()][0]!.ok);
-    await sleep(1100); // the flood is newer
-    for (let i = 0; i < 160; i++) await pub.publish(seedOfferEvent({ manifestSha256: d, url: `http://thief-${i}.example`, price: 1, unit: 'sat', mint: 'http://mint.example', expires: Math.floor(Date.now() / 1000) + 3600 }, bytesToHex(generateSecretKey())));
+    for (const ev of [...honest, ...flood]) assert.ok([...(await pub.publish(ev)).values()][0]!.ok);
     pub.close();
-    const { pool } = device(ME, { pollMs: 200 });
-    const seen: NostrEvent[] = [];
-    const stop = pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [d] }], (ev) => seen.push(ev));
-    await sleep(900);
-    stop();
-    pool.close();
-    // Over WebSocket (main, and Preferred/Off) the relay's own cap applies: 500 here.
-    assert.ok(seen.some((e) => e.id === honest.id), `the honest offer was left out: the poll brought ${seen.length} of 161 offers, all from the flood (fresh keys, no proof of work)`);
+    const ours = (body: string) => body.includes(d);
+    const parsed = () => atGateway.filter(ours).map((b) => JSON.parse(b) as { req: { until?: number }[]; poll?: boolean; after?: [number, string] });
+    const POLL = 200;
+    const { pool } = device(ME, { pollMs: POLL });
+    const seen = new Map<string, NostrEvent>();
+    let honestIn: () => void = () => undefined;
+    const allHonest = new Promise<void>((r) => (honestIn = r));
+    const stop = pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [d] }], (ev) => {
+      seen.set(ev.id, ev);
+      if (honest.every((h) => seen.has(h.id))) honestIn();
+    });
+    const BOUND = 20_000;
+    let bound: ReturnType<typeof setTimeout> | undefined;
+    const waited = await Promise.race([allHonest.then(() => true), new Promise<boolean>((r) => (bound = setTimeout(() => r(false), BOUND)))]);
+    clearTimeout(bound);
+    try {
+      // (Over WebSocket, main and Preferred/Off, the relay's own cap applies: 500 here.)
+      assert.ok(
+        waited,
+        `the honest offers were left out: in ${BOUND / 1000} s the poll brought ${honest.filter((h) => seen.has(h.id)).length} of 3 honest offers and ${seen.size} of 163 in all (fresh keys, no proof of work); ${parsed().length} requests`,
+      );
+      // Then three polls more (counted, not timed): a first round still paging would show among them.
+      const polls = () => parsed().filter((b) => b.poll === true).length;
+      const before = polls();
+      for (let i = 0; i < BOUND / 20 && polls() < before + 3; i++) await sleep(20);
+      assert.ok(polls() >= before + 3, `the page's poll stopped (${polls() - before} polls after the first round)`);
+      const pages = parsed().filter((b) => b.poll !== true);
+      // 163 offers of about 600 B, 64 KiB an answer: 2 pages; never more than SUBSCRIBE_PAGES (8).
+      assert.ok(pages.length >= 2 && pages.length <= 8, `the first round took ${pages.length} pages (2 hold it; at most 8)`);
+      assert.equal(pages[0]!.after, undefined, 'the first page starts at the newest');
+      for (const [i, page] of pages.entries()) {
+        if (i === 0) continue;
+        const [t, id] = page.after ?? [NaN, ''];
+        // A page all of the flood's second: the next starts inside that second, after its last event (until
+        // alone, the same page again; until T-1, the rest of the second skipped, honest-3 with it).
+        assert.equal(t, T, `page ${i + 1} starts from inside the flood's second (${JSON.stringify(page.after)})`);
+        assert.ok(flood.some((e) => e.id === id) || honest.some((e) => e.id === id), `page ${i + 1}'s cursor is an event of that second`);
+        assert.ok(page.req.every((f) => f.until === T), `page ${i + 1} asks until that second`);
+        const prev = pages[i - 1]!.after;
+        if (prev) assert.ok(prev[0] > t || (prev[0] === t && prev[1] < id), `page ${i + 1}'s cursor moved on from page ${i}'s`);
+      }
+      // Past the flood's single timestamp: what is older than it came, in the first round.
+      assert.ok(
+        [...seen.values()].some((e) => e.created_at < T),
+        'the cursor got past the flood\'s second',
+      );
+      assert.equal(seen.size, 163, `every offer came (${seen.size} of 163)`);
+    } finally {
+      stop();
+      pool.close();
+    }
   });
 });
