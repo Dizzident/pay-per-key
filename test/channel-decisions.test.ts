@@ -19,7 +19,7 @@
  *
  * Each test failed on main (726c10f) before its change: see the commits.
  */
-import { describe, it, before, after } from 'node:test';
+import { describe, it, before, after, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -37,10 +37,94 @@ import { pubkeyOf, sign } from '../src/tube/nostr.ts';
 import { startOhttpRelay } from '../src/lib/ohttp-relay.ts';
 import { GATEWAY_PATH, fetchGatewayPins, installOhttp } from '../src/lib/ohttp.ts';
 import { memoryStore } from './linkability-model.ts';
+import { scheduleChecks, sharedChecks } from '../src/web/give-away.ts';
+import type { LastActivity, ViewingActivity as Activity } from '../src/web/viewing-activity.ts';
+
+/** The S4 module, loaded when a test needs it (on main it did not exist: only those tests fail there). */
+const activityModule = () => import('../src/web/viewing-activity.ts');
+/** A store for the time of the last payment or settle, as one localStorage entry shared by tabs. */
+const memoryLast = (): LastActivity & { ms: number } => {
+  const m = { ms: 0, read: () => m.ms, write: (ms: number) => void (m.ms = ms) };
+  return m;
+};
+const MIN = 60_000;
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
 const mintUp = await fetch(`${MINT}/v1/info`).then((r) => r.ok, () => false);
 const newSk = () => bytesToHex(generateSecretKey());
+
+describe('S4: when a viewing counts as busy for the opt-in check', () => {
+  it('from its start until 10 minutes after it settles, playing or paused; a viewing in another tab counts too', async () => {
+    const { ViewingActivity, QUIET_MS } = await activityModule();
+    assert.equal(QUIET_MS, 10 * MIN);
+    mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    try {
+      const last = memoryLast();
+      const tabA = new ViewingActivity(last);
+      const tabB = new ViewingActivity(last); // another tab: the same localStorage entry, the same Web Locks
+      assert.equal(await tabA.busy(), false, 'nothing yet');
+      tabA.active('v1'); // its first key
+      mock.timers.tick(3 * 3600_000); // paused for three hours: no payment
+      assert.equal(await tabA.busy(), true, 'paused, still in progress');
+      assert.equal(await tabB.busy(), true, 'seen from another tab (its Web Lock)');
+      await tabA.ended('v1');
+      mock.timers.tick(9 * MIN);
+      assert.equal(await tabB.busy(), true, '9 minutes after the settle');
+      mock.timers.tick(MIN + 1);
+      assert.equal(await tabB.busy(), false, '10 minutes after');
+      tabA.active('v1'); // a late event of a viewing that has ended
+      assert.equal(await tabB.busy(), true, 'a payment is a payment: 10 minutes more');
+      mock.timers.tick(QUIET_MS + 1);
+      assert.equal(await tabB.busy(), false, 'but it does not take the ended viewing’s lock again');
+      // A payment in tab B, then its page goes before it settles (the browser drops its lock): 10 minutes after the payment.
+      tabB.active('v2');
+      mock.timers.tick(QUIET_MS + 1);
+      assert.equal(await tabA.busy(), true, 'in progress in tab B');
+      await tabB.ended('v2');
+      mock.timers.tick(QUIET_MS + 1);
+      assert.equal(await tabA.busy(), false);
+      tabA.settledOutside(); // "Close all", or the settle of channels left from an earlier visit
+      assert.equal(await tabA.busy(), true);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('the scheduler hands its busy to the check, which asks again in the payer’s queue: a viewing busy by then is not checked next to', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    try {
+      let busy = false;
+      const checks: string[] = [];
+      let tries = 0;
+      const given = new Set(['A']);
+      const payer = {
+        givenDue: () => [...given],
+        // As ChannelPayer.checkGiven: it waits for what its queue holds first; here a viewing's settle, which makes
+        // the viewing busy (it paid and settled a moment ago) by the time the check's turn comes.
+        checkGiven: async (id: string, opts?: { busy?: () => boolean | Promise<boolean> }) => {
+          tries++;
+          busy = true;
+          await Promise.resolve();
+          if (opts?.busy && (await opts.busy())) return { returned: 0, done: false };
+          checks.push(id);
+          given.delete(id);
+          return { returned: 0, done: true };
+        },
+      } as unknown as ChannelPayer;
+      const stop = scheduleChecks(() => [payer], { busy: () => busy, shared: sharedChecks('ppk-check-later-s4') });
+      for (let m = 0; m < 6 * 360 && !tries; m++) {
+        mock.timers.tick(10_000);
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+      }
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+      stop();
+      assert.ok(tries > 0, 'the scheduler came to a check');
+      assert.deepEqual(checks, [], 'not checked: the viewing was busy when the check’s turn came');
+    } finally {
+      mock.timers.reset();
+    }
+  });
+});
 
 describe('channel decisions (needs the test mint)', { skip: !mintUp && `no mint at ${MINT}` }, () => {
   let root: string;
@@ -313,5 +397,63 @@ describe('channel decisions (needs the test mint)', { skip: !mintUp && `no mint 
         assert.ok(payer.wallet.balance - before >= 12, `ahead ${ahead}: the change came back (+${payer.wallet.balance - before})`);
       }
     });
+  });
+
+  // ---------------------------------------------------------------- S4, with a real payer
+
+  it("S4: a check queued behind a viewing's settle (the payer's queue) does not run right after it; once quiet, it does", async () => {
+    const { ViewingActivity } = await activityModule();
+    const ks = await keyServer();
+    const v = await video(ks);
+    const payer = await payerWith(80);
+    const buy = async (scope: string) => {
+      const url = `${ks.url}/content/${v.contentId}/key/0`;
+      const p = await payer.pay(ks.url, 1, { capacity: 16, lifetime: 3600, scope }, new URL(url).pathname);
+      assert.equal((await fetch(url, { headers: { 'X-PPK-Channel': p.header } })).status, 200);
+      return p.channelId;
+    };
+    // Viewing A was cut short and given away, kept for the opt-in check.
+    const a = await buy('A');
+    const [url, init] = payer.giveAwayRequest(a);
+    payer.giveUp(a, true);
+    await fetch(url, init);
+    assert.equal(payer.list().find((c) => c.channelId === a)?.state, 'given');
+    // Viewing B is watched now, and ends: its settle goes on the payer's queue, and the check right after it.
+    const last = memoryLast();
+    const activity: Activity = new ViewingActivity(last);
+    activity.active('B');
+    await buy('B');
+    // What the check of A sends the mint goes through settleNow({ only: A }) (NUT-07 on its funding, NUT-09 on its
+    // outputs); B's settle sends its own (its close, sweep and restore), so count the former at its source.
+    const checksOfA: number[] = [];
+    const mintCalls: string[] = [];
+    const inner = payer as unknown as { settleNow: (w: unknown, o?: { only?: string }) => Promise<unknown> };
+    const settleNow = inner.settleNow.bind(payer);
+    inner.settleNow = (w, o) => (o?.only === a && checksOfA.push(mintCalls.length), settleNow(w, o));
+    const native = globalThis.fetch;
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const u = input instanceof Request ? input.url : String(input);
+      if (u.startsWith(MINT)) mintCalls.push(u.slice(MINT.length));
+      return native(input, init);
+    }) as typeof fetch;
+    try {
+      const settled = payer.settle(undefined, { scope: 'B' }).finally(() => activity.ended('B'));
+      const r = await payer.checkGiven(a, { busy: () => activity.busy() });
+      const s = await settled;
+      assert.equal(s.closed, 1, "viewing B's channel closed first (it was ahead in the queue)");
+      assert.deepEqual({ done: r.done, checksOfA: checksOfA.length }, { done: false, checksOfA: 0 }, 'not checked next to viewing B: the mint was asked nothing about A');
+      assert.equal(payer.list().find((c) => c.channelId === a)?.state, 'given', 'still kept for its check');
+      // Ten minutes after B settled, the check runs: it asks the mint, the give-away arrived, nothing to bring back.
+      last.ms -= 10 * MIN + 1;
+      const before = mintCalls.length;
+      const later = await payer.checkGiven(a, { busy: () => activity.busy() });
+      assert.deepEqual(later, { returned: 0, done: true });
+      assert.equal(checksOfA.length, 1, 'checked once');
+      assert.ok(mintCalls.length > before, 'the check asked the mint');
+    } finally {
+      globalThis.fetch = native;
+      inner.settleNow = settleNow;
+    }
+    assert.equal(payer.list().find((c) => c.channelId === a), undefined, 'checked and forgotten');
   });
 });

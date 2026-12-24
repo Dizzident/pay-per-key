@@ -980,13 +980,17 @@ export class ChannelPayer {
    * mint (the key server closed at the last balance), it is swept back; if
    * nobody closed it, it is refunded after expiry. Then the record is
    * forgotten. `done: false`: not settled yet (still open before expiry, or
-   * the mint did not answer); try again later. The caller runs each check
-   * alone, at its own moment: two together would link the two viewings.
+   * the mint did not answer), or not asked (`busy`); try again later. The
+   * caller runs each check alone, at its own moment: two together would link
+   * the two viewings. `busy` is asked right before the mint is, after
+   * whatever this payer's queue held first (a viewing's settle, its
+   * payments): a viewing busy then would be seen next to the check (audit S4).
    */
-  checkGiven(channelId: string): Promise<{ returned: number; done: boolean }> {
+  checkGiven(channelId: string, opts: { busy?: () => boolean | Promise<boolean> } = {}): Promise<{ returned: number; done: boolean }> {
     return this.serial(async () => {
       // (sync has run:) checked by another tab, or forgotten when the viewer turned the check off: nothing to ask.
       if (!this.channels.some((c) => c.channel_id === channelId && c.state === 'given')) return { returned: 0, done: true };
+      if (opts.busy && (await Promise.resolve(opts.busy()).catch(() => true))) return { returned: 0, done: false };
       const r = await this.settleNow(undefined, { only: channelId });
       // Settled: forgotten already (or kept until the wallet stores its money: see retire).
       const c = this.channels.find((x) => x.channel_id === channelId);

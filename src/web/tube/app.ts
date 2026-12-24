@@ -48,6 +48,7 @@ import { TubeMints, authorsFor, followCreators, forSiteRules, identities } from 
 import { discovery } from './discover-ui.ts';
 import { networkPrivacyPanel, setupNetworkPrivacy, type OhttpConfig } from '../network-privacy.ts';
 import { GiveAway, checkLaterOff, checksPossible, scheduleChecks } from '../give-away.ts';
+import { ViewingActivity } from '../viewing-activity.ts';
 
 // ------------------------------------------------------------------ helpers
 
@@ -152,6 +153,11 @@ const settings = {
 const checkable = checksPossible();
 /** The setting as stored now (another tab may have changed it), and only where checks can run. */
 const checkOn = () => checkable && store.get<boolean>('checkGiven', false);
+/**
+ * Viewings in progress, in this tab and others, and the time of the last payment or settle: the opt-in check runs
+ * only when none is in progress and none paid or settled in the last 10 minutes, playing or paused (audit S4).
+ */
+const activity = new ViewingActivity();
 /**
  * The opt-in check, turned on or off. Off: every channel kept for a check is
  * forgotten (in every tab's storage), and nothing more is checked or sent.
@@ -356,7 +362,7 @@ async function openWallet() {
       });
     // Nothing is playing yet, so settle every channel left from an earlier
     // visit (e.g. a closed tab): unused prepaid credit and change come back.
-    void tubeMints.settleAll().then(refreshBalance, () => undefined);
+    void tubeMints.settleAll().then(refreshBalance, () => undefined).finally(() => activity.settledOutside());
   } catch {
     wallet = undefined;
   }
@@ -882,8 +888,12 @@ async function watch(pk: string, d: string, live = false) {
   let giveAway: GiveAway | undefined;
   /** Settle this viewing's channels (once), then take the give-away off pagehide. Set once the session exists. */
   let settleOnce: (() => Promise<void>) | undefined;
+  /** This viewing, for the opt-in check's idea of busy (viewing-activity.ts, audit S4). */
+  const viewingId = crypto.randomUUID();
   const onEvent = (e: SessionEvent) => {
     if (e.type === 'channel' || (e.type === 'segment' && e.state === 'verified')) void giveAway?.arm();
+    // A payment of this viewing (a key, a channel or a prepaid batch, a seeder's segment): in progress, paused or not.
+    if ((e.type === 'segment' && (e.state === 'paying' || e.state === 'verified')) || e.type === 'channel' || e.type === 'prepaid' || (e.type === 'mirror' && e.paid)) activity.active(viewingId);
     // Every key bought: settle now, a buffer's length before the video ends, not at its end. A tab closed while
     // the close is under way loses that channel's change (the give-away comes after the close has begun: review
     // C1), and the viewer is less likely to close it now than in the seconds after the end.
@@ -1030,7 +1040,9 @@ async function watch(pk: string, d: string, live = false) {
   // The give-away stays on pagehide until the settle has ended: a tab closed while it runs gives what is still
   // open away, rather than leave it for "Close all" (review R5).
   let settled: Promise<void> | undefined;
-  settleOnce = () => (settled ??= settleViewing(s, (msg) => addLog(msg, 'ok')).then(refreshLedger).finally(() => stay()));
+  // In progress from its start (before its first key), until 10 minutes after it settles (viewing-activity.ts).
+  activity.active(viewingId);
+  settleOnce = () => (settled ??= settleViewing(s, (msg) => addLog(msg, 'ok')).then(refreshLedger).finally(() => (stay(), void activity.ended(viewingId))));
 
   // One playlist per quality level (all with the same key URIs), under a master playlist when there is more than one.
   const blobUrl = (text: string) => URL.createObjectURL(new Blob([text], { type: 'application/vnd.apple.mpegurl' }));
@@ -1443,7 +1455,7 @@ function network() {
             ),
           ),
           // Not the channels of a video playing now, in this tab or another (its viewing's Web Lock is held: lib/viewing-lock.ts).
-          h('button', { class: 'secondary', title: 'Channels of videos playing now, in this tab or another, are left alone until those videos end.', onclick: async () => (await channels?.settle(), refreshBalance(), network()) }, 'Close all and take the change back'),
+          h('button', { class: 'secondary', title: 'Channels of videos playing now, in this tab or another, are left alone until those videos end.', onclick: async () => (await channels?.settle().finally(() => activity.settledOutside()), refreshBalance(), network()) }, 'Close all and take the change back'),
           channels.leftOver
             ? h(
                 'p',
@@ -1461,7 +1473,7 @@ function network() {
       h(
         'span',
         { class: 'muted small' },
-        `(off by default. When you close a tab mid-video, what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, goes to the creator; if that message is lost on the way, the change stays at the mint and is lost to you. With this on, this device keeps a record of each video you left that way until its check, which comes at a random moment over an hour after you left, alone, and asks the mint about that channel: if change was left, it comes back. Each check tells the mint, and the creator if the two compare notes, that the viewer of that video is back at that moment. It does not link two videos to each other. Turning this off forgets at once, on this device, every video kept for a check, and nothing more is checked or sent about them; a check already under way finishes. ${checkable ? 'It needs' : 'Not available on this page: it needs'} Web Locks, which browsers give only to secure pages (https or localhost), to keep the checks of two tabs apart; where a page has none, no check runs at all and nothing is kept for one, since two tabs checking at the same moment would link their videos.)`,
+        `(off by default. When you close a tab mid-video, what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, goes to the creator; if that message is lost on the way, the change stays at the mint and is lost to you. With this on, this device keeps a record of each video you left that way until its check, which comes at a random moment over an hour after you left, alone (not while you watch a video, playing or paused, in any tab, nor in the 10 minutes after one paid or settled), and asks the mint about that channel: if change was left, it comes back. Each check tells the mint, and the creator if the two compare notes, that the viewer of that video is back at that moment. It does not link two videos to each other. Turning this off forgets at once, on this device, every video kept for a check, and nothing more is checked or sent about them; a check already under way finishes. ${checkable ? 'It needs' : 'Not available on this page: it needs'} Web Locks, which browsers give only to secure pages (https or localhost), to keep the checks of two tabs apart; where a page has none, no check runs at all and nothing is kept for one, since two tabs checking at the same moment would link their videos.)`,
       ),
     ),
     h(
@@ -1766,7 +1778,7 @@ async function route() {
 
 window.addEventListener('hashchange', () => void route());
 await openWallet();
-// Channels given away and kept for the viewer's check (opt-in): each checked alone, at its own moment, never while a video plays,
+// Channels given away and kept for the viewer's check (opt-in): each checked alone, at its own moment, never while a viewing is busy (audit S4),
 // and only while the setting is on (read as stored: another tab may have turned it off). Every tab runs this; they keep their
 // checks apart through a Web Lock and localStorage (sharedChecks).
 const allPayers = () => (tubeMints ? [...tubeMints.payers.values()] : []);
@@ -1776,9 +1788,11 @@ if (!checkOn()) void checkLaterOff(allPayers()).catch(() => undefined);
 scheduleChecks(allPayers, {
   enabled: checkOn,
   off: () => void checkLaterOff(allPayers()).catch(() => undefined),
-  busy: () => {
+  // A video playing (a replay too), or a viewing in progress in any tab, playing or paused, or one that paid or
+  // settled in the last 10 minutes (audit S4). Asked again by the payer right before each check asks the mint.
+  busy: async () => {
     const v = document.querySelector('video');
-    return !!v && !v.paused && !v.ended;
+    return (!!v && !v.paused && !v.ended) || (await activity.busy());
   },
   done: (returned) => void (returned > 0 && (refreshBalance(), alertBar(`A give-away from a closed tab never reached its creator: ${returned} sat of change came back.`))),
 });

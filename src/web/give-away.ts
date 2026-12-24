@@ -241,8 +241,12 @@ export function sharedChecks(key = 'ppk-check-later'): CheckCoordination {
  * Run the opt-in checks of channels given away (ChannelPayer.checkGiven), one
  * at a time while the page is open: each alone, at its own random moment
  * (minutes after the page loads, and at least 10 minutes after the last
- * check), never while a video plays (`busy`), never two together: checks
- * batched would link their viewings to each other, as "Close all" does.
+ * check), never while a viewing is busy (`busy`: in the app, from its first
+ * payment until 10 minutes after its last payment or settle, playing or
+ * paused, in any tab: viewing-activity.ts, audit S4), never two together:
+ * checks batched would link their viewings to each other, as "Close all"
+ * does. `busy` is asked again by the payer right before the check asks the
+ * mint, after whatever its queue held first (a viewing's settle, say).
  * Requests go through the page's fetch (OHTTP). Returns a stop function.
  *
  * Every tab of the app runs this over the same stored channels, so the tabs
@@ -261,7 +265,7 @@ export function sharedChecks(key = 'ppk-check-later'): CheckCoordination {
  */
 export function scheduleChecks(
   payers: () => ChannelPayer[],
-  o: { busy: () => boolean; enabled?: () => boolean; off?: () => void; done?: (returned: number) => void; shared?: CheckCoordination },
+  o: { busy: () => boolean | Promise<boolean>; enabled?: () => boolean; off?: () => void; done?: (returned: number) => void; shared?: CheckCoordination },
 ): () => void {
   if (!o.shared && !checksPossible()) return () => {};
   const shared = o.shared ?? sharedChecks();
@@ -282,12 +286,14 @@ export function scheduleChecks(
     if (since < CHECK_GAP) return CHECK_GAP - since; // a check (in this tab or another) ended a moment ago
     const inFlight = st.inFlight.filter((f) => now - f.at < IN_FLIGHT_STALE);
     const free = due.filter((d) => !inFlight.some((f) => f.id === d.id));
-    if (!free.length || stopped || !on() || o.busy()) return 0;
+    if (!free.length || stopped || !on() || (await Promise.resolve(o.busy()).catch(() => true))) return 0;
     const pick = free[crypto.getRandomValues(new Uint32Array(1))[0]! % free.length]!;
     shared.write({ last: now, inFlight: [...inFlight, { id: pick.id, at: now }] });
     let r: { returned: number; done: boolean } | undefined;
     try {
-      r = await pick.p.checkGiven(pick.id).catch(() => undefined);
+      // The payer asks `busy` again in its queue, right before the mint: a settle or a payment queued ahead of the
+      // check would otherwise run just before it (audit S4). Busy then: not checked (done false), tried again later.
+      r = await pick.p.checkGiven(pick.id, { busy: o.busy }).catch(() => undefined);
     } finally {
       if (!on()) shared.clear();
       else {
@@ -304,7 +310,7 @@ export function scheduleChecks(
       o.off?.();
       return next(minutes(20, 60));
     }
-    if (o.busy()) return next(minutes(5, 20));
+    if (await Promise.resolve(o.busy()).catch(() => true)) return next(minutes(5, 20));
     const due = payers().flatMap((p) => p.givenDue().map((id) => ({ p, id })));
     if (!due.length) return next(minutes(20, 60));
     const wait = await shared.tryLock(() => checkOne(due)).catch(() => 0);
