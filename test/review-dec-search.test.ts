@@ -306,25 +306,50 @@ describe('review-dec search: a node blaming the publisher', () => {
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
 const mintUp = await fetch(`${MINT}/v1/info`).then((r) => r.ok, () => false);
 
-/** A mint reached through a proxy that adds `delay.ms` to every swap (as a remote mint's round trip would). */
+/**
+ * A mint reached through a proxy that adds `delay.ms` to every swap (as a remote mint's round trip
+ * would), and records each swap: when it started and when its answer went back (on this process's
+ * clock, which the node and the client, run in this process too, share), and what was asked.
+ */
 async function slowMint(delay: { ms: number }) {
+  const swaps: { start: number; end: number; body: string }[] = [];
   const server = createServer(async (req, res) => {
+    const start = performance.now();
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
-    if (req.method === 'POST' && req.url === '/v1/swap' && delay.ms) await new Promise((r) => setTimeout(r, delay.ms));
+    const swap = req.method === 'POST' && req.url === '/v1/swap';
+    if (swap && delay.ms) await new Promise((r) => setTimeout(r, delay.ms));
     const up = await fetch(`${MINT}${req.url}`, { method: req.method, headers: { 'Content-Type': req.headers['content-type'] ?? 'application/json' }, body: req.method === 'GET' ? undefined : Buffer.concat(chunks) });
     res.writeHead(up.status, { 'Content-Type': up.headers.get('content-type') ?? 'application/json' });
     res.end(Buffer.from(await up.arrayBuffer()));
+    if (swap) swaps.push({ start, end: performance.now(), body: Buffer.concat(chunks).toString() });
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-  return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, close: () => new Promise<void>((r) => server.close(() => r())) };
+  return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, swaps, close: () => new Promise<void>((r) => server.close(() => r())) };
 }
+
+const median = (xs: number[]) => {
+  const a = [...xs].sort((x, y) => x - y);
+  return a.length % 2 ? a[a.length >> 1]! : (a[a.length / 2 - 1]! + a[a.length / 2]!) / 2;
+};
 
 describe("review-dec search: the 'query' hold (needs a local test mint)", { skip: !mintUp && `no mint at ${MINT}` }, () => {
   it('an answer leaves at one time whatever the words, also when the mint takes longer than the hold', async () => {
-    // node.ts starts the 250 ms from the request's arrival, before it redeems the token at the mint.
-    // A mint 300 ms away uses the whole hold up, and the fill time (rare word: a few ms; three very
-    // common words at 10,000 videos: tens of ms) shows to the relay again.
+    // node.ts started the 250 ms from the request's arrival, before it redeemed the token at the
+    // mint. A mint 300 ms away used the whole hold up, and the fill time (rare word: a few ms; five
+    // very common words at 10,000 videos: tens of ms) showed to the relay again.
+    //
+    // What the relay sees of a search is when the answer leaves: the time before payment (reading
+    // the request: the same whatever the words), the mint's swap, and the node's time after it.
+    // So, for rare and common searches interleaved in pairs (which goes first alternating), with the
+    // mint near and 300 ms away:
+    // 1. the node's time from the end of its swap to the answer's end (the shared clock) does not
+    //    depend on the words: the median paired difference is within 5 ms;
+    // 2. the mint cannot tell the searches apart: each search's one swap by the node asks the same
+    //    of it (the same fields, numbers of inputs and outputs, and amount);
+    // 3. as a whole, as the relay times it: the median paired difference of the answers' times is
+    //    within 5 ms plus twice the typical paired difference of the mint's own swap times, in this
+    //    run (the mint is shared and loaded: its swaps vary by tens of ms, whatever was searched).
     const root = await mkdtemp(join(tmpdir(), 'ppk-revdec-hold-'));
     const delay = { ms: 0 };
     const mint = await slowMint(delay);
@@ -343,36 +368,65 @@ describe("review-dec search: the 'query' hold (needs a local test mint)", { skip
       const offer = parseNodeOffer(await node.offer())!;
       const wallet = await ViewerWallet.open(mint.url);
       await wallet.topUp(200);
-      const took: number[] = [];
+      let last: { t0: number; t1: number } | undefined;
       const timed: typeof fetch = async (input, init) => {
         const t0 = performance.now();
         const res = await fetch(input, init);
         const body = await res.arrayBuffer();
-        if (String(input).endsWith('/lookup')) took.push(performance.now() - t0);
+        if (String(input).endsWith('/lookup')) last = { t0, t1: performance.now() };
         return new Response(body, { status: res.status, headers: res.headers });
       };
       const c = new DSearchClient({ commitment: parseIndexEvent(ev)!, nodes: [offer], wallet, mode: 'query', fetch: timed });
       const w = s.words;
       const rare = w[5000]!;
       const common = `${w[0]} ${w[1]} ${w[2]} ${w[3]} ${w[4]}`; // the slowest warm fill measured at 10k (about 17 ms; a rare word: 0.1 ms)
-      const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[xs.length >> 1]!;
-      const time = async (q: string) => {
-        const ts: number[] = [];
-        for (let i = 0; i < 5; i++) {
-          took.length = 0;
-          await c.search(q);
-          ts.push(took[0]!);
-        }
-        return median(ts);
+      /** One search: its answer's time as the relay sees it, the node's swap (the one within the lookup), and the node's time after it. */
+      const one = async (q: string) => {
+        last = undefined;
+        await c.search(q);
+        const { t0, t1 } = last!;
+        const mine = mint.swaps.filter((x) => x.start >= t0 && x.end <= t1);
+        assert.equal(mine.length, 1, `"${q}": the node redeems once, at the mint, while answering`);
+        const sw = mine[0]!;
+        return { total: t1 - t0, swap: sw.end - sw.start, after: t1 - sw.end, asked: sw.body };
       };
-      await time(rare);
-      await time(common); // warm the node's shard cache
-      const near = { rare: await time(rare), common: await time(common) };
+      const PAIRS = 15;
+      const phase = async () => {
+        const pairs: { rare: Awaited<ReturnType<typeof one>>; common: Awaited<ReturnType<typeof one>> }[] = [];
+        for (let i = 0; i < PAIRS; i++) {
+          if (i % 2) {
+            const cm = await one(common);
+            pairs.push({ common: cm, rare: await one(rare) });
+          } else {
+            const r = await one(rare);
+            pairs.push({ rare: r, common: await one(common) });
+          }
+        }
+        const d = (f: (x: Awaited<ReturnType<typeof one>>) => number) => pairs.map((p) => f(p.common) - f(p.rare));
+        const after = median(d((x) => x.after));
+        const total = median(d((x) => x.total));
+        const jitter = median(d((x) => x.swap).map(Math.abs));
+        // What the node asks the mint: its fields, how many inputs and outputs, and their amount.
+        const shape = (x: Awaited<ReturnType<typeof one>>) => {
+          const b = JSON.parse(x.asked) as { inputs: { amount: number }[]; outputs: unknown[] };
+          return JSON.stringify([Object.keys(b).sort(), b.inputs.length, b.outputs.length, b.inputs.reduce((t, p) => t + p.amount, 0)]);
+        };
+        const shapes = new Set(pairs.flatMap((p) => [shape(p.rare), shape(p.common)]));
+        const ms = (xs: number[]) => xs.map((x) => x.toFixed(0)).join(' ');
+        const show = `node after its swap, rare: ${ms(pairs.map((p) => p.rare.after))}; common: ${ms(pairs.map((p) => p.common.after))}; median paired difference ${after.toFixed(1)} ms. Answers as the relay times them: median paired difference ${total.toFixed(1)} ms, the mint's swaps differing by ${jitter.toFixed(1)} ms (median, paired)`;
+        return { after, total, jitter, shapes, show };
+      };
+      // Warm the node's shard cache.
+      for (let i = 0; i < 2; i++) await one(rare), await one(common);
+      const near = await phase();
       delay.ms = 300;
-      const far = { rare: await time(rare), common: await time(common) };
-      const f = (x: { rare: number; common: number }) => `rare ${x.rare.toFixed(0)} ms, common ${x.common.toFixed(0)} ms`;
-      assert.ok(Math.abs(near.common - near.rare) < 8, `control, mint nearby: ${f(near)}`);
-      assert.ok(Math.abs(far.common - far.rare) < 8, `mint 300 ms away: ${f(far)} (nearby: ${f(near)})`);
+      const far = await phase();
+      if (process.env.SHOW) console.log(`mint nearby: ${near.show}\nmint 300 ms away: ${far.show}\nswap shapes: ${[...near.shapes, ...far.shapes].join(', ')}`);
+      for (const [label, x] of [['mint nearby', near], ['mint 300 ms away', far]] as const) {
+        assert.ok(Math.abs(x.after) < 5, `${label}: the node's time after it is paid is not the same for rare and common words: ${x.show}`);
+        assert.equal(x.shapes.size, 1, `${label}: the node asks the mint the same for every search (${[...x.shapes].join(', ')})`);
+        assert.ok(Math.abs(x.total) <= 5 + 2 * x.jitter, `${label}: ${x.show}`);
+      }
     } finally {
       await node.close();
       await mint.close();
