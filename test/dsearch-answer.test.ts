@@ -12,6 +12,9 @@
  *   finds; the rest are real matches.
  * - A node cannot make a result count as proven that is not: it can only
  *   leave things out, and leaving out what it had room for is caught.
+ * - A word longer than MAX_TERM does not stop the index being built.
+ * - What a node would refuse is not sent; what it refuses is the one size,
+ *   and leaves no sooner than an answer would.
  *
  * The first part needs nothing; the second the local test mint (npm run mint:start).
  */
@@ -27,7 +30,7 @@ import { ChannelPayer } from '../src/lib/channel-payer.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
 import { LocalIndex } from '../src/tube/search-index.ts';
 import {
-  buildIndex, decodeHeader, decodePiece, indexEvent, parseIndexEvent, pieceFits, recordKey, shardEntries, splitRecords,
+  MAX_TERM, buildIndex, decodeHeader, decodePiece, indexEvent, parseIndexEvent, pieceFits, recordKey, shardEntries, splitRecords,
   type BuildOptions, type BuiltIndex, type Entry,
 } from '../src/tube/dsearch/index.ts';
 import { startSearchNode, type Misbehaviour } from '../src/tube/dsearch/node.ts';
@@ -76,6 +79,24 @@ describe('distributed search: term entries in fixed-size pieces', () => {
     const missing = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => 1 << i).find((b) => !(h.pieces![0]!.or & b))!;
     assert.ok(!pieceFits(h, { ...p1, bits: p1.bits.map((b, i) => (i ? b : b | missing)) }), 'bits its header does not count');
     assert.ok(!pieceFits(h, { ...p1, docs: p1.docs.slice(1), bits: p1.bits.slice(1) }), 'a document left out');
+  });
+
+  it(`a creator's very long word does not stop the index being built: it is indexed by its prefixes up to ${MAX_TERM} letters`, () => {
+    // One word of 5,000 letters in a title. Before, its own key (and its longest prefixes') was larger
+    // than a piece, and the build stopped: one creator could stop every publisher's index.
+    const long = 'x'.repeat(5000);
+    const videos = cat.videos.map((v, i) => (i === 3 ? { ...v, title: `${v.title} ${long}` } : v));
+    let index: BuiltIndex | undefined;
+    let threw: string | undefined;
+    try {
+      index = buildIndex(videos, cat.names, BUILD as BuildOptions);
+    } catch (e) {
+      threw = (e as Error).message;
+    }
+    assert.equal(threw, undefined, 'the index builds');
+    const terms = new Set(index!.segments.flatMap((g) => g.termShards.flatMap((f) => splitRecords(f).map((r) => recordKey(r).term))));
+    assert.ok(terms.has(long.slice(0, MAX_TERM)) && !terms.has(long.slice(0, MAX_TERM + 1)) && !terms.has(long), `prefixes up to ${MAX_TERM} letters, no longer`);
+    for (const g of index!.manifest.segments) for (const r of [...g.termShards, ...g.docShards]) assert.ok(r[6] > 0 && (g.termShards.includes(r) ? r[6] <= index!.manifest.piece : true));
   });
 });
 
@@ -133,6 +154,32 @@ describe("distributed search: one answer size for 'query' (needs a local test mi
     }
     assert.ok(complete >= 10, `most searches are complete (${complete})`);
     assert.ok(partial >= 1, `and very common words do not fit (${partial} partial)`);
+  });
+
+  it("a search a node would refuse is not sent; a refusal is the one size, and leaves no sooner than an answer would", async () => {
+    const offer = await node('refuses');
+    const c = client([offer]);
+    await c.load();
+    const paid = c.stats.paid;
+    const many = Array.from({ length: 33 }, (_, i) => `w${i}`).join(' ');
+    for (const q of [many, `art ${'y'.repeat(MAX_TERM + 1)}`]) {
+      const requests = c.stats.requests;
+      await assert.rejects(c.search(q), /is not sent/);
+      assert.equal(c.stats.requests, requests, `${q.slice(0, 30)}…: nothing sent`);
+    }
+    assert.equal(c.stats.paid, paid, 'nothing paid');
+    // Sent anyway (by another client): refused, at the answer's size and time.
+    const slow = await startSearchNode({ name: 'refuses-slowly', dir: join(root, 'refuses-slowly'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 1, pack: 1 }, storage: { pricePerGBMonth: 10, periodSec: 3600 }, ohttp: false, answerMs: 150 });
+    nodes.push(slow);
+    await new IndexFunder({ payer: await ChannelPayer.load(wallet), index, event }).place(slow.url);
+    for (const terms of [Array.from({ length: 33 }, (_, i) => `w${i}`), ['y'.repeat(MAX_TERM + 1)]]) {
+      const t0 = performance.now();
+      const res = await fetch(`${slow.url}/dsearch/${index.manifestSha}/lookup`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ terms }) });
+      const body = new Uint8Array(await res.arrayBuffer());
+      const ms = performance.now() - t0;
+      assert.equal(res.status, 400);
+      assert.ok(body.length === ANSWER && ms >= 150, `a refusal of ${body.length} bytes after ${ms.toFixed(0)} ms (an answer: ${ANSWER} bytes, no sooner than 150 ms)`);
+    }
   });
 
   for (const lie of [

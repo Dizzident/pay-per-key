@@ -284,7 +284,7 @@ That is about five round trips. Nothing here needs fixing at this scale. A real 
 
 Paying is most of the time of a `query` (21 ms free against 116 ms paid at 10k) and nearly all of `bucket`'s: two swaps per request. One mint (about 100 swaps a second) carries about 50 paid requests a second.
 
-Since then (2026-12-23, on a more loaded machine): every `query` answer is 256 KiB and leaves the node no sooner than 250 ms after its request, so a `query` takes 0.4 to 0.6 s; `full` updates by fetching only what was added, 290 KB and 2.7 MB after 1% new videos at 10k and 100k. `bucket` is no longer offered.
+Since then (2026-12-23, on a more loaded machine): every `query` answer is 256 KiB and leaves the node no sooner than 250 ms after its request (since 2026-12-24: after it is paid for, so the mint's time adds to it), so a `query` takes 0.4 to 0.6 s; the client checks it by filling it again (0.5 ms median at 100k, at most 36 ms); `full` updates by fetching only what was added, 290 KB and 2.7 MB after 1% new videos at 10k and 100k. `bucket` is no longer offered.
 
 ## Not measured yet
 

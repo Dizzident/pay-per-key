@@ -26,7 +26,9 @@
  * exactly, but better ones may exist, and the client says so.
  *
  * The node and the client run the same evaluation, so the node knows when
- * to stop. The node is not told the words' order, so neither counts on it
+ * to stop. The client also runs the node's whole fill again, over what was
+ * sent (replayAnswer), and accepts only the answer it gives, byte for byte:
+ * a node can refuse, but not choose what to leave out. The node is not told the words' order, so neither counts on it
  * for what is left out: the title-phrase bonus (+2, several words as a
  * phrase in the title) is possible for a document unless two of the words
  * are in no title of it, whole or as a prefix (in a phrase, every word but
@@ -36,8 +38,8 @@
  * proven what the client does not.
  */
 import {
-  F, IntegrityError, PHRASE_BONUS, docBits, fieldsOf, termScore,
-  type DocRecord, type Header, type IndexView, type Piece, type QueryTerm,
+  F, IntegrityError, PHRASE_BONUS, docBits, fieldsOf, shardOf, termScore,
+  type DocRecord, type Header, type IndexView, type Manifest, type Piece, type QueryTerm,
 } from './index.ts';
 import { tokens } from '../search-index.ts';
 import { parseVideo, type VideoInfo } from '../nostr.ts';
@@ -455,12 +457,65 @@ export interface AnswerSource {
 const utf8 = new TextEncoder();
 const bytesOf = (x: unknown) => utf8.encode(JSON.stringify(x)).length;
 
+/** The most results one 'query' answer is filled for (a node fills for no more, so a client asks for no more). */
+export const MAX_RESULTS = 100;
+/** The most words one 'query' looks up (a node refuses more; a client sends no more). */
+export const MAX_WORDS = 32;
+
+/** How many hashes record `index` of `count` has in its Merkle path (as pathOf gives it). */
+export function pathLength(index: number, count: number): number {
+  let n = 0;
+  for (let i = index, w = count; w > 1; i >>= 1, w = Math.ceil(w / 2)) if ((i ^ 1) < w) n++;
+  return n;
+}
+const HEX0 = '0'.repeat(64);
+/** A proof as large as one of record `index` of `count` can be, its record `largest` bytes. */
+const proofAtMost = (index: number, count: number, largest: number, path = pathLength(index, count)): RecordProof => ({
+  index, rec: 'A'.repeat(4 * Math.ceil(largest / 3)), path: Array<string>(path).fill(HEX0),
+});
+
+/*
+ * What an item can take in an answer, at most (its JSON and a comma), known before it is fetched:
+ * its place in its shard is known, so its proof's length is, and its record is at most its shard's
+ * largest (the manifest says which). The node adds an item only while this fits; the client checks
+ * the node stopped exactly there.
+ */
+/** Piece `part` of word t in segment k, its header record `at` in its shard. */
+export function pieceBound(m: Manifest, t: string, k: number, at: number, part: number): number {
+  const ref = m.segments[k]!.termShards[shardOf(t, m.segments[k]!.termShards.length)]!;
+  return bytesOf({ term: t, seg: k, proof: proofAtMost(at + part, ref[2], ref[6]) }) + 1;
+}
+/** The document at a slot (undefined: no live document there). */
+export function docBound(view: IndexView, slot: number): number | undefined {
+  const l = view.locate(slot);
+  const d = l && view.docRef(l.k, l.pos);
+  return d && bytesOf({ no: slot, proof: proofAtMost(d.index, d.ref[2], d.ref[6]) }) + 1;
+}
+/** Word t's header in segment k, or the two neighbours that show it absent. */
+export function headerBound(m: Manifest, t: string, k: number): number {
+  const S = m.segments[k]!.termShards.length;
+  const shard = shardOf(t, S);
+  const ref = m.segments[k]!.termShards[shard]!;
+  if (!ref[2]) return bytesOf({ term: t, seg: k, shard }) + 1;
+  const p = proofAtMost(ref[2] - 1, ref[2], ref[6], pathLength(0, ref[2]));
+  return Math.max(bytesOf({ term: t, seg: k, shard, found: p }), bytesOf({ term: t, seg: k, shard, before: p, after: p })) + 1;
+}
+
 /**
  * Fill one answer, as a node does: every word's header (or absence) in
  * every segment, then, while there is room, whatever proves the next
  * result (the piece that could hold a better match, or a match's event), as
  * the client will evaluate it. The answer unpadded, and its size; the node
  * pads it to `view.m.answer`.
+ *
+ * Only one answer is right for a query: the client runs this same fill over
+ * what the node sent (replayAnswer, below) and accepts nothing else. So the
+ * fill is deterministic, and it stops at the first item whose largest
+ * possible size (above) does not fit, not at its actual size, which the
+ * client cannot know without the item.
+ *
+ * If the headers alone do not fit (`over`), the answer holds as many as
+ * fit, in order, so the client can check the next one might not have.
  */
 export async function fillAnswer(
   view: IndexView, words: QueryTerm[], limit: number, src: AnswerSource, o: { loose?: boolean; withhold?: boolean } = {},
@@ -470,20 +525,30 @@ export async function fillAnswer(
   const terms = [...new Set(words.map((w) => w.t))];
   const out: LookupAnswer = { terms: [], pieces: [], docs: [] };
   const headers = new Map<string, (Header | null)[]>();
+  /** Where each word's header is in its shard, by segment (its pieces follow it). */
+  const at = new Map<string, number[]>();
   for (const t of terms) {
     const parts = await Promise.all(m.segments.map((_, k) => src.header(t, k)));
     headers.set(t, parts.map((p) => p.header));
+    at.set(t, parts.map((p) => p.answer.found?.index ?? -1));
     for (const p of parts) out.terms.push(p.answer);
   }
   let size = bytesOf(out);
   if (size > room) {
     const over: LookupAnswer = { terms: [], pieces: [], docs: [], over: true };
-    return { out: over, size: bytesOf(over) };
+    let s = bytesOf(over);
+    for (const [i, a] of out.terms.entries()) {
+      const n = bytesOf(a) + (i ? 1 : 0);
+      if (s + n > room) break;
+      over.terms.push(a);
+      s += n;
+    }
+    return { out: over, size: s };
   }
   const got = new Map<string, Map<number, Piece>[]>(terms.map((t) => [t, m.segments.map(() => new Map<number, Piece>())]));
   const know = new Map<string, TermKnowledge[]>(terms.map((t) => [t, m.segments.map((_, k) => knowledge(view, k, headers.get(t)![k]!, got.get(t)![k]!))]));
   const docs = new Map<number, DocRecord>();
-  /** Add an item if it fits (its JSON, and a comma). */
+  /** Add an item if it fits (its JSON, and a comma). Always, unless the manifest understates a shard's largest record. */
   const fits = (item: unknown) => {
     const n = bytesOf(item) + 1;
     if (size + n > room) return false;
@@ -498,6 +563,9 @@ export async function fillAnswer(
   const add = async (b: Blocker): Promise<'added' | 'full' | 'none'> => {
     if (!b.missing.length) {
       if (docs.has(b.slot)) return 'none';
+      const bound = docBound(view, b.slot);
+      if (bound === undefined) return 'none';
+      if (size + bound > room) return 'full';
       const d = await src.doc(b.slot);
       if (!d) return 'none';
       if (!fits(d.answer)) return 'full';
@@ -522,6 +590,7 @@ export async function fillAnswer(
       if (!best || count < best.count) best = { t, h, part: lo + 1, count };
     }
     if (!best) return 'none';
+    if (size + pieceBound(m, best.t, b.k, at.get(best.t)![b.k]!, best.part) > room) return 'full';
     const p = await src.piece(best.t, b.k, best.part);
     if (!fits(p.answer)) return 'full';
     out.pieces.push(p.answer);
@@ -532,7 +601,7 @@ export async function fillAnswer(
     (cache.changed ??= []).push({ k: b.k, a: lo + best.h.pieces![best.part - 1]!.first, b: pieceEnd(best.h, best.part - 1, lo) });
     return 'added';
   };
-  // What the strongest blocker lacks, until it does not fit: which is what the client checks. The
+  // What the strongest blocker lacks, until it might not fit: which is what the client checks. The
   // blockers change only where a piece was added (a document only takes one away).
   let ev: Evaluation | undefined;
   while (!o.withhold) {
@@ -542,3 +611,66 @@ export async function fillAnswer(
   }
   return { out, size, ev };
 }
+
+/** What a node sent, each part already checked against the signed manifest (the client's side). */
+export interface Received {
+  /** By word, by segment: its answer and header (null: proven absent). */
+  headers: Map<string, { answer: TermAnswer; header: Header | null }[]>;
+  /** By `${seg} ${term} ${part}`. */
+  pieces: Map<string, { answer: PieceAnswer; piece: Piece }>;
+  docs: Map<number, { answer: DocAnswer; doc: DocRecord }>;
+}
+
+/**
+ * The client's check of a whole answer: the fill run again over what the
+ * node sent. It must ask only for what was sent, and its answer, as JSON,
+ * must be exactly the bytes sent before the padding. So a node can neither
+ * leave out what the fill would have added (it had room), nor send other
+ * records in its place, nor reorder them, nor pad inside its JSON. The
+ * parts are rebuilt from what was checked (`canonical`), so nothing else in
+ * them counts. Returns the JSON, or what the node left out.
+ */
+export async function replayAnswer(view: IndexView, words: QueryTerm[], limit: number, got: Received, o: { loose?: boolean } = {}): Promise<{ json: string } | { left: string }> {
+  const src: AnswerSource = {
+    header: async (t, k) => got.headers.get(t)![k]!,
+    piece: async (t, k, part) => {
+      const p = got.pieces.get(`${k} ${t} ${part}`);
+      if (!p) throw new LeftOut(`piece ${part} of "${t}"`);
+      return p;
+    },
+    doc: async (slot) => {
+      const d = got.docs.get(slot);
+      if (!d) throw new LeftOut(`document ${slot}`);
+      return d;
+    },
+  };
+  try {
+    return { json: JSON.stringify((await fillAnswer(view, words, limit, src, o)).out) };
+  } catch (e) {
+    if (e instanceof LeftOut) return { left: e.message };
+    throw e;
+  }
+}
+class LeftOut extends Error {}
+
+/**
+ * Over: the headers alone do not fit. What the node sent (the first headers, in order, as checked)
+ * is right if, with them, the next header might not have fitted. Returns the JSON, or why not.
+ */
+export function replayOver(m: Manifest, words: QueryTerm[], sent: TermAnswer[]): { json: string } | { wrong: string } {
+  const order = [...new Set(words.map((w) => w.t))].flatMap((t) => m.segments.map((_, k) => ({ t, k })));
+  if (sent.length >= order.length) return { wrong: 'it said the headers do not fit, and sent them all' };
+  const over: LookupAnswer = { terms: sent, pieces: [], docs: [], over: true };
+  const next = order[sent.length]!;
+  if (bytesOf(over) + headerBound(m, next.t, next.k) <= m.answer) return { wrong: `it said the headers do not fit, with room for the next one ("${next.t}")` };
+  return { json: JSON.stringify(over) };
+}
+
+/** The parts of an answer as a node writes them (the client rebuilds what it checked the same way). */
+export const canonical = {
+  proof: (index: number, rec: string, path: string[]): RecordProof => ({ index, rec, path }),
+  term: (a: TermAnswer, p: { found?: RecordProof; before?: RecordProof; after?: RecordProof }): TermAnswer =>
+    p.found ? { term: a.term, seg: a.seg, shard: a.shard, found: p.found } : { term: a.term, seg: a.seg, shard: a.shard, before: p.before, after: p.after },
+  piece: (term: string, seg: number, proof: RecordProof): PieceAnswer => ({ term, seg, proof }),
+  doc: (no: number, proof: RecordProof): DocAnswer => ({ no, proof }),
+};
