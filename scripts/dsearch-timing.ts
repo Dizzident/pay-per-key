@@ -65,6 +65,8 @@ const nodeRecs: { at: number; body: string }[] = [];
 const relayRecs: { arrived: number; done: number; from?: string }[] = [];
 const node = await startSearchNode({
   name: 'n', dir: join(root, 'n'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 0, pack: 0 }, storage: { pricePerGBMonth: 10, periodSec: 3600 },
+  // (Measured here: what the relay can join at these rates, not how many lookups a node holds at once.)
+  maxHeld: 1 << 20,
   inspect: (q) => nodeRecs.push({ at: performance.now(), body: q.body }),
 });
 const relay = await startOhttpRelay({ inspect: (e) => relayRecs.push({ arrived: e.arrived, done: performance.now(), from: e.remoteAddress }) });

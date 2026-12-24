@@ -47,7 +47,7 @@ import {
   IndexView, KIND_SEARCH_NODE, MAX_TERM, compareKeys, decodeHeader, decodePiece, manifestBytes, parseIndexEvent, pathOf, recordKey, sha256Hex, shardOf, splitRecords, treeLevels,
   type DocRecord, type Manifest, type QueryTerm, type RecordKey, type ShardRef, decodeDoc,
 } from './index.ts';
-import { MAX_RESULTS, MAX_WORDS, fillAnswer, type AnswerSource, type RecordProof, type TermAnswer } from './answer.ts';
+import { LOOKUP_BYTES, MAX_RESULTS, MAX_WORDS, fillAnswer, type AnswerSource, type RecordProof, type TermAnswer } from './answer.ts';
 
 /** A proof that record `index` of a shard is `rec` (base64). */
 export type { DocAnswer, LookupAnswer, PieceAnswer, RecordProof, TermAnswer } from './answer.ts';
@@ -101,10 +101,17 @@ export interface SearchNodeOptions {
    * searcher's address, sees when the answer leaves, and a node takes longer
    * to fill an answer for very common words. From the payment, not the
    * request's arrival, so a slow mint does not use the time up. A refused
-   * request is held as long: a malformed one from its arrival, a refused
-   * payment from when it was refused (after the mint, if it was asked).
+   * payment of a lookup as a client sends it (well-formed, LOOKUP_BYTES,
+   * with a token) is held as long, from when it was refused (after the
+   * mint, if it was asked); what no client sends is refused at once.
    */
   answerMs?: number;
+  /**
+   * The most lookups held at once (each holds an answer of the index's
+   * answer size; default DEFAULT_MAX_HELD). Past it, a lookup is refused at
+   * once (503, small), its token not redeemed: the client takes it back.
+   */
+  maxHeld?: number;
   /** TEST ONLY: called when a lookup's payment has been taken (its hold starts then), to time what follows. */
   paid?: () => void;
   /** TEST ONLY: everything the node's handler received (path, headers, body), to check what it learns. */
@@ -119,6 +126,8 @@ export interface SearchNodeStats extends ChannelStats {
   earned: number;
   unpaid: number;
   refused: number;
+  /** Lookups refused because maxHeld were held already. */
+  busy: number;
   /** Paid to this node for relaying (by the nodes it relayed to). */
   relayEarned: number;
 }
@@ -138,7 +147,9 @@ export async function startSearchNode(o: SearchNodeOptions) {
   const work = new InFlight((m) => log(`${o.name}: ${m}`));
   const unit = o.unit ?? 'sat';
   await mkdir(o.dir, { recursive: true });
-  const stats: SearchNodeStats = { channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0, mintRedemptions: 0, rejected: 0, lookups: 0, packs: 0, earned: 0, unpaid: 0, refused: 0, relayEarned: 0 };
+  const stats: SearchNodeStats = { channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0, mintRedemptions: 0, rejected: 0, lookups: 0, packs: 0, earned: 0, unpaid: 0, refused: 0, busy: 0, relayEarned: 0 };
+  /** Lookups being answered or held now (maxHeld). */
+  let holding = 0;
 
   // Ecash taken for answers, and the storage channels' earnings, both land here.
   const purse = await ViewerWallet.open(o.mintUrl, { unit });
@@ -379,10 +390,13 @@ export async function startSearchNode(o: SearchNodeOptions) {
     if (o.misbehave?.kind === 'stale' && served.has(o.misbehave.manifestSha)) s = served.get(o.misbehave.manifestSha)!;
 
     if (what === 'lookup' && req.method === 'POST') {
-      // Whatever is answered (an answer, a refusal, an error) is the index's one answer size, and
-      // leaves no sooner than answerMs after the payment was taken or refused (a malformed request:
-      // after it arrived). (Headers differ, a 402's payment request among them; through OHTTP they
-      // are inside the encapsulated response, padded with it, src/lib/ohttp-gateway.ts.)
+      // A lookup as the client sends it (well-formed, LOOKUP_BYTES long, with a token) is answered,
+      // whatever is answered (an answer, a refusal of its token, an error), at the index's one answer
+      // size, no sooner than answerMs after the payment was taken or refused. (Headers differ; through
+      // OHTTP they are inside the encapsulated response, padded with it, src/lib/ohttp-gateway.ts.)
+      // Anything else no client sends (malformed, no token; another size, if its token is refused):
+      // refused at once, small. Padded, it would protect no one, and give anyone 256 KiB for a few
+      // bytes, free, held in memory (review-dec3 7).
       const size = s.manifest.answer;
       /**
        * Everything is done before the hold: the answer encoded (its encoding takes longer for some
@@ -395,30 +409,43 @@ export async function startSearchNode(o: SearchNodeOptions) {
         for (let wait: number; (wait = (o.answerMs ?? DEFAULT_ANSWER_MS) - (performance.now() - from)) > 0; ) await new Promise((r) => setTimeout(r, Math.ceil(wait)));
         return send(status, bytes, h);
       };
-      const arrived = performance.now();
+      let raw: string;
       let body: { terms: string[]; words?: [string, boolean][]; limit?: number; loose?: boolean };
       try {
-        body = JSON.parse(await readBody(req, 64 << 10)) as typeof body;
+        raw = await readBody(req, 64 << 10);
+        body = JSON.parse(raw) as typeof body;
         if (!Array.isArray(body.terms) || body.terms.length > MAX_WORDS || body.terms.some((t) => typeof t !== 'string' || t.length > MAX_TERM)) throw new Error();
         if (body.words !== undefined && (!Array.isArray(body.words) || body.words.length > MAX_WORDS || body.words.some((w) => !Array.isArray(w) || typeof w[0] !== 'string' || !body.terms.includes(w[0]) || typeof w[1] !== 'boolean'))) throw new Error();
         if (body.limit !== undefined && !Number.isSafeInteger(body.limit)) throw new Error();
       } catch {
-        return answerAt(arrived, 400, pad(`expected {"terms": [up to ${MAX_WORDS} words of up to ${MAX_TERM} letters], "words"?: [[word, tag only], …], "limit"?}`, size));
+        return send(400, `expected {"terms": [up to ${MAX_WORDS} words of up to ${MAX_TERM} letters], "words"?: [[word, tag only], …], "limit"?}`);
       }
-      const paid = await takePayment(req, o.prices.lookup);
-      if (paid) return answerAt(performance.now(), paid[0], pad(paid[1].slice(0, 200), size), paid[2]);
-      // From here: the mint has been and gone, so how long it took does not use the hold up.
-      const at = performance.now();
-      o.paid?.();
-      stats.lookups++;
-      const words = body.words?.length ? body.words.map(([t, tagOnly]) => ({ t, tagOnly })) : body.terms.map((t) => ({ t, tagOnly: false }));
-      let answer: string;
+      const token = req.headers['x-cashu'];
+      if (o.prices.lookup > 0 && (typeof token !== 'string' || !token)) return send(...(await takePayment(req, o.prices.lookup))!);
+      // Every lookup held is an answer's size in memory, until it leaves: so many at most.
+      if (holding >= (o.maxHeld ?? DEFAULT_MAX_HELD)) {
+        stats.busy++;
+        return send(503, `busy: ${holding} lookups waiting; try another node`);
+      }
+      holding++;
       try {
-        answer = await answerQuery(s, words, Math.min(MAX_RESULTS, Math.max(1, body.limit ?? 20)), body.loose === true);
-      } catch (e) {
-        return answerAt(at, 500, pad((e as Error).message.slice(0, 200), size));
+        const paid = await takePayment(req, o.prices.lookup);
+        if (paid) return Buffer.byteLength(raw) === LOOKUP_BYTES ? await answerAt(performance.now(), paid[0], pad(paid[1].slice(0, 200), size), paid[2]) : await send(...paid);
+        // From here: the mint has been and gone, so how long it took does not use the hold up.
+        const at = performance.now();
+        o.paid?.();
+        stats.lookups++;
+        const words = body.words?.length ? body.words.map(([t, tagOnly]) => ({ t, tagOnly })) : body.terms.map((t) => ({ t, tagOnly: false }));
+        let answer: string;
+        try {
+          answer = await answerQuery(s, words, Math.min(MAX_RESULTS, Math.max(1, body.limit ?? 20)), body.loose === true);
+        } catch (e) {
+          return await answerAt(at, 500, pad((e as Error).message.slice(0, 200), size));
+        }
+        return await answerAt(at, 200, answer, json);
+      } finally {
+        holding--;
       }
-      return answerAt(at, 200, answer, json);
     }
     if (m[3] && req.method === 'GET') {
       const pack = s.manifest.packs[Number(m[3])];
@@ -573,6 +600,9 @@ export async function startSearchNode(o: SearchNodeOptions) {
  * fill, measured by scripts/bench-dsearch.ts (docs/DISTRIBUTED_SEARCH.md).
  */
 export const DEFAULT_ANSWER_MS = 250;
+
+/** The most lookups a node holds at once (SearchNodeOptions.maxHeld): 64 answers of 256 KiB, 16 MiB. */
+export const DEFAULT_MAX_HELD = 64;
 
 /** A JSON answer padded with trailing spaces (still valid JSON) to exactly `to` bytes: the relay learns nothing from its size. */
 export function pad(text: string, to: number): string {

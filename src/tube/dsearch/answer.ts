@@ -38,7 +38,7 @@
  * proven what the client does not.
  */
 import {
-  F, IntegrityError, PHRASE_BONUS, docBits, fieldsOf, shardOf, termScore,
+  F, IntegrityError, MAX_TERM, PHRASE_BONUS, docBits, fieldsOf, shardOf, termScore,
   type DocRecord, type Header, type IndexView, type Manifest, type Piece, type QueryTerm,
 } from './index.ts';
 import { tokens } from '../search-index.ts';
@@ -461,6 +461,18 @@ const bytesOf = (x: unknown) => utf8.encode(JSON.stringify(x)).length;
 export const MAX_RESULTS = 100;
 /** The most words one 'query' looks up (a node refuses more; a client sends no more). */
 export const MAX_WORDS = 32;
+
+/**
+ * Every lookup's body, in bytes: room for the longest the client sends (MAX_WORDS words of MAX_TERM
+ * letters, as terms and again as words, each letter at most 3 bytes in UTF-8: a pair of UTF-16 units
+ * is 4), rounded up to a KiB. 20 KiB, against 256 KiB for the answer. The client sends every lookup
+ * at this size; a node pads and holds its refusals only of requests of this size (node.ts).
+ */
+export const LOOKUP_BYTES = (() => {
+  const w = '\uffff'.repeat(MAX_TERM);
+  const most = utf8.encode(JSON.stringify({ terms: Array<string>(MAX_WORDS).fill(w), words: Array<[string, boolean]>(MAX_WORDS).fill([w, false]), limit: MAX_RESULTS, loose: true })).length;
+  return Math.ceil(most / 1024) * 1024;
+})();
 
 /** How many hashes record `index` of `count` has in its Merkle path (as pathOf gives it). */
 export function pathLength(index: number, count: number): number {

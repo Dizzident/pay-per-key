@@ -172,7 +172,7 @@ describe('review-dec2: channel fixes (needs the test mint)', { skip: !mintUp && 
         globalThis.fetch = native;
       }
       assert.equal(s.keys.size, 1, '(precondition) the key came from the two agents that are up');
-      assert.deepEqual(infoFailed, [`${down.url}/release/info`], '(precondition) the down agent did not answer its info request');
+      assert.deepEqual(infoFailed, [`${down.url}/release/info`, `${down.url}/release/info`], '(precondition) the down agent did not answer its info request, asked twice (agentClock tries again once: review-dec3)');
       const gone = start - wallet.balance;
       assert.equal(
         prepaid.length,

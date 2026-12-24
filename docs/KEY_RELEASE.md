@@ -35,7 +35,8 @@ Tests:
 
    Both have a refund locktime: an hour from the agent's clock, read from
    its info page just before the prepay. An agent that does not answer that
-   is not prepaid; it is skipped like one that refused (since 2026-12-24).
+   (asked twice, a second apart, 10 s each) is not prepaid; it is skipped
+   like one that refused (since 2026-12-24).
    The agent checks everything offline (DLEQ, locks, locktime, never seen
    before) and returns its share.
 3. **Checking.** The viewer combines `threshold` shares. The key must decrypt

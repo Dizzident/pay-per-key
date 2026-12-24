@@ -33,7 +33,7 @@ import { newSecpKey } from '../src/lib/locked.ts';
 import { KeySession } from '../src/web/session.ts';
 import { buildIndex, indexEvent, parseIndexEvent, type BuiltIndex } from '../src/tube/dsearch/index.ts';
 import { startSearchNode } from '../src/tube/dsearch/node.ts';
-import { DSearchClient, parseNodeOffer, type Mode, type NodeOffer } from '../src/tube/dsearch/client.ts';
+import { DSearchClient, parseNodeOffer, type Mode, type NodeOffer, type SearchWallet } from '../src/tube/dsearch/client.ts';
 import { IndexFunder } from '../src/tube/dsearch/funder.ts';
 import { analyse, device, learnKeysets, observe, quietly, state, type Device, type View } from './linkability-model.ts';
 import { catalogue } from './lib/dsearch-fixture.ts';
@@ -81,7 +81,7 @@ describe('linkability with search nodes (needs a local test mint)', { skip: !up 
 
   /** A careless payer, for contrast: plain cashu-ts tokens, which keep the mint's DLEQ proofs (NUT-12). */
   const careless = (w: ViewerWallet) => ({ pay: async (n: number) => ({ token: await w.withdraw(n + 1 /* the mint's input fee, as ViewerWallet.pay includes it */), cost: n + 1, refund: async () => false }) });
-  let payWith: (d: Device) => Pick<ViewerWallet, 'pay'> = (d) => d.wallet;
+  let payWith: (d: Device) => SearchWallet = (d) => d.wallet;
   const search = (d: Device, tag: string, mode: Mode, q: string) =>
     d.run(tag, async () => {
       const c = new DSearchClient({ commitment: parseIndexEvent(event)!, nodes: [offer], wallet: payWith(d), mode });
