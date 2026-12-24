@@ -375,23 +375,28 @@ describe('OHTTP: a request carrying a token is never sent twice (review 2026-12-
       }
     });
 
-  it('a key its gateway has retired costs one token request, not every one: the next uses the other pinned key', async () => {
+  it('a key its gateway retires during the session costs one token request, not every one: the next uses the other pinned key', async () => {
     const target = createServer((req, res) => void res.end(String(req.headers['x-cashu'])));
     const base = await listen(target);
-    const relay = await startOhttpRelay();
-    const gw = await startOhttpGateway({ targets: [base] });
-    const other = await startOhttpGateway({ targets: [base] });
+    const dir = await mkdtemp(join(tmpdir(), 'ppk-ohttp-retired-'));
+    const file = join(dir, 'two.key');
+    const exp = Math.floor(Date.now() / 1000) + 86_400 * 60;
+    const keys = [1, 2].map((id) => ({ id, seed: randomBytes(32).toString('hex'), expires: exp + id }));
+    await writeFile(file, JSON.stringify({ keys }));
+    const relay = await startOhttpRelay({ keysTtlMs: 1 });
+    const gw = await startOhttpGateway({ targets: [base], keyFile: file });
     try {
-      const [good] = await gw.pins();
-      const [gone] = await other.pins();
-      const client = new OhttpClient({ relay: relay.url, gateways: { [base]: gw.gateway }, keys: { [gw.gateway]: [{ ...gone!, expires: good!.expires + 60 }, good!] }, check: 'off' });
+      const client = new OhttpClient({ relay: relay.url, gateways: { [base]: gw.gateway }, keys: { [gw.gateway]: await gw.pins() }, check: 'first' });
       const buy = (t: string) => client.fetch(`${base}/a`, { headers: { 'X-Cashu': t } }).then((r) => r.text(), () => 'no answer');
+      assert.equal(await buy('t0'), 't0');
+      await writeFile(file, JSON.stringify({ keys: keys.slice(0, 1) })); // the newest, the one used, is gone
+      await gw.reload();
       assert.deepEqual([await buy('t1'), await buy('t2'), await buy('t3')], ['no answer', 't2', 't3']);
     } finally {
       await relay.close();
       await gw.close();
-      await other.close();
       await close(target);
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

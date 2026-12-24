@@ -737,11 +737,13 @@ export class KeySession {
         return;
       }
       if ('spent' in r) {
+        const wasHeld = t.held;
         letGo();
         if (t.ours) return stamp(`the token was spent, perhaps by a take-back of ours whose answer was lost: "Take it back" may return it`);
         this.lostTo.add(t.seeder);
-        // (Its time ran out, the first time: backed off already, not blamed, as when the mint answers at once. Round 5.)
-        if (t.slow) return stamp(`the seeder redeemed the token after all, too slow to send what it was for (lost ${t.price} ${unit})`);
+        // (Its time ran out, the first time: backed off already, not blamed, as when the mint answers at once. Round 5.
+        // Not one that put the token into a payment meanwhile.)
+        if (t.slow && !wasHeld) return stamp(`the seeder redeemed the token after all, too slow to send what it was for (lost ${t.price} ${unit})`);
         this.badSeeders.add(t.seeder);
         return stamp(`the seeder redeemed the token after all (lost ${t.price} ${unit}); not paying it again in this viewing`);
       }
