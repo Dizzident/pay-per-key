@@ -12,12 +12,16 @@
  * `startOhttpGateway` is the standalone form, for a target that cannot run one
  * (the mint): it forwards to the target origins it is given, nowhere else.
  * Run it as the target's operator: whoever runs a gateway reads the requests.
+ *
+ * `ohttpGateway({ serve })` answers inner requests itself instead of
+ * forwarding them over HTTP: for a target that speaks another protocol (a
+ * Nostr relay, which speaks only WebSocket: src/tube/nostr-gateway.ts).
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { BHttpDecoder, BHttpEncoder } from 'bhttp-ts';
-import { KeyConfig, MediaType, OHTTPServer, isOHTTPError, padmeWithFloor } from 'ohttp-ts';
+import { KeyConfig, MediaType, OHTTPServer, isOHTTPError, padmeWithFloor, type Padding } from 'ohttp-ts';
 import { GATEWAY_PATH, OHTTP_MAX_MESSAGE, OHTTP_SUITE, directFetch, pinOf, type PinnedKey } from './ohttp.ts';
 
 /** Largest encapsulated request taken (viewer requests are small: a token, a channel payment). */
@@ -51,6 +55,12 @@ export interface GatewayOptions {
   via?: string;
   /** TEST ONLY: called with each outer request as the gateway received it (from the relay), and each inner request it decrypted. */
   inspect?: (outer: { headers: IncomingMessage['headers']; remoteAddress?: string }, inner: Request) => void;
+  /**
+   * How answers are padded (Binary HTTP padding, RFC 9292 §3.8): a function
+   * from the unpadded size to the padded one. Default: Padmé with a 1 KiB
+   * floor (at most 12% more).
+   */
+  padding?: Padding;
 }
 
 /** How long a gateway key is valid, and how long before its end a successor is made (so pins can be republished in time). */
@@ -149,8 +159,9 @@ const readBody = (req: IncomingMessage, max: number) =>
 /**
  * A request handler for GATEWAY_PATH. `route(innerUrl)` says where an inner
  * request may go (a URL to fetch) or undefined to refuse it (403, encrypted).
+ * `serve(inner)`, instead, answers it here (undefined: refused, 403).
  */
-export async function ohttpGateway(o: GatewayOptions & { route: (url: URL) => string | undefined }) {
+export async function ohttpGateway(o: GatewayOptions & ({ route: (url: URL) => string | undefined; serve?: undefined } | { serve: (inner: Request) => Promise<Response | undefined>; route?: undefined })) {
   // The current keys; looked at again each minute (one expires, or the file gained a successor).
   let current!: { keys: StoredKey[]; server: OHTTPServer; body: Uint8Array; expiresHeader: string; pins: PinnedKey[]; at: number };
   let ephemeral: StoredKey[] | undefined; // no key file: one key for the process's life
@@ -205,7 +216,7 @@ export async function ohttpGateway(o: GatewayOptions & { route: (url: URL) => st
     stats.requests++;
     stats.bytesIn += body.length;
     const reply = async (r: Response) => {
-      const encoded = await encoder.encodeResponse(r, { maxMessageSize: OHTTP_MAX_MESSAGE, padding: padmeWithFloor(1024) });
+      const encoded = await encoder.encodeResponse(r, { maxMessageSize: OHTTP_MAX_MESSAGE, padding: o.padding ?? padmeWithFloor(1024) });
       const out = await inner.context.encryptResponse(encoded);
       stats.bytesOut += out.length;
       res.writeHead(200, { 'Content-Type': MediaType.RESPONSE, 'Content-Length': String(out.length), 'Cache-Control': 'no-store' });
@@ -219,6 +230,10 @@ export async function ohttpGateway(o: GatewayOptions & { route: (url: URL) => st
       return reply(new Response(null, { status: 400 }));
     }
     o.inspect?.({ headers: req.headers, remoteAddress: req.socket.remoteAddress }, request);
+    if (o.serve) {
+      const answer = await o.serve(request).catch(() => new Response('target unreachable', { status: 502 }));
+      return reply(answer ?? new Response('this gateway does not serve that target', { status: 403 }));
+    }
     const target = o.route(new URL(request.url));
     if (!target) return reply(new Response('this gateway does not serve that origin', { status: 403 }));
     const headers = new Headers(request.headers);
@@ -282,9 +297,23 @@ export async function attachOhttpGateway(server: Server, o: GatewayOptions & { o
  * mint): forwards only to `targets` (origins). Its operator reads every
  * request, so it must be the target's operator, never the relay's.
  */
-export async function startOhttpGateway(o: GatewayOptions & { targets: string[]; port?: number; host?: string }): Promise<{ server: Server; url: string; gateway: string; stats: GatewayStats; pins: () => Promise<PinnedKey[]>; reload: () => Promise<void>; close: () => Promise<void> }> {
+export async function startOhttpGateway(o: GatewayOptions & { targets: string[]; port?: number; host?: string }): Promise<StandaloneGateway> {
   const targets = new Set(o.targets.map((t) => new URL(t).origin));
-  const gw = await ohttpGateway({ ...o, route: (url) => (targets.has(url.origin) ? url.href : undefined) });
+  return listenGateway(await ohttpGateway({ ...o, route: (url) => (targets.has(url.origin) ? url.href : undefined) }), o);
+}
+
+export interface StandaloneGateway {
+  server: Server;
+  url: string;
+  gateway: string;
+  stats: GatewayStats;
+  pins: () => Promise<PinnedKey[]>;
+  reload: () => Promise<void>;
+  close: () => Promise<void>;
+}
+
+/** A gateway (ohttpGateway) on its own HTTP server: GATEWAY_PATH and nothing else. */
+export async function listenGateway(gw: Awaited<ReturnType<typeof ohttpGateway>>, o: { port?: number; host?: string }): Promise<StandaloneGateway> {
   const server = createServer((req, res) => {
     gw.handle(req, res).then(
       (handled) => {

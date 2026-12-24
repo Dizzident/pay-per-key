@@ -121,7 +121,8 @@ export function matchFilter(f: Filter, ev: NostrEvent): boolean {
   return true;
 }
 
-export type RelayStatus = 'connecting' | 'open' | 'failed';
+/** 'via OHTTP': read through an OHTTP gateway (src/tube/nostr-ohttp.ts), no connection of the viewer's own. */
+export type RelayStatus = 'connecting' | 'open' | 'failed' | 'via OHTTP' | 'not contacted';
 
 export interface QueryResult {
   events: NostrEvent[];

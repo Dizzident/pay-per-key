@@ -4,6 +4,10 @@
  * (lib/ohttp.ts), so none of them sees the viewer's address. Installed once,
  * before the app makes any request to a third party; the app's own code is
  * unchanged.
+ *
+ * Nostr relays too (tube/nostr-reads.ts): the app's reads and writes go
+ * through the same relay to a gateway beside each Nostr relay, in place of a
+ * WebSocket that showed the relay the viewer's address.
  */
 import { verifyEvent, type Event as NostrEvent } from 'nostr-tools/pure';
 import { defaultGateway, installOhttp, pinScope, pinsFromTags, type OhttpClient, type OhttpMode, type PinnedKey, type Prepared } from '../lib/ohttp.ts';
@@ -49,13 +53,22 @@ export interface NetworkPrivacy {
   uninstall: () => void;
 }
 
+const originOf = (u: string) => {
+  try {
+    return new URL(u).origin;
+  } catch {
+    return '';
+  }
+};
+
 /**
  * Install the fetch wrapper (unless the site names no relay, or the viewer
  * turned it off). `direct`: origins that already know the viewer (the
  * wallet's). `warm`: origins whose gateway keys to fetch now (the mints and
- * the site's mirrors), through the relay.
+ * the site's mirrors), through the relay. `relays`: the Nostr relays the app
+ * reads (their gateways' keys are checked now too).
  */
-export function setupNetworkPrivacy(config: OhttpConfig | undefined, direct: string[] = [], warm: string[] = []): NetworkPrivacy {
+export function setupNetworkPrivacy(config: OhttpConfig | undefined, direct: string[] = [], warm: string[] = [], relays: string[] = []): NetworkPrivacy {
   const np: NetworkPrivacy = { config, mode: config ? ohttpMode() : 'off', routes: new Map(), learn: () => {}, focus: () => {}, prepare: directPrepare, uninstall: () => {} };
   if (!config || np.mode === 'off') return np;
   const inst = installOhttp({
@@ -64,7 +77,7 @@ export function setupNetworkPrivacy(config: OhttpConfig | undefined, direct: str
     keys: config.keys,
     mode: np.mode,
     direct,
-    warm,
+    warm: [...warm, ...relays.map((r) => originOf(r.replace(/^ws(s?):/i, 'http$1:')))],
     onEvent: (e) => np.routes.set(e.origin, { route: e.route, reason: e.reason }),
   });
   const client = (np.client = inst.client);
@@ -98,7 +111,7 @@ export function networkPrivacyPanel(np: NetworkPrivacy): HTMLElement {
   box.append(
     el(
       'p',
-      `Requests to key servers, mirrors, seeders and the mint go through the relay at ${np.config.relay}, encrypted to each server's gateway. The relay sees your address and which server you talk to, but not what you ask for; the server sees what you ask for, but not your address. Each gateway's key comes from a record you can check (the creator's or seeder's signed note, or this site's settings), never from the relay. Payments are already unlinkable ecash.`,
+      `Requests to key servers, mirrors, seeders, the mint and the Nostr relays go through the relay at ${np.config.relay}, encrypted to each server's gateway. The relay sees your address and which server you talk to, but not what you ask for; the server sees what you ask for, but not your address. Each gateway's key comes from a record you can check (the creator's or seeder's signed note, or this site's settings), never from the relay. Payments are already unlinkable ecash. Nostr relays are asked again every 15 s for what would otherwise come live (seeders' offers), the same for everyone; your comments are posted the same way.`,
       { class: 'small' },
     ),
   );

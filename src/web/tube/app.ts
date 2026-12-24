@@ -21,7 +21,6 @@ import { vaultRequest } from '../vault-client.ts';
 import {
   KIND,
   PPK_TAG,
-  RelayPool,
   commentEvent,
   parseProfile,
   parseVideo,
@@ -47,6 +46,7 @@ import { cheapestFor, plan, videoValue } from '../../lib/backup-math.ts';
 import { TubeMints, authorsFor, followCreators, forSiteRules, identities } from './resilience.ts';
 import { discovery } from './discover-ui.ts';
 import { networkPrivacyPanel, setupNetworkPrivacy, type OhttpConfig } from '../network-privacy.ts';
+import { relayPools } from './nostr-reads.ts';
 import { GiveAway, checkLaterOff, checksPossible, scheduleChecks } from '../give-away.ts';
 
 // ------------------------------------------------------------------ helpers
@@ -106,8 +106,8 @@ interface Config {
 }
 const config = (await (await fetch('config.json')).json()) as Config;
 // Before any request to a third party: from here on, fetch() to other origins goes through the relay.
-// Direct: the wallet's origin, and the Nostr relays' (their WebSockets reach them directly anyway).
-const privacy = setupNetworkPrivacy(config.ohttp, [...(config.vault ? [config.vault] : []), ...config.relays.map((r) => r.url.replace(/^ws/, 'http'))], [...(config.mints ?? [config.mint]), ...config.mirrors.map((m) => m.url)]);
+// Direct: the wallet's origin. The Nostr relays are read through the relay too (nostr-reads.ts).
+const privacy = setupNetworkPrivacy(config.ohttp, config.vault ? [config.vault] : [], [...(config.mints ?? [config.mint]), ...config.mirrors.map((m) => m.url)], config.relays.map((r) => r.url));
 const site = config.site;
 document.title = site.name;
 document.documentElement.style.setProperty('--accent', site.accent);
@@ -187,7 +187,9 @@ const relayName = (url: string) => config.relays.find((r) => r.url === url)?.nam
 const mirrorName = (url: string) => config.mirrors.find((m) => origin(m.url) === origin(url))?.name ?? (seenSeeders.has(origin(url)) ? `seeder ${seenSeeders.get(origin(url))!.name ?? short(npubEncode(seenSeeders.get(origin(url))!.seller), 14)}` : origin(url));
 const enabledRelays = () => config.relays.map((r) => r.url).filter((u) => !settings.disabledRelays.has(u));
 // Every signed record read may pin OHTTP gateway keys for the servers it names (GAPS V1).
-const newPool = () => Object.assign(new RelayPool(enabledRelays()), { onVerified: privacy.learn });
+// Relays are reached through OHTTP gateways unless network privacy is off (nostr-reads.ts).
+const relayPool = relayPools(privacy);
+const newPool = () => Object.assign(relayPool(enabledRelays()), { onVerified: privacy.learn });
 let pool = newPool();
 function resetPool() {
   pool.close();

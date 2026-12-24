@@ -379,7 +379,7 @@ Platforms recommend by watching everyone. Here nothing is watched: recommendatio
 
 | Part | Who learns what | What they can't learn |
 |---|---|---|
-| For you, Curators, a list's page, filling the search index | Relays: that someone opened one of these pages, when, and from which address. The requests are identical for every viewer (tested: `test/discovery.test.ts` compares the requests of viewers with different histories, subscriptions and lists; `scripts/discovery-privacy-check.ts` records the real app's WebSocket frames in a browser). | What the viewer watched, subscribes to, follows or likes. Key chains are resolved afresh and profiles fetched for every candidate creator, because "only the ones not cached yet" would show which ones were looked at. |
+| For you, Curators, a list's page, filling the search index | Relays: that someone opened one of these pages, and when (and, with network privacy off, from which address). The requests are identical for every viewer (tested: `test/discovery.test.ts` compares the requests of viewers with different histories, subscriptions and lists; `scripts/discovery-privacy-check.ts` records the real app's WebSocket frames in a browser). | What the viewer watched, subscribes to, follows or likes. Key chains are resolved afresh and profiles fetched for every candidate creator, because "only the ones not cached yet" would show which ones were looked at. |
 | Subscriptions page | Relays: the same request as the home page. | Whom the viewer follows (before, the page asked relays for the followed creators by pubkey). |
 | Search | Nobody, by default. With relay search on, each relay sees the query (and the address it came from). | |
 | Following a list, the watch history, the choices | Nobody: browser storage only (`src/web/tube/local-state.ts`). The history is off until the viewer turns it on, holds at most 200 entries for at most 90 days, and is wiped by "Forget my history" or by turning it off. | |
@@ -408,7 +408,7 @@ On-device search covers what the device holds. [DISTRIBUTED_SEARCH.md](DISTRIBUT
 Payments are anonymous, but until this change every key server, mirror, seeder and the mint saw the viewer's IP address and the timing of each request, so each learned what an address watched (GAPS V1, D9). Now the app sends those requests through an **Oblivious HTTP relay** ([RFC 9458](https://www.rfc-editor.org/rfc/rfc9458.html)):
 
 ```
-viewer ──(encrypted to the gateway)──▶ relay ──▶ gateway ──▶ key server / mirror / seeder / mint
+viewer ──(encrypted to the gateway)──▶ relay ──▶ gateway ──▶ key server / mirror / seeder / mint / Nostr relay
          sees: nothing new               sees: your address,     sees: the request,
                                          which gateway, sizes,   never your address
                                          timing; not the request
@@ -417,6 +417,7 @@ viewer ──(encrypted to the gateway)──▶ relay ──▶ gateway ──�
 - Each request is encapsulated with HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180.html)) to the target's gateway, as Binary HTTP ([RFC 9292](https://www.rfc-editor.org/rfc/rfc9292.html)), and the answer comes back encrypted to the viewer. The relay passes bytes and nothing else: no client headers, no address, no `Forwarded`.
 - **Key servers, Blossom mirrors, seeders and release agents serve their own gateway** at `/.well-known/ohttp-gateway` (on by default; `ohttp: false` turns it off). The gateway forwards to the server itself over loopback, so the server's handlers see a request from 127.0.0.1 with the viewer's request headers and no address.
 - **The mint gets a standalone gateway**, because Nutshell has none. It must be run by the mint's operator: whoever runs a gateway reads the requests.
+- **Nostr relays get a gateway beside them** (since 2026-12-23), run by each relay's operator: relays speak only WebSocket, so the gateway runs each read or post on a WebSocket of its own ([below](#nostr-relays-through-ohttp)).
 - **The relay must be a different party from every gateway.** A relay that is also a gateway, or colludes with one, sees the address and the request together, and the privacy is void. In the demo the relay is its own process on :7501, standing for an independent operator; the mint's gateway is on :7502.
 - **Payments stay unlinkable**: fresh ecash per key (the default `online` mode), so nothing in the requests ties two viewings together.
 
@@ -424,7 +425,7 @@ Standard parts only: [ohttp-ts](https://github.com/thibmeu/ohttp-ts) 1.0.0 (RFC 
 
 ### In the app
 
-`setupNetworkPrivacy` wraps the page's `fetch` once, before anything else is fetched. From then on every request to another origin goes through the relay: the key session, the channel payer, cashu-ts (the mint) and the release-agent client use it without knowing. The site's own origin, the relay, the wallet's origin and the Nostr relays (reached over WebSocket anyway) go direct. The wallet page (the vault) does the same for its mint requests.
+`setupNetworkPrivacy` wraps the page's `fetch` once, before anything else is fetched. From then on every request to another origin goes through the relay: the key session, the channel payer, cashu-ts (the mint) and the release-agent client use it without knowing. The site's own origin, the relay and the wallet's origin go direct. The Nostr relays are read and written through the relay as well ([below](#nostr-relays-through-ohttp)). The wallet page (the vault) does the same for its mint requests.
 
 **Network & wallet → Network privacy** has three settings:
 - **Required** (the default): a server whose gateway key is not pinned in a signed record (below) is not contacted at all.
@@ -457,16 +458,54 @@ The browser smokes that intercept segment or key-server URLs (`abr-smoke`, `rele
 
 **Segments go through the relay too.** A 4.4 MB segment is one buffered OHTTP message (limit 16 MiB). Chunked OHTTP would let the first bytes through sooner, but the player checks each segment's hash before using any of it, so there is nothing to gain.
 
+### Nostr relays through OHTTP
+
+Until 2026-12-23 the app read the Nostr relays over WebSocket, so every relay saw the viewer's address with every read: the listings, then, on a video's page, its comments, its release terms and its seed offers, all on one connection. That was the largest link left (DISTRIBUTED_SEARCH.md, "What stays open"). Now those reads, and the app's posts, go through the same OHTTP relay to a **gateway beside each Nostr relay**:
+
+```
+viewer ──OHTTP──▶ relay ──▶ Nostr gateway ──WebSocket──▶ Nostr relay
+                  sees: your address,   sees: the filters,      sees: the filters,
+                  padded sizes, timing  not your address        the gateway's address
+```
+
+- **The gateway translates** (`src/tube/nostr-gateway.ts`). It takes a REQ (filters) inside an OHTTP request, runs it on a fresh WebSocket of its own with a subscription id of its own, collects events until the relay's end of stored events (at most 4 s, the same for every request), and returns them in one answer. An EVENT is run the same way and the relay's OK returned. A GET with `Accept: application/nostr+json` returns the relay's NIP-11 document (the app reads proof-of-work asks from it). Inner requests name the relay by its URL with an http scheme (`ws://relay:7001` is `http://relay:7001/`); the gateway serves only the relays it was started for (403 otherwise) and nothing but REQ, EVENT and NIP-11.
+- **Padding.** Answers are padded to size classes (Binary HTTP padding): 8 KiB, then powers of two. Every per-video read the app makes (seed offers, release terms, a video's first comments, an empty answer) is one size to the OHTTP relay (tested). Request bodies are padded too (768 bytes, then powers of two). The 8 KiB floor costs about 0.5 KiB/s while a video's page polls.
+- **The gateway is not trusted.** The client checks every event's id and signature, and that it matches a filter asked (`src/tube/nostr-ohttp.ts`), so a gateway can withhold events, as any relay can, but cannot forge, alter or inject them (tested with a gateway that tries all three).
+- **Who runs it: the Nostr relay's operator**, beside its relay, as key servers and mirrors run their own gateways. It reads the filters, which the relay reads anyway, so that operator learns nothing new; `connectTo` lets it reach its relay over loopback. For a relay that runs none, a separate party the site vouches for may run one (as for the mint). Never:
+  - the OHTTP relay's operator, which would see the address and the filters together, as the Nostr relay did before (the rule for every OHTTP route);
+  - a search node the viewer uses, which would see what is searched and then what is watched (the "node + Nostr relay" join of DISTRIBUTED_SEARCH.md, in one party);
+  - the site, for relays it does not run: it has the viewer's address from the page load and could join it to the reads by timing.
+  The site picks both the OHTTP relay and the gateways, and must keep them apart, as for the mint's gateway. The client cannot see who runs what.
+- **Keys** are pinned in the site's `config.json`, like the mint's gateway's: the site reads each of its relays' gateways (its own relay's, and those configured in `ohttp.gateways`) every 10 minutes. The same rules as every other server apply: **Required** (the default) does not contact a relay whose gateway key is not pinned, not even over WebSocket, and the network page says why; **Preferred** uses the OHTTP relay's key, or a WebSocket if the relay has no gateway (it then sees the address, and the page says so); **Off** reads every relay over WebSocket, as before.
+- **Live subscriptions become polling** (`NOSTR_POLL_MS`, 15 s). The only live subscription the app holds is a video page's seed offers; comments, listings and live streams were already read once per page (and comments again after posting). The same filters are sent again every 15 s from the moment the page opens, with no `since` or anything else of the viewer's, until it closes: the interval is the same for everyone, and its phase is the page's opening, which the page's first reads show anyway. A seeder that starts selling a busy video is seen within 15 s (copying the video takes longer); before, its offer arrived at once.
+- **Writes go the same way**: comments, wanted notes and curator lists posted from the app reach the relay from the gateway. Creators' tools (`tube-publish`, `tube-live`, `tube-curate`, seeders, the backup agent) still publish over WebSocket, so the relays see their addresses; they could use the same path, but their records are signed by a key that names them anyway.
+- **Code**: `src/tube/nostr-ohttp.ts` (the client: `ObliviousRelayPool`, a `RelayPool` whose reads go through gateways), `src/tube/nostr-gateway.ts` and `src/cli/nostr-gateway.ts` (the gateway), `src/web/tube/nostr-reads.ts` (the app's pool, by the network privacy setting). In the demo each relay has one: Relay A's on :7511, Relay B's on :7512, the GameHub and Calm Corner relays' on :7513 and :7514.
+
+**Written first.** `test/nostr-ohttp.test.ts` reads as the app does from a viewer at 127.0.0.5. Against main, where the app built a plain `RelayPool`, it failed: "the Nostr relay saw the viewer's address on 1 of 1 connections" (one connection carried the listing, the comments and the offers). Now the relay sees only the gateway's connections (127.0.0.1), the gateway only the OHTTP relay's, and the OHTTP relay the viewer's address but no filter, event or tag.
+
+**Linkability** (`test/nostr-linkability.test.ts`, with the observers of `test/linkability-model.ts`): a crowd of devices, then the device under test, each from its own address, opens the home page and watches two videos (comments, release terms, seed offers polled), and fetches a thumbnail through the OHTTP relay in each, as the app does today.
+
+| Observer (or pool) | Over WebSocket (main) | Through OHTTP |
+|---|---|---|
+| Nostr relay | links home, A and B (the address, one connection) | nothing |
+| Nostr gateway; relay and gateway together | (no gateway) | nothing |
+| OHTTP relay, alone or with the others | links home, A and B (the address on its thumbnail, key and segment requests) | the same, nothing more |
+
+Every view links nothing it did not link over WebSocket (the gateway counted as the relay, whose filters it reads), so this is the **default** wherever OHTTP is on. Timing, checked in the same test: each poll comes at the same fixed interval for every device, from the start of its own page, and a page's polls stop before the next page opens, so no rhythm carries from one page to the next; each request carries one read's filters; and what the gateway sees asked, and the sizes the OHTTP relay sees, are the same for every device doing the same thing.
+
+**Cost** (`scripts/bench-nostr-ohttp.ts`, emulated latency, median of 20): with 50 ms between the viewer and what it talks to, a video's comments came in 67 ms over an open WebSocket and 93 ms through OHTTP with the gateway beside the relay and near the OHTTP relay, 118 ms with 25 ms between the OHTTP relay and the gateway. A page's first read: 120 ms (a new WebSocket) against 145 and 168 ms (the gateway key's consistency check first; the app starts it at load). A comment: 52 ms against 58 and 80 ms. Checking signatures costs the same on both paths (about 1 ms per event in Node). Seed offers arrive up to 15 s later than a live subscription would bring them.
+
 ### What each party still learns
 
 | Party | Sees | Does not see |
 |---|---|---|
 | The viewer's network, ISP | The relay's address, and traffic volume | Which servers, what is watched |
-| **Relay** | The viewer's address; which gateway each request goes to (with one gateway per key server, *which creator's key server*); each message's padded size; timing | Content ids, segment numbers, ecash tokens, keys, segment bytes |
+| **Relay** | The viewer's address; which gateway each request goes to (with one gateway per key server, *which creator's key server*; for Nostr, which relay); each message's padded size; timing, including a video page's polls every 15 s | Content ids, segment numbers, ecash tokens, keys, segment bytes, Nostr filters and events |
 | **Key server** (via its gateway) | Content id, which keys, timing: one viewing's pattern (start, pauses, seeks, where it stopped) | The address; anything linking two viewings except timing |
 | **Mirror, seeder** | Which blobs, timing; a seeder's channel links one viewer's purchases from it (D9) | The address |
 | **Mint** (via its gateway) | Each swap, and its timing next to the key server redeeming that token a moment later: "someone paid key server K, at these times" | The address; which video |
-| **Nostr relays** | The address (WebSocket), and the subscriptions: some are per video (seed offers `#d`, release terms, comments) | — not covered: see below |
+| **Nostr relay** (via its gateway) | The filters, as before: some are per video (seed offers `#d`, release terms, comments), and when; the gateway's address, on a fresh connection per read | The address; anything tying two reads together but their content and timing (before, one connection carried them all) |
+| **Nostr gateway** | The same filters, and the OHTTP relay's address | The address |
 | **The site** | The address (the viewer loaded it); for sponsored videos, which video (`/api/sponsor`) | — |
 
 What is left:
@@ -486,7 +525,7 @@ What is left:
 2. **The relay knows which key server, mirror and seeder an address uses.** A creator's key server names the creator. A second hop (a forwarding gateway that knows the target but not the address) would hide it; not built.
 3. **Timing at the gateway.** The key server still sees one anonymous viewing's pattern. Buying keys in batches blurs it: measured with keys bought 3 at a time (`scripts/bench-ohttp.ts --paced --batch 3`), the key server saw two bursts (keys 1–3, then 4–5) instead of one key every 4 seconds; where a viewer stopped is then known to within 12 s instead of 4 s. The cost is up to 2 unwatched keys paid when a viewer stops early, and the first frame is unchanged. Not made the default: it costs viewers money, and it hides little while each request still carries the content id.
 4. **The mint's view of timing.** In `online` mode each key is a swap at the viewer's mint, redeemed by the key server moments later; the mint can match the two by timing. It learns that some anonymous payer is buying from K, not who or what.
-5. **Nostr relays are not covered.** The relays see the address over WebSocket, and watching a video subscribes to that video's seed offers, release terms and comments. Covering it needs broader subscriptions, and is left open. (Thumbnails now go through the relay, fetched as blobs.)
+5. **Nostr relays see what is read, not who reads it** (since 2026-12-23, [above](#nostr-relays-through-ohttp)). What is left: the filters still say which video a page is about (its comments, offers, release terms), and when; with few viewers, the gateway can join one page to the next by timing (one page's polls stop as the next page's reads begin), as the key server can (3), where the connection used to join them for certain. A comment is signed by the viewer's pseudonymous key, which ties its comments together publicly, by design. Creators' tools still publish over WebSocket. The OHTTP relay now also sees the sizes and cadence of the Nostr reads (a video page polls every 15 s), with the address it already had. (Thumbnails go through the relay too, fetched as blobs.)
 6. **Key targeting is caught, not prevented, on first use.** The consistency check runs alongside the first request to each gateway (above), so a gateway that colludes with the viewer's Nostr relay to hand them a key of their own sees that first request under it. Pins also trust whoever signs them: a creator who pins a key it holds for its own key server reads its own key purchases, which it does anyway.
 7. **Someone has to pay the relay.** It carries every byte of video: 14.8 MB for the 24-second Game of Life clip. At scale relays need paying, which the per-byte channels already used for seeders could do.
 
@@ -508,6 +547,17 @@ At 50 ms latency per request, the first key comes 8–16 ms later than direct, a
 - **Consistency:** the check catches a pinned key the gateway does not give everyone (the relay above), and the gateway is not used again; `check: 'first'` sends nothing at all. An honest relay confirms the key, and a gateway serving 4 keys is refused.
 - **Whose pins count:** a record cannot pin a server it does not name; a second signer pinning a different key for the same key server takes it out of use until the creator being watched is focused; a forged event pins nothing.
 - **Rotation:** a gateway rotated with `rotateGatewayKey` serves both keys; a viewer holding only the old record still gets through; `refreshOhttpPins` re-signs the creator's events with both (and does nothing when they are current); the newest key is used; an expired pin is ignored.
+
+`test/nostr-ohttp.test.ts`, written first and failing against main (the Nostr relay saw the viewer's address):
+- **The app's reads**: the Nostr relay sees only the gateway, the gateway only the OHTTP relay, and the OHTTP relay cannot read a filter, an event or a tag. A control over WebSocket shows the relay seeing the address, on one connection for every read.
+- **Padding**: a video's offers, its comments, an empty answer and release terms are one size to the OHTTP relay, and so are their requests.
+- **Required** contacts nothing for a relay with no pinned gateway key; **Preferred** reads it over WebSocket and says it sees the address.
+- **An untrusted gateway** that alters events, forges a signature, adds events no filter asked for and sends junk gets none of it through, in a query or a subscription.
+- **Not an open proxy**: another relay gets 403; anything but REQ, EVENT and NIP-11 is refused.
+- **Writes and NIP-11** go through the gateway: a comment is stored, and the relay's proof-of-work ask is read.
+- **Polling**: the same request at a fixed interval, a new event passed on once, nothing after stop.
+
+`test/nostr-linkability.test.ts`: the linkability table above, and the timing checks.
 
 ## Limitations
 
@@ -531,7 +581,7 @@ At 50 ms latency per request, the first key comes 8–16 ms later than direct, a
 6. **Prepaid batches lock money.** Keys you don't use stay locked to the creator for an hour before you can reclaim them. A channel returns the unspent part when you leave the video.
 7. **Metadata still leaks.**
    - Key servers, mirrors, seeders and the mint no longer see the viewer's address: requests go through an Oblivious HTTP relay ([Network privacy](#network-privacy-oblivious-http)). They still see timing and which segments were fetched, and the relay sees the address and, from sizes, can often tell which video.
-   - Nostr relays still see the address, and the subscriptions a video page makes.
+   - Nostr relays no longer see the address (reads and the app's posts go through a gateway beside each relay); they still see the filters a video page sends, and when.
    - The browser wallet lives in localStorage: clearing site data loses the money, and a cross-site-scripting bug could steal it.
 8. **The media pipeline is basic.** One quality level, no adaptive bitrate, no live streaming, and 4-second price granularity.
 
