@@ -97,7 +97,7 @@ describe('distributed search through relays the nodes run (needs a local test mi
     for (const op of OPS) {
       const n = await startSearchNode({
         name: op, dir: join(root, op), host: HOST[op], nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT,
-        prices: { lookup: 2, docs: 1, shard: 1, pack: 1 }, storage: { pricePerGBMonth: 10, periodSec: 3600 },
+        prices: { lookup: 2, docs: 1, pack: 1 }, storage: { pricePerGBMonth: 10, periodSec: 3600 },
         relay: {},
         relayShare: 0.5,
         relayInspect: (e) => relayRecs.push({ op, from: e.remoteAddress, gateway: e.gateway, arrived: e.arrived, done: performance.now(), bytes: Buffer.from(e.request).toString('latin1'), tag: current }),
@@ -142,7 +142,7 @@ describe('distributed search through relays the nodes run (needs a local test mi
 
   it('the client never routes a search through a relay of the operator of the node it asks, and sends nothing when no other route exists', () => {
     const fake = (pubkey: string, url: string, family: string[] = [], relay?: string): NodeOffer =>
-      ({ url, pubkey, name: url, mint: MINT, unit: 'sat', prices: { lookup: 1, docs: 1, shard: 1, pack: 1 }, serves: ['x'], event: { tags: [...(relay ? [['relay', relay]] : []), ...(family.length ? [['family', ...family]] : [])] } as never });
+      ({ url, pubkey, name: url, mint: MINT, unit: 'sat', prices: { lookup: 1, docs: 1, pack: 1 }, serves: ['x'], event: { tags: [...(relay ? [['relay', relay]] : []), ...(family.length ? [['family', ...family]] : [])] } as never });
     const [k1, k2, k3, k4] = [newSk(), newSk(), newSk(), newSk()] as [string, string, string, string]; // (stand-ins for public keys)
     const n1 = fake(k1, 'http://10.0.0.1:80', [], 'http://10.0.0.1:81');
     const n2 = fake(k2, 'http://10.0.0.2:80', [k3], 'http://10.0.0.2:81');

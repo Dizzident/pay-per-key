@@ -34,7 +34,7 @@ import { QUERIES, catalogue } from './lib/dsearch-fixture.ts';
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
 const up = await fetch(`${MINT}/v1/info`).then((r) => r.ok, () => false);
 const newSk = () => bytesToHex(generateSecretKey());
-const FREE = { lookup: 0, docs: 0, shard: 0, pack: 0 };
+const FREE = { lookup: 0, docs: 0, pack: 0 };
 const BUILD = { termShardBytes: 1024, docsPerShard: 8, packBytes: 24 * 1024, createdAt: 1_760_100_000 };
 type Node = Awaited<ReturnType<typeof startSearchNode>>;
 
@@ -95,7 +95,7 @@ describe('distributed search: integrity (needs a local test mint)', { skip: !up 
     const local = new LocalIndex(10_000);
     for (const [pk, name] of cat.names) local.setName(pk, name);
     local.add(cat.videos);
-    for (const mode of ['query', 'bucket', 'full'] as Mode[]) {
+    for (const mode of ['query', 'full'] as Mode[]) {
       const c = client(mode, honest);
       for (const q of QUERIES) {
         const want = local.search(q, 20).map((h) => `${h.v.address} ${h.score.toFixed(6)}`);
@@ -165,7 +165,7 @@ describe('distributed search: payment (needs a local test mint)', { skip: !up &&
     index = buildIndex(cat.videos, cat.names, BUILD);
     event = indexEvent('videos', index.manifest, newSk());
     for (let i = 0; i < 3; i++)
-      nodes.push(await startSearchNode({ name: `paid-${i}`, dir: join(root, `n${i}`), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 2, docs: 1, shard: 1, pack: 3 }, storage: { pricePerGBMonth: 10, periodSec: 1, graceSec: 3600 }, ohttp: false }));
+      nodes.push(await startSearchNode({ name: `paid-${i}`, dir: join(root, `n${i}`), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 2, docs: 1, pack: 3 }, storage: { pricePerGBMonth: 10, periodSec: 1, graceSec: 3600 }, ohttp: false }));
   });
   after(async () => {
     for (const n of nodes) await n.close();

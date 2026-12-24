@@ -14,8 +14,10 @@
  *   POST /dsearch/<x>/lookup   (paid)      { terms, limit? }: entries or absence, with Merkle proofs,
  *                                          and the top documents (option a: the node reads the query)
  *   POST /dsearch/<x>/docs     (paid)      { nos }: documents with Merkle proofs
- *   GET  /dsearch/<x>/shard/t|d/<n> (paid) a whole shard, padded to the index's shard size (option b)
  *   GET  /dsearch/<x>/pack/<i> (paid)      a whole pack (a full copy of the index)
+ *
+ * (It no longer serves single shards: that was the 'bucket' mode, dropped
+ * because the node could work out the words from the shards fetched.)
  *
  * Every answer can be checked by the client against the publisher's signed
  * manifest; the node cannot add, drop or change an entry or a document
@@ -81,8 +83,8 @@ export interface SearchNodeOptions {
   channelSk: string;
   mintUrl: string;
   unit?: string;
-  /** Per lookup (option a), per document request, per shard (option b), per pack (a full copy). */
-  prices: { lookup: number; docs: number; shard: number; pack: number };
+  /** Per lookup ('query'), per document request, per pack (a full copy). */
+  prices: { lookup: number; docs: number; pack: number };
   storage: { pricePerGBMonth: number; periodSec: number; graceSec?: number; capacityBytes?: number; maxBytes?: number };
   /** Serve an OHTTP gateway (default true). */
   ohttp?: boolean;
@@ -112,7 +114,6 @@ export interface SearchNodeOptions {
 export interface SearchNodeStats extends ChannelStats {
   lookups: number;
   docRequests: number;
-  shards: number;
   packs: number;
   /** Ecash taken for answers (after the mint's fee). */
   earned: number;
@@ -137,7 +138,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
   const work = new InFlight((m) => log(`${o.name}: ${m}`));
   const unit = o.unit ?? 'sat';
   await mkdir(o.dir, { recursive: true });
-  const stats: SearchNodeStats = { channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0, mintRedemptions: 0, rejected: 0, lookups: 0, docRequests: 0, shards: 0, packs: 0, earned: 0, unpaid: 0, refused: 0, relayEarned: 0 };
+  const stats: SearchNodeStats = { channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0, mintRedemptions: 0, rejected: 0, lookups: 0, docRequests: 0, packs: 0, earned: 0, unpaid: 0, refused: 0, relayEarned: 0 };
 
   // Ecash taken for answers, and the storage channels' earnings, both land here.
   const purse = await ViewerWallet.open(o.mintUrl, { unit });
@@ -316,7 +317,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
       if (!paid.retry) stats.relayEarned += amount;
       return send(200, JSON.stringify({ paid: amount }), json);
     }
-    const m = /^\/dsearch\/([0-9a-f]{64})\/(manifest|lookup|docs|shard\/([td])\/(\d+)|pack\/(\d+))$/.exec(path);
+    const m = /^\/dsearch\/([0-9a-f]{64})\/(manifest|lookup|docs|pack\/(\d+))$/.exec(path);
     if (!m) return send(404, 'not found');
     let s = served.get(m[1]!);
     if (!s) return send(404, 'not serving that index');
@@ -366,18 +367,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
       return send(200, padJson(JSON.stringify({ docs })), json);
     }
     if (m[3] && req.method === 'GET') {
-      const kind = m[3] as 't' | 'd';
-      const ref = (kind === 't' ? s.manifest.termShards : s.manifest.docShards)[Number(m[4])];
-      if (!ref) return send(404, 'no such shard');
-      const bytes = await shardBytes(s.manifest, ref);
-      if (!bytes) return send(404, 'not holding that shard');
-      const paid = await takePayment(req, o.prices.shard);
-      if (paid) return send(...paid);
-      stats.shards++;
-      return send(200, pad(bytes, kind === 't' ? s.manifest.pad.term : s.manifest.pad.doc), { 'Content-Type': 'application/octet-stream' });
-    }
-    if (m[5] && req.method === 'GET') {
-      const pack = s.manifest.packs[Number(m[5])];
+      const pack = s.manifest.packs[Number(m[3])];
       if (!pack) return send(404, 'no such pack');
       const bytes = await readFile(pieceFile(pack[0])).catch(() => undefined);
       if (!bytes) return send(404, 'not holding that pack');
@@ -440,7 +430,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
           ['url', base],
           ['name', o.name],
           ['mint', o.mintUrl],
-          ['price', String(o.prices.lookup), String(o.prices.docs), String(o.prices.shard), String(o.prices.pack), unit],
+          ['price', String(o.prices.lookup), String(o.prices.docs), String(o.prices.pack), unit],
           ...[...served.keys()].map((x) => ['x', x]),
           ...(relay ? [['relay', relay.url]] : []),
           ...(o.family?.length ? [['family', ...o.family]] : []),
@@ -521,14 +511,6 @@ export async function startSearchNode(o: SearchNodeOptions) {
       await endConnections(server, listening);
     },
   };
-}
-
-/** Pad a shard to the index's shard size: through OHTTP the relay sees only sizes, and every shard then looks alike. */
-function pad(b: Uint8Array, to: number): Uint8Array {
-  if (b.length >= to) return b;
-  const out = new Uint8Array(to);
-  out.set(b);
-  return out;
 }
 
 /** The smallest size a lookup or document answer is padded to. */

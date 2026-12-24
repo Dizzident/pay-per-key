@@ -291,8 +291,6 @@ export interface Manifest {
   docShards: ShardRef[];
   /** The pieces storage hosts keep: [sha256, bytes, Merkle root over 4 KiB chunks (src/lib/merkle.ts)]. */
   packs: [sha: string, size: number, chunkRoot: string][];
-  /** Shards are padded to these sizes when served whole (so their size does not tell them apart). */
-  pad: { term: number; doc: number };
   /** sha256 over the sorted ids of every event included: rebuilding from the same events gives the same index. */
   sources: string;
 }
@@ -480,7 +478,6 @@ export class IndexBuilder {
       termShards: termRefs,
       docShards: docRefs,
       packs: packs.map((p) => [sha256Hex(p), p.length, merkleRoot(p)]),
-      pad: { term: Math.max(0, ...termShards.map((f) => f.length)), doc: Math.max(0, ...docShards.map((f) => f.length)) },
       sources: sha256Hex(enc.encode([...this.ids].sort().join(','))),
     };
     return { manifest, manifestSha: sha256Hex(manifestBytes(manifest)), termShards, docShards, packs };

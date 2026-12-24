@@ -1,15 +1,13 @@
 /**
  * Linkability (test/linkability-model.ts) with search nodes as observers
  * (docs/DISTRIBUTED_SEARCH.md). A device tops up, searches by asking a node
- * ('query' mode, S1), watches a video buying keys with tokens (A), searches
- * by downloading shards ('bucket' mode, S2) and by a full copy (S3), and
- * spends what is left. A crowd of ordinary devices does the same. Can the
+ * ('query' mode, S1), watches a video buying keys with tokens (A), asks a
+ * node again (S2), searches a full copy (S3), and spends what is left. A crowd of ordinary devices does the same. Can the
  * search node, the mint, the key server, or any of them together, link two
  * of these activities of one device by what they receive?
  *
- * What the node reads in each request (the words in 'query' mode, the shard
- * numbers in 'bucket' mode) is content, the same for everyone who searches
- * the same thing; the crowd searches the same, so content alone links
+ * What the node reads in each request (the words in 'query' mode) is
+ * content, the same for everyone who searches the same thing; the crowd searches the same, so content alone links
  * nothing here. That the node reads the words is the subject of
  * test/dsearch-privacy.test.ts. Timing (a search, then a viewing of one of
  * its results, seconds later) is not identifiers and not modelled: it is in
@@ -63,7 +61,7 @@ describe('linkability with search nodes (needs a local test mint)', { skip: !up 
     const cat = catalogue(60, 5);
     index = buildIndex(cat.videos, cat.names, { termShardBytes: 1024, docsPerShard: 8, packBytes: 24 * 1024 });
     event = indexEvent('videos', index.manifest, newSk());
-    node = await startSearchNode({ name: 'node', dir: join(root, 'node'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 1, docs: 1, shard: 1, pack: 1 }, storage: { pricePerGBMonth: 10, periodSec: 3600 }, ohttp: false });
+    node = await startSearchNode({ name: 'node', dir: join(root, 'node'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 1, docs: 1, pack: 1 }, storage: { pricePerGBMonth: 10, periodSec: 3600 }, ohttp: false });
     await quietly(async () => {
       const w = await ViewerWallet.open(MINT);
       await w.topUp(50);
@@ -98,7 +96,7 @@ describe('linkability with search nodes (needs a local test mint)', { skip: !up 
   async function day(d: Device) {
     await search(d, 'S1', 'query', 'fractal');
     await watch(d, 'A');
-    await search(d, 'S2', 'bucket', 'drifting across');
+    await search(d, 'S2', 'query', 'drifting across');
     await search(d, 'S3', 'full', 'piano');
   }
 

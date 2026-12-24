@@ -10,7 +10,8 @@
  *   2. reports the index: entries, shards and their sizes (and padded),
  *      packs, the manifest, the largest entries, the build time;
  *   3. runs the 'bucket' intersection check offline: from the shards a
- *      search fetched, how many words could it have been?
+ *      search fetched, how many words could it have been? (The mode is no
+ *      longer offered; this measurement is why, kept as the record.)
  *   4. starts a search node and an OHTTP relay, each in its own process (so
  *      their CPU is their own), places the index on the node, and searches
  *      through the relay in each mode at each latency: time per search,
@@ -19,7 +20,7 @@
  *      events: what it must download, and its time per search.
  *
  * Usage: tsx scripts/bench-dsearch.ts [--sizes 10000,100000,1000000] [--latency 0,50]
- *          [--queries 20] [--modes query,bucket,full] [--stats-only] [--no-full-above 2000000]
+ *          [--queries 20] [--modes query,full] [--stats-only] [--no-full-above 2000000]
  *          [--doc-only] (also: which words fit the document shards alone; slow at 1M)
  *          [--free] (nodes charge nothing: their CPU without the payments)
  * Needs the test mint on :3338 (or PPK_MINT). Node needs a big heap at 1M:
@@ -135,11 +136,11 @@ function indexStats(index: BuiltIndex, meta: Stored) {
     termShardBytes: { p50: med(tsz), p90: pct(tsz, 90), p99: pct(tsz, 99), max: Math.max(...tsz) },
     docShards: m.docShards.length,
     docShardBytes: { p50: med(dsz), max: Math.max(...dsz) },
-    pad: m.pad,
+    pad: { term: Math.max(...tsz), doc: Math.max(...dsz) },
     termBytes: tsz.reduce((a, b) => a + b, 0),
     docBytes: dsz.reduce((a, b) => a + b, 0),
-    /** What every term shard costs to fetch in 'bucket' mode: padded to the largest. */
-    termShardsPadded: m.pad.term * m.termShards.length,
+    /** What every term shard cost to fetch in the dropped 'bucket' mode: padded to the largest. */
+    termShardsPadded: Math.max(...tsz) * m.termShards.length,
     packs: m.packs.length,
     indexBytes: total,
     manifestBytes: JSON.stringify(m).length,
@@ -149,10 +150,10 @@ function indexStats(index: BuiltIndex, meta: Stored) {
   };
 }
 
-// ------------------------------------------------------------------ the 'bucket' intersection check (offline)
+// ------------------------------------------------------------------ the 'bucket' intersection check (offline; the mode is dropped)
 
 /**
- * What a node serving 'bucket' mode can work out (src/tube/dsearch/inference.ts):
+ * What a node serving the dropped 'bucket' mode could work out (src/tube/dsearch/inference.ts):
  * it sees which term shard and which document shards a one-word search
  * fetched. `consistent`: the words of that term shard that would have made
  * the client fetch exactly those document shards (1: the node has the word).
@@ -257,7 +258,7 @@ if (process.argv[2] === '--child') {
       sizes: { type: 'string', default: '10000,100000,1000000' },
       latency: { type: 'string', default: '0,50' },
       queries: { type: 'string', default: '20' },
-      modes: { type: 'string', default: 'query,bucket,full' },
+      modes: { type: 'string', default: 'query,full' },
       'stats-only': { type: 'boolean', default: false },
       'doc-only': { type: 'boolean', default: false },
       free: { type: 'boolean', default: false },

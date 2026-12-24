@@ -1,14 +1,18 @@
 /**
  * What a search node can work out from the shards a 'bucket' search fetched
- * (docs/DISTRIBUTED_SEARCH.md). Not used by the client: the tests and
- * scripts/bench-dsearch.ts run it to measure what that mode reveals.
+ * (docs/DISTRIBUTED_SEARCH.md). The mode is no longer offered: this is the
+ * measurement that dropped it, kept as the record. The tests and
+ * scripts/bench-dsearch.ts run it.
+ *
+ * A 'bucket' search fetched, from a node, the term shard of each of its
+ * words, then the document shards holding its results (`bucketFetches`).
  *
  * The node holds the index, so for every word it can compute which document
  * shards a one-word search for it would fetch. A search that fetched term
  * shard t and document shards D was for one of the words in t whose own
  * document shards are exactly D. Usually there is one.
  */
-import { candidates, decodeEntry, docsNeeded, entryTerm, parseQuery, type Manifest } from './index.ts';
+import { candidates, decodeEntry, docsNeeded, entryTerm, parseQuery, shardOf, type Entry, type Manifest } from './index.ts';
 
 /** The document shards a one-word search for `word`, with this entry, fetches (sorted, joined). */
 export function docShardSignature(m: Manifest, word: string, entry: ReturnType<typeof decodeEntry> | null, limit = 20): string {
@@ -31,4 +35,23 @@ export function bucketCandidates(m: Manifest, records: Uint8Array[], docShards: 
     if (docShardSignature(m, term, decodeEntry(r), limit) === seen) out.push(term);
   }
   return out;
+}
+
+/**
+ * The shards a 'bucket' search for `query` fetched when the mode existed:
+ * the term shard of each word, then the document shards of the documents
+ * needed to rank its top `limit`, each list in number order. `termShard(n)`
+ * gives term shard n's records.
+ */
+export function bucketFetches(m: Manifest, termShard: (n: number) => Uint8Array[], query: string, limit = 20): { term: number[]; doc: number[] } {
+  const q = parseQuery(query);
+  const S = m.termShards.length;
+  const term = [...new Set(q.lookups.map((t) => shardOf(t, S)))].sort((a, b) => a - b);
+  const entries = new Map<string, Entry | null>();
+  for (const t of q.lookups) {
+    const rec = termShard(shardOf(t, S)).find((r) => entryTerm(r) === t);
+    entries.set(t, rec ? decodeEntry(rec) : null);
+  }
+  const nos = docsNeeded(candidates(q.terms, entries), limit, q.terms.length > 1);
+  return { term, doc: [...new Set(nos.map((no) => Math.floor(no / m.docsPerShard)))].sort((a, b) => a - b) };
 }

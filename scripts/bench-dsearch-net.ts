@@ -17,7 +17,7 @@ import { LocalIndex } from '../src/tube/search-index.ts';
 import { parseVideo, type VideoInfo } from '../src/tube/nostr.ts';
 import type { Child, Stored } from './bench-dsearch.ts';
 
-const PRICES = { lookup: 1, docs: 1, shard: 1, pack: 1 };
+const PRICES = { lookup: 1, docs: 1, pack: 1 };
 const med = (xs: number[]) => (xs.length ? [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]! : 0);
 const p90 = (xs: number[]) => (xs.length ? [...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor(xs.length * 0.9))]! : 0);
 
@@ -30,7 +30,7 @@ export async function runNetwork(a: {
   const nodeDir = join(a.dir, 'node-run');
   await rm(nodeDir, { recursive: true, force: true });
   await mkdir(nodeDir, { recursive: true });
-  const node = await a.startChild('node', { dir: nodeDir, mint: a.mint, prices: a.free ? { lookup: 0, docs: 0, shard: 0, pack: 0 } : PRICES });
+  const node = await a.startChild('node', { dir: nodeDir, mint: a.mint, prices: a.free ? { lookup: 0, docs: 0, pack: 0 } : PRICES });
   const relay = await a.startChild('relay', { hop: a.hop });
   try {
     const event = JSON.parse(a.meta.eventJson);

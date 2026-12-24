@@ -1,19 +1,18 @@
 /**
- * Searching a distributed index (docs/DISTRIBUTED_SEARCH.md), in one of three
+ * Searching a distributed index (docs/DISTRIBUTED_SEARCH.md), in one of two
  * ways, each saying plainly what it reveals and to whom:
  *
  * - 'full': download every pack of the index (the same requests, in the same
  *   order, for every viewer, whatever they search), then search on the
  *   device. Reveals nothing more than the on-device search of today.
- * - 'bucket': download only the shards that hold the query's words, and the
- *   document shards that hold its results. The node learns which shards, and
- *   from them can usually work out the words: a term shard mixes many
- *   unrelated words, but the document shards fetched next fit only one of
- *   them (src/tube/dsearch/inference.ts). Each search fetches its shards
- *   afresh and in the order of their numbers, so its requests depend on its
- *   own words only, not on earlier searches or the order typed.
  * - 'query': send the words to a node, which answers with their entries and
  *   the top documents. The node reads the words.
+ *
+ * A third way, 'bucket' (download only the shards holding the query's words
+ * and results), is no longer offered: measured, the node works out the words
+ * from which shards were fetched nearly every time, so it reveals about what
+ * 'query' reveals at many times the price. src/tube/dsearch/inference.ts
+ * keeps the measurement.
  *
  * Every request is paid with a fresh ecash token (ViewerWallet.pay: no DLEQ
  * proofs, so the node and the mint together cannot tell which earlier swap
@@ -32,13 +31,13 @@ import {
 import type { DocAnswer, RecordProof, TermAnswer } from './node.ts';
 import type { Router } from './routes.ts';
 
-export type Mode = 'full' | 'bucket' | 'query';
+/** The ways offered. ('bucket' was dropped: see the top of this file.) */
+export type Mode = 'full' | 'query';
+export const MODES: readonly Mode[] = ['full', 'query'];
 
 /** What each way of searching reveals, and to whom: the label the app shows (and the tests check). */
 export const REVEALS: Record<Mode, string> = {
   full: 'Nothing about your searches: every viewer downloads the same whole index; the node learns only that this index was downloaded, and when.',
-  bucket:
-    'In practice, your search words: from which shards you fetch (the shard of each word, then the shards of its results), the node that serves them can work out your search words (measured on synthetic catalogues: the word exactly in 24 of 26 one-word searches at 10,000 videos, 29 of 31 at 100,000, 32 of 32 at 1,000,000). Not your address (OHTTP), not who paid.',
   query:
     'Your search words, to the node that answers (and the results it sends). Not your address (OHTTP), not who paid. The relay, which knows your address, learns from the size of the answer roughly how common your search words are. A node that also runs a key server, or works with one, can guess from timing which result you then watch.',
 };
@@ -49,7 +48,7 @@ export interface NodeOffer {
   name: string;
   mint: string;
   unit: string;
-  prices: { lookup: number; docs: number; shard: number; pack: number };
+  prices: { lookup: number; docs: number; pack: number };
   serves: string[];
   event: NostrEvent;
 }
@@ -63,8 +62,8 @@ export function parseNodeOffer(ev: NostrEvent): NodeOffer | undefined {
   if (!url || !price || !mint) return undefined;
   const n = (i: number) => Math.max(0, Number(price[i] ?? 0) || 0);
   return {
-    url, pubkey: ev.pubkey, name: t('name')?.[1] ?? url, mint, unit: price[5] ?? 'sat',
-    prices: { lookup: n(1), docs: n(2), shard: n(3), pack: n(4) },
+    url, pubkey: ev.pubkey, name: t('name')?.[1] ?? url, mint, unit: price[4] ?? 'sat',
+    prices: { lookup: n(1), docs: n(2), pack: n(3) },
     serves: ev.tags.filter((x) => x[0] === 'x').map((x) => x[1]!),
     event: ev,
   };
@@ -125,17 +124,14 @@ export class DSearchClient {
   readonly stats = { requests: 0, paid: 0, bytesUp: 0, bytesDown: 0 };
   private readonly f: typeof fetch;
   private holdings = new Map<string, Set<string>>();
-  /**
-   * Shards held: the whole index after a sync ('full'), or those fetched for
-   * the current search ('bucket', forgotten after it: a later search fetches
-   * what it needs again, so what it asks for shows nothing of earlier ones).
-   */
+  /** Shards held: the whole index, after a sync ('full'). */
   private shards = new Map<string, Uint8Array[]>();
   private synced = false;
   /** Nodes caught while loading the manifest: reported with the next search. */
   private loadCaught: { node: string; why: string }[] = [];
 
   constructor(private readonly o: ClientOptions) {
+    if (!MODES.includes(o.mode)) throw new Error(`search mode '${String(o.mode)}' is not offered (only ${MODES.join(', ')})`);
     this.f = o.fetch ?? fetch;
   }
 
@@ -287,14 +283,13 @@ export class DSearchClient {
     }
   }
 
-  // ---------------------------------------------------------------- the three ways
+  // ---------------------------------------------------------------- the two ways
 
   async search(query: string, limit = 20): Promise<SearchResult> {
     this.o.router?.begin();
     await this.load();
     // A full copy first: never a shard fetched because of what was searched.
     if (this.o.mode === 'full' && !this.synced) await this.sync();
-    if (!this.synced) this.shards.clear();
     const q = parseQuery(query);
     const caught = this.loadCaught.splice(0);
     if (!q.terms.length) return { hits: [], reveals: REVEALS[this.o.mode], caught };
@@ -303,7 +298,7 @@ export class DSearchClient {
     const getDocs = async (cs: ReturnType<typeof candidates>, given = new Map<number, DocRecord>()) => {
       const need = docsNeeded(cs, limit, q.terms.length > 1).filter((no) => !given.has(no));
       if (!need.length) return given;
-      const more = this.o.mode === 'query' ? await this.docsByQuery(need, caught) : await this.docsByShard(need, caught);
+      const more = this.o.mode === 'query' ? await this.docsByQuery(need, caught) : this.docsByShard(need);
       return new Map([...given, ...more]);
     };
     if (this.o.mode === 'query') {
@@ -311,7 +306,7 @@ export class DSearchClient {
       entries = r.entries;
       docs = await getDocs(candidates(q.terms, entries), r.docs);
     } else {
-      entries = await this.entriesByShard(q.lookups, caught);
+      entries = this.entriesByShard(q.lookups);
       docs = await getDocs(candidates(q.terms, entries));
     }
     this.checkPublisher(docs, entries);
@@ -404,56 +399,28 @@ export class DSearchClient {
     throw new Error('no node served the documents with valid proofs');
   }
 
-  /** A whole shard, from any node holding it, checked against its hash in the manifest (the node strips nothing: the padding is cut here). */
-  private async shard(kind: 't' | 'd', n: number, caught: { node: string; why: string }[]): Promise<Uint8Array[]> {
-    const m = this.manifest!;
-    const key = `${kind}${n}`;
-    const have = this.shards.get(key);
-    if (have) return have;
-    const ref = (kind === 't' ? m.termShards : m.docShards)[n]!;
-    for (const node of await this.nodesFor([ref[4]])) {
-      try {
-        const res = await this.request(node, `/dsearch/${this.x}/shard/${kind}/${num(n)}`, node.prices.shard);
-        if (!res.ok) continue;
-        const bytes = new Uint8Array(await res.arrayBuffer());
-        this.stats.bytesDown += bytes.length;
-        const real = bytes.subarray(0, ref[3]);
-        if (sha256Hex(real) !== ref[0]) {
-          this.flag(node.url, `shard ${kind}${n} is not the signed one`, caught);
-          continue;
-        }
-        const recs = splitRecords(real);
-        this.shards.set(key, recs);
-        return recs;
-      } catch {
-        /* next */
-      }
-    }
-    throw new Error(`no node served shard ${kind}${n}`);
+  /** A shard of the copy held ('full': every shard is held after the sync). */
+  private shard(kind: 't' | 'd', n: number): Uint8Array[] {
+    const have = this.shards.get(`${kind}${n}`);
+    if (!have) throw new Error(`shard ${kind}${n} is not held: sync first`);
+    return have;
   }
 
-  private async entriesByShard(terms: string[], caught: { node: string; why: string }[]) {
-    const m = this.manifest!;
-    const S = m.termShards.length;
-    // In the order of the shards' numbers, not of the words.
-    for (const n of [...new Set(terms.map((t) => shardOf(t, S)))].sort((a, b) => a - b)) await this.shard('t', n, caught);
+  private entriesByShard(terms: string[]) {
+    const S = this.manifest!.termShards.length;
     const out = new Map<string, Entry | null>();
     for (const t of terms) {
-      const recs = await this.shard('t', shardOf(t, S), caught);
-      const rec = recs.find((r) => entryTerm(r) === t);
+      const rec = this.shard('t', shardOf(t, S)).find((r) => entryTerm(r) === t);
       out.set(t, rec ? decodeEntry(rec) : null);
     }
     return out;
   }
 
-  private async docsByShard(nos: number[], caught: { node: string; why: string }[]) {
+  private docsByShard(nos: number[]) {
     const m = this.manifest!;
-    // In the order of the shards' numbers, not of the ranking.
-    for (const n of [...new Set(nos.map((no) => Math.floor(no / m.docsPerShard)))].sort((a, b) => a - b)) await this.shard('d', n, caught);
     const out = new Map<number, DocRecord>();
     for (const no of nos) {
-      const recs = await this.shard('d', Math.floor(no / m.docsPerShard), caught);
-      const rec = recs[no % m.docsPerShard];
+      const rec = this.shard('d', Math.floor(no / m.docsPerShard))[no % m.docsPerShard];
       if (rec) out.set(no, decodeDoc(rec));
     }
     return out;
