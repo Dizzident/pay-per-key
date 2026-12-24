@@ -66,6 +66,12 @@ export interface KeyServerOptions {
     closeMarginSec?: number;
     /** A full channel (every key of it sold) with no payment for this long may be closed early to raise cash for a commission payout (audit S6: only full ones). */
     idleSec?: number;
+    /**
+     * Sweep our part of each closed channel later, at its own random moment this many seconds after the close
+     * (uniform; one channel per swap, one at a time): see ChannelReceiverOptions.sweepDelaySec. Default 10 minutes to
+     * 12 hours. [0, 0] sweeps at once, as before 2026-12-23 (the mint then sees how many keys each viewer bought).
+     */
+    sweepDelaySec?: [min: number, max: number];
     checkMs?: number;
     /** See ChannelReceiverOptions: detecting a payer who blocks the close (ordinary channels). */
     maxUnverifiedIncrease?: number;
@@ -78,7 +84,8 @@ export interface KeyServerOptions {
     /**
      * A watchtower that closes our channels before they expire if this key
      * server is down (src/tube/watchtower.ts). Its fee for each channel is
-     * paid from the purse; with no float, the channel is not watched.
+     * paid from the purse; with no float, the channel is not watched until
+     * there is (tried again at each round).
      */
     watchtower?: { url: string; accountSk: string; everyMs?: number; leadSec?: number; /** Upload a channel only once idle this long (default 60 s), or near its deadline: the tower never sees the pace. */ idleSec?: number; nearSec?: number };
   };
@@ -202,7 +209,7 @@ function httpAuth(header: string | undefined, method: string, path: string): Nos
  * receives a bearer ecash token in the `X-Cashu` header (NUT-24), redeems it at
  * the mint (which makes double-spends fail), and returns a 16-byte AES key.
  */
-export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: Server; url: string; stats: KeyServerStats; purse: () => number; balances: () => Record<string, { balance: number; pending: number }>; moveBetweenMints: (from: string, to: string, amount: number, opts?: { invoiceDescription?: string; waitMs?: number }) => Promise<PurseMoveResult>; rebalance: () => Promise<PurseMoveResult[]>; settleMoves: () => Promise<PurseMoveResult[]>; flush: () => Promise<void>; collectRelease: () => Promise<void>; closeExpiringChannels: () => Promise<void>; checkChannelOutputs: () => Promise<void>; uploadToTower: () => Promise<void>; close: () => Promise<void> }> {
+export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: Server; url: string; stats: KeyServerStats; purse: () => number; balances: () => Record<string, { balance: number; pending: number }>; moveBetweenMints: (from: string, to: string, amount: number, opts?: { invoiceDescription?: string; waitMs?: number }) => Promise<PurseMoveResult>; rebalance: () => Promise<PurseMoveResult[]>; settleMoves: () => Promise<PurseMoveResult[]>; flush: () => Promise<void>; collectRelease: () => Promise<void>; closeExpiringChannels: () => Promise<void>; pendingSweeps: () => { channelId: string; due: number; amount: number }[]; checkChannelOutputs: () => Promise<void>; uploadToTower: () => Promise<void>; close: () => Promise<void> }> {
   const unit = opts.unit ?? 'sat';
   const log = opts.log ?? (() => {});
   const stateFile = opts.stateFile ?? join(opts.outDir, 'private', 'state.db');
@@ -405,6 +412,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
             p.url,
             startChannelReceiver({
               ...opts.channels!,
+              sweepDelaySec: opts.channels!.sweepDelaySec ?? [600, 43_200],
               watchtower: p.primary ? watchtower : undefined,
               wallet: p.wallet,
               mintUrl: p.url,
@@ -896,6 +904,8 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       flush: () => work.track(flush()),
       collectRelease: () => work.track(collectRelease()),
       closeExpiringChannels: async () => work.track((async () => receiver?.closeExpiring())()),
+      /** Closed channels whose part is swept later (channels.sweepDelaySec), at every mint: when, and how much. */
+      pendingSweeps: () => [...receivers.values()].flatMap((r) => r.pendingSweeps()),
       checkChannelOutputs: async () => work.track((async () => receiver?.checkOutputs())()),
       uploadToTower: async () => work.track((async () => receiver?.uploadToTower())()),
       close,

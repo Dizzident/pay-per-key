@@ -728,8 +728,12 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           const k = keysetInfoFromWallet(w.wallet);
           return new AmountRules(keysetAmounts(k.keys), 0, k.input_fee_ppk);
         }));
-      /** How the app sizes channels: CHANNEL_SEGMENTS keys each, whatever is left of the video ("fixed"; until 2026-12-22, the rest of the video). */
-      const appSizing = (): Sizing => ({ segments: CHANNEL_SEGMENTS, fixed: channelCapacity(1) === CHANNEL_SEGMENTS });
+      /**
+       * How the app sizes channels: CHANNEL_SEGMENTS keys each, whatever is left of the video ("fixed"; until
+       * 2026-12-22, the rest of the video). The key server sweeps its part of each close later, at its own moment
+       * (since 2026-12-23; its default delay, 10 minutes to 12 hours, outlasts these scenarios: none is swept here).
+       */
+      const appSizing = (): Sizing => ({ segments: CHANNEL_SEGMENTS, fixed: channelCapacity(1) === CHANNEL_SEGMENTS, sweepLater: true });
       const videoOf = (v: PackageResult) => ({ segments: v.signed.manifest.segments.length, price: v.signed.manifest.segments[0]!.price });
       /**
        * The tab closes: every channel of the viewing with something left is given away (twice), and both copies are
@@ -790,6 +794,11 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         /** Over the synthetic catalogue (linkability-model.ts `catalogue`), per ending: channel against online, viewing by viewing. */
         /** Let the event loop run: the catalogue's sums block it for seconds, and a mint connection it closed meanwhile must be noticed before the next request. */
         const breathe = () => new Promise((r) => setTimeout(r, 50));
+        /** The share of viewings (weighted, %) for which `worse(i)`. */
+        const shareOf = (online: ReturnType<typeof anonymitySets>, worse: (i: number) => boolean) => {
+          const total = online.weights.reduce((t, w) => t + w, 0);
+          return Math.round((1000 * online.weights.reduce((t, w, i) => t + (worse(i) ? w : 0), 0)) / total) / 10;
+        };
         const compare = async (sizing: Sizing) => {
           const rules = await mintRules();
           const cat = catalogue();
@@ -800,9 +809,7 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
             await breathe();
             const channel = anonymitySets(cat, 'channel', end, rules, sizing);
             await breathe();
-            const total = online.weights.reduce((t, w) => t + w, 0);
-            const share = (worse: (i: number) => boolean) => Math.round((1000 * online.weights.reduce((t, w, i) => t + (worse(i) ? w : 0), 0)) / total) / 10;
-            out[end] = { online, channel, unitWorse: share((i) => channel.perUnit[i]! < online.perUnit[i]!), groupedWorse: share((i) => channel.grouped[i]! < online.grouped[i]!) };
+            out[end] = { online, channel, unitWorse: shareOf(online, (i) => channel.perUnit[i]! < online.perUnit[i]!), groupedWorse: shareOf(online, (i) => channel.grouped[i]! < online.grouped[i]!) };
           }
           return out;
         };
@@ -813,6 +820,23 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           return `      ${name.padEnd(34)} per request: p10 ${String(u.p10).padStart(4)}, median ${String(u.median).padStart(4)}, ≤10 videos ${String(u.few).padStart(4)}%   grouped: p10 ${String(g.p10).padStart(4)}, median ${String(g.median).padStart(4)}, ≤10 videos ${String(g.few).padStart(4)}%   keys paid unbought ${extra.toFixed(2)}`;
         };
         let cmp: Awaited<ReturnType<typeof compare>>;
+        /** As the key server swept until 2026-12-23: at the close (request by request; endings with a close below capacity). */
+        type SweptAtOnce = Record<'end' | 'left', { channel: ReturnType<typeof anonymitySets>; unitWorse: number }>;
+        let atOnce: SweptAtOnce | undefined;
+        const sweptAtOnce = async () => {
+          if (atOnce) return atOnce;
+          cmp ??= await compare(appSizing());
+          const rules = await mintRules();
+          const cat = catalogue();
+          const out = {} as SweptAtOnce;
+          for (const end of ['end', 'left'] as const) {
+            const channel = anonymitySets(cat, 'channel', end, rules, { ...appSizing(), sweepLater: false });
+            await breathe();
+            const online = cmp[end].online;
+            out[end] = { channel, unitWorse: shareOf(online, (i) => channel.perUnit[i]! < online.perUnit[i]!) };
+          }
+          return (atOnce = out);
+        };
 
         it('amounts (a): over a catalogue of 10,000 videos, what a viewing pays narrows the videos it could be no more in channel mode than in online mode (grouped by viewing; a viewing cut short, request by request)', async () => {
           cmp = await compare(appSizing());
@@ -828,13 +852,18 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
               lines.push(row(`channel, fixed, paid up (${roundUp}), ${end}`, anonymitySets(cat, 'channel', end, rules, { segments: CHANNEL_SEGMENTS, fixed: true, roundUp })));
               await breathe();
             }
-          // What the key server sweeping later (not at the close) would buy (not built).
-          for (const end of ['end', 'left'] as const) {
-            lines.push(row(`channel, fixed, swept later, ${end}`, anonymitySets(cat, 'channel', end, rules, { segments: CHANNEL_SEGMENTS, fixed: true, sweepLater: true })));
-            await breathe();
-          }
+          // What sweeping at the close (as the key server did until 2026-12-23) gave: the sweep, right after the close,
+          // shows the key server's part exactly. The rows above are swept later (built).
+          const once = await sweptAtOnce();
+          for (const end of ['end', 'left'] as const) lines.push(row(`channel, fixed, swept at once (before), ${end}`, once[end].channel), `      swept at once: narrower than online for ${once[end].unitWorse}% of viewings request by request`);
           console.log(`    anonymity sets (videos of 10,000 the mint cannot tell apart):\n${lines.join('\n')}`);
           assert.deepEqual(Object.fromEntries(Object.entries(cmp).map(([e, c]) => [e, c.groupedWorse])), { end: 0, left: 0, given: 0 }, 'grouped by viewing: no viewing narrower than online');
+          // The key server's later sweep (built 2026-12-23): request by request, no viewing narrower than when it swept
+          // at once, and the narrowest less narrow (what is left: the "open" todo below).
+          for (const end of ['end', 'left'] as const) {
+            assert.ok(cmp[end].channel.perUnit.every((n, i) => n >= once[end].channel.perUnit[i]!), `${end}: a viewing narrower swept later than at once`);
+            assert.ok(summarise(cmp[end].channel.perUnit, cmp[end].channel.weights).p10 > summarise(once[end].channel.perUnit, once[end].channel.weights).p10, `${end}: p10 no larger swept later`);
+          }
           assert.equal(cmp.given.unitWorse, 0, 'a viewing cut short (given away), request by request: no narrower than online');
         });
 
@@ -884,10 +913,31 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
             for (const t of ['A', 'B']) assert.ok(like(me, t) >= leastAlike(t), `(c) ${t}: its whole viewing is less like the others' than any ordinary viewer's`);
           });
 
-        it('amounts (a), open: request by request, a channel that ends below its capacity shows the mint how many keys it sold (the close and the key server\'s sweep)', { todo: 'inherent to closing at the balance: hidden only by paying up to the capacity, or by a mint that hides amounts; a later sweep narrows it less' }, async () => {
-          cmp ??= await compare(appSizing());
-          assert.deepEqual({ end: cmp.end.unitWorse, left: cmp.left.unitWorse }, { end: 0, left: 0 });
-        });
+        it(
+          "amounts (a), open: request by request, a channel that ends below its capacity shows the mint something of how many keys it sold (its close; no longer the key server's sweep)",
+          { todo: 'inherent to closing at the balance: hidden only by paying up to the capacity, or by a mint that hides amounts. Since 2026-12-23 the key server sweeps later, so only the close shows it, split into outputs with the change' },
+          async () => {
+            cmp ??= await compare(appSizing());
+            const once = await sweptAtOnce();
+            // The improvement (built 2026-12-23: the key server sweeps its part later, at its own moment): the mint
+            // can no longer tie the sweep, which shows the key server's part exactly, to the close by timing.
+            const sets = (end: 'end' | 'left') => ({ later: summarise(cmp[end].channel.perUnit, cmp[end].channel.weights), now: summarise(once[end].channel.perUnit, once[end].channel.weights) });
+            for (const end of ['end', 'left'] as const) {
+              const { later, now } = sets(end);
+              console.log(`    ${end}, request by request: swept later, median ${later.median}, p10 ${later.p10}, ${cmp[end].unitWorse}% narrower than online; swept at once, median ${now.median}, p10 ${now.p10}, ${once[end].unitWorse}%`);
+              assert.ok(cmp[end].channel.perUnit.every((n, i) => n >= once[end].channel.perUnit[i]!), `${end}: no viewing narrower than when swept at once`);
+              assert.ok(later.p10 > now.p10, `${end}: the narrowest viewings less narrow (p10 ${later.p10} against ${now.p10})`);
+              assert.ok(cmp[end].unitWorse <= once[end].unitWorse, `${end}: no more viewings narrower than online`);
+            }
+            // Watched to the end: the median set three times larger (measured 1,004 against 317), every viewing still
+            // narrower than online. Left in the app: the median is unchanged (2,378), fewer viewings narrower than
+            // online (measured 84.9% against 87.8%).
+            assert.ok(sets('end').later.median >= 3 * sets('end').now.median, `end: median ${sets('end').later.median} against ${sets('end').now.median}`);
+            assert.ok(cmp.left.unitWorse < once.left.unitWorse, `left: ${cmp.left.unitWorse}% against ${once.left.unitWorse}%`);
+            // What is left open: the close itself still narrows some viewings below online.
+            assert.deepEqual({ end: cmp.end.unitWorse, left: cmp.left.unitWorse }, { end: 0, left: 0 });
+          },
+        );
       }
     } else {
       // ---------------------------------------------------------------- keyset games (a mint with two active keysets)

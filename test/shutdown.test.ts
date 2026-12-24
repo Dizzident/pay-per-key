@@ -72,7 +72,7 @@ describe('shutting down with work in flight (needs the test mint)', { skip: !min
   });
   const keyUrl = (ks: { url: string }, i: number) => `${ks.url}/content/${video.contentId}/key/${i}`;
   const start = (stateFile: string, more: Partial<Parameters<typeof startKeyServer>[0]> = {}) =>
-    startKeyServer({ outDir: root, mintUrl: MINT, stateFile, ohttp: false, referralEpochSec: 0, locked: { privkey: creator.sk, minLockSeconds: 600 }, channels: { privkey: newSecpKey().sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000 }, ...more });
+    startKeyServer({ outDir: root, mintUrl: MINT, stateFile, ohttp: false, referralEpochSec: 0, locked: { privkey: creator.sk, minLockSeconds: 600 }, channels: { privkey: newSecpKey().sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000, sweepDelaySec: [0, 0] }, ...more }); // swept at the close (a pending sweep kept across a restart: channel-decisions.test.ts)
 
   it('close() waits for the locked-proof flush its timer started; the redeemed proofs are in the purse, and nothing rejects', async () => {
     rejections.length = 0;

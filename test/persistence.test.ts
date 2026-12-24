@@ -26,7 +26,7 @@ test('a key server restart loses no money and reopens no replays', async (t) => 
   const stateFile = join(out, 'state.db');
   let crash = false;
   const start = () =>
-    startKeyServer({ outDir: out, mintUrl: MINT, stateFile, crashAfterMintOnce: crash, log: process.env.PPK_LOG ? (m) => console.log(`  [ks] ${m}`) : undefined, locked: { privkey: creator.sk, batchSize: 1000, minLockSeconds: 600 }, channels: { minLifetime: 1, checkMs: 3_600_000 }, referralEpochSec: 0 }); // commission visible at once (epochs: sites.test.ts)
+    startKeyServer({ outDir: out, mintUrl: MINT, stateFile, crashAfterMintOnce: crash, log: process.env.PPK_LOG ? (m) => console.log(`  [ks] ${m}`) : undefined, locked: { privkey: creator.sk, batchSize: 1000, minLockSeconds: 600 }, channels: { minLifetime: 1, checkMs: 3_600_000, sweepDelaySec: [0, 0] }, referralEpochSec: 0 }); // commission visible at once (epochs: sites.test.ts); swept at the close, so the crash below comes in it (a crash in a later sweep: channel-decisions.test.ts)
   let ks = await start();
   t.after(async () => {
     await ks.close().catch(() => undefined);

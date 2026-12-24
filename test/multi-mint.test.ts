@@ -111,7 +111,7 @@ test('a key server takes tokens and channels at two mints, keeps them apart, cap
   const creator = newSecpKey();
   const stateFile = join(out, 'state.db');
   const start = (extra: Partial<Parameters<typeof startKeyServer>[0]> = {}) =>
-    startKeyServer({ outDir: out, mintUrl: A, mints: [B], stateFile, log, locked: { privkey: creator.sk, batchSize: 1000 }, channels: { minLifetime: 1, checkMs: 3_600_000 }, ...extra });
+    startKeyServer({ outDir: out, mintUrl: A, mints: [B], stateFile, log, locked: { privkey: creator.sk, batchSize: 1000 }, channels: { minLifetime: 1, checkMs: 3_600_000, sweepDelaySec: [0, 0] }, ...extra }); // swept at the close: the purses are checked right after (sweeping later: channel-decisions.test.ts)
   let ks = await start();
   t.after(async () => {
     await ks.close().catch(() => undefined);

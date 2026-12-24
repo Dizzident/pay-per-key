@@ -24,6 +24,9 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { Wallet } from '@cashu/cashu-ts';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex } from '../src/lib/iso.ts';
 import { generateCreatorKeys } from '../src/lib/crypto.ts';
@@ -32,6 +35,9 @@ import { startKeyServer } from '../src/lib/keyserver.ts';
 import { startSeeder } from '../src/lib/seeder.ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { ChannelPayer } from '../src/lib/channel-payer.ts';
+import { startChannelReceiver } from '../src/lib/channel-receiver.ts';
+import { StateDb } from '../src/lib/state-db.ts';
+import { startWatchtower } from '../src/tube/watchtower.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
 import { pubkeyOf, sign } from '../src/tube/nostr.ts';
 import { startOhttpRelay } from '../src/lib/ohttp-relay.ts';
@@ -455,5 +461,195 @@ describe('channel decisions (needs the test mint)', { skip: !mintUp && `no mint 
       inner.settleNow = settleNow;
     }
     assert.equal(payer.list().find((c) => c.channelId === a), undefined, 'checked and forgotten');
+  });
+
+  // ---------------------------------------------------------------- amounts (a): sweeping later
+
+  describe('amounts (a): the key server sweeps its part of each close later, alone', () => {
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const until = async (cond: () => boolean, ms: number, what: string) => {
+      for (const end = Date.now() + ms; !cond(); await sleep(50)) assert.ok(Date.now() < end, what);
+    };
+
+    it('a key server (by default): a close is not followed by its sweep; its part waits, kept, 10 minutes to 12 hours', async () => {
+      const ks = await keyServer();
+      const v = await video(ks);
+      const payer = await payerWith(40);
+      for (let i = 0; i < 3; i++) {
+        const url = `${ks.url}/content/${v.contentId}/key/${i}`;
+        const p = await payer.pay(ks.url, 1, { capacity: 16, lifetime: 3600, scope: 'v' }, new URL(url).pathname);
+        assert.equal((await fetch(url, { headers: { 'X-PPK-Channel': p.header } })).status, 200);
+      }
+      const purse = ks.purse();
+      const swaps = ks.stats.mintRedemptions;
+      const t0 = Date.now();
+      assert.equal((await payer.settle(undefined, { scope: 'v' })).closed, 1, 'the viewer settled (its change swept back)');
+      await sleep(1000);
+      assert.deepEqual({ purse: ks.purse() - purse, swaps: ks.stats.mintRedemptions - swaps }, { purse: 0, swaps: 1 }, 'only the close went to the mint: no sweep of the key server’s 3 sat after it');
+      const pending = ks.pendingSweeps();
+      assert.equal(pending.length, 1);
+      assert.ok(pending[0]!.amount >= 3, `its part waits: ${pending[0]!.amount} sat`);
+      assert.ok(pending[0]!.due >= t0 + 600_000 && pending[0]!.due <= Date.now() + 43_200_000, `due ${Math.round((pending[0]!.due - t0) / 60_000)} min after the close`);
+    });
+
+    it("a channel the watchtower would watch for a fee the key server has no float for is watched once float comes in (income from channels now comes later)", async () => {
+      const tower = await startWatchtower({ name: 'tower', dir: join(root, 'tower-float'), mintUrl: MINT, fee: 1, checkMs: 3_600_000 });
+      try {
+        const ks = await keyServer({ watchtower: { url: tower.url, accountSk: newSecpKey().sk, everyMs: 3_600_000, idleSec: 0 } });
+        const v = await video(ks);
+        const watching = async () => ((await (await fetch(`${tower.url}/tower/info`)).json()) as { watching: number }).watching;
+        const payer = await payerWith(40);
+        for (let i = 0; i < 2; i++) {
+          const url = `${ks.url}/content/${v.contentId}/key/${i}`;
+          const p = await payer.pay(ks.url, 1, { capacity: 16, lifetime: 3600, scope: 'v' }, new URL(url).pathname);
+          assert.equal((await fetch(url, { headers: { 'X-PPK-Channel': p.header } })).status, 200);
+        }
+        assert.equal(ks.purse(), 0, '(precondition) no float: the purse is empty');
+        await ks.uploadToTower();
+        assert.equal(await watching(), 0, 'not watched: no float for the fee');
+        // Float comes in (here a key bought with a plain token; for a key server paid by channels, a later sweep).
+        const { token } = await payer.wallet.pay(4);
+        assert.equal((await fetch(`${ks.url}/content/${v.contentId}/key/2`, { headers: { 'X-Cashu': token } })).status, 200);
+        assert.ok(ks.purse() >= 1);
+        await ks.uploadToTower();
+        assert.equal(await watching(), 1, 'watched now: the fee is paid from the float');
+        await payer.settle(undefined, { scope: 'v' });
+      } finally {
+        await tower.close();
+      }
+    });
+
+    it('a crash in a later sweep (the mint swapped, nothing saved) loses nothing: the restarted key server has the money', async () => {
+      const stateFile = join(root, 'sweep-crash.db');
+      const sk = newSecpKey().sk;
+      const start = (crash: boolean) =>
+        startKeyServer({ outDir: root, mintUrl: MINT, stateFile, ohttp: false, crashAfterMintOnce: crash, channels: { privkey: sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000, sweepDelaySec: [1, 1] } });
+      let ks = await start(true);
+      try {
+        const v = await video(ks);
+        const payer = await payerWith(40);
+        for (let i = 0; i < 3; i++) {
+          const url = `${ks.url}/content/${v.contentId}/key/${i}`;
+          const p = await payer.pay(ks.url, 1, { capacity: 16, lifetime: 3600, scope: 'v' }, new URL(url).pathname);
+          assert.equal((await fetch(url, { headers: { 'X-PPK-Channel': p.header } })).status, 200);
+        }
+        const purse = ks.purse();
+        assert.equal((await payer.settle(undefined, { scope: 'v' })).closed, 1);
+        const amount = ks.pendingSweeps()[0]!.amount;
+        // The sweep runs a second later and "crashes" once the mint has answered: its outputs are spent, nothing saved.
+        await until(() => ks.pendingSweeps().length === 0, 10_000, 'the sweep ran');
+        assert.equal(ks.purse(), purse, 'the crash: nothing in the purse yet');
+        await ks.close();
+        ks = await start(false);
+        assert.ok(ks.purse() - purse >= amount - 1, `restored at start-up (deterministic outputs): +${ks.purse() - purse} of ${amount} sat`);
+        assert.deepEqual(ks.pendingSweeps(), [], 'and not swept again');
+      } finally {
+        await ks.close();
+      }
+    });
+
+    /** A bare receiver selling items at 1 sat each (as a key server sells keys), with a db, its sweeps recorded. */
+    async function seller(sk: string, dbFile: string, delay: [number, number]) {
+      const w = new Wallet(MINT, { unit: 'sat' });
+      await w.loadMint();
+      const db = new StateDb(dbFile);
+      const stats = { channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0, mintRedemptions: 0, rejected: 0 };
+      const swept: { start: number; end: number; amount: number; net: number }[] = [];
+      const closedAt = new Map<string, number>();
+      const rcv = startChannelReceiver({
+        wallet: w, mintUrl: MINT, unit: 'sat', privkey: sk, stats, db, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000, sweepDelaySec: delay,
+        collect: async (proofs, privkey) => {
+          const start = Date.now();
+          const got = await w.receive(proofs as never, { privkey });
+          const net = got.reduce((t, p) => t + p.amount.toNumber(), 0);
+          swept.push({ start, end: Date.now(), amount: proofs.reduce((t, p) => t + p.amount.toNumber(), 0), net });
+          return net;
+        },
+        onClosed: (id) => closedAt.set(id, Date.now()),
+        log: () => undefined,
+      });
+      const server = createServer(async (req, res) => {
+        const path = new URL(req.url ?? '/', 'http://x').pathname;
+        const send = (status: number, body: string | Uint8Array, headers: Record<string, string> = {}) => void (res.writeHead(status, headers), res.end(body));
+        if (path.startsWith('/channel/') && (await rcv.route(req, path, send))) return;
+        const m = /^\/item\/(\d+)$/.exec(path);
+        const header = req.headers['x-ppk-channel'];
+        if (!m || typeof header !== 'string') return send(402, 'payment required');
+        const paid = await rcv.pay(header, path, m[1]!, 1);
+        send(paid.error === undefined ? 200 : 400, paid.error ?? 'ok');
+      });
+      await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const close = async () => {
+        await rcv.stop();
+        server.closeAllConnections();
+        await new Promise((r) => server.close(r));
+        db.close();
+      };
+      return { url, rcv, swept, closedAt, close };
+    }
+    /** A viewer buys `n` items over one 16-sat channel (scope 'v'); returns its payer and the channel's id. */
+    async function buyItems(url: string, n: number) {
+      const payer = await payerWith(40);
+      for (let i = 0; i < n; i++) {
+        const p = await payer.pay(url, 1, { capacity: 16, lifetime: 3600, scope: 'v' }, `/item/${i}`);
+        assert.equal((await fetch(`${url}/item/${i}`, { headers: { 'X-PPK-Channel': p.header } })).status, 200);
+      }
+      return { payer, id: payer.list()[0]!.channelId };
+    }
+
+    it("two viewings settled together: each channel's part swept alone (its own swap), at its own moment after its close, one at a time", async () => {
+      const s = await seller(newSecpKey().sk, join(root, 'sweep-alone.db'), [1, 4]);
+      try {
+        const a = await buyItems(s.url, 3);
+        const b = await buyItems(s.url, 5);
+        await Promise.all([a.payer.settle(undefined, { scope: 'v' }), b.payer.settle(undefined, { scope: 'v' })]);
+        assert.equal(s.swept.length, 0, 'nothing swept at the closes');
+        const pending = s.rcv.pendingSweeps();
+        assert.deepEqual(pending.map((p) => p.channelId).sort(), [a.id, b.id].sort(), 'both parts wait');
+        await until(() => s.swept.length === 2, 15_000, 'both swept within the delay');
+        await sleep(300);
+        assert.equal(s.swept.length, 2, 'two sweeps: one per channel, never together');
+        assert.deepEqual(s.swept.map((x) => x.amount).sort((x, y) => x - y), pending.map((p) => p.amount).sort((x, y) => x - y), 'each sweep took exactly one channel’s part');
+        const [first, second] = [...s.swept].sort((x, y) => x.start - y.start);
+        assert.ok(second!.start >= first!.end, 'one at a time');
+        const closed = Math.min(s.closedAt.get(a.id)!, s.closedAt.get(b.id)!);
+        assert.ok(first!.start - closed >= 900, `the first came ${first!.start - closed} ms after the closes`);
+        assert.deepEqual(s.rcv.pendingSweeps(), [], 'nothing left to sweep');
+        assert.ok(s.swept.every((x) => x.net > 0), 'the money is in the wallet');
+      } finally {
+        await s.close();
+      }
+    });
+
+    it('a pending sweep survives a restart (kept in the db); one found overdue gets a fresh delay', async () => {
+      const sk = newSecpKey().sk;
+      const file = join(root, 'sweep-restart.db');
+      const first = await seller(sk, file, [2, 2]);
+      let amount: number;
+      try {
+        await (await buyItems(first.url, 3)).payer.settle(undefined, { scope: 'v' });
+        assert.equal(first.swept.length, 0, 'not swept at the close');
+        const pending = first.rcv.pendingSweeps();
+        assert.equal(pending.length, 1);
+        amount = pending[0]!.amount;
+      } finally {
+        await first.close(); // stopped before it was due
+      }
+      assert.equal(first.swept.length, 0, 'not swept before the stop');
+      await sleep(2500); // now overdue
+      const t0 = Date.now();
+      const again = await seller(sk, file, [1, 1]);
+      try {
+        assert.deepEqual(again.rcv.pendingSweeps().map((p) => p.amount), [amount], 'restored from the db');
+        const due = again.rcv.pendingSweeps()[0]!.due;
+        assert.ok(due >= t0 + 1000 && due <= Date.now() + 2000, `overdue: a fresh delay of 1 to 2 s (${due - t0} ms)`);
+        await until(() => again.swept.length === 1, 10_000, 'swept after the restart');
+        assert.equal(again.swept[0]!.amount, amount);
+        assert.deepEqual(again.rcv.pendingSweeps(), []);
+      } finally {
+        await again.close();
+      }
+    });
   });
 });

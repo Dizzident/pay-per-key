@@ -115,7 +115,8 @@ describe('channels under attack and failure (needs a local test mint)', { skip: 
     const start = () =>
       startKeyServer({
         outDir: out, mintUrl: MINT, stateFile, log: log('ks'),
-        channels: { privkey: creator.sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000, closeMarginSec: 2, watchtower: { url: tower.url, accountSk, everyMs: 3_600_000, leadSec: 22 } },
+        // Its part of a close is swept 1 to 2 s later (standing for the default 10 minutes to 12 hours).
+        channels: { privkey: creator.sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000, closeMarginSec: 2, sweepDelaySec: [1, 2], watchtower: { url: tower.url, accountSk, everyMs: 3_600_000, leadSec: 22 } },
       });
     let ks = await start();
     ksUrl = ks.url;
@@ -157,7 +158,12 @@ describe('channels under attack and failure (needs a local test mint)', { skip: 
     await ks.checkChannelOutputs();
     const st = (await (await fetch(`${ks.url}/channel/${ch!.channelId}`)).json()) as { closed: { balance: number; executed: boolean } | null };
     assert.equal(st.closed?.balance, 2, 'recorded as closed at the balance the tower held');
+    // Its outputs are swept later, as any close's are (amounts (a)): kept until then, then in the purse.
+    assert.deepEqual(ks.pendingSweeps().map((p) => [p.channelId, p.amount >= 2]), [[ch!.channelId, true]], 'recovered, to sweep later');
+    assert.equal(ks.purse(), before, 'not swept at once');
+    for (const deadline = Date.now() + 10_000; ks.purse() === before; await new Promise((r) => setTimeout(r, 100))) assert.ok(Date.now() < deadline, 'swept within its delay');
     assert.ok(ks.purse() - before >= 1, `the 2 sat reached the purse (+${ks.purse() - before})`);
+    assert.deepEqual(ks.pendingSweeps(), []);
     // And the viewer gets its change back too, from the mint.
     const w0 = wallet.balance;
     assert.equal((await payer.settle()).closed, 1); // (the key server came back on another port: the mint has what we need)

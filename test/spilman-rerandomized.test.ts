@@ -246,7 +246,9 @@ describe('key server and watchtower on a NUT-03 #463 mint', { skip }, () => {
   });
 
   it('a payer who pre-signs a commitment output is no threat: not flagged, the close pays the key server', async (t) => {
-    const ks = await startKeyServer({ outDir: out, mintUrl: MINT, stateFile: ':memory:', log: log('ks'), channels: { privkey: creator.sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000, maxUnverifiedIncrease: 0 } });
+    // The key servers here sweep at the close (sweepDelaySec [0, 0]): their purses are checked right after it. Sweeping
+    // later is checked in test/channel-decisions.test.ts and, after a watchtower's close, test/channel-guard.test.ts.
+    const ks = await startKeyServer({ outDir: out, mintUrl: MINT, stateFile: ':memory:', log: log('ks'), channels: { privkey: creator.sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000, maxUnverifiedIncrease: 0, sweepDelaySec: [0, 0] } });
     t.after(() => ks.close());
     ksUrl = ks.url;
     const offer = (await (await fetch(`${ks.url}/channel/info`)).json()) as ChannelOffer;
@@ -281,7 +283,7 @@ describe('key server and watchtower on a NUT-03 #463 mint', { skip }, () => {
   });
 
   it('closeAbove leaves rerandomized channels alone unless capRerandomized; requireRerandomized offers only that mode', async (t) => {
-    const ks = await startKeyServer({ outDir: out, mintUrl: MINT, stateFile: ':memory:', log: log('ks'), channels: { privkey: creator.sk, minLifetime: 1, checkMs: 3_600_000, closeAbove: 2 } });
+    const ks = await startKeyServer({ outDir: out, mintUrl: MINT, stateFile: ':memory:', log: log('ks'), channels: { privkey: creator.sk, minLifetime: 1, checkMs: 3_600_000, closeAbove: 2, sweepDelaySec: [0, 0] } });
     t.after(() => ks.close());
     ksUrl = ks.url;
     const payer = await ChannelPayer.load(wallet);
@@ -292,7 +294,7 @@ describe('key server and watchtower on a NUT-03 #463 mint', { skip }, () => {
     assert.equal(ks.stats.channelsClosed, 0, 'not closed at 2: a rerandomized close cannot be blocked');
     assert.equal((await payer.settle(ks.url)).closed, 1);
 
-    const capped = await startKeyServer({ outDir: out, mintUrl: MINT, stateFile: ':memory:', log: log('ks2'), channels: { privkey: newSecpKey().sk, minLifetime: 1, checkMs: 3_600_000, closeAbove: 2, capRerandomized: true, requireRerandomized: true } });
+    const capped = await startKeyServer({ outDir: out, mintUrl: MINT, stateFile: ':memory:', log: log('ks2'), channels: { privkey: newSecpKey().sk, minLifetime: 1, checkMs: 3_600_000, closeAbove: 2, capRerandomized: true, requireRerandomized: true, sweepDelaySec: [0, 0] } });
     t.after(() => capped.close());
     ksUrl = capped.url;
     assert.deepEqual(((await (await fetch(`${capped.url}/channel/info`)).json()) as ChannelOffer).commitment_modes, ['rerandomized']);
@@ -310,7 +312,7 @@ describe('key server and watchtower on a NUT-03 #463 mint', { skip }, () => {
     const start = (closeMarginSec = 2) =>
       startKeyServer({
         outDir: out, mintUrl: MINT, stateFile, log: log('ks'),
-        channels: { privkey: creator.sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000, closeMarginSec, watchtower: { url: tower.url, accountSk, everyMs: 3_600_000, leadSec: 22 } },
+        channels: { privkey: creator.sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000, closeMarginSec, watchtower: { url: tower.url, accountSk, everyMs: 3_600_000, leadSec: 22 }, sweepDelaySec: [0, 0] },
       });
     let ks = await start();
     ksUrl = ks.url;

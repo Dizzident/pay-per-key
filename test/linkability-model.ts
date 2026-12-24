@@ -628,10 +628,14 @@ export type Ending = 'end' | 'left' | 'given';
  * exactly that many keys' worth (else the rest of the video, at most that).
  * `roundUp` (catalogue only, not built): a channel closed below its capacity
  * is paid up to the next power of two keys ('pow2') or in full ('full').
- * `sweepLater` (catalogue only, not built): the key server sweeps its part
- * of a close at some later moment, not at once, so the mint cannot tie the
+ * `sweepLater` (built 2026-12-23: the key server's default,
+ * `channels.sweepDelaySec`): the key server sweeps its part of a close at a
+ * later random moment of its own, not at once, so the mint cannot tie the
  * sweep (which shows the key server's part exactly) to the close by timing;
- * the close alone shows only the sum of both parts, split into outputs.
+ * the close alone shows only the sum of both parts, split into outputs. A
+ * full channel's close it sweeps at once when it closes it to raise cash
+ * (`closeIdle`); that sweep shows nothing its close does not (the whole
+ * capacity is the key server's), so the model counts it the same.
  */
 export interface Sizing {
   segments: number;

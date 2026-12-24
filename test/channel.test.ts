@@ -57,8 +57,10 @@ for (const [MINT, unit, price] of [
     const keyUrl = (i: number, server = ks.url) => `${server}/content/${pkg.contentId}/key/${i}`;
     const buy = (i: number, header: string, server = ks.url) => fetch(keyUrl(i, server), { headers: { 'X-PPK-Channel': header } });
     const hex = async (r: Response) => Buffer.from(await r.arrayBuffer()).toString('hex');
+    // Swept at the close (sweepDelaySec [0, 0]): this file checks the protocol's swaps and balances as they happen. The
+    // key server's default, sweeping later, is checked in test/channel-decisions.test.ts ("amounts (a)").
     const startKs = (channels: Parameters<typeof startKeyServer>[0]['channels'] = {}) =>
-      startKeyServer({ outDir: out, mintUrl: MINT, unit, stateFile: ':memory:', channels: { privkey: creator.sk, minLifetime: 1, checkMs: 3_600_000, ...channels } });
+      startKeyServer({ outDir: out, mintUrl: MINT, unit, stateFile: ':memory:', channels: { privkey: creator.sk, minLifetime: 1, checkMs: 3_600_000, sweepDelaySec: [0, 0], ...channels } });
 
     /** A channel opened by hand (no ChannelPayer): defined from the offer and funded, not yet announced. */
     const fundedChannel = async (server: string, capacity: number, lifetime = 3600) => {
