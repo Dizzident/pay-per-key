@@ -288,10 +288,14 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       stats.commissionCreditedMsat += msat;
     };
     /**
-     * The site that referred each channel's viewer, and its percent, from the
-     * channel's first paid key: a close that keeps more than the keys sold (a
-     * viewing cut short gives the rest of its channel away, maybe after the page
-     * is gone) credits the site its share of that too. Kept until the close.
+     * The site that referred each channel's viewer, and its percent: a close
+     * that keeps more than the keys sold (a viewing cut short gives the rest
+     * of its channel away, maybe after the page is gone) credits the site its
+     * share of that too. Written from the channel's first paid key, and held
+     * only while every paid key on the channel allows it (audit S2): the
+     * lowest percent seen; 0 (no share) once a key names another site or
+     * none, or comes from a video whose terms exclude this site. Kept until
+     * the close.
      */
     const channelReferral = db.table<{ referrer: string; percent: number }>('channel-referral');
     /** Auth events already accepted (by id), kept until they are too old to be accepted anyway: each is good for one claim. */
@@ -416,7 +420,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
                 if (!ref) return;
                 channelReferral.delete(id);
                 const surplus = c.balance - c.consumed;
-                if (surplus <= 0) return;
+                if (surplus <= 0 || !(ref.percent > 0) || !ref.referrer) return;
                 const msat = Math.floor((surplus * 1000 * ref.percent) / 100);
                 creditReferrer(ref.referrer, msat);
                 log(`credited ${msat} msat (${ref.percent}%) to referring site ${ref.referrer.slice(0, 8)} on ${surplus} ${unit} closed beyond the keys sold`);
@@ -730,15 +734,22 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       const referrer = String(req.headers['x-ppk-referrer'] ?? '');
       const asked = Number(req.headers['x-ppk-commission'] ?? 0);
       const terms = content.terms.commission;
-      if (!retry && /^[0-9a-f]{64}$/.test(referrer) && asked > 0 && terms && terms.max > 0 && (!terms.sites?.length || terms.sites.includes(referrer))) {
-        const percent = Math.min(asked, terms.max);
+      const allowed = /^[0-9a-f]{64}$/.test(referrer) && asked > 0 && !!terms && terms.max > 0 && (!terms.sites?.length || terms.sites.includes(referrer));
+      const percent = allowed ? Math.min(asked, terms!.max) : 0;
+      if (!retry && allowed) {
         const msat = Math.floor((seg.price * 1000 * percent) / 100);
         creditReferrer(referrer, msat);
-        // Paid by channel: the rest of the channel, if it closes above what was sold, is shared the same way.
-        const chId = typeof channelHeader === 'string' ? parsePaymentHeader(channelHeader)?.channel_id : undefined;
-        if (chId && !channelReferral.has(chId)) channelReferral.put(chId, { referrer, percent }, Math.floor(Date.now() / 1000) + 7 * 86_400);
         extra['X-PPK-Commission-Credited'] = String(msat);
         log(`credited ${msat} msat (${percent}%) to referring site ${referrer.slice(0, 8)}`);
+      }
+      // Paid by channel: the rest of the channel, if its payer gives it away, is shared the same way, but only while
+      // every key paid on the channel allows it (audit S2): the lowest percent seen, and none once a key names another
+      // site, comes from a video whose terms exclude this one, or names none. (A retry is not a sale: it changes nothing.)
+      const chId = !retry && typeof channelHeader === 'string' ? parsePaymentHeader(channelHeader)?.channel_id : undefined;
+      if (chId) {
+        const was = channelReferral.get(chId);
+        const next = !was ? { referrer: allowed ? referrer : '', percent } : was.percent > 0 && allowed && was.referrer === referrer ? { referrer, percent: Math.min(was.percent, percent) } : { referrer: was.referrer, percent: 0 };
+        if (!was || next.percent !== was.percent) channelReferral.put(chId, next, Math.floor(Date.now() / 1000) + 7 * 86_400);
       }
 
       let keyBytes = Buffer.from(key, 'hex');
