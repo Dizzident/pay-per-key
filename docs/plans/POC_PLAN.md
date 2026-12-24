@@ -90,6 +90,7 @@ Tracking conventions: ✅ done (with date), 🔄 in progress, ⏳ not started.
 - ✅ ppk·tube: discovers offers, posts wanted notes, shows bandwidth in the ledger and seeders on the network page. The demo runs two seedboxes; `--mirror-capacity` makes its mirrors busy past a rate.
 - ✅ Tests: `test/seeder.test.ts`; `scripts/seed-smoke.ts` (13 browser checks); `scripts/swarm-sim.ts` (a demand wave).
 - ✅ Designed, not built: a watchtower (needs separate hot channel and cold payout keys) and key-release agents with split keys.
+- ✅ Token-paid seeders (2026-12-23, review R4): a seeder also takes a fresh ecash token per segment, redeemed before it serves; a Per-segment viewer may turn on buying from seeders that way, never by channel. Opt-in, because the mint learns which seeder was paid (SEEDING.md, "Token-paid seeders"). Tests: `test/token-seeder.test.ts`, `test/linkability.test.ts`; `scripts/seed-smoke.ts --online`.
 
 ## Phase 9: Paid backups ✅ COMPLETED (2026-12-21)
 - ✅ Erasure coding (`src/lib/erasure.ts`, systematic Reed–Solomon over GF(256)) and Merkle chunk proofs (`src/lib/merkle.ts`).

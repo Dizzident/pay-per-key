@@ -664,16 +664,33 @@ function closedAt(bought: number, capacity: number, price: number, roundUp: Sizi
 }
 
 /**
+ * An `online` viewing whose free mirrors were busy, so that it bought a share
+ * of its segments from a paid seeder with a token each (docs/SEEDING.md): the
+ * seeder's price per segment, and the share of the viewing's segments bought
+ * from it (rounded up). The mint is taken to tell the seeder's redemptions
+ * from the key server's (each redeems on its own connection), the most it
+ * could: they are counted apart, as "seed <token>".
+ */
+export interface Seeded {
+  price: number;
+  share: number;
+}
+
+/**
  * A viewing of `v` that bought its first `keys` keys and ended as `end`,
  * from what the mint sees (the strings of `viewingAmounts`): `units`, the
- * distinct requests (a channel's close; a key's token), and `key`, all of
- * them together (what the mint learns if it can group the viewing's
- * requests, by timing). `extra`: keys paid beyond those bought (`roundUp`).
+ * distinct requests (a channel's close; a key's token; a seeder's token), and
+ * `key`, all of them together (what the mint learns if it can group the
+ * viewing's requests, by timing). `extra`: keys paid beyond those bought
+ * (`roundUp`). `seeded`: an `online` viewing that bought segments from a
+ * paid seeder with tokens.
  */
-export function viewingObservation(mode: 'online' | 'channel', v: Video, keys: number, end: Ending, rules: AmountRules, sizing: Sizing, cache = new Map<string, string[]>()) {
+export function viewingObservation(mode: 'online' | 'channel', v: Video, keys: number, end: Ending, rules: AmountRules, sizing: Sizing, cache = new Map<string, string[]>(), seeded?: Seeded) {
   if (mode === 'online') {
     const unit = `pay ${tokenTotal(v.price, rules)}`;
-    return { units: [unit], key: `${unit} x${keys}`, extra: 0 };
+    if (!seeded) return { units: [unit], key: `${unit} x${keys}`, extra: 0 };
+    const bytes = `seed ${tokenTotal(seeded.price, rules)}`;
+    return { units: [unit, bytes], key: `${unit} x${keys}|${bytes} x${Math.ceil(seeded.share * keys)}`, extra: 0 };
   }
   const close = (c: number, b: number) => {
     const k = `${c}/${b}`;
@@ -706,8 +723,9 @@ export function viewingObservation(mode: 'online' | 'channel', v: Video, keys: n
  * proofs' locktime (the channel's expiry: the key server's time when it was
  * set up, plus its lifetime). So the catalogue counts them with the viewing.
  */
-export function predictAmounts(mode: 'online' | 'channel', v: Video, keys: number, end: Ending, rules: AmountRules, sizing: Sizing, opts: { later?: boolean } = {}): string[] {
-  if (mode === 'online') return Array.from({ length: keys }, () => `pay ${tokenTotal(v.price, rules)}`);
+export function predictAmounts(mode: 'online' | 'channel', v: Video, keys: number, end: Ending, rules: AmountRules, sizing: Sizing, opts: { later?: boolean; seeder?: { price: number; segments: number } } = {}): string[] {
+  // (A seeder's redemptions are "pay" here, as `viewingAmounts` records them: the recording cannot tell who redeemed.)
+  if (mode === 'online') return [...Array.from({ length: keys }, () => `pay ${tokenTotal(v.price, rules)}`), ...Array.from({ length: opts.seeder?.segments ?? 0 }, () => `pay ${tokenTotal(opts.seeder!.price, rules)}`)].sort();
   const o = viewingObservation(mode, v, keys, end, rules, sizing) as ReturnType<typeof viewingObservation> & { full: number; fullUnits: string[]; last: string[] };
   if (end === 'given' && !opts.later) return o.extra > 0 ? [...o.last].sort() : [];
   return [...Array.from({ length: o.full }, () => o.fullUnits).flat(), ...o.last].sort();
@@ -760,8 +778,11 @@ export function catalogue(n = 10_000, seed = 7): Video[] {
  * of all its requests together (the mint grouping them by timing, as the
  * linkability model assumes within one activity). Viewings are in the same
  * order for every mode and sizing, so two runs compare viewing by viewing.
+ * `seeded`: every viewing bought that share of its segments from a paid
+ * seeder with tokens (`online` only), and is compared with the others that
+ * did: which videos are seeded at all is not an amount (docs/SEEDING.md).
  */
-export function anonymitySets(videos: Video[], mode: 'online' | 'channel', end: Ending, rules: AmountRules, sizing: Sizing) {
+export function anonymitySets(videos: Video[], mode: 'online' | 'channel', end: Ending, rules: AmountRules, sizing: Sizing, seeded?: Seeded) {
   const cache = new Map<string, string[]>();
   type Count = { n: number; last: number };
   const units: Count[][] = [];
@@ -783,7 +804,7 @@ export function anonymitySets(videos: Video[], mode: 'online' | 'channel', end: 
   videos.forEach((v, vi) => {
     const first = end === 'end' ? v.segments : 1;
     for (let k = first; k <= v.segments; k++) {
-      const o = viewingObservation(mode, v, k, end, rules, sizing, cache);
+      const o = viewingObservation(mode, v, k, end, rules, sizing, cache, seeded);
       units.push(o.units.map((u) => add(byUnit, u, vi)));
       keys.push(add(byKey, o.key, vi));
       weights.push(1 / (v.segments - first + 1));

@@ -51,8 +51,8 @@ export type SessionEvent =
   | { type: 'prepaid'; count: number; amount: number }
   /** A payment channel to the creator was opened (one mint swap); keys are now paid by signature. */
   | { type: 'channel'; capacity: number }
-  /** One attempt to fetch an encrypted segment from a mirror (ok: it matched the manifest hash). */
-  | { type: 'mirror'; index: number; url: string; ok: boolean; detail?: string; paid?: number; busy?: boolean }
+  /** One attempt to fetch an encrypted segment from a mirror (ok: it matched the manifest hash); `paid`, to a seeder, `how`. */
+  | { type: 'mirror'; index: number; url: string; ok: boolean; detail?: string; paid?: number; busy?: boolean; how?: 'channel' | 'token' }
   /** The free mirrors were busy: the app may tell seeders there is demand. */
   | { type: 'busy'; index: number }
   | { type: 'ledger' }
@@ -96,12 +96,21 @@ export interface SessionOptions {
   sources?: (index: number, level: number) => string[];
   /**
    * Paid seeders holding this video (cheapest first): tried when no free
-   * source could serve a segment. Their bytes are checked like any mirror's;
-   * a seeder is paid through a payment channel, per segment.
+   * source could serve a segment. Their bytes are checked like any mirror's.
+   * In channel mode a seeder is paid through a payment channel, per segment;
+   * in `online` mode, with `seedTokens`, by a fresh ecash token per segment.
    */
   seeders?: () => { url: string; price: number }[];
-  /** Pays seeders. */
+  /** Pays seeders (channel mode). */
   seedPayer?: ChannelPayer;
+  /**
+   * Mode `online`: buy a segment no free source can serve from a paid seeder
+   * with a fresh ecash token, as keys are bought (the seeder's 402 first, a
+   * token for its price and the mint's fee for taking it in, no DLEQ, taken
+   * back if refused). Never a channel. Off: such a segment waits for a free
+   * source (review R4). What it shows the mint: docs/SEEDING.md.
+   */
+  seedTokens?: boolean;
   /** How long to keep retrying a segment whose sources are all busy (buffering) before giving up. Default 45 s. */
   patienceMs?: number;
   /**
@@ -299,16 +308,38 @@ export class KeySession {
     if (busy) this.opts.onEvent({ type: 'busy', index });
     const freeBusy = busy;
     busy = false;
-    // No free source: buy the bytes from a seeder. Seeders take only payment channels, so only in channel mode,
-    // which the viewer chose knowing what a channel links: "Per segment" opens no channel (review R4).
+    // No free source: buy the bytes from a seeder. In channel mode by channel, which the viewer chose knowing what
+    // a channel links; in "Per segment" mode only with a fresh token per segment (seedTokens), never a channel (review R4).
     const payer = this.opts.mode === 'channel' ? this.opts.seedPayer : undefined;
-    // Stay with a seeder that served us (its channel is already open), else the given order. Nothing once the
-    // viewing has ended: a segment asked for as the viewer leaves opens no channel (review R7).
-    const offered = payer && !this.stopped && !this.ending ? (this.opts.seeders?.() ?? []) : [];
+    const byToken = this.opts.mode === 'online' && !!this.opts.seedTokens;
+    // Stay with a seeder that served us (in channel mode its channel is already open), else the given order. Nothing
+    // once the viewing has ended: a segment asked for as the viewer leaves opens no channel and pays nothing (review R7).
+    const offered = (payer || byToken) && !this.stopped && !this.ending ? (this.opts.seeders?.() ?? []) : [];
     const ordered = [...offered.filter((x) => x.url === this.lastSeeder), ...offered.filter((x) => x.url !== this.lastSeeder)];
+    let unpaid: string | undefined;
     for (const sd of ordered) {
       if (this.spent + sd.price > this.opts.budget) break;
       const url = `${sd.url}/${seg.cipherSha256}`;
+      if (byToken) {
+        let got: Awaited<ReturnType<KeySession['segmentByToken']>>;
+        try {
+          got = await this.segmentByToken(index, url, sd.price, seg.cipherSha256);
+        } catch (e) {
+          if (e instanceof ViewingEnded) throw e;
+          unpaid = (e as Error).message;
+          this.opts.onEvent({ type: 'mirror', index, url, ok: false, detail: `could not pay: ${unpaid}` });
+          continue;
+        }
+        if (got instanceof ArrayBuffer) {
+          this.lastSeeder = sd.url;
+          this.ciphers.set(`${level}:${index}`, got);
+          return got;
+        }
+        if (this.lastSeeder === sd.url) this.lastSeeder = undefined;
+        if (got === 'busy') busy = true;
+        if (got === 'tampered') tampered = true;
+        continue;
+      }
       try {
         if (!payer!.hasRoom(sd.url, sd.price, this.scope) && this.seederChannels.size >= 2 && !this.seederChannels.has(sd.url)) continue; // wait for ours instead
         if (!payer!.hasRoom(sd.url, sd.price, this.scope)) {
@@ -342,7 +373,7 @@ export class KeySession {
           continue;
         }
         this.lastSeeder = sd.url;
-        this.opts.onEvent({ type: 'mirror', index, url, ok: true, paid: sd.price });
+        this.opts.onEvent({ type: 'mirror', index, url, ok: true, paid: sd.price, how: 'channel' });
         this.ciphers.set(`${level}:${index}`, bytes);
         return bytes;
       } catch (e) {
@@ -352,7 +383,81 @@ export class KeySession {
     }
     if (busy) this.opts.onEvent({ type: 'busy', index });
     if ((busy || freeBusy) && !tampered) throw new BusyError(`every source for segment ${index} is busy`);
-    throw new Error(tampered ? 'mirror served tampered data (nothing paid)' : `no mirror could serve segment ${index} (nothing paid)`);
+    throw new Error(tampered ? 'mirror served tampered data (nothing paid)' : unpaid ? `could not pay a seeder for segment ${index}: ${unpaid}` : `no mirror could serve segment ${index} (nothing paid)`);
+  }
+
+  /**
+   * One segment from a paid seeder for a fresh ecash token (mode `online`,
+   * `seedTokens`), as a key is bought: first the free check, whose 402 says
+   * what to pay (a NUT-18 request: price, mint, unit) and whose 503 or 404
+   * says busy or not held yet, so no token is made in vain; then a token for
+   * the price and the mint's fee for taking it in (ViewerWallet.pay: fresh,
+   * no DLEQ), sent through the same fetch as everything else (OHTTP in the
+   * app). Never more than the seeder's signed offer, which is the same for
+   * every viewer. A refusal or no answer: the token is taken back (a swap); if
+   * the seeder kept it anyway, the price is lost, as with a key server that
+   * keeps a token. Returns the checked bytes, or why not.
+   */
+  private async segmentByToken(index: number, url: string, offer: number, cipherSha256: string): Promise<ArrayBuffer | 'busy' | 'tampered' | 'refused'> {
+    const note = (ok: boolean, detail: string | undefined, more: { busy?: boolean; paid?: number } = {}) => this.opts.onEvent({ type: 'mirror', index, url, ok, detail, ...more, ...(more.paid && { how: 'token' as const }) });
+    let probe: Response;
+    try {
+      probe = await fetch(url);
+    } catch (e) {
+      note(false, `unreachable (${(e as Error).message})`);
+      return 'refused';
+    }
+    void probe.body?.cancel();
+    if (probe.status !== 402) {
+      note(false, `${probe.status} ${probe.headers.get('X-Reason') ?? ''}`.trim(), { busy: probe.status === 503 });
+      return probe.status === 503 || probe.status === 404 ? 'busy' : 'refused'; // 404: it offered the video and is still copying it
+    }
+    let price: number;
+    try {
+      const pr = decodePaymentRequest(probe.headers.get('X-Cashu') ?? '');
+      price = pr.amount?.toNumber() ?? NaN;
+      if (pr.unit !== this.manifest.unit || (pr.mints && !pr.mints.includes(this.wallet.mintUrl))) {
+        note(false, 'asks for a token at another mint or in another unit');
+        return 'refused';
+      }
+    } catch {
+      note(false, 'takes only payment channels');
+      return 'refused';
+    }
+    if (!(price > 0) || price > offer) {
+      note(false, `asks ${price} ${this.manifest.unit}, more than its offer of ${offer}`);
+      return 'refused';
+    }
+    if (this.ending) throw new ViewingEnded();
+    const { token, refund } = await this.wallet.pay(price);
+    let res: Response | undefined;
+    let error = '';
+    try {
+      res = await fetch(url, { headers: { 'X-Cashu': token } });
+    } catch (e) {
+      error = `no answer (${(e as Error).message})`;
+    }
+    if (res?.status !== 200) {
+      if (res) error = `${res.status} ${await res.text().catch(() => '')}`.trim();
+      if (await refund()) {
+        note(false, `${error}; token taken back`, { busy: res?.status === 503 });
+        return res?.status === 503 || res?.status === 404 ? 'busy' : 'refused';
+      }
+      // Redeemed, but nothing served: paid for nothing.
+      this.spent += price;
+      this.bandwidth += price;
+      note(false, `${error}; the seeder kept the token (lost ${price} ${this.manifest.unit})`, { paid: price });
+      return 'refused';
+    }
+    this.spent += price;
+    this.bandwidth += price;
+    const bytes = await res.arrayBuffer();
+    if ((await sha256Hex(bytes)) !== cipherSha256) {
+      note(false, `bytes do not match the manifest hash (lost ${price} ${this.manifest.unit})`, { paid: price });
+      return 'tampered';
+    }
+    note(true, undefined, { paid: price });
+    return bytes;
   }
 
   /**

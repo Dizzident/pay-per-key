@@ -464,8 +464,8 @@ The browser smokes that intercept segment or key-server URLs (`abr-smoke`, `rele
 | The viewer's network, ISP | The relay's address, and traffic volume | Which servers, what is watched |
 | **Relay** | The viewer's address; which gateway each request goes to (with one gateway per key server, *which creator's key server*); each message's padded size; timing | Content ids, segment numbers, ecash tokens, keys, segment bytes |
 | **Key server** (via its gateway) | Content id, which keys, timing: one viewing's pattern (start, pauses, seeks, where it stopped) | The address; anything linking two viewings except timing |
-| **Mirror, seeder** | Which blobs, timing; a seeder's channel links one viewer's purchases from it (D9) | The address |
-| **Mint** (via its gateway) | Each swap, and its timing next to the key server redeeming that token a moment later: "someone paid key server K, at these times" | The address; which video |
+| **Mirror, seeder** | Which blobs, timing; a seeder's channel links one viewer's purchases from it (D9); a seeder paid by token sees one unlinked token per segment | The address |
+| **Mint** (via its gateway) | Each swap, and its timing next to the key server redeeming that token a moment later: "someone paid key server K, at these times"; with token-paid seeders turned on, the same for each seeder paid ("and seeder S"), whose public offers narrow the video (SEEDING.md, "Token-paid seeders") | The address; which video, unless a seeder paid by token holds only a few |
 | **Nostr relays** | The address (WebSocket), and the subscriptions: some are per video (seed offers `#d`, release terms, comments) | — not covered: see below |
 | **The site** | The address (the viewer loaded it); for sponsored videos, which video (`/api/sponsor`) | — |
 

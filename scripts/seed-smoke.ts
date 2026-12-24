@@ -6,13 +6,21 @@
  *      viewer finishes watching on bytes bought per segment from a seeder
  *      (and keys bought from the creator, as always).
  *   2. With the mirrors free again, a new viewer pays no seeder: free first.
+ * Default: the viewer is in payment-channel mode and pays seeders by channel.
+ * `--online`: the viewer is in "Per segment" mode (the default mode) with
+ * "In Per-segment mode too" turned on, and pays each seeder segment with a
+ * fresh ecash token: no channel is opened, and the seeders' own counts of
+ * segments sold for tokens agree with the ledger (docs/SEEDING.md).
  * Needs `npm run tube:demo` (and the test mint) running, ideally fresh.
- * Usage: tsx scripts/seed-smoke.ts [browserPath] [screenshotDir]   (PPK_HEADED=1 to watch)
+ * Usage: tsx scripts/seed-smoke.ts [--online] [browserPath] [screenshotDir]   (PPK_HEADED=1 to watch)
  */
 import { chromium, type Page } from 'playwright-core';
 
-const exe = process.argv[2] ?? '/usr/bin/brave';
-const shots = process.argv[3] ?? '.';
+const online = process.argv.includes('--online');
+const args = process.argv.slice(2).filter((x) => x !== '--online');
+const exe = args[0] ?? '/usr/bin/brave';
+const shots = args[1] ?? '.';
+const prefix = online ? 'seed-online' : 'seed';
 const headed = process.env.PPK_HEADED === '1';
 const COMMONS = 'http://127.0.0.1:8090/';
 const SEEDERS = ['http://127.0.0.1:7301', 'http://127.0.0.1:7302'];
@@ -26,7 +34,7 @@ const expect = (ok: boolean, what: string) => {
   console.log(`${ok ? '✔' : '✖'} ${what}`);
   if (!ok) failures++;
 };
-interface SeederStats { name: string; segmentsSold: number; fetched: number; videos: { title: string; sales: number }[] }
+interface SeederStats { name: string; segmentsSold: number; tokenPayments: number; channelsOpened: number; fetched: number; videos: { title: string; sales: number }[] }
 const seederStats = () => Promise.all(SEEDERS.map((u) => fetch(`${u}/stats`).then((r) => r.json() as Promise<SeederStats>)));
 const ledger = (page: Page) =>
   page.$$eval('.ledger dt', (dts) => Object.fromEntries(dts.map((dt) => [dt.textContent!, dt.nextElementSibling!.textContent!])));
@@ -38,8 +46,13 @@ async function viewer(busyMirrors: boolean) {
   if (busyMirrors) await page.route(SEGMENT, (r) => r.fulfill({ status: 503, headers: { 'X-Reason': 'busy: over capacity', 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'X-Reason' }, body: 'busy' }));
   await page.goto(COMMONS);
   // Direct requests (no OHTTP relay), so the busy-mirror route below sees the segment URLs.
-  // Paid seeders take only payment channels, so the viewer is in channel mode: "Per segment" pays no seeder (review R4).
-  await page.evaluate(() => (localStorage.clear(), localStorage.setItem('tube:ohttp', JSON.stringify('off')), localStorage.setItem('tube:mode', JSON.stringify('channel'))));
+  // Channel mode pays seeders by channel; "Per segment" pays them by token only with seedTokens on (review R4).
+  await page.evaluate((online) => {
+    localStorage.clear();
+    localStorage.setItem('tube:ohttp', JSON.stringify('off'));
+    localStorage.setItem('tube:mode', JSON.stringify(online ? 'online' : 'channel'));
+    if (online) localStorage.setItem('tube:seedTokens', JSON.stringify(true));
+  }, online);
   await page.reload();
   await page.click('#topup');
   await page.waitForFunction(() => parseInt(document.querySelector('#balance')?.textContent ?? '0') >= 100, null, { timeout: 30_000 });
@@ -66,27 +79,37 @@ async function viewer(busyMirrors: boolean) {
   const strip = await page.$$eval('.strip .cell', (cs) => cs.map((c) => c.className.replace('cell ', '')[0]).join(''));
   expect(status.startsWith('Finished'), `played to the end although every free mirror was busy: ${status}`);
   expect(/^v+$/.test(strip), `every segment bought and verified (${strip})`);
-  await page.waitForFunction(() => /closed the channel to seeder/.test(document.querySelector('.panel ol.log')?.textContent ?? ''), null, { timeout: 20_000 }).catch(() => {});
+  if (!online) await page.waitForFunction(() => /closed the channel to seeder/.test(document.querySelector('.panel ol.log')?.textContent ?? ''), null, { timeout: 20_000 }).catch(() => {});
   const log = await page.locator('.panel ol.log').innerText();
   const keys = strip.length;
   expect(/told seeders this video is in demand/.test(log), 'the player posted an anonymous "wanted" note');
-  expect(/seeder .+ offers this video at 1 sat per segment/.test(log), `a seeder offered it: ${log.match(/seeder [^\n]*offers this video[^\n]*/)?.[0]}`);
-  const bought = (log.match(/from seeder [^\n]*bought for 1 sat by channel signature, hash ok/g) ?? []).length;
-  expect(bought === keys, `all ${keys} segments bought from seeders, each checked against the manifest (${bought})`);
+  expect(/seeder .+ offers this video at \d+ sat per segment/.test(log), `a seeder offered it: ${log.match(/seeder [^\n]*offers this video[^\n]*/)?.[0]}`);
+  // Each segment from a seeder: by channel signature, or with a fresh ecash token (--online). The demo's seeders price by demand (1 to 3 sat).
+  const how = online ? 'with a fresh ecash token' : 'by channel signature';
+  const lines = [...log.matchAll(new RegExp(`from seeder [^\\n]*bought for (\\d+) sat ${how}, hash ok`, 'g'))];
+  const paidSum = lines.reduce((t, x) => t + Number(x[1]), 0);
+  expect(lines.length === keys, `all ${keys} segments bought from seeders ${how}, each checked against the manifest (${lines.length})`);
   const l = await ledger(page);
-  expect(parseInt(l['Paid to seeders for bandwidth'] ?? '0') === keys, `paid seeders ${l['Paid to seeders for bandwidth']} for ${keys} segments`);
+  expect(parseInt(l['Paid to seeders for bandwidth'] ?? '0') === paidSum && paidSum >= keys, `paid seeders ${l['Paid to seeders for bandwidth']} for ${keys} segments (the log says ${paidSum})`);
   const toCreator = parseInt(l['Paid by you to the creator'] ?? '0');
   expect(toCreator > 0 && toCreator % keys === 0, `still paid the creator for every key: ${toCreator} sat`);
-  expect(/closed the channel to seeder/.test(log), `the channel to the seeder closed when the video ended: ${log.match(/closed the channel to seeder[^\n]*/)?.[0]}`);
+  if (online) {
+    expect(!/opened a payment channel|closed the channel|closed \d+ payment channel/.test(log), 'no payment channel opened or closed, to the creator or to a seeder (review R4)');
+    expect(!l['Waiting in a channel (comes back)'], `nothing waiting in a channel: ${l['Waiting in a channel (comes back)'] ?? 'none'}`);
+  } else expect(/closed the channel to seeder/.test(log), `the channel to the seeder closed when the video ended: ${log.match(/closed the channel to seeder[^\n]*/)?.[0]}`);
   const after = await seederStats();
-  const sold = after.reduce((t, s) => t + s.segmentsSold, 0) - before.reduce((t, s) => t + s.segmentsSold, 0);
-  expect(sold === keys, `the seeders' own counts agree: ${sold} segments sold (${after.map((s) => `${s.name}: ${s.segmentsSold}`).join(', ')})`);
+  const delta = (k: 'segmentsSold' | 'tokenPayments' | 'channelsOpened') => after.reduce((t, s) => t + (s[k] ?? 0), 0) - before.reduce((t, s) => t + (s[k] ?? 0), 0);
+  expect(delta('segmentsSold') === keys, `the seeders' own counts agree: ${delta('segmentsSold')} segments sold (${after.map((s) => `${s.name}: ${s.segmentsSold}`).join(', ')})`);
+  if (online) {
+    expect(delta('tokenPayments') === keys, `all of them for tokens, redeemed at the mint (${delta('tokenPayments')}; ${after.map((s) => `${s.name}: ${s.tokenPayments}`).join(', ')})`);
+    expect(delta('channelsOpened') === 0, `no channel opened to a seeder (${delta('channelsOpened')})`);
+  }
   expect(after.some((s) => s.videos.some((v) => v.title.startsWith(TITLE))), 'a seeder holds the video because it was in demand');
-  await page.screenshot({ path: `${shots}/seed-1-watch.png`, fullPage: true });
+  await page.screenshot({ path: `${shots}/${prefix}-1-watch.png`, fullPage: true });
   await page.goto(`${COMMONS}#/network`);
   const net = await page.locator('main').innerText();
   expect(/Paid seeders/.test(net) && /served [1-9]/.test(net.split('Paid seeders')[1] ?? ''), 'the network page lists the seeder and what it served');
-  await page.screenshot({ path: `${shots}/seed-2-network.png`, fullPage: true });
+  await page.screenshot({ path: `${shots}/${prefix}-2-network.png`, fullPage: true });
   await page.close();
 }
 
