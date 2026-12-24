@@ -517,8 +517,19 @@ export class SpilmanReceiver {
     // A higher balance signed while that ran (a give-away): closed at it instead, once checked as well. Decided here,
     // with nothing awaited between this and the record's 'closing' below, so a close is sent once, at one balance.
     for (let i = 0; opts.latest && !rec.close?.signature && i < 2 && rec.status === 'open' && rec.signature && rec.balance > signedAtStart && rec.balance !== plan.balance; i++) {
-      plan = { balance: rec.balance, signature: rec.signature, keyset_id: plan.keyset_id };
-      if (checks) await preCheck(plan.balance);
+      const next: NonNullable<typeof plan> = { balance: rec.balance, signature: rec.signature, keyset_id: plan.keyset_id };
+      const r: CommitmentCheck = checks ? await this.checkCommitment(channelId, wallet, next.balance) : 'clean';
+      if (r === 'spent') throw new SpilmanError('funding_spent', 'the funding is already spent: someone closed the channel (recoverClose)');
+      if (r === 'blocked') {
+        // The give-away cannot be closed (the payer had an output of it signed beforehand): the plan just found clean
+        // goes, or it would cost us what was signed before (review 2026-12-24 round 5).
+        this.update(rec, () => {
+          rec.status = 'open';
+          delete rec.blocked;
+        });
+        break;
+      }
+      plan = next;
     }
     const p = plan as { balance: number; signature: string; keyset_id: string };
     this.update(rec, () => {

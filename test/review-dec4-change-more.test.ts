@@ -228,7 +228,7 @@ describe('review-dec4: a kept fee token whose take-back keeps failing (needs the
       await sleep(3_100);
       await rcv.uploadToTower();
       await rcv.uploadToTower();
-      assert.deepEqual({ takeBacks, gaveUp: logs.filter((l) => /given up for lost/.test(l)).length }, { takeBacks: 1, gaveUp: 1 }, logs.join('\n'));
+      assert.deepEqual({ takeBacks, gaveUp: logs.filter((l) => /given up for lost/.test(l)).length }, { takeBacks: 2, gaveUp: 1 }, `once more past the bound, then given up (round 5): ${logs.join('\n')}`);
     } finally {
       await rcv.stop();
       shop.closeAllConnections();

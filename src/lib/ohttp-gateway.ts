@@ -18,7 +18,7 @@
  * Nostr relay, which speaks only WebSocket: src/tube/nostr-gateway.ts).
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { BHttpDecoder, BHttpEncoder } from 'bhttp-ts';
 import { KeyConfig, MediaType, OHTTPServer, isOHTTPError, padmeWithFloor, type Padding } from 'ohttp-ts';
@@ -72,6 +72,16 @@ export interface GatewayOptions {
    */
   requestSize?: number;
 }
+
+/**
+ * How long a gateway remembers the requests it took, to refuse one sent again
+ * (RFC 9458 §6.5): longer than any client waits for an answer. A relay that
+ * forwards a request twice could else pass on the second answer, the server's
+ * own refusal of a token it had just taken, and have an honest server blamed
+ * (review 2026-12-24 round 5). Later than that, or after a restart, the
+ * answer to a replay reaches nobody who waits for it.
+ */
+const REPLAY_MS = 15 * 60_000;
 
 /** How long a gateway key is valid, and how long before its end a successor is made (so pins can be republished in time). */
 export const KEY_LIFETIME_DAYS = 90;
@@ -198,6 +208,23 @@ export async function ohttpGateway(o: GatewayOptions & ({ route: (url: URL) => s
   const encoder = new BHttpEncoder();
   const decoder = new BHttpDecoder();
 
+  /** Requests taken lately (two spans of REPLAY_MS, the older dropped whole), by the hash of the encapsulated request. */
+  let taken = new Set<string>();
+  let takenBefore = new Set<string>();
+  let spanAt = Date.now();
+  const replayed = (body: Uint8Array) => {
+    const age = Date.now() - spanAt;
+    if (age > REPLAY_MS) {
+      takenBefore = age > 2 * REPLAY_MS ? new Set() : taken;
+      taken = new Set();
+      spanAt = Date.now();
+    }
+    const id = createHash('sha256').update(body).digest('base64url').slice(0, 22);
+    if (taken.has(id) || takenBefore.has(id)) return true;
+    taken.add(id);
+    return false;
+  };
+
   /** True if it handled the request (the path is the gateway's). */
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
     const path = new URL(req.url ?? '/', 'http://x').pathname;
@@ -223,6 +250,8 @@ export async function ohttpGateway(o: GatewayOptions & ({ route: (url: URL) => s
       if (isOHTTPError(e)) return plain(400); // unknown key or undecryptable: the client refetches the configuration
       throw e;
     }
+    // (Outside the encryption: the client takes it for no answer, whichever answer the relay passes on.)
+    if (replayed(body)) return plain(409);
     stats.requests++;
     stats.bytesIn += body.length;
     const reply = async (r: Response) => {

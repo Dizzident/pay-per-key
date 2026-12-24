@@ -761,6 +761,9 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         };
         const devs = await settled(Object.entries(kinds).map(async ([name, k]) => ({ name, k, d: await device(name, MINT, { skew: k.skew, topUp: k.topUp ?? 60 }) })));
         await settled(devs.map(({ d, k }) => watch(d, 'A', v, { keys: 4, ahead: k.ahead, budget: k.budget, settle: true })));
+        // A close goes as two copies at once, and settle ends at the first answer: the second copy's may come after it.
+        const closes = (name: string) => shape(state.events, `${name}:A`, 'ks').filter((x) => x.includes('/channel/:id/close')).length;
+        for (let i = 0; i < 200 && devs.some(({ name }) => closes(name) % 2); i++) await sleep(25);
         skews.clear();
         const shapes = (to: 'ks' | 'mint') => Object.fromEntries(devs.map(({ name }) => [name, shape(state.events, `${name}:A`, to)]));
         const ks = shapes('ks');

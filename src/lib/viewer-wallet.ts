@@ -861,6 +861,11 @@ export class ViewerWallet {
     return total(this.held);
   }
 
+  /** The secrets of what is not stored yet (unsavedBalance): to tell whose money it is. */
+  unsavedSecrets(): Set<string> {
+    return new Set(this.held.map((p) => p.secret));
+  }
+
   /** Everything this wallet holds is stored (nothing held in memory only: proofs, or a top-up's record). */
   get allStored(): boolean {
     return this.held.length === 0 && this.unwritten.size === 0;

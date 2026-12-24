@@ -662,7 +662,7 @@ export class KeySession {
     const pending = 'unsure' in tb && !!tb.pending;
     if (pending) this.heldBy.add(seeder);
     // `ours`: this take-back may have been carried out (its answer lost); one still under way is judged by its result.
-    if ('unsure' in tb) this.takeBackLater(takeBack, { cost, price, index, url, seeder, ours: !tb.idle && !underWay, held: pending }, underWay);
+    if ('unsure' in tb) this.takeBackLater(takeBack, { cost, price, index, url, seeder, ours: !tb.idle && !underWay, held: pending, slow: slow && !this.lostTo.has(seeder) }, underWay);
     const money =
       'back' in tb
         ? `token taken back (${cost - tb.back} ${unit} in mint fees)`
@@ -717,7 +717,7 @@ export class KeySession {
    */
   private takeBackLater(
     takeBack: () => Promise<TakeBack>,
-    t: { cost: number; price: number; index: number; url: string; seeder: string; ours: boolean; held: boolean },
+    t: { cost: number; price: number; index: number; url: string; seeder: string; ours: boolean; held: boolean; slow: boolean },
     underWay?: Promise<TakeBack>,
   ) {
     const unit = this.manifest.unit;
@@ -740,6 +740,8 @@ export class KeySession {
         letGo();
         if (t.ours) return stamp(`the token was spent, perhaps by a take-back of ours whose answer was lost: "Take it back" may return it`);
         this.lostTo.add(t.seeder);
+        // (Its time ran out, the first time: backed off already, not blamed, as when the mint answers at once. Round 5.)
+        if (t.slow) return stamp(`the seeder redeemed the token after all, too slow to send what it was for (lost ${t.price} ${unit})`);
         this.badSeeders.add(t.seeder);
         return stamp(`the seeder redeemed the token after all (lost ${t.price} ${unit}); not paying it again in this viewing`);
       }

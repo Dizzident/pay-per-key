@@ -896,16 +896,18 @@ export class ChannelPayer {
    * fetched from the mint again later (recoverUnstored): a viewing's only
    * by "Close all", as its left-over channels are.
    *
-   * `unsavedBefore`: what the wallet held unsaved before this channel's
-   * money came in. Kept only if that grew: this channel's money is among
-   * what the wallet could not store, not only someone else's (a top-up held
-   * in the tab). Round 4 of the review, finding 4: a record kept whenever
-   * the wallet held anything unsaved was fetched again by "Close all" after
-   * its money had been stored and spent.
+   * `unsavedBefore`: the proofs the wallet held unsaved before this
+   * channel's money came in (ViewerWallet.unsavedSecrets). Kept only if it
+   * now holds others: this channel's money is among what the wallet could
+   * not store, not only someone else's (a top-up held in the tab). Round 4
+   * of the review, finding 4: a record kept whenever the wallet held
+   * anything unsaved was fetched again by "Close all" after its money had
+   * been stored and spent. By proof, not by total (round 5): a held top-up
+   * stored meanwhile lowered the total, and this money's record was dropped.
    */
-  private async retire(s: Stored, unsavedBefore?: number) {
+  private async retire(s: Stored, unsavedBefore?: Set<string>) {
     s.state = 'closed';
-    if (this.wallet.allStored !== false || (unsavedBefore !== undefined && (this.wallet.unsavedBalance ?? 0) <= unsavedBefore)) return this.forget(s.channel_id);
+    if (this.wallet.allStored !== false || (unsavedBefore !== undefined && [...this.wallet.unsavedSecrets()].every((x) => unsavedBefore.has(x)))) return this.forget(s.channel_id);
     s.unstored ??= Math.floor(Date.now() / 1000);
     if (!this.awaiting.has(s.channel_id)) this.awaiting.set(s.channel_id, await holdLock(UNSTORED_LOCK + s.channel_id));
     await this.save();
@@ -963,12 +965,14 @@ export class ChannelPayer {
           : s.status === 'refunded'
             ? await this.sender(s).refundProofs(this.wallet.wallet)
             : await this.sender(s).sweptProofs(this.wallet.wallet);
-        const unsavedBefore = this.wallet.unsavedBalance ?? 0;
-        const before = this.wallet.balance + unsavedBefore;
+        const unsavedBefore = this.wallet.unsavedSecrets();
+        const before = this.wallet.balance + (this.wallet.unsavedBalance ?? 0);
         // Restored from the mint: perhaps stored since (by the tab that kept the record, or a later visit) and even
         // spent. In the wallet, stored: nothing to take in. Otherwise taken in only if unspent, swapped for fresh ones
         // (adopt: one input fee), never added as they are (round 4, finding 4: added, they were counted twice, spent).
-        if (proofs?.length && !this.wallet.holdsStored(proofs)) await this.wallet.adopt(proofs);
+        // Worth no more than that fee: let go, or it would stay listed for good (round 5).
+        const worth = !!proofs?.length && sum(proofs) > this.wallet.wallet.getFeesForProofs(proofs).toNumber();
+        if (worth && !this.wallet.holdsStored(proofs)) await this.wallet.adopt(proofs);
         fetched += Math.max(0, this.wallet.balance + (this.wallet.unsavedBalance ?? 0) - before);
         await this.retire(s, unsavedBefore);
       };
@@ -1321,7 +1325,7 @@ export class ChannelPayer {
     const held = () => w.balance + (w.unsavedBalance ?? 0);
     const proofs = deserializeProofs(s.change!);
     const before = held();
-    const unsavedBefore = w.unsavedBalance ?? 0;
+    const unsavedBefore = w.unsavedSecrets();
     try {
       // A sweep of ours that reached the mint, its answer or this record's removal lost (a crash, a page killed between
       // the two writes): its proofs again, from the mint, perhaps spent since. Taken in only if unspent (adopt), never
@@ -1476,7 +1480,7 @@ export class ChannelPayer {
       return Math.max(0, held() - before);
     };
     for (const s of candidates) {
-      const unsavedBefore = w.unsavedBalance ?? 0;
+      const unsavedBefore = w.unsavedSecrets();
       try {
         const sender = this.sender(s);
         if (s.status === 'unfunded') {

@@ -446,27 +446,33 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       cooperative = final;
     }
     closeAt.set(id, cooperative ? cooperative.balance : rec.balance);
+    let unused: Awaited<ReturnType<typeof execute>> | undefined;
     if (!rec.signature && rec.status === 'open') {
       if (final?.channel_id === id && final.balance === 0 && u.consumed === 0 && rcv.checkCooperative(final)) {
         // Never used: co-sign the all-to-the-payer commitment, so its money is
         // not stuck until expiry. Costs us one mint call and nothing else.
-        o.stats.mintRedemptions++;
-        const out = await execute(id, final);
-        u.closed = out.reply;
-        rcv.markSwept(id); // nothing of ours in it; persists the row, with u.closed
-        o.stats.channelsClosed++;
-        o.log(`closed unused channel ${id.slice(0, 8)} (${why}): everything back to the payer`);
+        unused = await execute(id, final);
+        // (Unless a give-away came while its pre-check ran, and was carried out instead: ours, collected below. Round 5.)
+        if (!unused.proofs.length) {
+          o.stats.mintRedemptions++;
+          u.closed = unused.reply;
+          rcv.markSwept(id); // nothing of ours in it; persists the row, with u.closed
+          o.stats.channelsClosed++;
+          o.log(`closed unused channel ${id.slice(0, 8)} (${why}): everything back to the payer`);
+          return u.closed;
+        }
+      }
+      if (!unused) {
+        // Nothing to claim: the payer refunds after expiry.
+        u.closed = { channel_id: id, balance: 0, sender_signatures: [], executed: false };
+        rcv.abandon(id); // persists the row, with u.closed
         return u.closed;
       }
-      // Nothing to claim: the payer refunds after expiry.
-      u.closed = { channel_id: id, balance: 0, sender_signatures: [], executed: false };
-      rcv.abandon(id); // persists the row, with u.closed
-      return u.closed;
     }
     o.stats.mintRedemptions++;
-    let out;
+    let out: Awaited<ReturnType<typeof execute>>;
     try {
-      out = await execute(id, cooperative, checked && !cooperative);
+      out = unused ?? (await execute(id, cooperative, checked && !cooperative));
     } catch (e) {
       if (e instanceof SpilmanError && e.code === 'channel_blocked') noteBlocked(id);
       throw e;
@@ -692,18 +698,20 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     if (!tower) return false;
     if (tower.takeBack) {
       const now = Math.floor(Date.now() / 1000);
-      // Failing for long (the mint refuses it for good, say): given up, rather than asked about every round for ever.
-      if (t.failedAt !== undefined && now - t.failedAt >= (tower.takeBackGiveUpSec ?? TAKE_BACK_GIVE_UP)) {
-        o.log(`error: a watchtower fee of ${t.fee} ${o.unit} kept for channel ${id.slice(0, 8)} could not be taken back for ${Math.round((now - t.failedAt) / 3600)} h (${t.tries ?? 0} tries): given up for lost`);
-        delete u.towerToken;
-        persist(id);
-        return true;
-      }
-      if (t.nextAt !== undefined && now < t.nextAt) return false;
+      const overdue = t.failedAt !== undefined && now - t.failedAt >= (tower.takeBackGiveUpSec ?? TAKE_BACK_GIVE_UP);
+      if (t.nextAt !== undefined && now < t.nextAt && !overdue) return false; // (overdue: the last try, now)
       try {
         await tower.takeBack(t.token);
       } catch (e) {
         const tries = (t.tries ?? 0) + 1;
+        // Failing for long (the mint refuses it for good, say): given up, rather than asked about every round for ever.
+        // Only on a try that failed: a process off for longer than that tries once more first (round 5).
+        if (overdue) {
+          o.log(`error: a watchtower fee of ${t.fee} ${o.unit} kept for channel ${id.slice(0, 8)} could not be taken back for ${Math.round((now - t.failedAt!) / 3600)} h (${tries} tries, the last now: ${(e as Error).message}): given up for lost`);
+          delete u.towerToken;
+          persist(id);
+          return true;
+        }
         const wait = Math.min(TAKE_BACK_RETRY_FIRST * 2 ** (tries - 1), TAKE_BACK_RETRY_MAX);
         Object.assign(t, { failedAt: t.failedAt ?? now, tries, nextAt: now + wait });
         persist(id);

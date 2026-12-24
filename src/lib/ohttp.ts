@@ -406,6 +406,9 @@ export class OhttpClient {
     return { key: 'none', from: p.from, check: 'off', reason: p.conflict ? 'signed records pin different keys' : 'no pinned key' };
   }
 
+  /** Keys whose gateway answered 400 (could not read the request) lately, as far as the relay says. */
+  private unread = new WeakSet<OHTTPClient>();
+
   private clientOf(config: string, requestSize?: number): OHTTPClient | undefined {
     const size = validRequestSize(requestSize) ? requestSize : undefined;
     const id = `${config} ${size ?? ''}`;
@@ -503,7 +506,8 @@ export class OhttpClient {
       if (c.done === 'ok') keys = [...keys.filter((k) => c.served.has(k.config)), ...keys.filter((k) => !c.served.has(k.config))];
     }
     const clients = keys.map((k) => this.clientOf(k.config, k.requestSize ?? this.sizes.get(gateway))).filter((c): c is OHTTPClient => !!c);
-    if (clients.length) return { clients, pinned: true };
+    // (A key its gateway could not read last time goes last: a request with a token is not sent again, see sendBusy.)
+    if (clients.length) return { clients: [...clients.filter((c) => !this.unread.has(c)), ...clients.filter((c) => this.unread.has(c))], pinned: true };
     if (this.opts.unpinned === 'relay') {
       const c = await this.relayKey(gateway);
       if (c) return { clients: [c], pinned: false };
@@ -665,7 +669,13 @@ export class OhttpClient {
       else this.stats.unauthenticated++;
       // The gateway cannot read the request (400): a pinned key it no longer has (try the next pinned one),
       // or, unpinned, a key it rotated (ask the relay again, once). Never a key from the relay in place of a pinned one.
-      if (res.status === 400 && attempt === 0 && (keys.pinned ? clients.length > 1 : true)) {
+      // Not a request carrying a token: the relay can answer 400 itself after forwarding it, and the token, sent again,
+      // would be refused as spent by an honest server (review 2026-12-24 round 5). The next request has the new key.
+      if (keys.pinned) {
+        if (res.status === 400) this.unread.add(client);
+        else if (res.status === 200) this.unread.delete(client);
+      } else if (res.status === 400 && attempt === 0 && headers.has('x-cashu')) await this.relayKey(gateway, true).catch(() => undefined);
+      if (res.status === 400 && attempt === 0 && !headers.has('x-cashu') && (keys.pinned ? clients.length > 1 : true)) {
         void res.body?.cancel();
         if (keys.pinned) clients = clients.slice(1);
         else {

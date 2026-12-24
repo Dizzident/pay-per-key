@@ -336,3 +336,62 @@ describe('OHTTP: key rotation', () => {
     }
   });
 });
+
+describe('OHTTP: a request carrying a token is never sent twice (review 2026-12-24 round 5)', () => {
+  for (const pinned of [true, false])
+    it(`a relay that forwards it and answers 400 itself does not get the token sent again (${pinned ? 'two pinned keys' : 'keys from the relay'})`, async () => {
+      const tokens: string[] = [];
+      const target = createServer((req, res) => (req.headers['x-cashu'] ? void (tokens.push(String(req.headers['x-cashu'])), res.end('taken')) : void res.end('free')));
+      const base = await listen(target);
+      const dir = await mkdtemp(join(tmpdir(), 'ppk-ohttp-400-'));
+      const file = join(dir, 'two.key');
+      const exp = Math.floor(Date.now() / 1000) + 86_400 * 60;
+      await writeFile(file, JSON.stringify({ keys: [1, 2].map((id) => ({ id, seed: randomBytes(32).toString('hex'), expires: exp + id })) }));
+      const gw = await startOhttpGateway({ targets: [base], keyFile: file });
+      const honest = await startOhttpRelay();
+      const st = { lie: true };
+      const relay = createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const r = await fetch(`${honest.url}${req.url}`, { method: req.method, headers: { 'Content-Type': req.headers['content-type'] ?? '' }, body: req.method === 'POST' ? new Uint8Array(Buffer.concat(chunks)) : undefined });
+        const body = Buffer.from(await r.arrayBuffer());
+        if (st.lie && req.method === 'POST') return void res.writeHead(400).end();
+        res.writeHead(r.status, { 'Content-Type': r.headers.get('content-type') ?? '' }).end(body);
+      });
+      const url = await listen(relay);
+      try {
+        const client = new OhttpClient({ relay: url, gateways: { [base]: gw.gateway }, check: 'off', ...(pinned ? { keys: { [gw.gateway]: await gw.pins() } } : { unpinned: 'relay' as const }) });
+        await client.fetch(`${base}/a`, { headers: { 'X-Cashu': 'token-1' } }).then((r) => r.text(), () => 'no answer');
+        assert.deepEqual(tokens, ['token-1'], 'the token reached the server once');
+        st.lie = false;
+        assert.equal(await (await client.fetch(`${base}/a`, { headers: { 'X-Cashu': 'token-2' } })).text(), 'taken', 'the next request goes through');
+      } finally {
+        relay.closeAllConnections();
+        await close(relay);
+        await honest.close();
+        await gw.close();
+        await close(target);
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+  it('a key its gateway has retired costs one token request, not every one: the next uses the other pinned key', async () => {
+    const target = createServer((req, res) => void res.end(String(req.headers['x-cashu'])));
+    const base = await listen(target);
+    const relay = await startOhttpRelay();
+    const gw = await startOhttpGateway({ targets: [base] });
+    const other = await startOhttpGateway({ targets: [base] });
+    try {
+      const [good] = await gw.pins();
+      const [gone] = await other.pins();
+      const client = new OhttpClient({ relay: relay.url, gateways: { [base]: gw.gateway }, keys: { [gw.gateway]: [{ ...gone!, expires: good!.expires + 60 }, good!] }, check: 'off' });
+      const buy = (t: string) => client.fetch(`${base}/a`, { headers: { 'X-Cashu': t } }).then((r) => r.text(), () => 'no answer');
+      assert.deepEqual([await buy('t1'), await buy('t2'), await buy('t3')], ['no answer', 't2', 't3']);
+    } finally {
+      await relay.close();
+      await gw.close();
+      await other.close();
+      await close(target);
+    }
+  });
+});
