@@ -5,8 +5,11 @@
  * - 'full': download every pack of the index (the same requests, in the same
  *   order, for every viewer, whatever they search), then search on the
  *   device. Reveals nothing more than the on-device search of today.
- * - 'query': send the words to a node, which answers with their entries and
- *   the top documents. The node reads the words.
+ * - 'query': send the words to a node, in one request; it answers with one
+ *   answer of exactly the index's answer size, whatever was asked: the
+ *   words' headers, the pieces of their entries and the documents that
+ *   prove the top results (src/tube/dsearch/answer.ts). The node reads the
+ *   words; the relay learns only that a search was made.
  *
  * A third way, 'bucket' (download only the shards holding the query's words
  * and results), is no longer offered: measured, the node works out the words
@@ -25,10 +28,11 @@ import { verifyEvent } from 'nostr-tools/pure';
 import { parseVideo, type NostrEvent } from '../nostr.ts';
 import type { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import {
-  IndexView, KIND_SEARCH_NODE, candidates, decodeDoc, decodeEntry, docBits, docsNeeded, entryTerm, fieldsOf, manifestBytes, parseQuery, rank, sha256Hex, shardOf, slotEntry, splitRecords, verifyRecord,
-  type DocRecord, type Entry, type IndexCommitment, type Manifest, type RankedHit, type ShardRef,
+  IndexView, IntegrityError, KIND_SEARCH_NODE, candidates, decodeDoc, decodeHeader, decodePiece, docBits, docsNeeded, entryTerm, fieldsOf, findEntry, manifestBytes, parseQuery, pieceFits, rank, sha256Hex, shardOf, slotEntry, splitRecords, verifyRecord,
+  type DocRecord, type Entry, type Header, type IndexCommitment, type Manifest, type Piece, type RankedHit, type ShardRef,
 } from './index.ts';
-import type { DocAnswer, RecordProof, TermAnswer } from './node.ts';
+import { evaluate, knowledge, type TermKnowledge } from './answer.ts';
+import type { DocAnswer, LookupAnswer, RecordProof, TermAnswer } from './node.ts';
 import type { Router } from './routes.ts';
 
 /** The ways offered. ('bucket' was dropped: see the top of this file.) */
@@ -39,7 +43,7 @@ export const MODES: readonly Mode[] = ['full', 'query'];
 export const REVEALS: Record<Mode, string> = {
   full: 'Nothing about your searches: every viewer downloads the same whole index, and searches it on this device. The node learns only that this index was downloaded, and when; when you update it, also which earlier version you held (from which packs you fetch).',
   query:
-    'Your search words, to the node that answers (and the results it sends). Not your address (OHTTP), not who paid. The relay, which knows your address, learns from the size of the answer roughly how common your search words are. A node that also runs a key server, or works with one, can guess from timing which result you then watch.',
+    'Your search words, to the node that answers (and the results it sends). Not your address (OHTTP), not who paid. The relay, which knows your address, sees one request and one answer per search, each of one fixed size: that you searched, and when, not how common your words are. A node that also runs a key server, or works with one, can guess from timing which result you then watch.',
 };
 
 export interface NodeOffer {
@@ -48,7 +52,7 @@ export interface NodeOffer {
   name: string;
   mint: string;
   unit: string;
-  prices: { lookup: number; docs: number; pack: number };
+  prices: { lookup: number; pack: number };
   serves: string[];
   event: NostrEvent;
 }
@@ -62,22 +66,14 @@ export function parseNodeOffer(ev: NostrEvent): NodeOffer | undefined {
   if (!url || !price || !mint) return undefined;
   const n = (i: number) => Math.max(0, Number(price[i] ?? 0) || 0);
   return {
-    url, pubkey: ev.pubkey, name: t('name')?.[1] ?? url, mint, unit: price[4] ?? 'sat',
-    prices: { lookup: n(1), docs: n(2), pack: n(3) },
+    url, pubkey: ev.pubkey, name: t('name')?.[1] ?? url, mint, unit: price[3] ?? 'sat',
+    prices: { lookup: n(1), pack: n(2) },
     serves: ev.tags.filter((x) => x[0] === 'x').map((x) => x[1]!),
     event: ev,
   };
 }
 
-export class IntegrityError extends Error {
-  constructor(
-    readonly who: 'node' | 'publisher',
-    msg: string,
-    readonly node?: string,
-  ) {
-    super(msg);
-  }
-}
+export { IntegrityError };
 
 /**
  * Packs kept between sessions, by sha256 (in the app, IndexedDB): 'full'
@@ -132,6 +128,15 @@ export interface ClientOptions {
 
 export interface SearchResult {
   hits: RankedHit[];
+  /**
+   * How many of the first hits are proven to be the top ones. 'full': all.
+   * 'query': all, unless the one fixed-size answer ran out of room first
+   * (several very common words): the rest are real matches, ranked among
+   * themselves exactly, but better ones may exist.
+   */
+  proven: number;
+  /** Every hit proven, and as many as asked for (or every match there is). */
+  complete: boolean;
   /** What this search revealed, and to whom. */
   reveals: string;
   /** Nodes caught lying during this search, and how. */
@@ -263,8 +268,8 @@ export class DSearchClient {
 
   // ---------------------------------------------------------------- checks
 
-  /** A term's answer for segment k, checked: its entry there, or null if it is proven absent; undefined if the proof fails. */
-  private checkTerm(term: string, k: number, a: TermAnswer | undefined): Entry | null | undefined {
+  /** A term's answer for segment k, checked: its header there, or null if it is proven absent; undefined if the proof fails. */
+  private checkTerm(term: string, k: number, a: TermAnswer | undefined): Header | null | undefined {
     const seg = this.manifest!.segments[k]!;
     const S = seg.termShards.length;
     if (!a || a.term !== term || a.seg !== k || a.shard !== shardOf(term, S)) return undefined;
@@ -272,8 +277,15 @@ export class DSearchClient {
     if (a.found) {
       const rec = provenRecord(ref, a.found);
       if (!rec) return undefined;
-      const e = decodeEntry(rec);
-      return e.term === term ? e : undefined;
+      try {
+        const h = decodeHeader(rec);
+        if (h.term !== term) return undefined;
+        // Its pieces must be the records right after it, inside the shard.
+        if (h.pieces && a.found.index + h.pieces.length >= ref[2]) return undefined;
+        return h;
+      } catch {
+        return undefined;
+      }
     }
     if (ref[2] === 0) return null; // an empty shard
     const before = a.before && provenRecord(ref, a.before);
@@ -296,13 +308,6 @@ export class DSearchClient {
     if (!dr || !a || a.no !== no || a.proof?.index !== dr.index) return undefined;
     const rec = provenRecord(dr.ref, a.proof);
     return rec ? decodeDoc(rec) : undefined;
-  }
-  /** The pack holding document `no`'s live copy. */
-  private docPack(no: number): number {
-    const at = this.view!.locate(no);
-    const dr = at && this.view!.docRef(at.k, at.pos);
-    if (!dr) throw new Error(`no live document at slot ${no}`);
-    return dr.ref[4];
   }
 
   /**
@@ -337,113 +342,137 @@ export class DSearchClient {
     if (this.o.mode === 'full' && !this.synced) await this.sync();
     const q = parseQuery(query);
     const caught = this.loadCaught.splice(0);
-    if (!q.terms.length) return { hits: [], reveals: REVEALS[this.o.mode], caught };
-    let entries: Map<string, Entry | null>;
-    let docs: Map<number, DocRecord>;
-    const getDocs = async (cs: ReturnType<typeof candidates>, given = new Map<number, DocRecord>()) => {
-      const need = docsNeeded(cs, limit, q.terms.length > 1).filter((no) => !given.has(no));
-      if (!need.length) return given;
-      const more = this.o.mode === 'query' ? await this.docsByQuery(need, caught) : this.docsByShard(need);
-      return new Map([...given, ...more]);
-    };
-    if (this.o.mode === 'query') {
-      const r = await this.lookup(q, limit, caught);
-      entries = r.entries;
-      docs = await getDocs(candidates(q.terms, entries), r.docs);
-    } else {
-      entries = this.entriesByShard(q.lookups);
-      docs = await getDocs(candidates(q.terms, entries));
-    }
+    const reveals = REVEALS[this.o.mode];
+    if (!q.terms.length) return { hits: [], proven: 0, complete: true, reveals, caught };
+    if (this.o.mode === 'query') return { ...(await this.lookup(q, limit, caught)), reveals, caught };
+    const entries = this.entriesByShard(q.lookups);
+    const cs = candidates(q.terms, entries);
+    const docs = this.docsByShard(docsNeeded(cs, limit, q.terms.length > 1));
     this.checkPublisher(docs, entries);
-    return { hits: rank(candidates(q.terms, entries), docs, q.phrase, q.terms.length > 1, limit), reveals: REVEALS[this.o.mode], caught };
+    const hits = rank(cs, docs, q.phrase, q.terms.length > 1, limit);
+    return { hits, proven: hits.length, complete: true, reveals, caught };
   }
 
   /**
-   * 'query': the words to a node, which answers with proven entries and the
-   * top documents. Only the normalised words go, sorted, with which are tags
-   * only (what the node needs to choose the documents): not the text as
-   * typed, nor the words' order.
+   * 'query': the words to a node, in one request; one answer of exactly the
+   * index's answer size (src/tube/dsearch/answer.ts), every part of it
+   * proven against the signed manifest. Only the normalised words go,
+   * sorted, with which are tags only (what the node needs to choose what to
+   * send): not the text as typed, nor the words' order.
    */
-  private async lookup(q: ReturnType<typeof parseQuery>, limit: number, caught: { node: string; why: string }[]) {
+  private async lookup(q: ReturnType<typeof parseQuery>, limit: number, caught: { node: string; why: string }[]): Promise<{ hits: RankedHit[]; proven: number; complete: boolean }> {
     const m = this.manifest!;
     const terms = [...q.lookups].sort();
     const words = q.terms.map((x) => [x.t, x.tagOnly] as [string, boolean]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : Number(a[1]) - Number(b[1])));
-    const packs = [...new Set(terms.flatMap((t) => m.segments.map((g) => g.termShards[shardOf(t, g.termShards.length)]![4])))];
-    const tries = await this.nodesFor(packs);
+    // A phrase that is not the words in order ("foo#bar"): the node cannot rule the phrase bonus out.
+    const loose = q.phrase !== q.terms.map((x) => x.t).join(' ');
+    // A node holding every pack: an answer may need any piece or document.
+    const tries = await this.nodesFor(m.packs.map((_, i) => i));
     const wanted = Math.max(1, this.o.crossCheck ?? 1);
-    let result: { entries: Map<string, Entry | null>; docs: Map<number, DocRecord> } | undefined;
+    let result: { hits: RankedHit[]; proven: number; complete: boolean } | undefined;
     let agreed = 0;
+    let over = 0;
     for (const n of tries) {
       if (this.flagged.has(n.url)) continue;
-      let body: { terms: TermAnswer[]; docs: DocAnswer[] };
+      let body: LookupAnswer;
+      let used: number;
       try {
-        const res = await this.request(n, `/dsearch/${this.x}/lookup`, n.prices.lookup, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ terms, words, limit }) });
+        const res = await this.request(n, `/dsearch/${this.x}/lookup`, n.prices.lookup, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ terms, words, limit, ...(loose ? { loose } : {}) }) });
         if (!res.ok) continue;
-        const text = await res.text();
-        this.stats.bytesDown += text.length;
-        body = JSON.parse(text) as typeof body;
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        this.stats.bytesDown += bytes.length;
+        if (bytes.length !== m.answer) {
+          this.flag(n.url, `its answer is ${bytes.length} bytes, not the index's one size (${m.answer}): the relay could learn from it`, caught);
+          continue;
+        }
+        used = bytes.length;
+        while (used > 0 && bytes[used - 1] === 0x20) used--;
+        body = JSON.parse(new TextDecoder().decode(bytes)) as LookupAnswer;
       } catch {
         continue;
       }
-      const entries = new Map<string, Entry | null>();
-      let bad: string | undefined;
-      for (const t of terms) {
-        const parts: { k: number; entry: Entry | null }[] = [];
-        for (let k = 0; k < m.segments.length && !bad; k++) {
-          const e = this.checkTerm(t, k, body.terms?.find((a) => a?.term === t && a.seg === k));
-          if (e === undefined) bad = `its answer for "${t}" does not match the signed index`;
-          else parts.push({ k, entry: e });
-        }
-        if (bad) break;
-        entries.set(t, slotEntry(t, this.view!, parts));
-      }
-      const docs = new Map<number, DocRecord>();
-      for (const a of bad ? [] : (body.docs ?? [])) {
-        const d = this.checkDoc(a?.no, a);
-        if (!d) {
-          bad = `document ${a?.no} it sent is not in the signed index`;
-          break;
-        }
-        docs.set(a.no, d);
-      }
-      if (bad) {
-        this.flag(n.url, bad, caught);
+      if (body.over) {
+        // The words' headers alone do not fit (many very common words); another node would say the same, unless this one lies.
+        over++;
         continue;
       }
+      const r = this.checkAnswer(q, terms, body, limit, loose);
+      if (typeof r === 'string') {
+        this.flag(n.url, r, caught);
+        continue;
+      }
+      // Short of proving every result, the node must have run out of room: what would prove the next
+      // one (a piece, at most the index's piece size, or a document, at most its largest) did not fit.
+      if (!r.complete && r.next) {
+        const item = (rec: number) => Math.ceil(rec / 3) * 4 + 32 * 67 + 200 + terms.join('').length * 6;
+        const need = item(r.next.missing.length ? m.piece : m.maxDoc);
+        if (m.answer - used >= need) {
+          this.flag(n.url, `it left out what would prove more results, with ${m.answer - used} bytes of its answer to spare`, caught);
+          continue;
+        }
+      }
       if (result) {
-        // A second node for comparison: proofs make disagreement impossible, so any is a lie.
-        const same = [...entries].every(([t, e]) => JSON.stringify(e) === JSON.stringify(result!.entries.get(t)));
-        if (!same) this.flag(n.url, 'disagrees with another node (with valid proofs: impossible)', caught);
-      } else result = { entries, docs };
+        // A second node for comparison: proofs make disagreeing on what is proven impossible, so any is a lie.
+        const p = Math.min(result.proven, r.proven);
+        const key = (x: { hits: RankedHit[] }) => x.hits.slice(0, p).map((h) => `${h.no} ${h.score}`).join(',');
+        if (key(result) !== key(r)) this.flag(n.url, 'disagrees with another node (with valid proofs: impossible)', caught);
+      } else result = { hits: r.hits, proven: r.proven, complete: r.complete };
       if (++agreed >= wanted) break;
     }
+    if (!result && over) throw new Error(`a search of ${terms.length} words needs more than one answer can hold`);
     if (!result) throw new Error(`no node answered for ${terms.length} word(s) with a valid proof`);
     return result;
   }
 
-  private async docsByQuery(nos: number[], caught: { node: string; why: string }[]): Promise<Map<number, DocRecord>> {
+  /** A node's answer checked, part by part, and what it proves; or why it is refused. */
+  private checkAnswer(q: ReturnType<typeof parseQuery>, terms: string[], body: LookupAnswer, limit: number, loose: boolean): { hits: RankedHit[]; proven: number; complete: boolean; next?: { missing: string[] } } | string {
     const m = this.manifest!;
-    const packs = [...new Set(nos.map((no) => this.docPack(no)))];
-    for (const n of await this.nodesFor(packs)) {
-      if (this.flagged.has(n.url)) continue;
-      try {
-        const res = await this.request(n, `/dsearch/${this.x}/docs`, n.prices.docs, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ nos }) });
-        if (!res.ok) continue;
-        const text = await res.text();
-        this.stats.bytesDown += text.length;
-        const body = JSON.parse(text) as { docs: DocAnswer[] };
-        const out = new Map<number, DocRecord>();
-        for (const no of nos) {
-          const d = this.checkDoc(no, body.docs.find((a) => a.no === no));
-          if (!d) throw new IntegrityError('node', `document ${no} missing or not in the signed index`, n.url);
-          out.set(no, d);
-        }
-        return out;
-      } catch (e) {
-        if (e instanceof IntegrityError) this.flag(n.url, e.message, caught);
+    const view = this.view!;
+    const headers = new Map<string, (Header | null)[]>();
+    const at = new Map<string, number[]>();
+    for (const t of terms) {
+      const hs: (Header | null)[] = [];
+      const idx: number[] = [];
+      for (let k = 0; k < m.segments.length; k++) {
+        const a = body.terms?.find((x) => x?.term === t && x.seg === k);
+        const h = this.checkTerm(t, k, a);
+        if (h === undefined) return `its answer for "${t}" does not match the signed index`;
+        hs.push(h);
+        idx.push(a?.found?.index ?? -1);
       }
+      headers.set(t, hs);
+      at.set(t, idx);
     }
-    throw new Error('no node served the documents with valid proofs');
+    const got = new Map<string, Map<number, Piece>[]>(terms.map((t) => [t, m.segments.map(() => new Map<number, Piece>())]));
+    for (const p of body.pieces ?? []) {
+      const h = headers.get(p?.term)?.[p?.seg];
+      const seg = m.segments[p?.seg];
+      if (!h?.pieces || !seg) return `it sent a piece of "${p?.term}" that the signed index does not have`;
+      const rec = provenRecord(seg.termShards[shardOf(p.term, seg.termShards.length)]!, p.proof);
+      let piece: Piece | undefined;
+      try {
+        piece = rec && decodePiece(rec);
+      } catch {
+        piece = undefined;
+      }
+      // Proven, right after its header, and saying what the header says of it.
+      if (!piece || piece.term !== p.term || p.proof.index !== at.get(p.term)![p.seg]! + piece.part) return `a piece of "${p.term}" it sent is not in the signed index`;
+      if (!pieceFits(h, piece)) throw new IntegrityError('publisher', `a piece of "${p.term}" does not match its header`);
+      got.get(p.term)![p.seg]!.set(piece.part, piece);
+    }
+    const docs = new Map<number, DocRecord>();
+    for (const a of body.docs ?? []) {
+      const d = this.checkDoc(a?.no, a);
+      if (!d) return `document ${a?.no} it sent is not in the signed index`;
+      docs.set(a.no, d);
+    }
+    const know = new Map<string, TermKnowledge[]>(terms.map((t) => [t, m.segments.map((_, k) => knowledge(view, k, headers.get(t)![k]!, got.get(t)![k]!))]));
+    const ev = evaluate(q.terms, know, docs, view, m.minPrefix, limit, { phrase: q.phrase, check: true, loose });
+    const shown = ev.results.slice(0, limit);
+    // Every result shown is its creator's signed event (the others only bound what is proven, and their words were checked against the index).
+    for (const r of shown) if (!verifyEvent(r.d.e)) throw new IntegrityError('publisher', `document ${r.no} is not a validly signed event`);
+    const hits = shown.map((r) => ({ no: r.no, v: r.v, name: r.d.n, score: r.score }));
+    return { hits, proven: ev.proven, complete: ev.complete, next: ev.next };
   }
 
   /** Shard n of segment k, of the copy held ('full': every shard is held after the sync). */
@@ -457,19 +486,7 @@ export class DSearchClient {
     const m = this.manifest!;
     const out = new Map<string, Entry | null>();
     for (const t of terms) {
-      const parts = m.segments.map((g, k) => {
-        const recs = this.shard(k, 't', shardOf(t, g.termShards.length));
-        // Records are sorted by term: a binary search.
-        let lo = 0;
-        let hi = recs.length;
-        while (lo < hi) {
-          const mid = (lo + hi) >> 1;
-          if (entryTerm(recs[mid]!) < t) lo = mid + 1;
-          else hi = mid;
-        }
-        const rec = lo < recs.length && entryTerm(recs[lo]!) === t ? recs[lo]! : undefined;
-        return { k, entry: rec ? decodeEntry(rec) : null };
-      });
+      const parts = m.segments.map((g, k) => ({ k, entry: findEntry(this.shard(k, 't', shardOf(t, g.termShards.length)), t) }));
       out.set(t, slotEntry(t, this.view!, parts));
     }
     return out;

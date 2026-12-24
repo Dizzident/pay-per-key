@@ -64,7 +64,7 @@ const event = indexEvent('videos', index.manifest, newSk());
 const nodeRecs: { at: number; body: string }[] = [];
 const relayRecs: { arrived: number; done: number; from?: string }[] = [];
 const node = await startSearchNode({
-  name: 'n', dir: join(root, 'n'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 0, docs: 0, pack: 0 }, storage: { pricePerGBMonth: 10, periodSec: 3600 },
+  name: 'n', dir: join(root, 'n'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 0, pack: 0 }, storage: { pricePerGBMonth: 10, periodSec: 3600 },
   inspect: (q) => nodeRecs.push({ at: performance.now(), body: q.body }),
 });
 const relay = await startOhttpRelay({ inspect: (e) => relayRecs.push({ arrived: e.arrived, done: performance.now(), from: e.remoteAddress }) });

@@ -23,17 +23,22 @@
  *   starts with it (bits 4-7). From these the client ranks exactly as the
  *   on-device index does (src/tube/search-index.ts).
  * - Entries are spread over a segment's **term shards** by a hash of the
- *   term, sorted within each shard.
+ *   term, sorted within each shard. An entry larger than an eighth of the
+ *   index's **piece** size is split, in slot order, into pieces of at most
+ *   that size: a header record (where each piece starts, how many it holds,
+ *   the OR of their bits) and the pieces after it, each a record of its own.
+ *   A 'query' answer is made of such records (src/tube/dsearch/answer.ts).
  * - Each shard is a Merkle tree (RFC 6962 hashing: 0x00 leaves, 0x01 nodes,
- *   as src/lib/merkle.ts) over its records. A node proves a term's entry, or
- *   its absence (the two neighbours around where it would be), and a
- *   document, against the shard's root.
+ *   as src/lib/merkle.ts) over its records. A node proves a term's header
+ *   and pieces, or its absence (the two neighbours around where it would
+ *   be), and a document, against the shard's root.
  * - A segment's shards are packed into its own **packs**, the pieces storage
  *   hosts are paid to keep (src/tube/storage.ts: a Merkle root over 4 KiB
  *   chunks).
  * - The **manifest** lists every segment (its slots, and every shard's
- *   hash, root, size and place), every pack, and which copies are dead
- *   (edited or removed since). Its sha256 is what the publisher signs, in a
+ *   hash, root, size and place), every pack, which copies are dead (edited
+ *   or removed since), the piece size and the one size of every 'query'
+ *   answer. Its sha256 is what the publisher signs, in a
  *   Nostr event (kind 30069, below). Everything else is checked against it.
  */
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -59,6 +64,17 @@ export const DEFAULT_PACK_BYTES = 8 * 1024 * 1024;
 export const F = { title: 0, tags: 1, creator: 2, summary: 3 } as const;
 const WEIGHT = [3, 2.5, 2, 1];
 const PREFIX = 4;
+
+/** A node, or the publisher, caught: an answer or an index that does not match what is signed. */
+export class IntegrityError extends Error {
+  constructor(
+    readonly who: 'node' | 'publisher',
+    msg: string,
+    readonly node?: string,
+  ) {
+    super(msg);
+  }
+}
 
 // ------------------------------------------------------------------ bytes
 
@@ -135,7 +151,7 @@ export function splitRecords(file: Uint8Array): Uint8Array[] {
   return out;
 }
 
-// ------------------------------------------------------------------ term entries
+// ------------------------------------------------------------------ term entries, split into pieces
 
 /** One term's entry: the documents it occurs in (ascending) and, for each, its field bits. */
 export interface Entry {
@@ -144,41 +160,230 @@ export interface Entry {
   bits: number[];
 }
 
-export function encodeEntry(term: string, posting: Uint8Array, count: number): Uint8Array {
+/**
+ * Default largest term record: an entry larger than about this is split into
+ * pieces of at most this size, each a record of its own with its own Merkle
+ * proof. Fixed-size records are what one fixed-size 'query' answer is made
+ * of, and what a PIR database (one value per key, padded to one size) could
+ * hold.
+ */
+export const DEFAULT_PIECE_BYTES = 4096;
+/**
+ * Default size of every 'query' answer: room for the words' headers, the
+ * pieces that decide the top results, and those results' signed events.
+ * docs/DISTRIBUTED_SEARCH.md measures what each size proves.
+ */
+export const DEFAULT_ANSWER_BYTES = 256 * 1024;
+
+/**
+ * Every record of a term shard has a key, (term, part): part 0 is the term's
+ * header, parts 1… its pieces. Records are sorted by key.
+ *
+ *   header: key, varint count, varint pieces,
+ *           then, if pieces = 0, the postings themselves (inline),
+ *           else per piece: varint (its first document − the previous piece's), byte OR of its bits, varint count
+ *   piece:  key, varint count, postings
+ *   postings: (varint gap from the previous document, from 0 for the first; byte bits)*
+ */
+export interface RecordKey {
+  term: string;
+  part: number;
+}
+function putKey(g: Growable, term: string, part: number) {
   const t = enc.encode(term);
-  const g = new Growable(t.length + posting.length + 8);
   putVarint(g, t.length);
   g.append(t);
-  putVarint(g, count);
-  g.append(posting);
-  return g.done();
+  putVarint(g, part);
 }
-
-/** The term an encoded entry is for (without decoding its postings). */
-export function entryTerm(b: Uint8Array): string {
-  const at = { i: 0 };
+function readKey(b: Uint8Array, at: { i: number }): RecordKey {
   const n = readVarint(b, at);
-  return dec.decode(b.subarray(at.i, at.i + n));
-}
-
-export function decodeEntry(b: Uint8Array): Entry {
-  const at = { i: 0 };
-  const n = readVarint(b, at);
+  if (at.i + n > b.length) throw new Error('truncated key');
   const term = dec.decode(b.subarray(at.i, at.i + n));
   at.i += n;
-  const count = readVarint(b, at);
+  return { term, part: readVarint(b, at) };
+}
+/** A record's key (without decoding the rest). */
+export const recordKey = (b: Uint8Array): RecordKey => readKey(b, { i: 0 });
+/** The term a record is for. */
+export const entryTerm = (b: Uint8Array) => recordKey(b).term;
+export const compareKeys = (a: RecordKey, b: RecordKey) => (a.term < b.term ? -1 : a.term > b.term ? 1 : a.part - b.part);
+
+function readPostings(b: Uint8Array, at: { i: number }, count: number): { docs: number[]; bits: number[] } {
   const docs: number[] = [];
   const bits: number[] = [];
   let doc = 0;
   for (let k = 0; k < count; k++) {
     doc += readVarint(b, at);
-    if (k > 0 && docs.length && doc <= docs.at(-1)!) throw new Error('postings out of order');
+    if (k > 0 && doc <= docs.at(-1)!) throw new Error('postings out of order');
     if (at.i >= b.length) throw new Error('truncated posting');
     docs.push(doc);
     bits.push(b[at.i++]!);
   }
-  if (at.i !== b.length) throw new Error('trailing bytes in entry');
-  return { term, docs, bits };
+  return { docs, bits };
+}
+
+/** A term's header: its whole entry when small (inline), or where its pieces are. */
+export interface Header {
+  term: string;
+  count: number;
+  inline?: { docs: number[]; bits: number[] };
+  /** Each piece: its first document, the OR of its documents' bits, how many. */
+  pieces?: { first: number; or: number; count: number }[];
+}
+export function decodeHeader(b: Uint8Array): Header {
+  const at = { i: 0 };
+  const { term, part } = readKey(b, at);
+  if (part !== 0) throw new Error('not a header');
+  const count = readVarint(b, at);
+  const n = readVarint(b, at);
+  let h: Header;
+  if (n === 0) h = { term, count, inline: readPostings(b, at, count) };
+  else {
+    const pieces: { first: number; or: number; count: number }[] = [];
+    let first = 0;
+    let total = 0;
+    for (let j = 0; j < n; j++) {
+      const gap = readVarint(b, at);
+      if (j > 0 && gap === 0) throw new Error('pieces out of order');
+      first += gap;
+      if (at.i >= b.length) throw new Error('truncated header');
+      const or = b[at.i++]!;
+      const c = readVarint(b, at);
+      if (c === 0) throw new Error('an empty piece');
+      total += c;
+      pieces.push({ first, or, count: c });
+    }
+    if (total !== count) throw new Error('pieces do not add up');
+    h = { term, count, pieces };
+  }
+  if (at.i !== b.length) throw new Error('trailing bytes in header');
+  return h;
+}
+
+/** A piece of a term's entry. */
+export interface Piece {
+  term: string;
+  part: number;
+  docs: number[];
+  bits: number[];
+}
+export function decodePiece(b: Uint8Array): Piece {
+  const at = { i: 0 };
+  const { term, part } = readKey(b, at);
+  if (part < 1) throw new Error('not a piece');
+  const p = readPostings(b, at, readVarint(b, at));
+  if (at.i !== b.length) throw new Error('trailing bytes in piece');
+  return { term, part, ...p };
+}
+
+/**
+ * Does piece `p` say what the header says of it: its documents in its
+ * range, as many, with exactly the OR of bits the header gives?
+ */
+export function pieceFits(h: Header, p: Piece): boolean {
+  const j = p.part - 1;
+  const d = h.pieces?.[j];
+  if (!d || p.term !== h.term || p.docs.length !== d.count || p.docs[0] !== d.first) return false;
+  const next = h.pieces![j + 1]?.first ?? Infinity;
+  if (p.docs.at(-1)! >= next) return false;
+  return p.bits.reduce((o, x) => o | x, 0) === d.or;
+}
+
+/** A whole entry from its header and every piece (in order). */
+export function assembleEntry(h: Header, pieces: Piece[]): Entry {
+  if (h.inline) return { term: h.term, docs: h.inline.docs, bits: h.inline.bits };
+  if (pieces.length !== h.pieces!.length || pieces.some((p, j) => p.part !== j + 1 || !pieceFits(h, p))) throw new Error(`pieces of "${h.term}" do not match its header`);
+  return { term: h.term, docs: pieces.flatMap((p) => p.docs), bits: pieces.flatMap((p) => p.bits) };
+}
+
+/** A term's entry (posting bytes as IndexBuilder accumulates them) as its records: a header, and pieces when large. */
+export function termRecords(term: string, postings: Uint8Array, count: number, pieceBytes: number): Uint8Array[] {
+  const inline = new Growable(postings.length + 16);
+  putKey(inline, term, 0);
+  putVarint(inline, count);
+  putVarint(inline, 0);
+  inline.append(postings);
+  // Small entries stay whole: one record. (An eighth of a piece: larger ones are split, so a
+  // 'query' answer can hold a header and leave out the pieces it does not need.)
+  if (inline.length <= Math.max(64, pieceBytes >> 3)) return [inline.done()];
+  const { docs, bits } = readPostings(postings, { i: 0 }, count);
+  const vlen = (n: number) => (n < 0x80 ? 1 : n < 0x4000 ? 2 : n < 0x200000 ? 3 : n < 0x10000000 ? 4 : 5);
+  const termLen = enc.encode(term).length;
+  const pieces: { docs: number[]; bits: number[]; or: number }[] = [];
+  let i = 0;
+  while (i < docs.length) {
+    // The key, and room for the count's varint (at most 3 bytes: a piece holds fewer than 2^21 postings).
+    const fixed = vlen(termLen) + termLen + vlen(pieces.length + 1) + 3;
+    const start = i;
+    let size = fixed;
+    let prev = 0;
+    let or = 0;
+    while (i < docs.length) {
+      const n = vlen(docs[i]! - prev) + 1;
+      if (i > start && size + n > pieceBytes) break;
+      size += n;
+      or |= bits[i]!;
+      prev = docs[i]!;
+      i++;
+    }
+    pieces.push({ docs: docs.slice(start, i), bits: bits.slice(start, i), or });
+  }
+  const out: Uint8Array[] = [];
+  const header = new Growable(16 + pieces.length * 6);
+  putKey(header, term, 0);
+  putVarint(header, count);
+  putVarint(header, pieces.length);
+  let first = 0;
+  for (const p of pieces) {
+    putVarint(header, p.docs[0]! - first);
+    first = p.docs[0]!;
+    header.push(p.or);
+    putVarint(header, p.docs.length);
+  }
+  if (header.length > pieceBytes) throw new Error(`the entry of "${term}" needs a header of ${header.length} bytes, more than a piece (${pieceBytes}): build with larger pieces`);
+  out.push(header.done());
+  pieces.forEach((p, j) => {
+    const g = new Growable(pieceBytes);
+    putKey(g, term, j + 1);
+    putVarint(g, p.docs.length);
+    let prev = 0;
+    p.docs.forEach((d, x) => {
+      putVarint(g, d - prev);
+      g.push(p.bits[x]!);
+      prev = d;
+    });
+    out.push(g.done());
+  });
+  return out;
+}
+
+/**
+ * A term's entry in one shard's records (sorted by key), or null if absent:
+ * its header found by binary search, and its pieces right after it.
+ */
+export function findEntry(recs: Uint8Array[], term: string): Entry | null {
+  let lo = 0;
+  let hi = recs.length;
+  const key = { term, part: 0 };
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (compareKeys(recordKey(recs[mid]!), key) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo >= recs.length || entryTerm(recs[lo]!) !== term) return null;
+  const h = decodeHeader(recs[lo]!);
+  return assembleEntry(h, (h.pieces ?? []).map((_, j) => decodePiece(recs[lo + 1 + j]!)));
+}
+
+/** Every term's entry in one shard's records. */
+export function shardEntries(recs: Uint8Array[]): Map<string, Entry> {
+  const out = new Map<string, Entry>();
+  for (let i = 0; i < recs.length; i++) {
+    if (recordKey(recs[i]!).part !== 0) continue;
+    const h = decodeHeader(recs[i]!);
+    out.set(h.term, assembleEntry(h, (h.pieces ?? []).map((_, j) => decodePiece(recs[i + 1 + j]!))));
+  }
+  return out;
 }
 
 /** Which term shard a term lives in: a hash of the term, so a shard is a random mix of unrelated words. */
@@ -321,6 +526,12 @@ export interface Manifest {
   createdAt: number;
   minPrefix: number;
   docsPerShard: number;
+  /** The largest term record: entries larger than about an eighth of this are split into pieces of at most this. */
+  piece: number;
+  /** Every 'query' answer for this index is exactly this many bytes, whatever was asked. */
+  answer: number;
+  /** The largest document record (an upper bound): what a node that leaves out a document must lack room for. */
+  maxDoc: number;
   /** Oldest first. */
   segments: Segment[];
   /** Copies no longer live: [segment, slot], replaced in a newer segment, or removed. */
@@ -487,6 +698,10 @@ export interface BuildOptions {
    * removed ones are marked dead.
    */
   previous?: BuiltIndex;
+  /** Largest term record (default DEFAULT_PIECE_BYTES): larger entries are split into pieces. */
+  pieceBytes?: number;
+  /** The one size of every 'query' answer (default DEFAULT_ANSWER_BYTES). */
+  answerBytes?: number;
   /**
    * Merge the newest segments when this many of them are of one size class
    * (sizes within a power of it), so that segments stay few: about this
@@ -514,6 +729,8 @@ export interface BuiltIndex {
 /** One segment being built: documents added in slot order, relative to its lowest slot. */
 class SegmentBuilder {
   private readonly postings = new Map<string, { g: Growable; last: number; n: number }>();
+  /** The largest document record. */
+  maxDoc = 0;
   private readonly docRecords: Uint8Array[] = [];
   readonly docShardFiles: Uint8Array[] = [];
   readonly ids: string[] = [];
@@ -554,7 +771,9 @@ class SegmentBuilder {
       p.last = rel;
       p.n++;
     }
-    this.docRecords.push(encodeDoc({ e: v.event, n: name }));
+    const rec = encodeDoc({ e: v.event, n: name });
+    if (rec.length > this.maxDoc) this.maxDoc = rec.length;
+    this.docRecords.push(rec);
     if (this.docRecords.length === this.docsPerShard) this.flushDocs();
   }
 
@@ -564,25 +783,26 @@ class SegmentBuilder {
     this.docRecords.length = 0;
   }
 
-  finish(lo: number, termShardBytes: number): SegmentData {
+  finish(lo: number, termShardBytes: number, pieceBytes: number): SegmentData {
     this.flushDocs();
     // Term entries, then shards of about termShardBytes.
     let total = 0;
-    const entries: { term: string; bytes: Uint8Array }[] = [];
+    const entries: { term: string; recs: Uint8Array[] }[] = [];
     for (const [term, p] of this.postings) {
-      const bytes = encodeEntry(term, p.g.done(), p.n);
-      total += bytes.length + 3;
-      entries.push({ term, bytes });
+      const recs = termRecords(term, p.g.done(), p.n, pieceBytes);
+      for (const r of recs) total += r.length + 3;
+      entries.push({ term, recs });
     }
     this.postings.clear();
     const S = Math.max(1, Math.ceil(total / termShardBytes));
-    const byShard: { term: string; bytes: Uint8Array }[][] = Array.from({ length: S }, () => []);
+    const byShard: { term: string; recs: Uint8Array[] }[][] = Array.from({ length: S }, () => []);
     for (const e of entries) byShard[shardOf(e.term, S)]!.push(e);
     const termShards: Uint8Array[] = [];
     const termMeta: [string, number][] = [];
     for (const list of byShard) {
+      // Sorted by key: by term, a term's header then its pieces.
       list.sort((a, b) => (a.term < b.term ? -1 : a.term > b.term ? 1 : 0));
-      const recs = list.map((e) => e.bytes);
+      const recs = list.flatMap((e) => e.recs);
       termShards.push(joinRecords(recs));
       termMeta.push([treeRoot(treeLevels(recs)), recs.length]);
     }
@@ -597,7 +817,7 @@ class SegmentBuilder {
       if (last && last[0] + last[1] === lo + r) last[1]++;
       else runs.push([lo + r, 1]);
     }
-    return { lo, runs, docs: this.ids.length, terms: entries.length, termShards, termMeta, docShards, docMeta, ids: this.ids };
+    return { lo, runs, docs: this.ids.length, terms: entries.length, termShards, termMeta, docShards, docMeta, ids: this.ids, maxDoc: this.maxDoc };
   }
 }
 
@@ -613,6 +833,7 @@ interface SegmentData {
   docShards: Uint8Array[];
   docMeta: [string, number][];
   ids: string[];
+  maxDoc: number;
 }
 
 /** A segment of the version before, kept as it is: its manifest entry, its shards, its packs. */
@@ -635,6 +856,7 @@ const sizeClass = (docs: number, f: number) => (docs <= 1 ? 0 : Math.floor(Math.
 export class IndexBuilder {
   readonly minPrefix: number;
   readonly docsPerShard: number;
+  readonly pieceBytes: number;
   private readonly seg: SegmentBuilder;
   private readonly prevView?: IndexView;
   private readonly prevLo: number;
@@ -647,7 +869,8 @@ export class IndexBuilder {
   constructor(private readonly o: BuildOptions = {}) {
     this.minPrefix = o.minPrefix ?? o.previous?.manifest.minPrefix ?? 2;
     this.docsPerShard = o.docsPerShard ?? o.previous?.manifest.docsPerShard ?? 128;
-    if (o.previous && (this.minPrefix !== o.previous.manifest.minPrefix || this.docsPerShard !== o.previous.manifest.docsPerShard)) throw new Error('an update must keep the index\'s minPrefix and docsPerShard');
+    this.pieceBytes = o.pieceBytes ?? o.previous?.manifest.piece ?? DEFAULT_PIECE_BYTES;
+    if (o.previous && (this.minPrefix !== o.previous.manifest.minPrefix || this.docsPerShard !== o.previous.manifest.docsPerShard || this.pieceBytes !== o.previous.manifest.piece)) throw new Error('an update must keep the index\'s minPrefix, docsPerShard and piece size');
     this.seg = new SegmentBuilder(this.minPrefix, this.docsPerShard);
     if (o.previous) this.prevView = new IndexView(o.previous.manifest);
     this.prevLo = o.previous ? Math.min(0, ...o.previous.manifest.segments.map((g) => g.lo)) : 0;
@@ -698,8 +921,8 @@ export class IndexBuilder {
       const lo = this.prevLo - this.fresh.length;
       this.fresh.forEach((d, i) => this.seg.add(d.v, d.name, i));
       for (const r of this.replacing.sort((a, b) => a.slot - b.slot)) this.seg.add(r.v, r.name, r.slot - lo);
-      if (this.seg.docs) segs.push(this.seg.finish(lo, termShardBytes));
-    } else segs.push(this.seg.finish(0, termShardBytes));
+      if (this.seg.docs) segs.push(this.seg.finish(lo, termShardBytes, this.pieceBytes));
+    } else segs.push(this.seg.finish(0, termShardBytes, this.pieceBytes));
 
     // Merge the newest segments while F of them are of one size class.
     const liveDocs = (k: number) => {
@@ -744,7 +967,7 @@ export class IndexBuilder {
       if (!v) throw new Error('a document that is not a video');
       b.add(v, d.n, slot - lo);
     }
-    return b.finish(lo, termShardBytes);
+    return b.finish(lo, termShardBytes, this.pieceBytes);
   }
 
   private assemble(segs: (KeptSegment | SegmentData)[], dead: [number, number][]): BuiltIndex {
@@ -806,6 +1029,10 @@ export class IndexBuilder {
       createdAt: this.o.createdAt ?? Math.floor(Date.now() / 1000),
       minPrefix: this.minPrefix,
       docsPerShard: this.docsPerShard,
+      piece: this.pieceBytes,
+      answer: this.o.answerBytes ?? this.o.previous?.manifest.answer ?? DEFAULT_ANSWER_BYTES,
+      // A bound (kept across versions; a merge does not lower it).
+      maxDoc: segs.reduce((x, p) => Math.max(x, 'files' in p ? 0 : p.maxDoc), this.o.previous?.manifest.maxDoc ?? 0),
       segments,
       dead: dead.sort((a, b) => a[0] - b[0] || a[1] - b[1]),
       packs: packEntries,

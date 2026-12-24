@@ -19,7 +19,7 @@ import { LocalIndex } from '../src/tube/search-index.ts';
 import { parseVideo, type VideoInfo } from '../src/tube/nostr.ts';
 import type { Child, Stored } from './bench-dsearch.ts';
 
-const PRICES = { lookup: 1, docs: 1, pack: 1 };
+const PRICES = { lookup: 1, pack: 1 };
 const med = (xs: number[]) => (xs.length ? [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]! : 0);
 const p90 = (xs: number[]) => (xs.length ? [...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor(xs.length * 0.9))]! : 0);
 
@@ -32,7 +32,7 @@ export async function runNetwork(a: {
   const nodeDir = join(a.dir, 'node-run');
   await rm(nodeDir, { recursive: true, force: true });
   await mkdir(nodeDir, { recursive: true });
-  const node = await a.startChild('node', { dir: nodeDir, mint: a.mint, prices: a.free ? { lookup: 0, docs: 0, pack: 0 } : PRICES });
+  const node = await a.startChild('node', { dir: nodeDir, mint: a.mint, prices: a.free ? { lookup: 0, pack: 0 } : PRICES });
   const relay = await a.startChild('relay', { hop: a.hop });
   try {
     const event = JSON.parse(a.meta.eventJson);
@@ -88,7 +88,7 @@ export async function runNetwork(a: {
             r.update = { s: (performance.now() - t) / 1000, bytes: u.bytes, packs: u.packs, requests: c.stats.requests - s0.requests, paid: c.stats.paid - s0.paid, nodeCpuMs: c2.node - c0.node, relayBytes: c2.relayIn - c0.relayIn + c2.relayOut - c0.relayOut };
           }
         }
-        const per: { ms: number; requests: number; up: number; down: number; paid: number; nodeCpuMs: number; relayCpuMs: number; relayBytes: number; hits: number }[] = [];
+        const per: { ms: number; requests: number; up: number; down: number; paid: number; nodeCpuMs: number; relayCpuMs: number; relayBytes: number; hits: number; proven: number; complete: number }[] = [];
         for (const q of queries) {
           c0 = await cpu();
           s0 = { ...c.stats };
@@ -96,10 +96,13 @@ export async function runNetwork(a: {
           const res = await c.search(q);
           const ms = performance.now() - t;
           const c1 = await cpu();
-          per.push({ ms, requests: c.stats.requests - s0.requests, up: c.stats.bytesUp - s0.bytesUp, down: c.stats.bytesDown - s0.bytesDown, paid: c.stats.paid - s0.paid, nodeCpuMs: c1.node - c0.node, relayCpuMs: c1.relay - c0.relay, relayBytes: c1.relayIn - c0.relayIn + c1.relayOut - c0.relayOut, hits: res.hits.length });
+          per.push({ ms, requests: c.stats.requests - s0.requests, up: c.stats.bytesUp - s0.bytesUp, down: c.stats.bytesDown - s0.bytesDown, paid: c.stats.paid - s0.paid, nodeCpuMs: c1.node - c0.node, relayCpuMs: c1.relay - c0.relay, relayBytes: c1.relayIn - c0.relayIn + c1.relayOut - c0.relayOut, hits: res.hits.length, proven: res.proven, complete: res.complete ? 1 : 0 });
         }
         const col = (k: keyof (typeof per)[number]) => per.map((x) => x[k]);
-        r.search = Object.fromEntries((['ms', 'requests', 'up', 'down', 'paid', 'nodeCpuMs', 'relayCpuMs', 'relayBytes', 'hits'] as const).map((k) => [k, { med: med(col(k)), p90: p90(col(k)), max: Math.max(...col(k)) }]));
+        r.search = Object.fromEntries((['ms', 'requests', 'up', 'down', 'paid', 'nodeCpuMs', 'relayCpuMs', 'relayBytes', 'hits', 'proven'] as const).map((k) => [k, { med: med(col(k)), p90: p90(col(k)), max: Math.max(...col(k)) }]));
+        // Every search's answer sizes as the relay saw them: one size, or several (it learns from them).
+        r.relaySizes = [...new Set(col('relayBytes'))].length;
+        r.complete = `${col('complete').reduce((t, x) => t + x, 0)} of ${per.length}`;
         out[`${mode}@${latency}`] = r;
         console.log(JSON.stringify({ n: a.n, mode, latency, ...r }));
       }

@@ -65,7 +65,7 @@ describe('distributed search: an index that grows by appending (needs a local te
     assert.ok(v1.manifest.packs.length >= 3, 'several packs (so a rewrite would show)');
     wallet = await ViewerWallet.open(MINT);
     await wallet.topUp(200);
-    node = await startSearchNode({ name: 'node', dir: join(root, 'node'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 1, docs: 1, pack: 1 }, storage: { pricePerGBMonth: 10, periodSec: 3600 }, ohttp: false });
+    node = await startSearchNode({ name: 'node', dir: join(root, 'node'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 1, pack: 1 }, storage: { pricePerGBMonth: 10, periodSec: 3600 }, ohttp: false, answerMs: 0 });
   });
   after(async () => {
     await node?.close();

@@ -61,7 +61,7 @@ describe('linkability with search nodes (needs a local test mint)', { skip: !up 
     const cat = catalogue(60, 5);
     index = buildIndex(cat.videos, cat.names, { termShardBytes: 1024, docsPerShard: 8, packBytes: 24 * 1024 });
     event = indexEvent('videos', index.manifest, newSk());
-    node = await startSearchNode({ name: 'node', dir: join(root, 'node'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 1, docs: 1, pack: 1 }, storage: { pricePerGBMonth: 10, periodSec: 3600 }, ohttp: false });
+    node = await startSearchNode({ name: 'node', dir: join(root, 'node'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 1, pack: 1 }, storage: { pricePerGBMonth: 10, periodSec: 3600 }, ohttp: false, answerMs: 0 });
     await quietly(async () => {
       const w = await ViewerWallet.open(MINT);
       await w.topUp(50);

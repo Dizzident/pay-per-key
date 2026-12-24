@@ -13,10 +13,10 @@
  * shard t and document shards D was for one of the words in t whose own
  * document shards are exactly D. Usually there is one.
  */
-import { candidates, decodeEntry, docsNeeded, entryTerm, parseQuery, shardOf, type Entry, type Manifest } from './index.ts';
+import { candidates, docsNeeded, findEntry, parseQuery, shardEntries, shardOf, type Entry, type Manifest } from './index.ts';
 
 /** The document shards a one-word search for `word`, with this entry, fetches (sorted, joined). */
-export function docShardSignature(m: Manifest, word: string, entry: ReturnType<typeof decodeEntry> | null, limit = 20): string {
+export function docShardSignature(m: Manifest, word: string, entry: Entry | null, limit = 20): string {
   if (!entry) return '';
   const q = parseQuery(word);
   if (q.terms.length !== 1) return '';
@@ -31,10 +31,7 @@ export function docShardSignature(m: Manifest, word: string, entry: ReturnType<t
 export function bucketCandidates(m: Manifest, records: Uint8Array[], docShards: number[], limit = 20): string[] {
   const seen = [...new Set(docShards)].sort((a, b) => a - b).join(',');
   const out: string[] = [];
-  for (const r of records) {
-    const term = entryTerm(r);
-    if (docShardSignature(m, term, decodeEntry(r), limit) === seen) out.push(term);
-  }
+  for (const [term, e] of shardEntries(records)) if (docShardSignature(m, term, e, limit) === seen) out.push(term);
   return out;
 }
 
@@ -50,10 +47,7 @@ export function bucketFetches(m: Manifest, termShard: (n: number) => Uint8Array[
   const S = m.segments[0]!.termShards.length;
   const term = [...new Set(q.lookups.map((t) => shardOf(t, S)))].sort((a, b) => a - b);
   const entries = new Map<string, Entry | null>();
-  for (const t of q.lookups) {
-    const rec = termShard(shardOf(t, S)).find((r) => entryTerm(r) === t);
-    entries.set(t, rec ? decodeEntry(rec) : null);
-  }
+  for (const t of q.lookups) entries.set(t, findEntry(termShard(shardOf(t, S)), t));
   const nos = docsNeeded(candidates(q.terms, entries), limit, q.terms.length > 1);
   return { term, doc: [...new Set(nos.map((no) => Math.floor(no / m.docsPerShard)))].sort((a, b) => a - b) };
 }
