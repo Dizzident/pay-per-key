@@ -107,9 +107,10 @@ export interface SearchNodeOptions {
    */
   answerMs?: number;
   /**
-   * The most lookups held at once (each holds an answer of the index's
+   * The most paid lookups held at once (each holds an answer of the index's
    * answer size; default DEFAULT_MAX_HELD). Past it, a lookup is refused at
    * once (503, small), its token not redeemed: the client takes it back.
+   * Refusals are not counted: they hold no answer while they wait.
    */
   maxHeld?: number;
   /** TEST ONLY: called when a lookup's payment has been taken (its hold starts then), to time what follows. */
@@ -126,7 +127,7 @@ export interface SearchNodeStats extends ChannelStats {
   earned: number;
   unpaid: number;
   refused: number;
-  /** Lookups refused because maxHeld were held already. */
+  /** Lookups refused because maxHeld paid ones were held already. */
   busy: number;
   /** Paid to this node for relaying (by the nodes it relayed to). */
   relayEarned: number;
@@ -310,6 +311,17 @@ export async function startSearchNode(o: SearchNodeOptions) {
    * fee for taking it in), at our mint and unit, redeemed at the mint before
    * anything is answered, so a token already spent is refused.
    */
+  /** Whether a token decodes, as takePayment decodes it (nothing asked of the mint). */
+  function decodes(token: string): boolean {
+    try {
+      getTokenMetadata(token);
+      purse.wallet.decodeToken(token);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function takePayment(req: IncomingMessage, price: number): Promise<[number, string, Record<string, string>?] | undefined> {
     if (price <= 0) return undefined;
     const token = req.headers['x-cashu'];
@@ -394,20 +406,22 @@ export async function startSearchNode(o: SearchNodeOptions) {
       // whatever is answered (an answer, a refusal of its token, an error), at the index's one answer
       // size, no sooner than answerMs after the payment was taken or refused. (Headers differ; through
       // OHTTP they are inside the encapsulated response, padded with it, src/lib/ohttp-gateway.ts.)
-      // Anything else no client sends (malformed, no token; another size, if its token is refused):
-      // refused at once, small. Padded, it would protect no one, and give anyone 256 KiB for a few
-      // bytes, free, held in memory (review-dec3 7).
+      // Anything else no client sends (malformed, no token, a token that does not decode; another
+      // size, if its token is refused): refused at once, small. Padded, it would protect no one, and
+      // give anyone 256 KiB for a few bytes, free, held in memory (review-dec3 7, review-dec4 5).
       const size = s.manifest.answer;
       /**
-       * Everything is done before the hold: the answer encoded (its encoding takes longer for some
-       * scripts than others) and every write on disk. After it, only the bytes are sent.
+       * Everything is done before the hold: an answer encoded (its encoding takes longer for some
+       * scripts than others) and every write on disk. After it, only the bytes are sent. A refusal
+       * (`text` a function: no words in it) is padded only when it leaves, so that refusals held do
+       * not hold an answer's size each in memory.
        */
-      const answerAt = async (from: number, status: number, text: string, h?: Record<string, string>) => {
-        const bytes = Buffer.from(text);
+      const answerAt = async (from: number, status: number, text: string | (() => string), h?: Record<string, string>) => {
+        const bytes = typeof text === 'string' ? Buffer.from(text) : undefined;
         await db.durable();
         // (Again until it is so: a timer can fire up to a millisecond early.)
         for (let wait: number; (wait = (o.answerMs ?? DEFAULT_ANSWER_MS) - (performance.now() - from)) > 0; ) await new Promise((r) => setTimeout(r, Math.ceil(wait)));
-        return send(status, bytes, h);
+        return send(status, bytes ?? Buffer.from((text as () => string)()), h);
       };
       let raw: string;
       let body: { terms: string[]; words?: [string, boolean][]; limit?: number; loose?: boolean };
@@ -421,16 +435,24 @@ export async function startSearchNode(o: SearchNodeOptions) {
         return send(400, `expected {"terms": [up to ${MAX_WORDS} words of up to ${MAX_TERM} letters], "words"?: [[word, tag only], …], "limit"?}`);
       }
       const token = req.headers['x-cashu'];
-      if (o.prices.lookup > 0 && (typeof token !== 'string' || !token)) return send(...(await takePayment(req, o.prices.lookup))!);
-      // Every lookup held is an answer's size in memory, until it leaves: so many at most.
+      if (o.prices.lookup > 0) {
+        if (typeof token !== 'string' || !token) return send(...(await takePayment(req, o.prices.lookup))!);
+        if (!decodes(token)) {
+          stats.refused++;
+          return send(400, 'malformed token');
+        }
+      }
+      // Every paid lookup held is an answer's size in memory, until it leaves: so many at most. Only
+      // those paid for are counted (refusals are not, and hold no answer), so taking a place costs a
+      // payment; past it, refused before the token is redeemed.
       if (holding >= (o.maxHeld ?? DEFAULT_MAX_HELD)) {
         stats.busy++;
         return send(503, `busy: ${holding} lookups waiting; try another node`);
       }
+      const paid = await takePayment(req, o.prices.lookup);
+      if (paid) return Buffer.byteLength(raw) === LOOKUP_BYTES ? answerAt(performance.now(), paid[0], () => pad(paid[1].slice(0, 200), size), paid[2]) : send(...paid);
       holding++;
       try {
-        const paid = await takePayment(req, o.prices.lookup);
-        if (paid) return Buffer.byteLength(raw) === LOOKUP_BYTES ? await answerAt(performance.now(), paid[0], pad(paid[1].slice(0, 200), size), paid[2]) : await send(...paid);
         // From here: the mint has been and gone, so how long it took does not use the hold up.
         const at = performance.now();
         o.paid?.();
@@ -440,7 +462,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
         try {
           answer = await answerQuery(s, words, Math.min(MAX_RESULTS, Math.max(1, body.limit ?? 20)), body.loose === true);
         } catch (e) {
-          return await answerAt(at, 500, pad((e as Error).message.slice(0, 200), size));
+          return await answerAt(at, 500, () => pad((e as Error).message.slice(0, 200), size));
         }
         return await answerAt(at, 200, answer, json);
       } finally {

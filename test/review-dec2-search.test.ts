@@ -309,7 +309,11 @@ describe('review-dec2 search: a lookup whose payment the node refuses (needs a l
       const other = getEncodedToken({ mint: 'http://other-mint.invalid', unit: 'sat', proofs: [{ id: '00ad268c4d1f5826', amount: 4 as unknown as Proof['amount'], secret: 'a'.repeat(64), C: `02${'11'.repeat(32)}` }] });
       const body = JSON.stringify({ terms: ['fractal'], words: [['fractal', false]], limit: 20 });
       const out: string[] = [];
-      for (const [label, headers] of [['token at another mint', { 'X-Cashu': other }], ['token not decodable', { 'X-Cashu': 'cashuBnot-a-token' }]] as const) {
+      // A token of this mint's keyset the mint never signed, worth too little after the fee. (One that does
+      // not decode, which no client sends, is refused at once and small since review-dec4 5.)
+      const keyset = ((await (await fetch(`${MINT}/v1/keysets`)).json()) as { keysets: { id: string; unit: string; active: boolean }[] }).keysets.find((k) => k.unit === 'sat' && k.active)!.id;
+      const little = getEncodedToken({ mint: MINT, unit: 'sat', proofs: [{ id: keyset, amount: 1 as unknown as Proof['amount'], secret: 'b'.repeat(64), C: `02${'22'.repeat(32)}` }] });
+      for (const [label, headers] of [['token at another mint', { 'X-Cashu': other }], ['token too little', { 'X-Cashu': little }]] as const) {
         const t0 = performance.now();
         const res = await fetch(`${offer.url}/dsearch/${built.manifestSha}/lookup`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: body + ' '.repeat(LOOKUP_BYTES - body.length) });
         const bytes = (await res.arrayBuffer()).byteLength;

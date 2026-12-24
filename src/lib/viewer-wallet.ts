@@ -309,11 +309,15 @@ const markNothingDone = (e: unknown) => void (typeof e === 'object' && e !== nul
  * - `back`: the mint swapped it for this wallet: this much (after its fee) is here again;
  * - `spent`: the mint did not carry the take-back out, and says (NUT-07) the token is spent: by
  *   whoever it was given to;
+ * - `pending`: the mint did not carry the take-back out: the token is PENDING (NUT-07), in a
+ *   payment (a melt) its payee started; it may yet come back, or be spent;
  * - `unsure`: the mint could not be asked, or could not tell whether it carried the take-back
  *   out (so a later "spent" may be this take-back's own doing), or refused it for another
  *   reason with the token unspent. Not the payee's doing: try again later.
  */
-export type TakeBack = { back: number } | { spent: true } | { unsure: string };
+export type TakeBack = { back: number } | { spent: true } | { pending: true } | { unsure: string };
+/** A token's state at the mint (NUT-07), as ViewerWallet.pay's `state` reads it: SPENT if any of its proofs is, else PENDING if any is. */
+export type TokenState = 'UNSPENT' | 'PENDING' | 'SPENT';
 
 const asOutputData = (o: OutputDataLike) => (o instanceof OutputData ? o : OutputData.deserialize(OutputData.serialize(o)));
 
@@ -1723,10 +1727,12 @@ export class ViewerWallet {
    * (what left the wallet for it: the token, which carries the payee's fee
    * for redeeming it, and the fee of the swap that made it, if one did), and
    * a `refund` function that reclaims it if the payee rejected it unspent
-   * (false whatever the reason it could not), and `takeBack`, which does the
-   * same and tells why not (TakeBack).
+   * (false whatever the reason it could not); `takeBack`, which does the
+   * same and tells why not (TakeBack); and `state`, the token's state at the
+   * mint (NUT-07, read-only: nothing is swapped), or undefined if the mint
+   * does not answer.
    */
-  async pay(amount: number): Promise<{ token: string; cost: number; refund: () => Promise<boolean>; takeBack: () => Promise<TakeBack> }> {
+  async pay(amount: number): Promise<{ token: string; cost: number; refund: () => Promise<boolean>; takeBack: () => Promise<TakeBack>; state: () => Promise<TokenState | undefined> }> {
     let cost = 0;
     const send = await this.serial(async () => {
       if (amount > this.balance) throw new Error(`insufficient balance: have ${this.balance}, need ${amount}`);
@@ -1766,8 +1772,13 @@ export class ViewerWallet {
           // The mint did not answer, or could not tell: perhaps carried out, so never "spent" (it may be ours).
           if (!didNothing(e)) return { unsure: (e as Error).message };
           const states = await this.wallet.checkProofsStates(send).catch(() => undefined);
-          return states?.some((x) => x.state === 'SPENT') ? { spent: true } : { unsure: (e as Error).message };
+          return states?.some((x) => x.state === 'SPENT') ? { spent: true } : states?.some((x) => x.state === 'PENDING') ? { pending: true } : { unsure: (e as Error).message };
         }
+      },
+      state: async (): Promise<TokenState | undefined> => {
+        const states = await this.wallet.checkProofsStates(send).catch(() => undefined);
+        if (!states || states.length !== send.length) return undefined;
+        return states.some((x) => x.state === 'SPENT') ? 'SPENT' : states.some((x) => x.state === 'PENDING') ? 'PENDING' : states.every((x) => x.state === 'UNSPENT') ? 'UNSPENT' : undefined;
       },
     };
   }
