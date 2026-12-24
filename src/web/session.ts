@@ -5,7 +5,7 @@ import { bytesToHex, hexToBytes } from '../lib/iso.ts';
 const sha256Hex = async (data: ArrayBuffer | Uint8Array): Promise<string> => bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', data as BufferSource)));
 import { prepayLocked, spendFromPurse, type PrepaidPurse } from '../lib/locked.ts';
 import { levelCount, segmentAt, type Manifest, type SegmentEntry } from '../lib/manifest.ts';
-import type { ViewerWallet } from '../lib/viewer-wallet.ts';
+import { mintDidNothing, type ViewerWallet } from '../lib/viewer-wallet.ts';
 import { ChannelRefused, ShortOfFunds, ViewingEnded, type ChannelPayer } from '../lib/channel-payer.ts';
 import { holdViewing } from '../lib/viewing-lock.ts';
 import { agentClock, buyKeyFromAgents, prepayAgent, releaseKeyPrice, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../lib/release.ts';
@@ -45,6 +45,29 @@ const SHORT_MIDWAY = 'not enough in the wallet for this viewing\'s next payment 
 class BusyError extends Error {}
 /** Seeders paid by token that may cost one viewing money for nothing before it pays none by token (see `badSeeders`). */
 const MAX_BAD_SEEDERS = 2;
+/**
+ * Time limits for a seeder paid by token: its answer (the free check, the
+ * paid request's headers), and the segment's bytes once it answered 200.
+ * Without them a seeder that never answers held the segment up to undici's
+ * 300 s, past the 45 s of patience.
+ */
+const SEEDER_ANSWER_MS = 15_000;
+const SEEDER_BYTES_MS = 30_000;
+/** `run(signal)`, abandoned (and aborted) after `ms`. */
+async function timed<T>(run: (signal: AbortSignal) => Promise<T>, ms: number, what: string): Promise<T> {
+  const ac = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      run(ac.signal),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => (ac.abort(), reject(new Error(`${what}${what ? ' ' : ''}in ${ms / 1000} s`))), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export type SegmentState = 'pending' | 'fetching' | 'paying' | 'verified' | 'failed';
 
@@ -176,8 +199,13 @@ export class KeySession {
    * doubling with each further one (review-dec 5).
    */
   private turnedAway = new Map<string, { segments: Set<number>; until: number; times: number }>();
-  /** One token purchase at a time per seeder: the next waits for the last one's outcome. */
-  private seederTurn = new Map<string, Promise<unknown>>();
+  /**
+   * One seeder token at a time in the viewing: the next waits for the last
+   * one's outcome, so the deny-list and its cap are known before another
+   * token goes out, even for segments bought at once and seeders offered in
+   * a new order on each call (review-dec2 7).
+   */
+  private tokenTurn: Promise<unknown> = Promise.resolve();
   private lastSeeder?: string;
   /** Seeders we opened channels to for this video: at most 2, so money is not scattered over many channels. */
   private seederChannels = new Set<string>();
@@ -430,14 +458,13 @@ export class KeySession {
 
   /**
    * One segment from a paid seeder for a fresh ecash token (mode `online`,
-   * `seedTokens`), one purchase at a time per seeder, so a token goes to it
-   * only once the last one's outcome is known.
+   * `seedTokens`), one token at a time in the viewing (`tokenTurn`).
    */
   private segmentByToken(index: number, seeder: string, url: string, offer: number, cipherSha256: string): Promise<ArrayBuffer | 'busy' | 'tampered' | 'refused' | 'skip'> {
-    const run = (this.seederTurn.get(seeder) ?? Promise.resolve()).then((): Promise<ArrayBuffer | 'busy' | 'tampered' | 'refused' | 'skip'> | 'skip' =>
+    const run = this.tokenTurn.then((): Promise<ArrayBuffer | 'busy' | 'tampered' | 'refused' | 'skip'> | 'skip' =>
       this.mayPayByToken(seeder, index) ? this.buyByToken(index, seeder, url, offer, cipherSha256) : 'skip',
     );
-    this.seederTurn.set(seeder, run.catch(() => undefined));
+    this.tokenTurn = run.catch(() => undefined);
     return run;
   }
 
@@ -459,7 +486,7 @@ export class KeySession {
     const note = (ok: boolean, detail: string | undefined, more: { busy?: boolean; paid?: number } = {}) => this.opts.onEvent({ type: 'mirror', index, url, ok, detail, ...more, ...(more.paid && { how: 'token' as const }) });
     let probe: Response;
     try {
-      probe = await fetch(url);
+      probe = await timed((signal) => fetch(url, { signal }), SEEDER_ANSWER_MS, 'no answer');
     } catch (e) {
       note(false, `unreachable (${(e as Error).message})`);
       return 'refused';
@@ -491,48 +518,94 @@ export class KeySession {
     }
     if (this.ending) throw new ViewingEnded();
     const { token, cost } = await this.wallet.pay(price);
+    // From here the token is out, and every way this ends is accounted for (review-dec2 1): bytes that match, or the
+    // token taken back, or the seeder blamed and never paid again in this viewing.
     let res: Response | undefined;
+    let bytes: ArrayBuffer | undefined;
     let error = '';
     try {
-      res = await fetch(url, { headers: { 'X-Cashu': token } });
+      res = await timed((signal) => fetch(url, { headers: { 'X-Cashu': token }, signal }), SEEDER_ANSWER_MS, 'no answer');
+      if (res.status === 200) bytes = await timed(() => res!.arrayBuffer(), SEEDER_BYTES_MS, 'the bytes did not all come');
+      else error = `${res.status} ${await timed(() => res!.text(), SEEDER_ANSWER_MS, '').catch(() => '')}`.trim();
     } catch (e) {
-      error = `no answer (${(e as Error).message})`;
+      error = res ? `${res.status}, but ${(e as Error).message}` : `no answer (${(e as Error).message})`;
     }
-    if (res?.status !== 200) {
-      if (res) error = `${res.status} ${await res.text().catch(() => '')}`.trim();
-      const back = await this.wallet.receive(token).catch(() => undefined);
-      if (back !== undefined) {
-        // Turned away after its 402 asked for a token: two swaps' fees for nothing. Not again for this segment, and
-        // not for a while for any (a seeder that invites tokens and refuses them all costs one take-back per segment at most).
-        const fees = cost - back;
-        this.spent += fees;
-        this.seedFees += fees;
-        const t = this.turnedAway.get(seeder) ?? { segments: new Set<number>(), until: 0, times: 0 };
-        t.segments.add(index);
-        t.until = Date.now() + 30_000 * 2 ** Math.min(t.times++, 6);
-        this.turnedAway.set(seeder, t);
-        note(false, `${error}; token taken back (${fees} ${unit} in mint fees); not sending it another for this segment, nor any for ${Math.round((t.until - Date.now()) / 1000)} s`);
-        return 'refused';
-      }
-      // Redeemed, but nothing served: paid for nothing, once.
+    if (bytes && (await sha256Hex(bytes)) === cipherSha256) {
       this.spent += cost;
       this.bandwidth += price;
       this.seedFees += cost - price;
-      this.badSeeders.add(seeder);
-      note(false, `${error}; the seeder kept the token (lost ${price} ${unit}); not paying it again in this viewing`, { paid: price });
-      return 'refused';
+      note(true, undefined, { paid: price });
+      return bytes;
     }
-    this.spent += cost;
-    this.bandwidth += price;
-    this.seedFees += cost - price;
-    const bytes = await res.arrayBuffer();
-    if ((await sha256Hex(bytes)) !== cipherSha256) {
-      this.badSeeders.add(seeder);
-      note(false, `bytes do not match the manifest hash (lost ${price} ${unit}); not paying it again in this viewing`, { paid: price });
-      return 'tampered';
+    if (bytes) error = 'bytes do not match the manifest hash';
+    // Nothing usable: take the token back. The mint answers that it is spent (the seeder has it), or takes it back, or
+    // cannot be asked now (the wallet then holds it aside for "Take it back": not the seeder's doing).
+    let back: number | undefined;
+    let held = false;
+    try {
+      back = await this.wallet.receive(token);
+    } catch (e) {
+      held = !mintDidNothing(e); // the mint not answering: not the seeder's doing
     }
-    note(true, undefined, { paid: price });
-    return bytes;
+    const served = res?.status === 200; // it said it was paid, then served nothing usable
+    if (back !== undefined) {
+      const fees = cost - back;
+      this.spent += fees;
+      this.seedFees += fees;
+    } else {
+      this.spent += cost;
+      this.bandwidth += price;
+      this.seedFees += cost - price;
+    }
+    if (served || (back === undefined && !held)) {
+      // Kept the token, or answered 200 and served bytes that do not fit or not all of them: never paid again here.
+      this.badSeeders.add(seeder);
+      const money = back !== undefined ? `token taken back (${cost - back} ${unit} in mint fees)` : held ? `the mint could not be asked to take the token back (lost ${price} ${unit} unless it answers later)` : `the seeder kept the token (lost ${price} ${unit})`;
+      if (held) this.takeBackLater(token, cost, price, note);
+      note(false, `${error}; ${money}; not paying it again in this viewing`, back === undefined ? { paid: price } : {});
+      return bytes ? 'tampered' : 'refused';
+    }
+    // Turned away (or no answer) and the token came back, or could not be settled now: two swaps' fees for nothing at
+    // least. Not again for this segment, and not for a while for any (a seeder that invites tokens and refuses them
+    // all costs one take-back per segment at most).
+    const t = this.turnedAway.get(seeder) ?? { segments: new Set<number>(), until: 0, times: 0 };
+    t.segments.add(index);
+    t.until = Date.now() + 30_000 * 2 ** Math.min(t.times++, 6);
+    this.turnedAway.set(seeder, t);
+    if (held) this.takeBackLater(token, cost, price, note);
+    const money = back !== undefined ? `token taken back (${cost - back} ${unit} in mint fees)` : `the mint could not be asked to take the token back: trying again for a few minutes (in this page only)`;
+    note(false, `${error}; ${money}; not sending it another for this segment, nor any for ${Math.round((t.until - Date.now()) / 1000)} s`);
+    return 'refused';
+  }
+
+  /**
+   * A token a seeder turned away whose take-back the mint could not be asked
+   * about (no answer): counted as paid meanwhile, and tried again a few
+   * times. Its proofs live only in this page, so closing it first loses them
+   * (as a key token's take-back does). Never blames the seeder: a later "spent"
+   * could be our own first take-back, done but unanswered.
+   */
+  private takeBackLater(token: string, cost: number, price: number, note: (ok: boolean, detail: string) => void) {
+    const tries = [2_000, 10_000, 30_000, 60_000, 120_000];
+    const attempt = (k: number) => {
+      const timer = setTimeout(() => {
+        this.wallet.receive(token).then(
+          (back) => {
+            // Undo "paid" and count the fees of making and taking back.
+            this.spent -= back;
+            this.bandwidth -= price;
+            this.seedFees += price - back;
+            note(false, `token taken back after all (${cost - back} ${this.manifest.unit} in mint fees)`);
+            this.opts.onEvent({ type: 'ledger' });
+          },
+          (e) => {
+            if (!mintDidNothing(e) && k + 1 < tries.length) attempt(k + 1);
+          },
+        );
+      }, tries[k]);
+      (timer as { unref?: () => void }).unref?.();
+    };
+    attempt(0);
   }
 
   /**
@@ -828,7 +901,11 @@ export class KeySession {
             const affordable = Math.floor((this.opts.budget - this.spent) / Math.max(1, price));
             const count = Math.max(1, Math.min(remaining, affordable, 20));
             // The refund locktime counts from the agent's clock, read just before (as locked proofs count from the key server's).
-            purses.set(agent.pubkey, (p = await prepayAgent(this.wallet, t, agent, count, 3600, await agentClock(agent))));
+            // An agent that does not answer that is not prepaid: the money would be locked to it, its purse (and refund key)
+            // in this page only (review-dec2 5).
+            const clock = await agentClock(agent);
+            if (clock === undefined) return undefined;
+            purses.set(agent.pubkey, (p = await prepayAgent(this.wallet, t, agent, count, 3600, clock)));
             this.opts.onEvent({ type: 'prepaid', count, amount: count * (t.sharePrice + agent.fee) });
           }
           return p;

@@ -11,6 +11,11 @@ import { newSecpKey } from '../src/lib/locked.ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { agentClock, buyKeyFromAgents, combineShares, payShare, prepayAgent, releaseKeyPrice, splitKeys, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../src/lib/release.ts';
 import { keyReleaseEvent } from '../src/tube/nostr.ts';
+import { readFile } from 'node:fs/promises';
+import { generateCreatorKeys } from '../src/lib/crypto.ts';
+import { packageContent } from '../src/lib/packager.ts';
+import { startSeeder as startFiles } from '../src/lib/seeder.ts';
+import { KeySession } from '../src/web/session.ts';
 import { collectFromAgents, startReleaseAgent } from '../src/tube/release-agent.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
@@ -120,4 +125,38 @@ test('release agents: a key from 2 of 3 agents, none of which can keep the creat
   for (const a of agents) await a.flush();
   assert.equal(((await (await fetch(`${agents[1]!.url}/release/owed/${creatorLock.pk}`)).json()) as { proofs: string[] }).proofs.length, 0, 'collected proofs are forgotten');
   assert.ok(agents[1]!.purse() + agents[2]!.purse() >= 6, 'the honest agents redeemed their fees');
+});
+
+test('release agents: an agent that does not answer (its clock cannot be read) is not prepaid, and the key comes from the others (review-dec2 5)', async (t) => {
+  const up = await fetch(`${MINT}/v1/info`).then((r) => r.ok, () => false);
+  if (!up) return t.skip(`no mint at ${MINT}`);
+  const root = await mkdtemp(join(tmpdir(), 'ppk-release-down-'));
+  // Two agents up (fee 1), one down (fee 0, so it is tried first); 2 of 3.
+  const agents = await Promise.all([1, 2].map((i) => startReleaseAgent({ name: `agent ${i}`, dir: join(root, `a${i}`), mintUrl: MINT, sk: newSecpKey().sk, fee: 1, flushMs: 3_600_000 })));
+  const files = await startFiles({ roots: { '/content': join(root, 'public') } });
+  t.after(async () => {
+    for (const a of agents) await a.close();
+    await files.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const down = { url: 'http://127.0.0.1:1', pubkey: newSecpKey().pk, fee: 0 };
+  const v = await packageContent({ generateSeconds: 8, segmentSeconds: 4, unit: 'sat', keyServer: 'http://127.0.0.1:1', mints: [MINT], creator: generateCreatorKeys(), outDir: root, pricePerSegment: 1, title: 'down agent' });
+  const nostrSk = generateSecretKey();
+  const author = getPublicKey(nostrSk);
+  const terms: ReleaseTerms = { contentId: v.contentId, threshold: 2, sharePrice: 1, creatorPubkey: newSecpKey().pk, mint: MINT, unit: 'sat', agents: [down, ...agents.map((a) => ({ url: a.url, pubkey: a.pubkey, fee: 1 }))] };
+  const shares = await splitKeys((JSON.parse(await readFile(join(v.privateDir, 'keys.json'), 'utf8')) as { keys: string[] }).keys, 3, 2);
+  const ev = keyReleaseEvent(terms, bytesToHex(nostrSk));
+  for (const [i, a] of agents.entries()) assert.equal((await fetch(`${a.url}/release/${author}/${terms.contentId}`, { method: 'PUT', body: JSON.stringify({ terms: ev, shares: shares[i + 1] }) })).status, 200);
+  const wallet = await ViewerWallet.open(MINT);
+  await wallet.topUp(40);
+  const start = wallet.balance;
+  const prepaid: number[] = [];
+  const s = new KeySession(v.signed.manifest, `${files.url}/content/${v.contentId}/manifest.json`, wallet, {
+    budget: 100, mode: 'online', release: { terms, author, prefer: true }, onEvent: (e) => void (e.type === 'prepaid' && prepaid.push(e.amount)),
+  });
+  await s.buyKey(0);
+  assert.equal(s.keys.size, 1, 'the key, from the two agents that are up');
+  assert.equal(prepaid.length, 2, `prepaid only the agents that answered (${prepaid.join(', ')} sat)`);
+  const gone = start - wallet.balance;
+  assert.ok(gone <= prepaid.reduce((a, b) => a + b, 0) + 4, `wallet down ${gone} sat: the two purses (${prepaid.join(' + ')}) and the swaps' fees, nothing locked to the agent that is down`);
 });

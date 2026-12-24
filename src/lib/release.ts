@@ -232,8 +232,8 @@ export interface ReleaseBuyer {
   terms: ReleaseTerms;
   /** The creator's Nostr pubkey (the author of the video and of the terms). */
   author: string;
-  /** A purse for an agent with room for at least one more share (prepaying a batch when empty). */
-  purseFor: (agent: ReleaseAgentRef) => Promise<AgentPurse>;
+  /** A purse for an agent with room for at least one more share (prepaying a batch when empty), or undefined if it cannot be prepaid (it does not answer). */
+  purseFor: (agent: ReleaseAgentRef) => Promise<AgentPurse | undefined>;
   /** Agents that failed (down, refused, or sent a share that did not fit), skipped from then on. */
   bad: Set<string>;
   fetch?: typeof fetch;
@@ -254,6 +254,10 @@ export async function buyKeyFromAgents(b: ReleaseBuyer, index: number, verify: (
   let paid = 0;
   for (const agent of order) {
     const purse = await b.purseFor(agent);
+    if (!purse) {
+      b.bad.add(agent.pubkey); // down: nothing prepaid for it
+      continue;
+    }
     const token = payShare(purse, t);
     if (!token) throw new Error('could not prepay an agent');
     let share: string | undefined;

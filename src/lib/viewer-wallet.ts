@@ -303,6 +303,13 @@ export class PaidNotReceived extends Error {
 const nothingDone = new WeakSet<object>();
 const didNothing = (e: unknown) => typeof e === 'object' && e !== null && nothingDone.has(e);
 const markNothingDone = (e: unknown) => void (typeof e === 'object' && e !== null && nothingDone.add(e));
+/**
+ * For an error from a wallet operation: the mint answered that it did not
+ * carry it out (for a token taken back: spent already). Otherwise the mint
+ * could not tell, or not be asked, and the operation is left for
+ * `takeBackInterrupted` ("Take it back"), its value held aside.
+ */
+export const mintDidNothing = didNothing;
 
 const asOutputData = (o: OutputDataLike) => (o instanceof OutputData ? o : OutputData.deserialize(OutputData.serialize(o)));
 

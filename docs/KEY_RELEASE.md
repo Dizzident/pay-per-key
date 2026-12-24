@@ -33,9 +33,11 @@ Tests:
      agent's, both required (NUT-11 `n_sigs` 2);
    - **the agent's fee**, locked to the agent alone.
 
-   Both have a refund locktime, so if an agent disappears the viewer takes
-   unused proofs back. The agent checks everything offline (DLEQ, locks,
-   locktime, never seen before) and returns its share.
+   Both have a refund locktime: an hour from the agent's clock, read from
+   its info page just before the prepay. An agent that does not answer that
+   is not prepaid; it is skipped like one that refused (since 2026-12-24).
+   The agent checks everything offline (DLEQ, locks, locktime, never seen
+   before) and returns its share.
 3. **Checking.** The viewer combines `threshold` shares. The key must decrypt
    the segment to the hash in the signed manifest, as before. If it doesn't,
    the viewer buys one more share and tries every subset. One lying agent
@@ -72,7 +74,28 @@ Tests:
   afresh. The old agents' shares still combine with one another.
 - **The creator must collect before the refund locktime** (an hour in the
   player). An agent that goes down holding payments costs the creator those
-  payments. The viewer can reclaim them after the locktime.
+  payments.
+- **Unused prepaid shares are lost to the viewer.** A purse (its proofs and
+  refund key) lives only in the page. So shares prepaid and not used are
+  never reclaimed: when a viewing ends early, or when an agent answers the
+  clock request and then fails the share request. A batch is up to 20 shares
+  per agent. Before 2026-12-24 an agent that was down was prepaid too, at
+  the device's hour: a key counted at 4 sat took 25 from the wallet
+  (`test/release.test.ts`, "an agent that does not answer"). The same is
+  true of `locked` mode's purses.
+  - **What persisting would take.** Store each purse (proofs, refund secret
+    key, locktime, agent) in the wallet's storage before its prepay swap.
+    Drop it when it is used up. At a visit after the locktime, swap what is
+    left with the refund key's signature (NUT-11 refund path; the wallet's
+    `receive` already takes a key).
+  - **Its privacy cost:** the refund shows the mint proofs whose secrets carry
+    the refund key and locktime the agent saw in the shares it was paid
+    with. So the agent and the mint together link the reclaiming visit to
+    that viewing, as channels' "check later" does. It would need the same
+    treatment: opt-in, done alone at a random moment, labelled, and a
+    linkability scenario.
+  - **A cheaper alternative:** smaller batches put less at stake, at two
+    more swaps per agent per batch.
 - **Agents are paid per share sold, not for holding shares.** An unpopular
   video's agents earn nothing; nothing makes them keep its shares.
 
@@ -88,7 +111,9 @@ Tests:
   - an agent cannot redeem the creator's part;
   - the creator collects every agent's payments (17 of 20 sat after mint fees);
   - collected payments are forgotten;
-  - honest agents redeem their fees.
+  - honest agents redeem their fees;
+  - the purse's refund locktime is an hour from the agent's clock;
+  - an agent that does not answer is not prepaid, and the key comes from the others.
 - `scripts/release-smoke.ts`, in the browser, with every request to the key
   server blocked:
   - the player finds the terms;

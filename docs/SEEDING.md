@@ -191,7 +191,9 @@ The last row is the limit: an attacker who pays the work still gets copies made.
 - In the app, the request goes through the OHTTP relay to the seeder's own gateway, whose key is pinned in its signed offer, as every request to a seeder does. A test buys a whole video that way.
 - It never pays more than the seeder's signed offer, which is the same for every viewer.
 - A refusal, or no answer: the token is taken back (a swap). If the seeder redeemed it and served nothing, the price is lost and counted, as with a key server that keeps a token.
-- **A bad seeder is paid once at most** (since 2026-12-24, [review fixes](#review-fixes-2026-12-24)). A seeder that kept a token and served nothing, served bytes that do not match, or took a token that could not be taken back is not paid again in that viewing. After two such seeders, the viewing pays no seeder by token at all: channel mode opens at most two seeder channels. Each token to a seeder waits for the outcome of the one before, so segments asked for at once cannot all pay a bad seeder.
+- **A bad seeder is paid once at most** (since 2026-12-24, [review fixes](#review-fixes-2026-12-24)). A seeder that kept a token and served nothing, served bytes that do not match, or took a token that could not be taken back is not paid again in that viewing. After two such seeders, the viewing pays no seeder by token at all: channel mode opens at most two seeder channels. One seeder token at a time in the viewing: each waits for the outcome of the one before, so segments asked for at once cannot all pay bad seeders (since round 2; it was one at a time per seeder).
+- **Time limits:** 15 s for a seeder's answer (the free check, and the paid request), 30 s for the segment's bytes once it answered 200. Past them, the token is taken back if it can be, and a seeder that answered 200 and did not finish is not paid again in the viewing. Before round 2, a seeder that never answered held the segment up to undici's 300 s.
+- **A take-back the mint cannot be asked about** (no answer) is not the seeder's doing. The seeder is backed off but not blamed. The token is counted as paid meanwhile and tried again for about four minutes, in this page only.
 - **A seeder that turns a token away** (503, 404, 400 after its 402 asked for one) costs two swaps' fees for nothing. It gets no other token for that segment, and none for 30 s, doubling each time it does it again in the viewing.
 - **Fees count:** what left the wallet for a seeder segment (the price, the fee carried in the token, the swap that made it, and the fees of a take-back) is in `spent`, so in the budget. The ledger shows the fees on a line of their own. `bandwidth` is still the seeders' prices only.
 - **Order:** as in channel mode (free sources first, cheapest seeder first with ties in random order, stay with a seeder that served you), minus the channel rules: no free check before a channel, no channel size.
@@ -263,6 +265,31 @@ What it costs an honest seeder: a seeder that answers a paid request with 503 ju
 
 The linkability scenarios and amounts (a) are unchanged (rerun, plain and rerandomized): the fixes change when tokens are made, not what any token shows.
 
+### Review fixes, round 2 (2026-12-24)
+
+The second review round (`test/review-dec2-tseed.test.ts`, from `review-dec` 468a34e) found two gaps in the first round's fixes.
+
+| finding | before (measured) | after |
+|---|---|---|
+| 1 (medium-high): a seeder that answers 200 and cuts the body short is paid on every retry. The token counted as spent, then reading the body threw outside any check, so the seeder was never deny-listed. Reached directly (network privacy Preferred, with a seeder that has no gateway, or Off); Required buffers the body through OHTTP. | 6 tokens for one segment in 8 s (wallet down 16 sat) | 1 token (wallet down 3) |
+| 7 (low): "after two bad seeders, none" did not hold for segments bought at once. The app shuffles equal-price seeders on each call, and the cap was read before any outcome was known. | thieves redeemed [1,1,1] | [1,1,0] |
+
+What changed: every way a purchase can end after the token is made now ends in one of three ways:
+- bytes that match;
+- the token taken back;
+- the seeder blamed and not paid again in the viewing.
+
+A 200 whose bytes are cut, too slow or wrong is blamed, with the token taken back if the seeder did not redeem it. Token purchases are one at a time in the whole viewing.
+
+The plausible issues:
+- **A take-back that fails because the mint does not answer was counted as kept**, which blamed the seeder (and counted towards the cap of two). Fixed: the wallet tells the mint's refusal ("spent") from no answer. With no answer, the token is counted as paid, the seeder is only backed off, and the take-back is tried again at 2, 10, 30, 60 and 120 s. A proxy mint that stops answering shows it: the token comes back on the first retry, with only the fees counted. If the page closes first, the token is lost. A key token's take-back has the same limit (the wallet has no place for a token to reclaim later).
+- **A seeder that never answers held the segment up to 300 s.** Fixed with the time limits above (the test gives up after 15 s). The limit's cost: an honest seeder slower than 30 s for a segment is paid and not used, and then not used again in that viewing.
+- **One purchase can overshoot the budget by its fees.** True, not fixed. The check before paying uses the price, as key purchases do; the fees (2 sat on the test mint) are counted after. A key's fees are still not counted in `spent` at all.
+
+Fail first:
+- The review's two tests failed on 0905e86 as in the "before" column; its control test (a swap that never reached the mint restores nothing, and the token comes back) passed.
+- My two new tests failed on 7ffae0c's sources: "the mint could not be asked" was counted as kept ("not paying it again"), and the silent seeder held the segment past the test's 60 s limit.
+
 ### Fail first
 
 `test/token-seeder.test.ts` on main (726c10f), before any change:
@@ -272,7 +299,7 @@ The linkability scenarios and amounts (a) are unchanged (rerun, plain and rerand
 
 ### Tests
 
-- **`test/token-seeder.test.ts`** (needs the test mint; 12 tests):
+- **`test/token-seeder.test.ts`** (needs the test mint; 14 tests):
   - the viewing above finishes, with no channel opened and none given away, and the seeder's counts agree;
   - the cost, against free mirrors;
   - the seeder refuses a wrong mint, a wrong unit, an underpayment (a 1-sat token for a 1-sat segment leaves nothing after the fee), a malformed token, the same token sent twice at once (one 200, one 400) and a replay; refused tokens stay unspent;
@@ -283,7 +310,10 @@ The linkability scenarios and amounts (a) are unchanged (rerun, plain and rerand
   - the purchase through the OHTTP relay and the seeder's gateway;
   - end to end: busy mirrors, a wanted note, a seeder copies the video and offers it, and the viewer finishes on tokens;
   - a seeder that keeps tokens, or serves wrong bytes, is paid once per viewing, even for three segments asked for at once; three such seeders: two paid once each, the third and any after them not at all;
-  - a seeder whose swap answer is lost restores its outputs and serves.
+  - a seeder whose swap answer is lost restores its outputs and serves;
+  - a take-back the mint cannot be asked about is tried again and not blamed on the seeder;
+  - a seeder that never answers the paid request is given up after 15 s.
+- **`test/review-dec2-tseed.test.ts`** (the second round's): a seeder that answers 200 and cuts the body is paid once; two bad seeders at most for segments bought at once; a swap that never reached the mint is not served.
 - **`test/review-dec-tseed.test.ts`** (the review's): a seeder that keeps a token is paid once while free mirrors are busy, and once over four player retries; one that turns every token away costs one take-back per segment.
 - **`test/linkability.test.ts`:** the scenarios and amounts above, plain and rerandomized.
 - **`test/review-channels.test.ts` R4:** unchanged, passes.
