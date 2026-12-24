@@ -2,11 +2,11 @@
 
 **Question:** can search scale past what one device can hold, without anyone learning what a viewer searches for? The proposal: index the catalogue, store the index across many nodes, have a feed or video host pay people to host it, and pay those hosts again for each search run against them. Requests are masked: a relay that cannot read them forwards them to a node that can, and the answer comes back encrypted to the searcher. That is Oblivious HTTP (RFC 9458), which the app already uses for keys, segments and the mint.
 
-**Short answer:** the storage, payment and integrity parts work and are cheap. Privacy is the hard part. Only one mode reveals nothing more than today's on-device search: downloading the whole index (`full`), which costs 23 MB at 10,000 videos, 199 MB at 100,000 and 1.8 GB at 1,000,000. Asking a node (`query`, the OHTTP design) tells that node the words, though not who asked; one operator holding both the relay and the node also learns who. Fetching only the shards a search needs (`bucket`) was meant as a middle way, but the node can work out the words from which shards were fetched, nearly every time. Private information retrieval (PIR) hides the words from the node. It is practical for the word lookup but not yet for fetching the results. **On-device search stays the default.** The other modes are opt-in, and each says what it reveals and to whom. Since this round, `full` grows by appending, so a viewer updates by fetching only what was added (2.7 MB after 1,000 new videos at 100,000), and every `query` answer is one size (256 KiB), so the relay no longer learns how common the words were. Since the December review, the client accepts only the one right `query` answer, so a node can refuse to answer but not choose what to leave out. Since its second round, a node that falsely says a search does not fit is caught, a node that keeps a payment and refuses is not paid again, and every lookup request and every refusal is one size.
+**Short answer:** the storage, payment and integrity parts work and are cheap. Privacy is the hard part. Only one mode reveals nothing more than today's on-device search: downloading the whole index (`full`), which costs 23 MB at 10,000 videos, 199 MB at 100,000 and 1.8 GB at 1,000,000. Asking a node (`query`, the OHTTP design) tells that node the words, though not who asked; one operator holding both the relay and the node also learns who. Fetching only the shards a search needs (`bucket`) was meant as a middle way, but the node can work out the words from which shards were fetched, nearly every time. Private information retrieval (PIR) hides the words from the node. A prototype for the word lookups, with results shown from cards on the device, works and the node's side is cheap; but the library's client needs gigabytes of memory (3.1 GB at 10,000 videos, 11.0 GB at 100,000), so a browser can run it only up to about 6,000 videos; and searches of several words find a fifth to a third of their top results ("PIR prototype"). **On-device search stays the default.** The other modes are opt-in, and each says what it reveals and to whom. Since this round, `full` grows by appending, so a viewer updates by fetching only what was added (2.7 MB after 1,000 new videos at 100,000), and every `query` answer is one size (256 KiB), so the relay no longer learns how common the words were. Since the December review, the client accepts only the one right `query` answer, so a node can refuse to answer but not choose what to leave out. Since its second round, a node that falsely says a search does not fit is caught, a node that keeps a payment and refuses is not paid again, and every lookup request and every refusal is one size.
 
 > Research prototype. Test mints only, no real money. Nothing here changes the app: its search is still on the device (`src/tube/search-index.ts`), and these modes are not offered in its UI.
 
-Contents: [What is built](#what-is-built) · [The modes](#the-modes-and-what-each-reveals) · [`full`, append-only](#full-an-index-that-grows-by-appending) · [`query`, one answer size](#query-one-answer-size) · [Threat model](#threat-model-who-learns-what) · [The OHTTP baseline in depth](#the-ohttp-baseline-in-depth) · [PIR](#option-c-private-information-retrieval) · [Integrity](#integrity) · [Availability, Sybil and lazy nodes](#availability-sybil-and-lazy-nodes) · [Economics](#economics) · [Fit with Nostr](#fit-with-nostr) · [Measurements](#measurements) · [Against on-device search](#against-on-device-search) · [Recommendation](#recommendation) · [What stays open](#what-stays-open)
+Contents: [What is built](#what-is-built) · [The modes](#the-modes-and-what-each-reveals) · [`full`, append-only](#full-an-index-that-grows-by-appending) · [`query`, one answer size](#query-one-answer-size) · [Threat model](#threat-model-who-learns-what) · [The OHTTP baseline in depth](#the-ohttp-baseline-in-depth) · [PIR](#option-c-private-information-retrieval) · [PIR prototype](#pir-prototype) · [Integrity](#integrity) · [Availability, Sybil and lazy nodes](#availability-sybil-and-lazy-nodes) · [Economics](#economics) · [Fit with Nostr](#fit-with-nostr) · [Measurements](#measurements) · [Against on-device search](#against-on-device-search) · [Recommendation](#recommendation) · [What stays open](#what-stays-open)
 
 ## What is built
 
@@ -19,6 +19,7 @@ Contents: [What is built](#what-is-built) · [The modes](#the-modes-and-what-eac
 | Answers | `src/tube/dsearch/answer.ts` | What one `query` answer holds, how a node fills it, how the client fills it again to check it, and what it proves ([below](#query-one-answer-size)). |
 | Routes | `src/tube/dsearch/routes.ts` | Which relay to reach which node through, per search: never a relay and a node of the same operator (same key, a declared family, or the same host), and nothing at all when no other route exists. `guard`: one relay per session, the node chosen per search. `spread`: both chosen per search. |
 | Inference | `src/tube/dsearch/inference.ts` | The record of the dropped `bucket` mode: which shards such a search fetched (`bucketFetches`), and what a node can work out from them. Not used by the client; the tests and the benchmark run it. |
+| PIR prototype | branch `pir` (e024ae9), not merged | Private word lookups: a ChalametPIR sidecar beside the node, values signed by the publisher, cards on the device, a WebAssembly client. Measured; not worth taking further ("PIR prototype"). |
 | Benchmarks | `scripts/bench-dsearch.ts`, `scripts/dsearch-timing.ts`, `scripts/lib/dsearch-synth.ts` | Synthetic catalogues of really signed events at 10k, 100k and 1M videos; each mode through a relay; the timing join. |
 
 Tests: `test/dsearch.test.ts` (integrity, payment), `test/dsearch-privacy.test.ts` (what each mode sends the node and the relay), `test/dsearch-routes.test.ts` (node-run relays, routes, relay payment, collusion measured), `test/dsearch-linkability.test.ts` (search nodes in the linkability model), `test/dsearch-update.test.ts` (the append-only index and updates), `test/dsearch-answer.test.ts` (pieces, and what one `query` answer proves), `test/review-dec-search.test.ts` and `test/review-dec2-search.test.ts` (the December review's findings, both rounds, below).
@@ -314,12 +315,143 @@ Client times are native code; in a browser, through WebAssembly, expect them to 
 
 What the numbers say:
 
-1. **Looking up the words privately is practical.** With ChalametPIR the node's work per word is milliseconds, and the hint is the same for every client, so nothing ties one client's queries together. The costs are elsewhere. The upload grows with the number of terms (about 4.5 bytes per term): 1.75 MB per word at 10,000 videos, 6.2 MB at 100,000, about 9.5 MB at 1,000,000. The client's work grows too: 0.9 s per word and 8.7 s of setup at 100,000 videos, natively. And the server's setup, for each new index version, takes 2 minutes and 4 GB at 10,000 videos, 12.5 minutes and 14.5 GB at 100,000.
+1. **Looking up the words privately is practical.** With ChalametPIR the node's work per word is milliseconds, and the hint is the same for every client, so nothing ties one client's queries together. The costs are elsewhere. The upload grows with the number of terms (about 4.5 bytes per term): 1.75 MB per word at 10,000 videos, 6.2 MB at 100,000, about 9.5 MB at 1,000,000. The client's work grows too: 0.9 s per word and 8.7 s of setup at 100,000 videos, natively. And the server's setup, for each new index version, takes 2 minutes and 4 GB at 10,000 videos, 12.5 minutes and 14.5 GB at 100,000. (The prototype below measured the client's memory too: it holds 3.1 GB at 10,000 videos and 11.0 GB at 100,000, which rules out browsers.)
 2. **Fetching the results privately is not.** Once the client knows the result numbers, fetching their signed events from a node in the clear gives the words away (the document shards alone do, above). By PIR it costs one query per result: 20 results at 1M videos is 156 MB of upload and 4 s of server time with YPIR+SP. Respire batches 32 records for 67 KB, but at 9.4 s of server time for 256 MB of 256-byte records, and video events are about 1.3 KB each.
-3. **A hybrid would avoid fetching results at all.** The device keeps a small card per video (number, title, creator, thumbnail hash, event id, about 100 to 150 bytes): about 1.5 MB at 10,000 videos, 15 MB at 100,000, 150 MB at 1,000,000. That is a twelfth of `full`. The words are looked up by PIR, the results ranked and shown from the cards, and a video's signed event is fetched only when it is opened, which already tells the key server and the Nostr relays. Not built; recall for common words with 256-byte values is not measured.
+3. **A hybrid would avoid fetching results at all.** The device keeps a small card per video (number, title, creator, thumbnail hash, event id, about 100 to 150 bytes): about 1.5 MB at 10,000 videos, 15 MB at 100,000, 150 MB at 1,000,000. That is a twelfth of `full`. The words are looked up by PIR, the results ranked and shown from the cards, and a video's signed event is fetched only when it is opened, which already tells the key server and the Nostr relays. Prototyped and measured in "PIR prototype" below: one-word searches get their exact top 20; searches of two or three words, a fifth to a third of it.
 4. **Keys kept per client would link queries.** Respire (like Spiral) needs the client's public keys at the server, 3.9 MB. Kept between queries, they tie together everything that client asks; sent with every query, they cost 3.9 MB each. ChalametPIR and YPIR+SP keep nothing per client.
 5. **Maintenance and browsers.** Only ChalametPIR has releases (v0.8.0, July 2025) and a client that builds to WebAssembly; it is one person's project and has not been audited. YPIR and Respire are the authors' research code, without releases. Apple's library is maintained and in production, but its server is Swift and it was not run here; no numbers are quoted for it.
-6. **No in-app prototype.** The node is TypeScript and every candidate's server is Rust or Swift; a node would run it beside itself. The harness above exercises the real exchange (setup, hint, query, answer, decode, values checked) at the index's shapes, which is what decides whether to build it.
+6. **No in-app prototype at the time.** The node is TypeScript and every candidate's server is Rust or Swift; a node would run it beside itself. The harness above exercises the real exchange (setup, hint, query, answer, decode, values checked) at the index's shapes. A prototype followed: "PIR prototype".
+
+## PIR prototype
+
+Recommendation 5, built and measured: ChalametPIR (the published 0.8.0 crates) for the word lookups, in a sidecar beside a search node, and cards on the device for the results, at 10,000 and 100,000 videos. The code is on branch `pir` at e024ae9, and is not merged: nothing here uses it. It was built on the index as it was before the append-only packs and pieces (main at 726c10f); PIR's costs depend on the terms and their entries, not on how packs and pieces are laid out.
+
+**Short answer:** it works end to end, and the node does not learn the words. The node's side is cheap: milliseconds per word. But it is not worth taking further with this library. The client keeps the scheme's public matrix in memory (3.1 GB at 10,000 videos, 11.0 GB at 100,000). A browser cannot hold it: the WebAssembly client built here is as fast per word as native code on one thread, but cannot set up past about 6,000 videos. Every word costs 1.75 MB of upload at 10,000 videos and 6.2 MB at 100,000. And with 256-byte values, a search of two or three words finds about a third of its true top 20 results at 10,000 videos, and a fifth or less at 100,000.
+
+### What was built (branch `pir`)
+
+| Part | Code | What it does |
+|---|---|---|
+| Sidecar | `pir/src/bin/server.rs` (`ppk-pir-server`) | ChalametPIR's server. The node hands it the database on stdin (one value per term), it runs the setup, returns the hint, then answers queries. Length-prefixed frames on stdin and stdout: it listens on no port. |
+| Client | `pir/src/bin/client.rs` (`ppk-pir-client`) | ChalametPIR's client, for Node: setup from the hint, a query per word, the answer decoded. |
+| Client for browsers | `pir/wasm`, `src/tube/dsearch/pir-wasm.ts` | The same client crate as WebAssembly (166 KB, 60 KB gzipped). It seeds the crate's default generator from the browser's `crypto.getRandomValues`. Plain exports, no wasm-bindgen; the wrapper is browser-safe. Up to about 6,000 videos (below). |
+| Values, cards, the client | `src/tube/dsearch/pir.ts` | The value format and its signature, the cards, the publisher's PIR event (kind 30070), the label (`REVEALS_PIR`), and `PirSearch`: lookups paid per request, checked, ranked, shown from the cards. |
+| Node side | `src/tube/dsearch/pir-node.ts` | The publisher's step (`publishPir`: sign every value, build the cards); the database built from the index the node already serves; the sidecar; the node's routes (`startPirService`); the client's engine in Node. |
+| Node and relays | `node.ts` (`pir` option); `ohttp-gateway.ts`, `ohttp-relay.ts` (`maxRequest`) | Routes `/dsearch/<x>/pir/hint` and `/pir/cards` (free, the same for everyone) and `/pir/query` (paid like a lookup), and the offer tag `["pir", <index>, <hint sha256>, <price>, <unit>]`. A PIR query is megabytes, and relays and gateways take at most 1 MiB: on the branch both take a limit (default unchanged), and a node serving PIR raises its own, allowing for the OHTTP client's padding. |
+| Tests | `test/dsearch-pir.test.ts` | Fail-first where behaviour was fixed or asserted: what is noted "tested" below. |
+| Benchmark | `scripts/bench-pir.ts` | The synthetic catalogues of `bench-dsearch.ts`: signing, cards, recall, the sidecar's and the client's setup, memory and time per word, end to end through a relay. |
+
+**How a search goes.**
+1. The publisher, after building the index, signs every term's **value** and builds the **cards**, then signs a PIR event naming the index's manifest hash, the cards' sha256 and the signatures file's.
+2. A node serving the index builds the database from the index it already holds (values are deterministic; only the signatures come from the publisher), checks the cards it rebuilds from the index's own documents against the event, and starts the sidecar. Its offer names the hint by sha256.
+3. The client downloads the cards (checked against the event) and the node's hint (checked against the offer, so every client gets the same one), and sets up. It derives the scheme's public matrix from the manifest hash itself, never taking it from a node, which could otherwise try to choose a matrix with a trapdoor.
+4. Per word, one query, the same size for every word, paid with a fresh token and sent through the OHTTP relay like `query`. The answer decodes to the word's value; the client checks the publisher's signature, ranks the postings and shows the results from the cards. Nothing more is fetched until a video is opened.
+
+**A term's value** is 256 bytes (ChalametPIR pads every value to the longest): the publisher's signature (64 bytes, BIP-340, over the manifest hash, the term and the rest), then the term's entry cut to fit. That is how many videos the term is in, then as many postings as fit, best first (the term's own score, then newest), in runs of equal field bits with document numbers delta-coded: a median of 134 postings when cut at 10,000 videos, 98 at 100,000. A one-word search therefore gets its true top results exactly, however common the word; a search of several words gets what the cut lists share.
+
+**Cards**: per video, its event id (32 bytes), thumbnail sha256 (32), creator (a number into a table of names) and title. On the synthetic catalogue that is 118 bytes a video: 1.18 MB at 10,000 videos and 11.8 MB at 100,000 (0.64 MB and 6.4 MB gzipped). Results are ranked (with the phrase bonus) and shown from them; a video's signed event is fetched only when it is opened. Thumbnails are not fetched for results: fetching one tells whoever serves it which result is on screen.
+
+### What it reveals
+
+| Party | Learns |
+|---|---|
+| Node | That a lookup was made on this index, and when, and how many in a search (about the number of words). Not the word: every query is the same size, and two queries for one word share no more than queries for two different words (tested: under 1% of elements equal either way; byte histograms uniform). |
+| Relay | The address, how many lookups, each the same size (1.77 MB through the relay at 10,000 videos, 6.29 MB at 100,000). |
+| Relay and node together | The address joined to the number and timing of lookups. Still not the words. |
+| Nostr relays, key server | What is watched afterwards, as with every mode. |
+
+The label the prototype shows (`REVEALS_PIR`): "Not your search words: each word is looked up by private information retrieval, so the node answering does not learn which word it was. The node and the relay (which knows your address) learn how many words you looked up, and when; every lookup is the same size. Results are shown from cards already on your device; opening one fetches its video, which tells the Nostr relays and the key server what you watch, as with any search. A node can hide a word's results (your device cannot tell that from a word not in the index), but cannot change them: each answer is signed by the index's publisher. For a common word, only its best-ranked videos are found. Prototype: the PIR library is not audited."
+
+Two smaller leaks. The number of lookups gives away the number of words; padding every search to three lookups would hide it, at three times the upload. And the published client refuses a query when adding its marker to one of the word's three positions overflows 32 bits, although the arithmetic is modulo 2^32: about 3 queries in 512 at these sizes. Nothing is sent then, so the client draws a fresh query (tested). The cost: a query sent never has those three positions in the lowest 1/512 of values, so the server can rule out about 0.6% of words per query, about 0.01 bits.
+
+### Integrity: what a lying node can do
+
+The Merkle proofs of `query` cannot come with a PIR answer: a value is a cut entry, and its path to the shard's root (up to 21 × 32 bytes) would not fit. The publisher's signature takes their place, at 64 of the 256 bytes. It ties the value to the word and to the index version the client trusts (the manifest hash in the publisher's signed index event).
+
+| A node or its sidecar… | Caught? | How |
+|---|---|---|
+| alters a value: adds, drops or reorders postings, changes the count | Yes | The signature fails. The node is flagged, and the word is asked of another node (tested). |
+| answers with another word's value, or an older index's | Yes | The signature covers the word and the manifest hash. |
+| hands some clients a hint of their own, to tell their queries apart | Yes | The hint's sha256 is in the node's signed offer, which everyone fetches with the same request; a hint that does not match is refused. |
+| chooses the public matrix | Cannot | The client derives the matrix from the manifest hash. |
+| serves wrong cards | Yes | sha256 in the publisher's PIR event; the node checks the cards it rebuilds before serving them. |
+| spoils an answer, or refuses | **No** | ChalametPIR decodes nothing for a word not in the index and for a spoiled answer alike, so the client reports the word as absent (tested). A node can hide any word's results. Asking a second node about absent words would catch it (a lookup more, which tells neither node anything); so would a filter of the index's terms on the device (about 9 bits a term: 0.4 MB at 10,000 videos, 1.5 MB at 100,000). Neither is built. |
+| spoils only the answers to a word it guesses, and watches for a reaction (a selective-failure attack) | Only if the client reacts where the node can see | After a bad answer the client never asks that node again in the session. Lookups are unlinkable (OHTTP, a fresh token each, one hint for all), so the node cannot see a client move on. A client that showed an error and let the viewer search again at the same node would tell it which word it had hit. |
+| (the publisher) cuts or signs a value that does not match its index | Not by the client | Values are deterministic, so anyone who rebuilds the index can rebuild every value and check every signature, as with the index itself. |
+
+### Measurements
+
+The same machine, shared with other work: the load average was 10 to 50 during these runs, so times are upper bounds. Synthetic catalogues as in "Measurements", built by the same code, with the prototype's benchmark.
+
+| | 10,000 videos | 100,000 videos |
+|---|---|---|
+| Terms (words and prefixes); of them whole words | 382,336; 65,543 (17%) | 1,373,593; 253,025 (18%) |
+| Publisher: signing every value, building the cards | 51 s (one thread) | 185 to 228 s (two runs) |
+| Signatures file (for nodes) | 24.5 MB | 87.9 MB |
+| Cards (to the device, once per index version) | 1.18 MB (0.64 MB gzipped), 118 B a video | 11.8 MB (6.4 MB gzipped), 118 B a video |
+| Server setup, per index version | 153 s, 4.3 GB at peak, 0.27 GB after | 14 to 15.5 min (two runs), 14.7 GB at peak, 0.96 GB after |
+| Hint (once per node and index version, the same for everyone) | 1.82 MB | 1.82 MB |
+| Upload per word (one query) | 1.75 MB | 6.19 MB |
+| Download per word (one answer) | 1.0 KB | 1.0 KB |
+| Server time per word | 5.9 ms (90th percentile 8.2) | 18 to 25 ms (two runs; 90th percentile 41) |
+| Client setup | 2.6 s, 3.1 GB resident | 10.6 s, 11.0 GB resident |
+| Client time per word: 16 threads / one thread (as WebAssembly in a browser) | 0.36 s / 3.4 s | 1.2 s / 11.0 s |
+| Client: decoding an answer | 0.01 ms | 0.01 ms |
+| End to end per word: through the relay, a fresh token from the test mint | 0.44 s (90th percentile 0.50) | 1.7 s (90th percentile 2.1) |
+| First search of a session (hint, setup, self-check, lookup) | 3.3 s | 17.4 s |
+
+Every value decoded right (16 of 16 words in the index at 10,000 videos, 19 of 19 at 100,000), and every word not in the index came back absent.
+
+**What a viewer's device pays.** Before the first search: the cards (1.18 / 11.8 MB, or 0.64 / 6.4 MB gzipped, at 10,000 / 100,000 videos, once per index version), the node's hint (1.82 MB; it does not compress) and, in a browser, the client (60 KB gzipped). Per word: 1 sat at the prototype's price (0.1¢; as for `query`, one request), 1.77 / 6.29 MB up through the relay and 1.3 KB down, and 0.36 / 1.2 s of computing on 16 threads (3.4 / 11 s on one), while holding 3.1 / 11.0 GB of memory for the session.
+
+**Recall**, against the full entries. It is computed offline, since values are deterministic, for 1,060 searches drawn as the benchmark draws them (one to three words from the text's own distribution, a fifth ending in a prefix); 963 of them have results in the full index at 10,000 videos, 991 at 100,000. "Recall@20" is the share of the true top 20 (ranked from the full entries, with the phrase bonus) found among the top 20 ranked from the values. With signed values (192 bytes of postings), and in brackets without signatures (256 bytes):
+
+| | 10,000 videos | 100,000 videos |
+|---|---|---|
+| Terms cut | 1,157 (0.3%) [885] | 17,390 (1.3%) [12,710] |
+| Searches with a cut word | 651 of 963 (68%) | 810 of 991 (82%) |
+| The 10 commonest terms: videos each (median); postings kept | 7,642; 95 (1.2%) [128] | 75,041; 87 (0.1%) [117] |
+| One word: recall@20 | 100% (the exact top 20, every time) [100%] | 100% [100%] |
+| One word: all matches found (mean) | 55% [58%] | 35% [36%] |
+| Two words: recall@20, mean (median) | 36% (15%) [39%] | 20% (0%) [23%] |
+| Three words: recall@20, mean (median) | 33% (0%) [36%] | 11% (0%) [11%] |
+| Searches that find nothing although the full index has results | 165 of 963 (17%) [150] | 269 of 991 (27%) [251] |
+
+So: one word, exact; several words, poor, worse as the catalogue grows, and worst when a rare word meets a common one (recall@20 26% at 10,000 videos, 20% at 100,000), because the common word's cut list holds only its best-ranked videos, which rarely include the rare word's. The signatures cost up to 3 points of recall. Larger values would help a little and cost every value, since all are padded to the longest.
+
+### Problems found in the published crates
+
+1. **The client keeps the public matrix in memory**: 1,774 rows by about 1.15 columns per term, 4 bytes each. Measured: 3.1 GB at 10,000 videos, 11.0 GB at 100,000. A 32-bit WebAssembly module allocates at most 2 GiB at once (below), a phone has far less. A client could instead generate the matrix piece by piece and prepare queries in advance (FrodoPIR's offline phase), but the crate does not offer that, and adding it means changing the cryptographic code.
+2. **One thread in a browser.** The crate multiplies in parallel; WebAssembly in a browser gets one thread unless the page is cross-origin isolated. On one thread a query takes 3.4 s at 10,000 videos and 11.0 s at 100,000, natively, and WebAssembly is no faster (below).
+3. **Filter parameters are serialised with `usize`**: 68 bytes from a 64-bit server, while a 32-bit (WebAssembly) client expects 56 and refuses them. The prototype's WebAssembly client rewrites them (the values fit).
+4. **The overflow refusal** above.
+5. From reading the source, not run: the matrix's size is a 32-bit product, which overflows at about 2.42 million filter slots, about 2.15 million terms. The 1,000,000-video catalogue (2,114,533 terms) is just under it.
+
+**Earlier figures, completed.** The table under "Option (c)" gives the server's memory, which is its peak during setup (after setup it keeps 0.27 GB at 10,000 videos, 0.96 GB at 100,000), but not the client's, which is the larger problem (1 above).
+
+### The client as WebAssembly
+
+Built from the same client crate and tested: it returns the same posting lists as the native client. It seeds the crate's default generator from the browser's `crypto.getRandomValues`, and the client checks before any lookup that two queries for one word differ. Timed in Node 24 and in a headless Chromium 153 (Playwright's, on `about:blank`: no server), one thread, beside the native client, on the same index and sidecar:
+
+| Videos (terms) | 1,000 (67,603) | 5,000 (235,077) | 10,000 (382,336) | 100,000 (1,373,593) |
+|---|---|---|---|---|
+| Query (upload per word) | 0.33 MB | 1.10 MB | 1.75 MB | 6.19 MB |
+| Matrix the client holds | 0.59 GB | 1.95 GB | 3.11 GB | 11.0 GB |
+| Native, 16 threads: setup; per word | 0.4 s; 0.07 s | 1.3 s; 0.21 s | 2.6 s; 0.36 s | 10.6 s; 1.2 s |
+| Native, one thread: per word | 0.58 s | 2.2 s | 3.4 s | 11.0 s |
+| WebAssembly in Chromium: setup; per word | 0.9 to 1.2 s; 0.58 s | 5.0 s; 2.0 s | cannot set up | cannot set up |
+| WebAssembly in Node: setup; per word | 2.8 to 3.4 s; 0.57 s | 13.4 s; 1.9 s | cannot set up | cannot set up |
+
+Per word, WebAssembly (with SIMD) is as fast as native code on one thread. Setup is slower because V8 runs the one long setup call in its baseline compiler: with `--no-liftoff`, Node's setup at 1,000 videos falls from 2.8 s to 0.5 s. The limit is memory. The crate keeps the matrix in one allocation, and a 32-bit module cannot allocate more than 2 GiB at once (tested: 2.13 GB sets up, 3.11 GB traps). That caps a browser at about 300,000 filter slots, about 260,000 terms: some 6,000 videos of the synthetic catalogue, with prefixes. Whole words only, 100,000 videos (253,025 terms) would just fit, at about 2.1 GB of the tab's memory and about 2 s a word. A 64-bit WebAssembly build would lift the cap, but needs a nightly Rust toolchain; and 11 GB is more than a tab, or a phone, should hold.
+
+### Is it worth taking further?
+
+Not with ChalametPIR. The node's side is fine, but the client cannot run where search runs. It needs gigabytes of memory, which a browser cannot hold past about 6,000 videos, and seconds per word on one thread. Each word costs megabytes of upload, which every relay must also carry. And common words, which most searches contain, come back cut. What would make PIR for words worth another look:
+- **A scheme whose client keeps no large matrix and sends small queries.** YPIR+SP sends 0.5 to 1.4 MB per query at these sizes and keeps no hint (above); Apple's keyword PIR is maintained and in production, but its server is Swift. Either needs each word mapped to a record number by a public hash (two or three queries per word), or a filter like ChalametPIR's.
+- **Whole words only.** Only 17% of terms at 10,000 videos (18% at 100,000) are whole words; the rest are prefixes. Dropping prefixes divides the client's matrix, the upload and the server's work by about 6 (5.4 at 100,000), at the cost of prefix search for the last word typed.
+- **Recall needs more than 256 bytes per word** for the common words that are searched together, and every value pays for the longest.
+
+Until then, `full` stays the only private way to search a whole catalogue, up to about 100,000 videos (recommendation 2), and on-device search stays the default.
 
 ## Integrity
 
@@ -360,7 +492,7 @@ So storage costs almost nothing: 0.007 to 0.015 sat per stored MB a month. Nodes
 | `query` | 1 sat (one request) | 0.1¢ |
 | `bucket` | median 5 / 34 / 24 sat; 90th percentile 38 / 78 / 81 | 0.5¢ to 8¢ |
 | `full` | nothing per search; a whole copy costs 3 / 24 / 221 sat (one per pack), again for each new index version | up to 22¢ a copy |
-| PIR (words) | not priced; per word, the node's work is milliseconds and the bandwidth megabytes | |
+| PIR (words), prototype | 1 sat per word (one request each); per word the node's work is 6 / 25 ms and the upload 1.75 / 6.2 MB, at 10k / 100k | 0.1¢ a word |
 
 A relay earns `relayShare` (0.2) of each paid request it carried, paid by the node in hourly batches.
 
@@ -467,7 +599,7 @@ Today's app searches on the device, over the listings it already holds: every vi
 | **`full`** | Nothing (the node learns that a copy was taken, and on an update which version was held) | 23 MB / 199 MB / 1.84 GB, 3 / 24 / 221 sat; then, per version, only what was added (290 KB / 2.7 MB after 1% new videos) | 14 / 73 / 99 ms, nothing sent | Everything |
 | **`bucket`** | The words, to the node, nearly always; the address and the number of requests, to the relay | Manifest | 0.8 / 6.0 / 6.2 MB, 5 / 34 / 24 sat, 0.4 / 2.6 / 1.9 s | Everything |
 | **`query`** | The words and results, to the node; the address, and that a search was made, to the relay | Manifest | 256 KiB at every size (before: 66 / 262 / 524 KB, by how common the words were), 1 sat, at least 0.25 s | Everything; for several very common words, partial results, said so |
-| PIR for words + cards (not built) | Nothing to the node; the address and the number of lookups (fixed) to the relay | Hint 1.8 MB; cards 1.5 / 15 / 150 MB | 1.75 / 6.2 / 9.5 MB up per word; 5 / 13 / 20 ms of server time; 0.3 / 0.9 / 1.4 s of client time | Everything, with limited recall for common words |
+| PIR for words + cards (prototype; 10k / 100k) | Not the words; how many lookups (about the number of words), to the node and the relay; the address, to the relay | Cards 1.2 / 11.8 MB, hint 1.8 / 1.8 MB; client setup 2.6 / 10.6 s holding 3.1 / 11.0 GB of memory | 1.75 / 6.2 MB up per word, 1 sat each; 6 / 25 ms of server time; 0.36 / 1.2 s of client time (3.4 / 11.0 s on one thread) | Everything for one word; for two or three, a third (10k) to a fifth or less (100k) of the top 20 |
 
 `full` is on-device search with the index fetched from paid nodes. It reveals nothing more than the default, so it is the only distributed mode that could become a default under the rule that privacy comes first. Its cost is the download, which grows with the catalogue: reasonable at 10,000 videos, heavy on a phone at 100,000, impractical at 1,000,000.
 
@@ -477,7 +609,7 @@ Today's app searches on the device, over the listings it already holds: every vi
 2. ✅ **Build `full` next, for catalogues up to about 100,000 videos.** (Built 2026-12-23: [`full`, append-only](#full-an-index-that-grows-by-appending). Fail-first, `test/dsearch-update.test.ts` on main: "version 2 kept 0 of version 1's 5 packs" and "version 2: fetched 6 of 6 packs, 96894 of 96894 bytes (not the whole index again)"; both pass now. Measured: 23 MB and 199 MB to download at 10k and 100k videos; after 1% new videos, an update of 290 KB and 2.7 MB, one pack each; searches as fast as on-device search on the same machine.) It is the one way to search past the device's listings without telling anyone anything. Two things are needed first: an append-only layout, so a new index version adds packs instead of changing them all (document shards are ordered newest first today, so one new video shifts every shard and forces a fresh download of everything), and a way to fetch only the newest packs. Offer it as "download the search index (197 MB)", off by default because of its size, not its privacy.
 3. ✅ **Keep `query` opt-in, with its label, through `guard` routes only.** (Its answers are now one size per index, 256 KiB, made of fixed-size proven pieces, and held to a fixed time; the label says what the relay learns: [`query`, one answer size](#query-one-answer-size). Fail-first, `test/dsearch-privacy.test.ts` on main: "answer sizes the relay saw: rare 34848, common 67616" and "\"sierpinski\": answered after 36 ms (fixed time: none)"; both pass now. After the December review, 2026-12-24: the client accepts only the one right answer, so a node can refuse but not choose what to leave out; a search whose headers do not fit is one lookup; the hold starts after payment. After its second round: a false `over` is caught; a node that keeps a payment and refuses is not paid again; every lookup request is one size, and every refusal is padded and held; one video adds at most 4,096 terms.) It is cheap and fast, and it reveals the words to one node that does not know who asked. It stays opt-in and labelled.
 4. ✅ **Drop `bucket`.** (Done 2026-12-23: the client refuses the mode, its label is gone, the node no longer serves single shards and the benchmark no longer runs it; `inference.ts`, its test and the benchmark's offline check keep the measurement. Fail-first: `test/dsearch-privacy.test.ts`, "'bucket' is not offered", failed on main with "Missing expected exception".) It was meant to hide the words from the node; measured, the node works them out from the shards nearly every time, and it costs 5 to 34 times as much as `query` (each of those sats a separate payment, two swaps at the mint), and takes seconds. It reveals about what `query` reveals, at many times the price. Keep it in the code as the measured negative result, not as an offered mode.
-5. **Prototype PIR for words, with cards on the device, at 100,000 videos.** ChalametPIR for the lookups (a Rust sidecar beside the node, the WebAssembly client in the browser), cards for the results (15 MB). Measure recall for common words. This is the only route found that hides the words from the node without downloading the whole index.
+5. ✅ **Prototype PIR for words, with cards on the device, at 100,000 videos.** (Done 2026-12-24 on branch `pir`, e024ae9, not merged: "PIR prototype". Fail-first, `test/dsearch-pir.test.ts` on that branch: 10,000 queries failed with "Encountered arithmetic overflow while adding the query indicator" until the client drew again; a 100,000-video query through a relay got 413 until the node's limit allowed for padding; all pass now.) **Not worth taking further with ChalametPIR.** It hides the words from the node, whose work is milliseconds a word, and a node cannot change an answer unnoticed. But the client holds 3.1 GB at 10,000 videos and 11.0 GB at 100,000, so a browser can set it up only to about 6,000 videos; it takes seconds a word on one thread and uploads 1.75 to 6.2 MB a word; and searches of several words find a fifth to a third of their top results. Look again only with a scheme whose client keeps no large matrix, over whole words only.
 6. **Relays: nodes relay for each other and are paid by the node they carry to**, as built. Never one operator at both ends; the client sends nothing rather than use such a route.
 
 ## What stays open
@@ -490,5 +622,6 @@ Today's app searches on the device, over the listings it already holds: every vi
 - **Index updates** no longer force a full new download in `full`: a viewer fetches the packs added since its version (above), plus a merged segment now and then. An update still tells the node which version the viewer held. A PIR server would still need a new setup per version (minutes, gigabytes of memory), unless it too works per segment.
 - **The manifest** is 2.7 MB at 1M videos and is fetched every session.
 - **Node CPU** per `query` grows with the index and with how common the words are: filling one answer took a median of 1 to 6 ms and at most about 0.3 s, offline (above), and the node keeps only 256 shards decoded, so at 1M most lookups also read a shard from its pack. A larger cache, or Merkle trees stored with the packs, should remove most of that.
-- **Not measured:** recall of 256-byte PIR values for common words; real networks, many nodes, many relays; phones; real catalogues (word distributions here are synthetic).
+- **PIR for words** has no candidate whose client fits a browser at 100,000 videos ("PIR prototype"). With PIR, a node can also hide a word's results undetected, short of asking a second node or keeping a filter of the index's terms on the device.
+- **Not measured:** real networks, many nodes, many relays; phones; real catalogues (word distributions here are synthetic).
 - **Kinds 30069 and 10069** are this prototype's own and would need a NIP.
