@@ -4,10 +4,12 @@
  * video's page (its seed offers polled) and a page with no subscription (a
  * live stream's, the home page), with three relays, as a site would name.
  * Polls run here every POLL_MS and are scaled to the app's NOSTR_POLL_MS.
- * And how long a video page's reads take (its comments, then their
- * authors' profiles; its seed offers' first round), with the gateway's
- * fixed answer time ANSWER_MS (default NOSTR_ANSWER_MS; ANSWER_MS=1 for
- * answers as soon as made, as before review-dec4 finding 3).
+ * And how long a video page's reads take (its comments and their authors'
+ * names, ready to show; its seed offers' first round), with the gateway's
+ * fixed answer time ANSWER_MS (default NOSTR_ANSWER_MS). (Not a way to time
+ * answers as they come, as before review-dec4 finding 3: the relay gets
+ * only what is left of ANSWER_MS, so a short one times empty answers, and
+ * the script stops. For that, run it on a checkout from before.)
  * Ephemeral ports; nothing is left running.
  *
  *   node --import tsx scripts/nostr-cost.ts
@@ -21,6 +23,7 @@ import { startRelay } from '../src/tube/relay.ts';
 import { NOSTR_ANSWER_MS, startNostrGateway } from '../src/tube/nostr-gateway.ts';
 import { relayHttpUrl } from '../src/tube/nostr-ohttp.ts';
 import { relayPools } from '../src/web/tube/nostr-reads.ts';
+import { readComments } from '../src/web/tube/comment-reads.ts';
 import type { NetworkPrivacy } from '../src/web/network-privacy.ts';
 
 const POLL_MS = Number(process.env.POLL_MS ?? 2000);
@@ -65,12 +68,12 @@ async function page(label: string, video: boolean) {
   [up, down, n] = [0, 0, 0];
   const t0 = performance.now();
   pool.newPage?.();
-  // As app.ts's video page: its seed offers' subscription and its comments at once, then the comments' authors.
+  // As app.ts's video page: its seed offers' subscription and its comments at once, their authors' profiles asked
+  // for as the comments' answers come (comment-reads.ts), and both shown once checked.
   const stop = video ? pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [manifest] }], () => undefined) : () => undefined;
-  await pool.query([{ kinds: [KIND.comment], '#A': [address], limit: 200 }]);
-  const comments = performance.now() - t0;
-  await pool.query([{ kinds: [KIND.profile, KIND.blossomServers], authors: [creator] }]);
-  const profiles = performance.now() - t0;
+  const shown = await readComments(pool, { kinds: [KIND.comment], '#A': [address], limit: 200 }, () => true);
+  const named = performance.now() - t0;
+  if (!shown.comments.length) throw new Error(`no comments came: ${ANSWER_MS} ms leaves the relay no time to answer`);
   // (The first round's two reads a relay, one after the other: well before the first poll slot.)
   await sleep(Math.min(POLL_MS * 0.8, 3 * ANSWER_MS + 200));
   const load = { up, down, n };
@@ -83,7 +86,7 @@ async function page(label: string, video: boolean) {
   await sleep(100);
   const perHour = (b: number) => ((b / TICKS) * (3_600_000 / APP_POLL_MS)) / 1e6;
   console.log(
-    `${label.padEnd(34)} answers held ${ANSWER_MS} ms: comments in ${comments.toFixed(0)} ms, their authors' profiles in ${profiles.toFixed(0)} ms, every read of the page's load in ${all.toFixed(0)} ms`,
+    `${label.padEnd(34)} answers held ${ANSWER_MS} ms: comments and their authors' names in ${named.toFixed(0)} ms, every read of the page's load in ${all.toFixed(0)} ms`,
   );
   console.log(
     `${''.padEnd(34)} load: ${load.n} requests, ${(load.up / 1e3).toFixed(0)} kB up, ${(load.down / 1e3).toFixed(0)} kB down;` +

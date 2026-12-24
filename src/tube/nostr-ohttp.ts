@@ -56,7 +56,7 @@
  */
 import { verifyEvent } from 'nostr-tools/pure';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
-import { RelayPool, matchFilter, newestVersions, type Filter, type NostrEvent, type QueryResult } from './nostr.ts';
+import { RelayPool, authorsOf, lookupOf, matchFilter, newestVersions, type Filter, type NostrEvent, type QueryOptions, type QueryResult } from './nostr.ts';
 
 /**
  * How often the page's poll asks (a seed-offer subscription while a video's
@@ -335,6 +335,34 @@ function cursorOf(answers: PromiseSettledResult<Answer>[]): [number, string] | u
 }
 
 /**
+ * Each relay's first answer to a query, as it came, for its onAuthors lookup
+ * (QueryOptions): called once, when every relay's is in (or the relay was not
+ * read, or failed), with the authors in them all; `in` resolves, for every
+ * relay, once that lookup has been answered (or failed). So nothing is
+ * checked until then, and the lookup leaves the same time after the answers
+ * whatever they hold (review-dec4 cross-check: checked first, it left later
+ * the more there were to check).
+ */
+function firstAnswers(urls: string[], onAuthors: NonNullable<QueryOptions['onAuthors']>) {
+  const waiting = new Set(urls);
+  const events: unknown[] = [];
+  let release!: () => void;
+  const done = new Promise<void>((r) => (release = r));
+  const all = () => void lookupOf(onAuthors, authorsOf(events)).then(release);
+  if (!waiting.size) all();
+  return {
+    done,
+    in(url: string, got: unknown[]): Promise<void> {
+      if (waiting.delete(url)) {
+        events.push(...got);
+        if (!waiting.size) all();
+      }
+      return done;
+    },
+  };
+}
+
+/**
  * A post's answer when its page closed, or the viewer moved on to another,
  * before its relay's next poll slot: it is not sent, and the app keeps it
  * with its own page (review-dec4 finding 2). Every such answer starts "not
@@ -565,9 +593,10 @@ export class ObliviousRelayPool extends RelayPool {
    * paging gets past any number of events of one second (whose times their
    * signers choose). It is asked for as soon as an answer comes, while its
    * events are checked (a gateway that lies about them can only withhold, as
-   * it can anyway).
+   * it can anyway). `first`: has the first answer's events as they came,
+   * before any is checked; checking waits for what it returns.
    */
-  private async paged(url: string, filters: Filter[], max: number, onPage?: (events: NostrEvent[]) => void): Promise<{ events: NostrEvent[]; more: boolean; error?: string }> {
+  private async paged(url: string, filters: Filter[], max: number, onPage?: (events: NostrEvent[]) => void, first?: (events: unknown[]) => Promise<void>): Promise<{ events: NostrEvent[]; more: boolean; error?: string }> {
     const byId = new Map<string, NostrEvent>();
     let error: string | undefined;
     let next: Promise<PromiseSettledResult<Answer>[]> | undefined = this.request(url, filters);
@@ -583,6 +612,7 @@ export class ObliviousRelayPool extends RelayPool {
         );
         next.catch(() => undefined); // (read below may throw first)
       }
+      if (page === 1 && first) await first(answers.flatMap((a) => (a.status === 'fulfilled' && Array.isArray(a.value.events) ? a.value.events : [])));
       const got = await this.read(url, answers, filters);
       const fresh = got.events.filter((e) => !byId.has(e.id));
       for (const e of fresh) byId.set(e.id, e);
@@ -843,7 +873,7 @@ export class ObliviousRelayPool extends RelayPool {
    * the same for everyone (a listing), as how many pages a read takes shows
    * how many events matched. The page's poll starts again from here.
    */
-  override async query(filters: Filter[], timeoutMs = 4000, opts: { pages?: number } = {}): Promise<QueryResult> {
+  override async query(filters: Filter[], timeoutMs = 4000, opts: QueryOptions = {}): Promise<QueryResult> {
     this.anchor();
     const byId = new Map<string, NostrEvent>();
     const seenOn = new Map<string, string[]>();
@@ -853,29 +883,35 @@ export class ObliviousRelayPool extends RelayPool {
       if (!seenOn.get(ev.id)?.includes(url)) seenOn.set(ev.id, [...(seenOn.get(ev.id) ?? []), url]);
       byId.set(ev.id, ev);
     };
+    const first = opts.onAuthors && firstAnswers(this.urls, opts.onAuthors);
     await Promise.all(
       this.urls.map(async (url) => {
-        const r = await this.routeOf(url);
-        if (r.via === 'none') return void errors.set(url, r.reason);
-        if (r.via === 'websocket') {
-          const got = await this.socketPool(url).query(filters, timeoutMs);
-          for (const ev of got.events) add(ev, url);
-          for (const [u, e] of got.errors) errors.set(u, e);
-          const st = this.socketPool(url).status.get(url);
-          if (st) this.status.set(url, st);
-          return;
-        }
         try {
-          const got = await this.paged(url, filters, opts.pages ?? 1);
-          for (const ev of got.events) add(ev, url);
-          if (got.error) errors.set(url, got.error);
-          if (got.more) more = true;
-        } catch (e) {
-          this.status.set(url, 'failed');
-          errors.set(url, (e as Error).message);
+          const r = await this.routeOf(url);
+          if (r.via === 'none') return void errors.set(url, r.reason);
+          if (r.via === 'websocket') {
+            const got = await this.socketPool(url).query(filters, timeoutMs);
+            for (const ev of got.events) add(ev, url);
+            for (const [u, e] of got.errors) errors.set(u, e);
+            const st = this.socketPool(url).status.get(url);
+            if (st) this.status.set(url, st);
+            return void (await first?.in(url, got.events));
+          }
+          try {
+            const got = await this.paged(url, filters, opts.pages ?? 1, undefined, first && ((events) => first.in(url, events)));
+            for (const ev of got.events) add(ev, url);
+            if (got.error) errors.set(url, got.error);
+            if (got.more) more = true;
+          } catch (e) {
+            this.status.set(url, 'failed');
+            errors.set(url, (e as Error).message);
+          }
+        } finally {
+          void first?.in(url, []); // (a relay not read, or that failed before its answer: nothing of it to wait for)
         }
       }),
     );
+    if (first) await first.done;
     const events = [...byId.values()].filter((ev) => filters.some((f) => matchFilter(f, ev)));
     return { events: newestVersions(events).sort((a, b) => b.created_at - a.created_at), seenOn, errors, ...(more ? { more } : {}) };
   }

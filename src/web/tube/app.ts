@@ -47,8 +47,9 @@ import { TubeMints, authorsFor, followCreators, forSiteRules, identities } from 
 import { discovery } from './discover-ui.ts';
 import { networkPrivacyPanel, setupNetworkPrivacy, type OhttpConfig } from '../network-privacy.ts';
 import { relayPools } from './nostr-reads.ts';
-import { NOSTR_POLL_MS, NOTHING, pageAuthors, postTooLarge } from '../../tube/nostr-ohttp.ts';
+import { NOSTR_POLL_MS, pageAuthors, postTooLarge } from '../../tube/nostr-ohttp.ts';
 import { Drafts, KEPT_TEXT, askBeforeClosing, postOutcome, waitingText } from './post-status.ts';
+import { readComments } from './comment-reads.ts';
 import { GiveAway, checkLaterOff, checksPossible, scheduleChecks } from '../give-away.ts';
 import { ViewingActivity } from '../viewing-activity.ts';
 
@@ -1349,26 +1350,23 @@ async function loadComments(v: VideoInfo, box: HTMLElement) {
   };
   const filter = () => ({ kinds: [KIND.comment], '#A': identities.addressesOf(v), limit: 200 });
   const refresh = async () => {
-    // Under every address the video's creator announced it with (one per key), minus a retired key's later posts.
-    const res = await pool.query([filter()]);
-    loaded = res.events.filter((e) => identities.accepts(e));
-    older.hidden = !res.more;
-    // Their authors' profiles, or, with no comments, a read of nothing in its place: the page's requests are as many
-    // for a video with no comments as for one with some (review-dec4 cross-check).
-    if (loaded.length) await loadProfiles(loaded.map((e) => e.pubkey));
-    else await pool.query([NOTHING]).catch(() => undefined);
+    // Under every address the video's creator announced it with (one per key), minus a retired key's later posts;
+    // their authors' profiles asked for as the answer comes, before the check (or NOTHING: review-dec4 cross-check).
+    const r = await readComments(pool, filter(), (e) => identities.accepts(e));
+    loaded = r.comments;
+    older.hidden = !r.more;
+    noteProfiles(r.profiles);
     render(loaded);
   };
   // Through OHTTP an answer is one size and holds the newest comments that fit (review-dec F8): older ones
   // only when asked for here, as reading on by itself would show how many comments the video has.
   older.onclick = async () => {
     older.disabled = true;
-    const res = await pool.query([{ ...filter(), until: Math.min(...loaded.map((e) => e.created_at)) }]);
-    const got = res.events.filter((e) => identities.accepts(e) && !loaded.some((x) => x.id === e.id));
-    loaded = [...loaded, ...got];
-    older.hidden = !res.more || !got.length;
+    const r = await readComments(pool, { ...filter(), until: Math.min(...loaded.map((e) => e.created_at)) }, (e) => identities.accepts(e), loaded);
+    loaded = [...loaded, ...r.comments];
+    older.hidden = !r.more || !r.comments.length;
     older.disabled = false;
-    await loadProfiles(loaded.map((e) => e.pubkey));
+    noteProfiles(r.profiles);
     render(loaded);
   };
   box.replaceChildren(
