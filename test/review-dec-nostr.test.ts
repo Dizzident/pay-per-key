@@ -6,6 +6,10 @@
  *
  * Each test asserts what should hold; a failure is the finding.
  *
+ * (Changed on nostrohttp after the fixes: the timing test waits for held notes,
+ * and judges the guess against the same guess at random moments, over 40 notes,
+ * where "at most half of 10" failed by chance in ~2.6% of runs: see the test.)
+ *
  *   node --import tsx --test --test-concurrency=1 test/review-dec-nostr.test.ts
  */
 import { describe, it, before, after } from 'node:test';
@@ -137,7 +141,7 @@ describe('review-dec nostrohttp: what the OHTTP relay learns of Nostr activity',
     }
   });
 
-  it('timing: among a crowd polling seed offers, the OHTTP relay links a public wanted note (it names the video) to the address that posted it', async () => {
+  it('timing: among a crowd polling seed offers, the OHTTP relay links a public wanted note (it names the video) to the address that posted it', async (ctx) => {
     const POLL = 300;
     const crowd = CROWD.map((ip) => device(ip, POLL));
     const me = device(ME, POLL);
@@ -147,7 +151,9 @@ describe('review-dec nostrohttp: what the OHTTP relay learns of Nostr activity',
     const stopReader = reader.subscribe([{ kinds: [KIND.want] }], (ev) => arrivals.push({ id: ev.id, t: performance.now() }));
     await sleep(200);
     const stops: (() => void)[] = [];
-    const TRIALS = 10;
+    // (nostrohttp: 40 notes, not 10, for the control below: enough that a note named at once fails it even in a run
+    // whose phases leave me last a good part of the time.)
+    const TRIALS = 40;
     const posted: string[] = [];
     try {
       // Every device has a video page open: seed offers polled at the fixed interval, each from its own page's start.
@@ -173,19 +179,57 @@ describe('review-dec nostrohttp: what the OHTTP relay learns of Nostr activity',
       reader.close();
       for (const d of [...crowd, me]) d.pool.close();
     }
-    // The OHTTP relay's guess for each public note: the last request towards the Nostr gateway before it appeared.
+    // The OHTTP relay's guess for each public note: the last request towards the Nostr gateway before it appeared
+    // (by arrival: the relay logs a request when its answer leaves, so the log's order is not the arrivals').
+    const reqs = [...toGateway()].sort((a, b) => a.arrived - b.arrived);
+    const lastBefore = (t: number) => reqs.filter((r) => r.arrived <= t).at(-1);
     let hits = 0;
     const per: string[] = [];
+    const times: number[] = [];
     for (const id of posted) {
       const a = arrivals.find((x) => x.id === id);
       assert.ok(a, 'the reader saw the note (so the test is real)');
-      const before_ = toGateway().filter((r) => r.arrived <= a.t);
-      const guess = before_[before_.length - 1];
+      times.push(a.t);
+      const guess = lastBefore(a.t);
       per.push(`${guess?.from === ME ? 'me' : guess?.from}(${(a.t - (guess?.arrived ?? 0)).toFixed(1)}ms)`);
       if (guess?.from === ME) hits++;
     }
-    const rate = (toGateway().filter((r) => r.from !== ME).length / ((performance.now() - toGateway()[0]!.arrived) / 1000)).toFixed(1);
-    // A relay that learned nothing from timing would guess among the 7 devices: about 1 in 7.
-    assert.ok(hits <= TRIALS / 2, `the OHTTP relay named the poster's address for ${hits} of ${TRIALS} public wanted notes (crowd of ${CROWD.length} polling, ~${rate} crowd requests/s to the gateway): ${per.join(' ')}`);
+    // The control (nostrohttp): the same guess at a moment when nothing was posted names me with the probability
+    // p0 = the share of the time, from the first note to the last, during which the last request to have arrived
+    // was mine. That share is set by the devices' random poll phases (1 in 7 on average, up to about a half in an
+    // unlucky run), which is why "at most half of the notes" failed by chance (~2.6% of runs) whatever the fix.
+    // If a note's timing tells nothing of who posted it, each note names me with that same p0, independently
+    // (it appears at a moment uniform against every poll grid), so the hits are Binomial(TRIALS, p0). The test
+    // fails when that makes this many hits or more less likely than 1 in 1000: by chance in about 0.06% of runs
+    // (computed over random phases). A note that appears just after the request that carried it (no hold: about 9
+    // in 10 notes named) fails it in over 99.8% of runs, even when p0 is high.
+    const [t0, t1] = [Math.min(...times), Math.max(...times)];
+    let mine = 0;
+    reqs.forEach((r, i) => {
+      if (r.from !== ME) return;
+      const from = Math.max(r.arrived, t0);
+      const to = Math.min(reqs[i + 1]?.arrived ?? t1, t1);
+      if (to > from) mine += to - from;
+    });
+    const p0 = mine / (t1 - t0);
+    /** P(X >= k) for X ~ Binomial(n, p). */
+    const tail = (n: number, k: number, p: number) => {
+      if (p <= 0) return k > 0 ? 0 : 1;
+      if (p >= 1) return 1;
+      let pmf = (1 - p) ** n;
+      let sum = 0;
+      for (let i = 0; i <= n; i++) {
+        if (i >= k) sum += pmf;
+        pmf *= ((n - i) / (i + 1)) * (p / (1 - p));
+      }
+      return Math.min(1, sum);
+    };
+    const chance = tail(TRIALS, hits, p0);
+    const rate = (reqs.filter((r) => r.from !== ME && r.arrived >= t0 && r.arrived <= t1).length / ((t1 - t0) / 1000)).toFixed(1);
+    ctx.diagnostic(`named me for ${hits}/${TRIALS} notes; p0 ${p0.toFixed(3)} (${(TRIALS * p0).toFixed(1)} expected); p ${chance.toExponential(1)}`);
+    assert.ok(
+      chance >= 1e-3,
+      `the OHTTP relay named the poster's address for ${hits} of ${TRIALS} public wanted notes, where the same guess at a random moment names it with p0 = ${p0.toFixed(3)} (${(TRIALS * p0).toFixed(1)} expected; ${hits} or more: p = ${chance.toExponential(1)}; crowd of ${CROWD.length} polling, ~${rate} crowd requests/s to the gateway): ${per.join(' ')}`,
+    );
   });
 });
