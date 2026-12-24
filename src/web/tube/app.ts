@@ -943,6 +943,8 @@ async function watch(pk: string, d: string, live = false) {
       if (e.state === 'fetching' && e.detail) status.textContent = `Buffering segment ${e.index}: ${e.detail}. Waiting for a free mirror${settings.seeders && (mode === 'channel' || (mode === 'online' && settings.seedTokens)) ? ' or a seeder' : ''}…`;
     } else if (e.type === 'busy') {
       announceDemand();
+    } else if (e.type === 'mirror' && e.later) {
+      if (e.detail) addLog(`segment ${e.index}: ${mirrorName(e.url)}: ${e.detail}`, 'ok'); // an earlier token, taken back
     } else if (e.type === 'mirror') {
       const b = origin(e.url);
       const s = mirrorStats.get(b) ?? { served: 0, refused: 0 };
@@ -1044,6 +1046,7 @@ async function watch(pk: string, d: string, live = false) {
     seeders: seederList,
     seedPayer: channels,
     seedTokens: settings.seedTokens,
+    relayed: privacy.mode !== 'off',
     referral: terms.percent > 0 ? { pubkey: terms.pubkey, percent: terms.percent } : undefined,
     sponsor: sponsored
       ? async (index) => {

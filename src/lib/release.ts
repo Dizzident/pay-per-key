@@ -103,16 +103,23 @@ export interface AgentPurse {
 /**
  * The agent's clock (Unix seconds), from the `Date` header of its info page
  * (the same request from every viewer), or undefined if it cannot be read.
+ * Asked twice at most, a second apart, each within `ms`: one request lost on
+ * the way does not leave an honest agent out of the viewing, and one that
+ * never answers holds the viewing up for 2 × `ms` + 1 s at most.
  */
-export async function agentClock(agent: ReleaseAgentRef, f: typeof fetch = fetch): Promise<number | undefined> {
-  try {
-    const res = await f(`${agent.url}/release/info`);
-    void res.body?.cancel();
-    const t = Date.parse(res.headers.get('Date') ?? '') / 1000;
-    return Number.isFinite(t) ? t : undefined;
-  } catch {
-    return undefined;
+export async function agentClock(agent: ReleaseAgentRef, f: typeof fetch = fetch, ms = 10_000): Promise<number | undefined> {
+  for (let k = 0; k < 2; k++) {
+    if (k) await new Promise((r) => setTimeout(r, 1_000));
+    try {
+      const res = await f(`${agent.url}/release/info`, { signal: AbortSignal.timeout(ms) });
+      void res.body?.cancel();
+      const t = Date.parse(res.headers.get('Date') ?? '') / 1000;
+      if (Number.isFinite(t)) return t;
+    } catch {
+      /* asked again once */
+    }
   }
+  return undefined;
 }
 
 /**

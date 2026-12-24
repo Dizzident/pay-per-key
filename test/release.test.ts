@@ -102,6 +102,16 @@ test('release agents: a key from 2 of 3 agents, none of which can keep the creat
   const p2 = await prepayAgent(wallet, terms, a1, 1, 3600, clock);
   assert.equal(p2.refundAfter, Math.floor(clock!) + 3600, 'an hour from the agent\'s time, to the second');
   assert.equal(await agentClock({ ...a1, url: 'http://127.0.0.1:1' }), undefined, 'an agent that does not answer: no time (the purse then rounds up to the hour)');
+  // One request dropped on the way (a relay's hiccup): asked again once, so an honest agent is not left out of the viewing for it.
+  let drops = 1;
+  const flaky: typeof fetch = (u, i) => (drops-- > 0 ? Promise.reject(new TypeError('fetch failed')) : fetch(u, i));
+  const again = await agentClock(a1, flaky);
+  assert.ok(again !== undefined && Math.abs(again - Date.now() / 1000) < 5, `one request dropped: the second one's time (${again})`);
+  // An agent that never answers holds the purse no longer than the time limit (twice: two tries).
+  const hang: typeof fetch = (_u, i) => new Promise((_, reject) => i?.signal?.addEventListener('abort', () => reject(new Error('aborted'))));
+  const t0 = Date.now();
+  assert.equal(await Promise.race([agentClock(a1, hang, 300), new Promise((r) => setTimeout(() => r('still waiting'), 5_000))]), undefined, 'an agent that never answers: no time, within the limit');
+  assert.ok(Date.now() - t0 < 5_000);
 
   // ---- an agent cannot spend what it holds for the creator.
   const owedRows = ((await (await fetch(`${agents[1]!.url}/release/owed/${creatorLock.pk}`)).json()) as { proofs: string[] }).proofs;
