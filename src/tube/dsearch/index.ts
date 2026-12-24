@@ -54,6 +54,12 @@ export const KIND_INDEX = 30069;
 export const KIND_SEARCH_NODE = 10069;
 export const TOKENIZER = 'ppk-tokens-3';
 /**
+ * The manifest's form: 3 since ShardRef's largest header ([7]) and TOKENIZER ppk-tokens-3, together.
+ * A client reads only this form with this tokenizer, and an update starts only from such an index:
+ * one built by an earlier build (v2, of either) would be read as the publisher's mistake.
+ */
+export const MANIFEST_V = 3;
+/**
  * Packs are at most this large by default: half of one OHTTP message (16 MiB,
  * src/lib/ohttp.ts), so a full copy can be fetched through the relay, pack by
  * pack, with room for the encapsulation.
@@ -593,7 +599,7 @@ export interface Segment {
 }
 
 export interface Manifest {
-  v: 2;
+  v: typeof MANIFEST_V;
   tokenizer: string;
   /** Unix seconds. */
   createdAt: number;
@@ -925,6 +931,8 @@ export class IndexBuilder {
     this.minPrefix = o.minPrefix ?? o.previous?.manifest.minPrefix ?? 2;
     this.docsPerShard = o.docsPerShard ?? o.previous?.manifest.docsPerShard ?? 128;
     this.pieceBytes = o.pieceBytes ?? o.previous?.manifest.piece ?? DEFAULT_PIECE_BYTES;
+    if (o.previous && (o.previous.manifest.v !== MANIFEST_V || o.previous.manifest.tokenizer !== TOKENIZER))
+      throw new Error(`an update starts from an index this build made (manifest v${MANIFEST_V}, ${TOKENIZER}); this one is v${o.previous.manifest.v as number}, ${o.previous.manifest.tokenizer}: build the index anew`);
     if (o.previous && (this.minPrefix !== o.previous.manifest.minPrefix || this.docsPerShard !== o.previous.manifest.docsPerShard || this.pieceBytes !== o.previous.manifest.piece)) throw new Error('an update must keep the index\'s minPrefix, docsPerShard and piece size');
     this.seg = new SegmentBuilder(this.minPrefix, this.docsPerShard);
     if (o.previous) this.prevView = new IndexView(o.previous.manifest);
@@ -1080,7 +1088,7 @@ export class IndexBuilder {
       for (const [first, count] of g.runs) for (let x = 0; x < count; x++, pos++) if (!gone.has(`${k} ${first + x}`)) live.push(ids[k]![pos]!);
     });
     const manifest: Manifest = {
-      v: 2,
+      v: MANIFEST_V,
       tokenizer: TOKENIZER,
       createdAt: this.o.createdAt ?? Math.floor(Date.now() / 1000),
       minPrefix: this.minPrefix,
