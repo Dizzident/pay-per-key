@@ -1,5 +1,5 @@
 import { OutputData, deserializeProofs, serializeProofs, type Proof } from '@cashu/cashu-ts';
-import { bytesToHex } from './iso.ts';
+import { sha256Hex } from './iso.ts';
 import {
   AmountRules,
   SpilmanError,
@@ -171,6 +171,14 @@ export const CHANGE_LATER = true;
 const CHANGE_DELAY_SEC: [number, number] = [600, 43_200];
 /** Change is swept at least this long before its keyset expires (NUT-02 final_expiry), whatever its delay. */
 const SWEEP_BEFORE_KEYSET_EXPIRY = 86_400;
+/**
+ * Change waiting whose keyset expires (NUT-02 final_expiry) within this is offered to the viewer too: listed with the
+ * date, counted as left over, and swept by "Close all" (review 2026-12-23 round 3). Its own moment still comes, a day
+ * before the expiry at the latest; but in the app a sweep waits for a quiet moment (no viewing busy, nor one in the
+ * last 10 minutes, nor the load's own settle), and a viewer whose visits are all shorter than that never has one. For
+ * them nothing else brings it back without linking it to the visit, so the viewer decides.
+ */
+const URGENT_BEFORE_KEYSET_EXPIRY = 7 * 86_400;
 /** A sweep that failed is tried again no sooner than this (seconds). */
 const SWEEP_RETRY_MIN = 60;
 
@@ -215,8 +223,11 @@ const COLLECT_WAIT_MS = 1000;
  */
 export class ChannelRefused extends Error {}
 
+// (A record of change kept for its later sweep, in any state: waiting ('change'), or swept and kept until the wallet
+// has stored its money ('closed', unstored). Round 3 of the review, finding 3: only 'change' was read, so change swept
+// while storage was full was never found again.)
 const isCurrent = (x: unknown): x is Stored =>
-  typeof x === 'object' && x !== null && 'channel_id' in x && ('sender_secret_key' in x || (x as { state?: unknown }).state === 'change');
+  typeof x === 'object' && x !== null && 'channel_id' in x && ('sender_secret_key' in x || 'changeKeys' in x || (x as { state?: unknown }).state === 'change');
 /** Kept for its change's later sweep, with nothing of its channel (bareChange): no params, keys, funding or key server. */
 const bare = (c: Stored) => (c as Partial<Stored>).params === undefined;
 /** Closed, and its money stored in the wallet: nothing about it is needed again (audit Q1). */
@@ -562,7 +573,7 @@ export class ChannelPayer {
         mode: p?.commitment_mode ?? ('ordinary' as const),
         scope: s.scope,
         checkAfter: s.checkAfter,
-        ...(s.state === 'change' && { change: s.change ? sum(deserializeProofs(s.change)) : 0, sweepAfter: s.sweepAfter }),
+        ...((s.state === 'change' || bare(s)) && { change: this.changeValue(s), sweepAfter: s.sweepAfter, mustBy: this.mustBy(s) }),
       };
     });
   }
@@ -829,7 +840,9 @@ export class ChannelPayer {
    * and these closes' change is swept at once: the viewer asked for the
    * money back now, and closing them together links them anyway. Change
    * waiting since earlier closes is left to its own moment: sweeping it
-   * here would link those viewings to this one, and to each other.
+   * here would link those viewings to this one, and to each other. Unless
+   * its keyset expires soon (mustBy, URGENT_BEFORE_KEYSET_EXPIRY): the app
+   * lists that change with the date, and "Close all" sweeps it.
    */
   settle(keyServer?: string, opts: { dueWithin?: number; scope?: string; includeScoped?: boolean } = {}): Promise<{ closed: number; returned: number; peers: string[]; later: number }> {
     // The end of that viewing: from this call on, nothing more is bought for it (queued ahead of this, it runs first).
@@ -838,8 +851,19 @@ export class ChannelPayer {
       const all = keyServer === undefined && opts.scope === undefined && opts.includeScoped !== false && opts.dueWithin === undefined;
       const fetched = all ? await this.recoverUnstored(true) : 0;
       const r = await this.settleNow(keyServer, { ...opts, ...(all && { now: true }) });
-      return { ...r, returned: r.returned + fetched };
+      const urgent = all ? await this.sweepUrgent() : 0;
+      return { ...r, returned: r.returned + fetched + urgent };
     });
+  }
+
+  /** "Close all": change waiting whose keyset expires soon (mustBy) is swept now, at the viewer's word (round 3). */
+  private async sweepUrgent(): Promise<number> {
+    let returned = 0;
+    for (const c of this.current().filter((x) => this.mustBy(x) !== undefined)) {
+      const s = this.channels.find((x) => x.channel_id === c.channel_id && x.state === 'change');
+      if (s) returned += (await this.sweepOne(s).catch(() => ({ returned: 0 }))).returned;
+    }
+    return returned;
   }
 
   /**
@@ -1089,16 +1113,24 @@ export class ChannelPayer {
     const [min, max] = this.changeDelaySec().map((x) => Math.max(0, x) * 1000) as [number, number];
     const r = crypto.getRandomValues(new Uint32Array(2));
     let ms = min + ((r[0]! * 2 ** 32 + r[1]!) / 2 ** 64) * Math.max(0, max - min);
+    const expiry = this.keysetExpiry(proofs);
+    if (expiry) ms = Math.min(ms, Math.max(0, (expiry - SWEEP_BEFORE_KEYSET_EXPIRY) * 1000 - Date.now()));
+    return Math.round(ms);
+  }
+
+  /** The soonest expiry (NUT-02 final_expiry, unix seconds) of the keysets of `proofs`, if any has one. */
+  private keysetExpiry(proofs: Proof[]): number | undefined {
+    let soonest: number | undefined;
     for (const id of new Set(proofs.map((p) => p.id))) {
       let expiry: number | undefined;
       try {
         expiry = this.wallet.wallet.getKeyset(id).expiry;
       } catch {
-        // A keyset the wallet does not know: no cap from it.
+        // A keyset the wallet does not know: no expiry from it.
       }
-      if (expiry) ms = Math.min(ms, Math.max(0, (expiry - SWEEP_BEFORE_KEYSET_EXPIRY) * 1000 - Date.now()));
+      if (expiry && (soonest === undefined || expiry < soonest)) soonest = expiry;
     }
-    return Math.round(ms);
+    return soonest;
   }
 
   /**
@@ -1109,11 +1141,16 @@ export class ChannelPayer {
    * our outputs of the close, the key that spends each (worked out now, while the channel is known), when to sweep
    * them, and the sweep's own outputs once made: none of it names the channel to someone who looks at the device,
    * and the mint knew all of it but the keys already. The channel's own record goes in the same save.
+   *
+   * The new id is a hash of the channel's key and id: nobody without that key (which goes now) can tell which
+   * channel it was, and two tabs that make the same old-shape record bare at once (armSweeps, at load) make one
+   * record of it, not two whose second sweep would be one more request for the mint to tie to that viewing
+   * (round 3).
    */
   private bareChange(s: Stored, proofs: Proof[], sweepAfter: number): Stored {
     const sender = this.sender(s);
     const kept = {
-      channel_id: bytesToHex(crypto.getRandomValues(new Uint8Array(32))),
+      channel_id: sha256Hex(`ppk-change-record:${s.sender_secret_key}:${s.channel_id}`),
       state: 'change',
       change: serializeProofs(proofs),
       changeKeys: proofs.map((p) => sender.channel.commitmentSecretKey(p, 'sender', s.sender_secret_key)),
@@ -1253,24 +1290,37 @@ export class ChannelPayer {
       if (swept) {
         if (swept.length) await w.adopt(swept);
       } else {
-        // Outputs saved for a sweep that never reached the mint are used again, unless their keyset is no longer the
-        // active one (rotated since: the mint signs nothing in it now, and never signed these): new ones, saved first.
-        let outs = s.sweep_outputs?.map((o) => OutputData.deserialize(o));
-        if (!outs || outs.some((o) => !this.activeKeyset(o.blindedMessage.id))) {
-          outs = sweepOutputsFor(w.wallet, undefined, proofs);
-          s.sweep_outputs = outs.map((o) => OutputData.serialize(o));
-          await this.save();
-        }
-        try {
-          await w.add(await sweepWithKeys(w.wallet, proofs, s.changeKeys!, outs));
-        } catch {
-          // Spent already, and not by our sweep (its outputs unsigned): another tab or process with these keys swept it.
-          const states = await w.wallet.checkProofsStates(proofs).catch(() => undefined);
-          const spent = !!states?.length && states.every((x) => x.state === 'SPENT');
-          if (!spent) return { returned: 0, done: false };
-          const ours = await restoreOwnOutputs(w.wallet, s.sweep_outputs!).catch(() => null);
-          if (ours === null) return { returned: 0, done: false };
-          if (ours?.length) await w.adopt(ours);
+        for (let refreshed = false; ; ) {
+          // Outputs saved for a sweep that never reached the mint are used again, unless their keyset is no longer the
+          // active one (rotated since: the mint signs nothing in it now, and never signed these): new ones, saved first.
+          let outs = s.sweep_outputs?.map((o) => OutputData.deserialize(o));
+          if (!outs || outs.some((o) => !this.activeKeyset(o.blindedMessage.id))) {
+            outs = sweepOutputsFor(w.wallet, undefined, proofs);
+            s.sweep_outputs = outs.map((o) => OutputData.serialize(o));
+            await this.save();
+          }
+          try {
+            await w.add(await sweepWithKeys(w.wallet, proofs, s.changeKeys!, outs));
+            break;
+          } catch {
+            // Spent already, and not by our sweep (its outputs unsigned): another tab or process with these keys swept it.
+            const states = await w.wallet.checkProofsStates(proofs).catch(() => undefined);
+            const spent = !!states?.length && states.every((x) => x.state === 'SPENT');
+            if (!spent) {
+              // Refused, and not carried out. The mint may have rotated its keyset since the wallet read its keysets (a
+              // process or a tab open for long): read them again (GETs only), and if these outputs' keyset is no longer
+              // active, try once more on new outputs, the same inputs (round 3). Otherwise its next moment does.
+              if (!refreshed && (await w.refreshKeysets?.().then(() => true, () => false)) && outs.some((o) => !this.activeKeyset(o.blindedMessage.id))) {
+                refreshed = true;
+                continue;
+              }
+              return { returned: 0, done: false };
+            }
+            const ours = await restoreOwnOutputs(w.wallet, s.sweep_outputs!).catch(() => null);
+            if (ours === null) return { returned: 0, done: false };
+            if (ours?.length) await w.adopt(ours);
+            break;
+          }
         }
       }
     } catch (e) {
@@ -1313,10 +1363,32 @@ export class ChannelPayer {
    * since (audit R4).
    */
   get leftOver() {
-    // (And a closed one whose change a page could not store before it went: "Close all" fetches it.)
+    // (And a closed one whose change a page could not store before it went: "Close all" fetches it. And change waiting
+    // whose keyset expires soon (mustBy): "Close all" sweeps it.)
+    const unstored = (s: Stored) => s.state === 'closed' && s.unstored !== undefined && !this.awaiting.has(s.channel_id);
     return this.current()
-      .filter((s) => (s.state === 'open' || s.state === 'closed-remote' || (s.state === 'closed' && s.unstored !== undefined && !this.awaiting.has(s.channel_id))) && s.scope !== undefined)
-      .reduce((t, s) => t + s.params.capacity - this.used(s), 0);
+      .filter((s) => (bare(s) ? unstored(s) || this.mustBy(s) !== undefined : (s.state === 'open' || s.state === 'closed-remote' || unstored(s)) && s.scope !== undefined))
+      .reduce((t, s) => t + (bare(s) ? this.changeValue(s) : s.params.capacity - this.used(s)), 0);
+  }
+
+  /** Waiting change whose keyset expires soon (mustBy), in sat: the app tells the viewer. */
+  get changeUrgent() {
+    return this.current()
+      .filter((s) => this.mustBy(s) !== undefined)
+      .reduce((t, s) => t + this.changeValue(s), 0);
+  }
+
+  /** What a bare record holds: its change, or once swept (closed, unstored), what its sweep gave. */
+  private changeValue(s: Stored) {
+    if (s.state === 'closed' && s.sweep_outputs) return s.sweep_outputs.reduce((a, o) => a + OutputData.deserialize(o).blindedMessage.amount.toNumber(), 0);
+    return s.change ? sum(deserializeProofs(s.change)) : 0;
+  }
+
+  /** When waiting change's keyset expires (unix seconds), if that is within URGENT_BEFORE_KEYSET_EXPIRY. */
+  private mustBy(s: Stored, now = Date.now() / 1000): number | undefined {
+    if (s.state !== 'change' || !s.change) return undefined;
+    const e = this.keysetExpiry(deserializeProofs(s.change));
+    return e !== undefined && e - now <= URGENT_BEFORE_KEYSET_EXPIRY ? e : undefined;
   }
 
   /**

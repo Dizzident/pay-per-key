@@ -832,6 +832,16 @@ export class ViewerWallet {
     return total(this.proofs);
   }
 
+  /**
+   * Read the mint's keysets again (GETs only, as at every load): one rotated out since is no longer used for new
+   * outputs. For requests made outside cashu-ts's own operations (a channel's sweep: wallet.mint.swap), which get
+   * no refresh of their own on a refusal; a long-lived process would otherwise keep using the old keyset until it
+   * restarts (review 2026-12-23 round 3).
+   */
+  async refreshKeysets(): Promise<void> {
+    await loadMint(this.wallet, true);
+  }
+
   /** Value the mint gave that is not stored yet (storage full): held in this tab, not spendable until it is written. */
   get unsavedBalance(): number {
     return total(this.held);

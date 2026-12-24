@@ -633,11 +633,13 @@ export class SpilmanReceiver {
    * refuses expired channels, so they can no longer be replayed. Records
    * with an unclosed payment are kept (Charlie can still close until Alice
    * takes her refund), and so are closed ones whose proofs are not swept yet.
-   * Returns the ids dropped (delete them from storage).
+   * `keep`: the caller still holds something of its own on that channel's
+   * record (a watchtower fee token not taken back yet). Returns the ids
+   * dropped (delete them from storage).
    */
-  prune(now = Math.floor(Date.now() / 1000)): string[] {
+  prune(now = Math.floor(Date.now() / 1000), keep: (channelId: string) => boolean = () => false): string[] {
     const gone = Object.values(this.s.channels)
-      .filter((r) => r.params.expiry_timestamp <= now && ((r.status === 'closed' && r.swept) || (r.status === 'open' && !r.signature) || r.status === 'blocked'))
+      .filter((r) => r.params.expiry_timestamp <= now && ((r.status === 'closed' && r.swept) || (r.status === 'open' && !r.signature) || r.status === 'blocked') && !keep(r.channel_id))
       .map((r) => r.channel_id);
     for (const id of gone) {
       delete this.s.channels[id];

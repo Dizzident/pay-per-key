@@ -384,6 +384,10 @@ async function openWallet() {
     // Nothing is playing yet, so settle every channel left from an earlier
     // visit (e.g. a closed tab): unused prepaid credit and change come back.
     void tubeMints.settleAll().then(refreshBalance, () => undefined).finally(() => activity.settledOutside());
+    // Change whose mint retires its keyset within a week (round 3): its own moment waits for a quiet one, which a
+    // short visit never has; nothing else brings it back without tying it to this visit, so the viewer decides.
+    const urgent = [...tubeMints.payers.values()].reduce((t, p) => t + p.changeUrgent, 0);
+    if (urgent) alertBar(`${urgent} sat of change from earlier videos is still on its way back, and its mint retires it within a week: it comes back by itself only while this site is open and no video has played for 10 minutes. "Close all" under Payment channels takes it back now (the mint can then tell those videos and this visit are one viewer's).`);
   } catch {
     wallet = undefined;
   }
@@ -1522,20 +1526,24 @@ function network() {
               'tbody',
               {},
               channels.list().map((c) =>
-                c.state === 'change'
+                c.change !== undefined
                   ? // (Its record keeps nothing of its channel: not whose it was.)
-                    h('tr', {}, h('td', { class: 'small muted' }, 'a closed channel'), h('td', { class: 'small' }, `change: ${c.change} sat on its way back`), h('td', { class: 'small' }, `not before ${new Date((c.sweepAfter ?? 0) * 1000).toLocaleTimeString()}`))
+                    c.state === 'change'
+                    ? c.mustBy !== undefined
+                      ? h('tr', {}, h('td', { class: 'small muted' }, 'a closed channel'), h('td', { class: 'small' }, `change: ${c.change} sat on its way back`), h('td', { class: 'small' }, `its mint retires it on ${new Date(c.mustBy * 1000).toLocaleString()}: "Close all" takes it back now`))
+                      : h('tr', {}, h('td', { class: 'small muted' }, 'a closed channel'), h('td', { class: 'small' }, `change: ${c.change} sat on its way back`), h('td', { class: 'small' }, `not before ${new Date((c.sweepAfter ?? 0) * 1000).toLocaleTimeString()}`))
+                    : h('tr', {}, h('td', { class: 'small muted' }, 'a closed channel'), h('td', { class: 'small' }, `change: ${c.change} sat swept, not stored yet`), h('td', { class: 'small' }, '"Close all" fetches it'))
                   : h('tr', {}, h('td', { class: 'small mono' }, c.keyServer), h('td', { class: 'small' }, `${c.state}: paid ${c.balance} of ${c.capacity} ${c.unit}`), h('td', { class: 'small' }, `expires ${new Date(c.expiry * 1000).toLocaleTimeString()}`)),
               ),
             ),
           ),
           // Not the channels of a video playing now, in this tab or another (its viewing's Web Lock is held: lib/viewing-lock.ts).
-          h('button', { class: 'secondary', title: 'Channels of videos playing now, in this tab or another, are left alone until those videos end. Change still waiting from videos already closed comes back at its own moment.', onclick: async () => (await channels?.settle().finally(() => activity.settledOutside()), refreshBalance(), network()) }, 'Close all and take the change back'),
+          h('button', { class: 'secondary', title: 'Channels of videos playing now, in this tab or another, are left alone until those videos end. Change still waiting from videos already closed comes back at its own moment, unless its mint retires it within a week.', onclick: async () => (await channels?.settle().finally(() => activity.settledOutside()), refreshBalance(), network()) }, 'Close all and take the change back'),
           channels.leftOver
             ? h(
                 'p',
                 { class: 'muted small' },
-                `${channels.leftOver} sat wait in channels of videos left without giving the rest to the creator (the page crashed or was killed, or closing the tab came as a channel was opening). They are not taken back by themselves: "Close all" does, and tells the mint and those creators that the viewer of those videos is back now, and that they are one viewer.`,
+                `${channels.leftOver} sat wait in channels of videos left without giving the rest to the creator (the page crashed or was killed, or closing the tab came as a channel was opening), or as change a page could not store, or change its mint retires within a week. They are not taken back by themselves: "Close all" does, and tells the mint (and the creators of channels it closes) that the viewer of those videos is back now, and that they are one viewer.`,
               )
             : null,
         ]

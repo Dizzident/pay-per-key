@@ -581,7 +581,10 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       if (rec.status === 'blocked') continue;
       await closeChannel(rec.channel_id, 'expiring', undefined, checked.has(rec.channel_id)).catch((e) => o.log(`error: closing ${rec.channel_id.slice(0, 8)}: ${(e as Error).message}`));
     }
-    for (const id of rcv.prune()) {
+    // A watchtower fee token kept on a channel goes back before the channel's row does; one the mint could not take
+    // back yet keeps its row (review round 3, finding 8: the row went with the token in it, unspent, held by nobody).
+    await takeBackClosedTokens();
+    for (const id of rcv.prune(undefined, (id) => !!usage.get(id)?.towerToken)) {
       usage.delete(id);
       table?.delete(id);
     }
@@ -667,12 +670,13 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
   const towerUnpaid = new Set<string>();
   /**
    * Take back a fee token kept for channel `id` (Usage.towerToken) that will not be used: true once it is back or
-   * the tower has it, false if the mint could not tell (kept for the next round). Without `takeBack` it is dropped,
-   * as before there was one.
+   * the tower has it, false if the mint could not tell (kept for the next round). A tower without `takeBack` drops
+   * it, as before there was one; with no tower configured now (a restart without one), it is kept, with its row.
    */
   async function takeBackTowerToken(id: string, u: Usage): Promise<boolean> {
     if (!u.towerToken) return true;
-    if (tower?.takeBack) {
+    if (!tower) return false;
+    if (tower.takeBack) {
       try {
         await tower.takeBack(u.towerToken.token);
       } catch (e) {
@@ -684,17 +688,23 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     persist(id);
     return true;
   }
+  /** Take back the fee tokens kept on channels that have closed: each tower round does it first, and the prune. */
+  async function takeBackClosedTokens() {
+    for (const rec of Object.values(rcv.state.channels)) {
+      const u = usage.get(rec.channel_id);
+      if (u?.towerToken && (rec.status !== 'open' || u.closed)) await takeBackTowerToken(rec.channel_id, u);
+    }
+  }
   async function uploadToTower() {
     if (!tower) return;
     const now = Math.floor(Date.now() / 1000);
     const leadSec = tower.leadSec ?? 120;
+    // First, at the mint: a round that ends at an unreachable tower must not leave them for ever (round 3, finding 8).
+    await takeBackClosedTokens();
     for (const rec of Object.values(rcv.state.channels)) {
       const id = rec.channel_id;
       const u = usage.get(id);
-      if (rec.status !== 'open' || !u || u.closed) {
-        towerUnpaid.delete(id);
-        if (u?.towerToken) await takeBackTowerToken(id, u);
-      }
+      if (rec.status !== 'open' || !u || u.closed) towerUnpaid.delete(id);
       if (rec.status !== 'open' || !rec.signature || !u || u.closed || towerSkipped.has(id)) continue;
       if ((u.towerBalance ?? 0) >= rec.balance) continue;
       const closeBy = rec.params.expiry_timestamp - leadSec;
