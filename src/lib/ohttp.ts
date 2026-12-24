@@ -291,6 +291,8 @@ const originOf = (u: string) => {
 };
 
 type Config = ReturnType<typeof KeyConfig.parse>;
+/** A NIP-11 document as kept: its status, headers and body. */
+type InfoDoc = { status: number; headers: [string, string][]; body: ArrayBuffer };
 /** A consistency check: the keys the relay's shared cache has for a gateway, and the verdict. */
 type Check = { result: Promise<'ok' | 'failed' | 'unknown'>; done?: 'ok' | 'failed' | 'unknown'; at: number; why?: string; served: Set<string> };
 
@@ -314,7 +316,9 @@ export class OhttpClient {
   /** Request sizes known for gateways whose keys may come without one (a Nostr gateway's: a constant). */
   private readonly sizes = new Map<string, number>();
   /** Nostr relays' NIP-11 documents, as this page last read them (see fetch). */
-  private readonly infoDocs = new Map<string, Promise<{ status: number; headers: [string, string][]; body: ArrayBuffer }>>();
+  private readonly infoDocs = new Map<string, Promise<InfoDoc>>();
+  /** NIP-11 documents whose page's read (cache: 'reload') failed: reads waiting for the next. */
+  private readonly infoAgain = new Map<string, ((next: Promise<InfoDoc>) => void)[]>();
 
   constructor(private readonly opts: OhttpOptions) {
     this.relay = opts.relay.replace(/\/$/, '');
@@ -550,18 +554,33 @@ export class OhttpClient {
    * with `cache: 'reload'` (the Nostr pool's, with each page's first
    * requests) asks the gateway and keeps the answer; any other is answered
    * from it if there is one. So a post's proof-of-work ask adds no request
-   * of its own, off the page's poll (review-dec2 finding 3).
+   * of its own, off the page's poll (review-dec2 finding 3). If the page's
+   * last read of it failed, any other waits for the next (the pool's, on a
+   * poll slot), within the caller's signal, rather than ask on its own.
    */
   async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const req = new Request(input, init);
     if (req.method !== 'GET' || !(req.headers.get('accept') ?? '').includes('application/nostr+json')) return this.send(input, init);
-    let doc = req.cache === 'reload' || req.cache === 'no-cache' || req.cache === 'no-store' ? undefined : this.infoDocs.get(req.url);
+    const url = req.url;
+    const reload = req.cache === 'reload' || req.cache === 'no-cache' || req.cache === 'no-store';
+    let doc = reload ? undefined : this.infoDocs.get(url);
+    const waiting = this.infoAgain.get(url);
+    if (!doc && !reload && waiting) doc = new Promise<InfoDoc>((resolve, reject) => waiting.push((next) => next.then(resolve, reject)));
     if (!doc) {
       doc = this.send(input, init).then(async (r) => ({ status: r.status, headers: [...r.headers], body: await r.arrayBuffer() }));
       if (req.cache !== 'no-store') {
         const kept = doc;
-        this.infoDocs.set(req.url, kept);
-        kept.catch(() => this.infoDocs.get(req.url) === kept && this.infoDocs.delete(req.url));
+        this.infoDocs.set(url, kept);
+        if (reload) {
+          // Those waiting for this read get it; if it fails, later ones wait for the next.
+          for (const w of this.infoAgain.get(url) ?? []) w(kept);
+          this.infoAgain.delete(url);
+          const failed = () => {
+            if (this.infoDocs.get(url) === kept) this.infoDocs.delete(url);
+            if (!this.infoAgain.has(url)) this.infoAgain.set(url, []);
+          };
+          kept.then((d) => void (d.status >= 400 && failed()), failed);
+        } else kept.catch(() => this.infoDocs.get(url) === kept && this.infoDocs.delete(url));
       }
     }
     // (The caller's own signal still applies when it waits on a read already under way.)

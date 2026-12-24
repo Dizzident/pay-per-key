@@ -19,7 +19,7 @@ import { KIND, PPK_TAG, RelayPool, commentEvent, pubkeyOf, seedOfferEvent, sign,
 import { IdentityBook } from '../src/tube/identity.ts';
 import { startRelay } from '../src/tube/relay.ts';
 import { startNostrGateway } from '../src/tube/nostr-gateway.ts';
-import { relayHttpUrl, type PoolSent } from '../src/tube/nostr-ohttp.ts';
+import { FIRST_ROUND_READS, relayHttpUrl, type PoolSent } from '../src/tube/nostr-ohttp.ts';
 import { relayPools } from '../src/web/tube/nostr-reads.ts';
 import type { NetworkPrivacy } from '../src/web/network-privacy.ts';
 
@@ -343,8 +343,9 @@ describe('review-dec2 nostrohttp: the fixes', () => {
       for (let i = 0; i < BOUND / 20 && polls() < before + 3; i++) await sleep(20);
       assert.ok(polls() >= before + 3, `the page's poll stopped (${polls() - before} polls after the first round)`);
       const pages = parsed().filter((b) => b.poll !== true);
-      // 163 offers of about 600 B, 64 KiB an answer: 2 pages; never more than SUBSCRIBE_PAGES (8).
-      assert.ok(pages.length >= 2 && pages.length <= 8, `the first round took ${pages.length} pages (2 hold it; at most 8)`);
+      // 163 offers of about 600 B, 64 KiB an answer: 2 pages, the first round's FIRST_ROUND_READS reads (always that
+      // many since review-dec3; what they cannot hold is read on later poll slots).
+      assert.equal(pages.length, FIRST_ROUND_READS, `the first round took ${pages.length} pages`);
       assert.equal(pages[0]!.after, undefined, 'the first page starts at the newest');
       for (const [i, page] of pages.entries()) {
         if (i === 0) continue;

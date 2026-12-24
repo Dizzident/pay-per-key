@@ -17,10 +17,10 @@ import { bytesToHex } from '../src/lib/iso.ts';
 import { startOhttpRelay } from '../src/lib/ohttp-relay.ts';
 import { listenGateway, ohttpGateway } from '../src/lib/ohttp-gateway.ts';
 import { OhttpClient } from '../src/lib/ohttp.ts';
-import { KIND, PPK_TAG, RelayPool, commentEvent, sign, pubkeyOf, type NostrEvent, type VideoInfo } from '../src/tube/nostr.ts';
+import { KIND, PPK_TAG, RelayPool, commentEvent, seedOfferEvent, sign, pubkeyOf, type NostrEvent, type VideoInfo } from '../src/tube/nostr.ts';
 import { startRelay } from '../src/tube/relay.ts';
 import { nostrPadding, nostrServe, startNostrGateway } from '../src/tube/nostr-gateway.ts';
-import { NOSTR_ANSWER_BYTES, NOSTR_POLL_ANSWER_BYTES, NOSTR_REQUEST_BYTES, NOTHING, ObliviousRelayPool, PAGE_AUTHORS, packFilters, pageAuthors, postTooLarge, relayHttpUrl, unpackFilter, type PoolSent } from '../src/tube/nostr-ohttp.ts';
+import { FIRST_ROUND_READS, NOSTR_ANSWER_BYTES, NOSTR_POLL_ANSWER_BYTES, NOSTR_REQUEST_BYTES, NOTHING, ObliviousRelayPool, PAGE_AUTHORS, packFilters, pageAuthors, postTooLarge, relayHttpUrl, unpackFilter, type PoolSent } from '../src/tube/nostr-ohttp.ts';
 import { relayPow } from '../src/web/tube/pow-client.ts';
 import { setupNetworkPrivacy, type OhttpConfig } from '../src/web/network-privacy.ts';
 import { relayPools } from '../src/web/tube/nostr-reads.ts';
@@ -158,6 +158,8 @@ describe('Nostr reads and the viewer\'s address', () => {
       return await fn(pool, np);
     } finally {
       pool.close();
+      // (What it sent still on its way, a first round's last read say, arrives before the next test counts.)
+      await until(() => atRelay.filter((r) => r.gateway === gw.gateway).length >= sent.length && atGateway.length >= sent.length);
       np.uninstall();
       globalThis.fetch = realFetch;
     }
@@ -427,8 +429,18 @@ describe('Nostr reads and the viewer\'s address', () => {
     const carriers = sent.filter((x) => x.body.includes(ev.id));
     assert.equal(carriers.length, 1, 'sent once');
     assert.equal(carriers[0]!.kind, 'poll', 'on a poll');
-    assert.ok(carriers[0]!.body.includes(manifestOf('c')), 'the poll asking for the subscription');
+    // Beside nothing the page reads (review-dec3 finding 2): the gateway does not see the poster's key beside it.
+    assert.equal(carriers[0]!.body, JSON.stringify({ req: [NOTHING], poll: true, event: ev, hold: JSON.parse(carriers[0]!.body).hold }), 'the poll that carries it asks nothing else');
     assert.ok(!sent.some((x) => x.kind === 'alone'), 'no request of its own');
+    // And to the OHTTP relay it is a poll like any other: in its slot, the one request size, the poll's answer size.
+    onSchedule(pollsOf(sent), POLL);
+    const k = sent.indexOf(carriers[0]!);
+    const toGw = atRelay.filter((r) => r.gateway === gw.gateway);
+    await until(() => toGw.length >= sent.length);
+    const sizes = (r: { request: Uint8Array; response: Uint8Array }) => `${r.request.length}/${r.response.length}`;
+    const polled = atRelay.filter((r) => r.gateway === gw.gateway && r.response.length === NOSTR_POLL_ANSWER_BYTES + 32);
+    assert.ok(polled.length >= pollsOf(sent).length, `every poll in the poll's answer size (${polled.length} of ${pollsOf(sent).length})`);
+    assert.deepEqual([...new Set(polled.map(sizes))], [`${NOSTR_REQUEST_BYTES + 55}/${NOSTR_POLL_ANSWER_BYTES + 32}`], `the carrier (sent ${k + 1}th) and the other polls alike`);
     // And the gateway got nothing else: every request it saw is one the page sent.
     await until(() => atGateway.length >= sent.length);
     assert.deepEqual(atGateway.map((g) => g.body).sort(), sent.map((x) => x.body).sort());
@@ -532,6 +544,109 @@ describe('Nostr reads and the viewer\'s address', () => {
     } finally {
       await both.close();
       await second.close();
+    }
+  });
+
+  it('a subscription\'s first round is always FIRST_ROUND_READS reads (a read of nothing once there is no more); what it leaves is read on later poll slots, every other slot, until all has come (review-dec3 findings 1 and 9)', async () => {
+    reset();
+    const POLL = 100;
+    const big = manifestOf('deep');
+    const small = manifestOf('lone');
+    const offer = (d: string, url: string) => seedOfferEvent({ manifestSha256: d, url, price: 1, unit: 'sat', mint: 'http://mint.example', expires: Math.floor(Date.now() / 1000) + 3600 }, bytesToHex(generateSecretKey()));
+    const pub = new RelayPool([nostr.url]);
+    assert.ok([...(await pub.publish(offer(small, 'http://one.example'))).values()][0]!.ok);
+    // About 107 of these fit a read's answer: 300 is more than the first round's two reads hold.
+    const many = Array.from({ length: 300 }, (_, i) => offer(big, `http://seeder-${i}.example`));
+    for (const ev of many) assert.ok([...(await pub.publish(ev)).values()][0]!.ok);
+    pub.close();
+    const got = await asTheApp(
+      async (pool) => {
+        const seen = { big: new Set<string>(), small: new Set<string>() };
+        pool.newPage();
+        const stopSmall = pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [small] }], (ev) => seen.small.add(ev.id));
+        assert.ok(await until(() => seen.small.size === 1 && sent.filter((x) => x.kind === 'read').length >= FIRST_ROUND_READS), 'the quiet one\'s first round');
+        stopSmall();
+        const s0 = sent.length;
+        pool.newPage();
+        const stopBig = pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [big] }], (ev) => seen.big.add(ev.id));
+        assert.ok(await until(() => seen.big.size === many.length), `every offer came (${seen.big.size} of ${many.length})`);
+        stopBig();
+        return { small: sent.slice(0, s0), big: sent.slice(s0) };
+      },
+      config,
+      POLL,
+    );
+    // The OHTTP relay sees as many reads either way; the second of the quiet one's is a read of nothing.
+    const reads = (x: PoolSent[]) => x.filter((y) => y.kind === 'read');
+    assert.equal(reads(got.small).length, FIRST_ROUND_READS);
+    assert.equal(reads(got.big).length, FIRST_ROUND_READS);
+    assert.equal(reads(got.small)[1]!.body, JSON.stringify({ req: [NOTHING] }), 'with no more, a read of nothing');
+    assert.match(reads(got.big)[1]!.body, /"after":\[/, 'with more, the next page');
+    // The rest came on poll slots, each one request in its slot: pages from a cursor, every other slot.
+    const polls = pollsOf(got.big);
+    onSchedule(polls, POLL);
+    const kinds = polls.map((x) => x.page ?? 'new');
+    assert.ok(kinds.includes('deep'), `the rest was read on poll slots (${kinds.join(' ')})`);
+    for (const x of polls) assert.equal(/"after":\[/.test(x.body), x.page !== undefined, 'a page from a cursor');
+    for (let i = 1; i < kinds.length; i++) assert.ok(!(kinds[i] === 'deep' && kinds[i - 1] === 'deep'), `a page of the rest every other slot, new events looked for between (${kinds.join(' ')})`);
+    // And the OHTTP relay saw nothing else: every request the page sent, in the sizes of its kind.
+    const toGw = atRelay.filter((r) => r.gateway === gw.gateway);
+    assert.equal(toGw.filter((r) => r.response.length === NOSTR_ANSWER_BYTES + 32).length, reads(got.small).length + reads(got.big).length, 'the reads, a read\'s answer size');
+  });
+
+  it('a page whose NIP-11 read failed reads it again on its relay\'s next poll slot; meanwhile a proof-of-work ask waits for that read rather than asking on its own', async () => {
+    const real = nostrServe({ relays: [nostr.url] });
+    let gets = 0;
+    let fail = 0;
+    const flaky = await listenGateway(
+      await ohttpGateway({
+        padding: nostrPadding,
+        serve: async (req) => {
+          if (req.method === 'GET') {
+            gets++;
+            if (fail > 0) return (fail--, new Response('relay unreachable', { status: 502 }));
+          }
+          return real(req);
+        },
+      }),
+      {},
+    );
+    const nip11 = relayHttpUrl(nostr.url);
+    const ask = (o: RequestInit = {}) => client.fetch(nip11, { headers: { Accept: 'application/nostr+json' }, ...o });
+    const client = new OhttpClient({ relay: relay.url, gateways: { [new URL(nip11).origin]: flaky.gateway }, keys: { [flaky.gateway]: await flaky.pins() }, check: 'off' });
+    try {
+      // The client: a page's read (cache: 'reload') that fails; then a post's ask waits for the next page read.
+      fail = 1;
+      assert.equal((await ask({ cache: 'reload' })).status, 502);
+      let answered: Response | undefined;
+      const waiting = ask({ signal: AbortSignal.timeout(20_000) }).then((r) => (answered = r));
+      await sleep(100);
+      assert.equal(gets, 1, 'the ask sent nothing of its own');
+      assert.equal(answered, undefined, 'it waits');
+      assert.equal((await ask({ cache: 'reload' })).status, 200, 'the next page read');
+      await waiting;
+      assert.equal(answered!.status, 200, 'the ask has that read');
+      assert.equal(gets, 2);
+      // The pool: its page's read fails, so its relay's first poll slot reads it again, in place of a poll.
+      const mine: PoolSent[] = [];
+      const pool = new ObliviousRelayPool([nostr.url], { fetch: (u, i) => client.fetch(u, i), pollMs: 150, onSent: (x) => mine.push(x) });
+      fail = 1;
+      gets = 0;
+      const infos = () => mine.filter((x) => x.kind === 'info') as Extract<PoolSent, { kind: 'info' }>[];
+      try {
+        pool.newPage();
+        assert.ok(await until(() => infos().length >= 2 && pollsOf(mine).length >= 1), 'the page read it again, and polls');
+      } finally {
+        pool.close();
+      }
+      const [first, again] = infos();
+      assert.equal(first!.slot, undefined, 'the page\'s read, with its first requests');
+      assert.ok(again!.slot !== undefined && again!.planned === again!.slot * 150 && again!.sentAt >= again!.anchoredAt! + again!.planned!, `read again in a poll slot, in place of a poll: ${JSON.stringify(again)}`);
+      assert.equal(infos().length, 2, 'once again only');
+      await until(() => gets >= 2);
+      assert.equal(gets, 2, 'NIP-11 read twice: the page\'s and its slot\'s');
+    } finally {
+      await flaky.close();
     }
   });
 
