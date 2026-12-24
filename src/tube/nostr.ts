@@ -292,7 +292,7 @@ export class RelayPool {
   }
 
   /** Send an event to every relay; returns each relay's OK / refusal message. */
-  async publish(ev: NostrEvent, timeoutMs = 4000): Promise<Map<string, { ok: boolean; message: string }>> {
+  async publish(ev: NostrEvent, timeoutMs = 4000, _page?: object): Promise<Map<string, { ok: boolean; message: string }>> {
     const out = new Map<string, { ok: boolean; message: string }>();
     await Promise.all(
       this.urls.map(async (url) => {
@@ -359,6 +359,11 @@ export class RelayPool {
 
   /** A new page begins (the app routes): nothing here; through OHTTP the page's poll starts again (nostr-ohttp.ts). */
   newPage(): void {}
+
+  /** The page now open, to give publish with a post that takes time to make (its proof of work). Used through OHTTP only. */
+  pageToken(): object {
+    return this;
+  }
 
   close() {
     for (const p of this.sockets.values()) p.then((ws) => ws.close()).catch(() => {});

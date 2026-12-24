@@ -1021,10 +1021,11 @@ async function watch(pk: string, d: string, live = false) {
     if (stream || Date.now() - lastWant < NOSTR_POLL_MS) return;
     lastWant = Date.now();
     // Signed by a throwaway key: says "this video is wanted", not who wants it.
-    // Mined in a worker first: seeders count it only with proof of work (GAPS D8).
+    // Mined in a worker first: seeders count it only with proof of work (GAPS D8). Not sent if the viewer has moved on by then.
+    const page = pool.pageToken();
     void powFor(KIND.want, enabledRelays(), site.spam?.pow?.want)
       .then((bits) => signWithWork(wantTemplate(v.manifestSha256, mirrorBases), bytesToHex(generateSecretKey()), bits))
-      .then((ev) => pool.publish(ev))
+      .then((ev) => pool.publish(ev, undefined, page))
       .catch(() => undefined);
     addLog('free mirrors are busy: told seeders this video is in demand (anonymous note)', 'bad');
   };
@@ -1333,10 +1334,11 @@ async function loadComments(v: VideoInfo, box: HTMLElement) {
     const tooBig = postTooLarge(commentEvent(v, body), enabledRelays());
     if (tooBig) return void (result.textContent = `This comment is ${tooBig}.`);
     post.disabled = true;
+    const page = pool.pageToken();
     const ev = await signWithWork(commentEvent(v, body), viewerKey(), await powFor(KIND.comment, enabledRelays(), commentPow(site)), (p) => (result.textContent = progressText(p)));
     // It waits for the page's next request to each relay; leaving first, it is not sent, and kept here (review-dec4 2).
     result.textContent = waitingText(enabledRelays().length);
-    const out = postOutcome(await askBeforeClosing(pool.publish(ev)), relayName);
+    const out = postOutcome(await askBeforeClosing(pool.publish(ev, undefined, page)), relayName);
     post.disabled = false;
     if (!out.sent) {
       commentDrafts.keep(v.address, text.value.trim() || body);

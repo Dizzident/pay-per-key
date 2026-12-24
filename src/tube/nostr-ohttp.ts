@@ -347,6 +347,23 @@ function unchecked(answers: PromiseSettledResult<Answer>[]): { answered: boolean
 }
 
 /**
+ * Whether some of these answers brought nothing because its relay was not
+ * done in time (or none came): there may be more where it was asked, so it
+ * is no end of a list (review 2026-12-24 round 5).
+ */
+const unfinished = (answers: PromiseSettledResult<Answer>[]) => answers.some((a) => a.status === 'rejected' || (a.value.eose !== true && !(Array.isArray(a.value.events) && a.value.events.length)));
+
+/**
+ * The gateway's clock in these answers: a scan's frontier goes no further.
+ * Events dated ahead, free to post, would else put it in the future, and
+ * nothing newer than now would ever be read past a dozen of them (round 5).
+ */
+function nowOf(answers: PromiseSettledResult<Answer>[]): number {
+  const all = answers.flatMap((a) => (a.status === 'fulfilled' && Number.isSafeInteger(a.value.now) ? [a.value.now as number] : []));
+  return all.length ? Math.max(...all) : Infinity;
+}
+
+/**
  * The newest second among these events, as they came, that match these
  * filters (newestOf, before any check): where the next polls start. A relay
  * can put anything here, as it can sign anything from a fresh key.
@@ -422,6 +439,17 @@ const VERIFIED_KEPT = 5000;
  */
 const CHECK_SLICE_MS = 5;
 const CHECK_GUARD_MS = 25;
+/**
+ * How long one of the pool's requests holds up the checks: well past the
+ * gateway's fixed answer time and a slow line's. A relay that hangs would
+ * else hold back what the others answered until it times out, 10 s for each
+ * read (review 2026-12-24 round 5). READ_WAIT_MS: the most one read's checks
+ * wait in all, whatever keeps the pool from being quiet.
+ */
+const HOLD_CHECKS_MS = 2000;
+const READ_WAIT_MS = 5000;
+/** How often a scan asks again for a page its relay did not answer in time, before it starts over from the newest. */
+const PAGE_TRIES = 3;
 const postResult = (out: Answer) => ({ ok: out.ok === true, message: String(out.message ?? '').slice(0, 300) });
 
 /** An open subscription: its filters, and what it has passed on. */
@@ -442,7 +470,11 @@ type Sub = {
   frontier: Map<string, number>;
   scanTop: Map<string, number>;
   deep: Map<string, Cursor>;
+  /** By relay: how often the scan's page under way was not answered in time. */
+  tries: Map<string, number>;
 };
+/** A scan's newest second, no later than the gateway's clock (nowOf). */
+const capped = (t: number | undefined, answers: PromiseSettledResult<Answer>[]) => (t === undefined ? undefined : Math.min(t, nowOf(answers)));
 /** The newest second among these events that match these filters, if any. */
 const newestOf = (events: NostrEvent[], filters: Filter[]) => events.filter((e) => filters.some((f) => matchFilter(f, e))).reduce<number | undefined>((t, e) => (t === undefined || e.created_at > t ? e.created_at : t), undefined);
 
@@ -491,6 +523,7 @@ export class ObliviousRelayPool extends RelayPool {
   private readonly deepTurn = new Set<string>();
   /** Pages begun (newPage): a poll slot belongs to the page it was planned in. */
   private page = 0;
+  private pageId: object = {};
   private closed = false;
 
   constructor(
@@ -506,15 +539,29 @@ export class ObliviousRelayPool extends RelayPool {
 
   private async routeOf(url: string): Promise<RelayRoute> {
     // (On its way: what follows a route's lookup is a request, and nothing is checked before it is sent.)
-    this.outstanding++;
+    const free = this.hold();
     try {
       const r = this.o.route ? await this.o.route(url).catch((e: Error) => ({ via: 'none' as const, reason: e.message })) : ({ via: 'ohttp' } as const);
       this.o.onRoute?.(url, r);
       if (r.via === 'none') this.status.set(url, 'not contacted');
       return r;
     } finally {
-      this.landed();
+      free();
     }
+  }
+
+  /** Something on its way that checks wait for, until the returned function is called, or HOLD_CHECKS_MS. */
+  private hold(): () => void {
+    this.outstanding++;
+    let held = true;
+    const free = () => {
+      if (!held) return;
+      held = false;
+      clearTimeout(timer);
+      this.landed();
+    };
+    const timer = setTimeout(free, HOLD_CHECKS_MS);
+    return free;
   }
 
   /** One of the pool's requests (or route lookups) is done: if none is left on its way, checking may go on. */
@@ -529,19 +576,26 @@ export class ObliviousRelayPool extends RelayPool {
    * the next page, a lookup), no poll or NIP-11 read being started, nothing
    * being encrypted or decrypted (`idle`), no poll due within
    * CHECK_GUARD_MS. What an answer brings is started in the same turn of the
-   * event loop, so it is under way before this looks.
+   * event loop, so it is under way before this looks. Past `until`
+   * (performance.now()) it waits no longer, but for a poll that is due.
    */
-  private async quiet(): Promise<void> {
+  private async quiet(until: number): Promise<void> {
+    const atMost = async (p: Promise<void>) => {
+      let timer: ReturnType<typeof setTimeout>;
+      await Promise.race([p, new Promise<void>((r) => (timer = setTimeout(r, Math.max(0, until - performance.now()))))]);
+      clearTimeout(timer!);
+    };
     for (;;) {
       await new Promise((r) => setTimeout(r, 0));
       if (this.closed) return;
-      if (this.outstanding > 0) {
-        await new Promise<void>((r) => this.waiting.push(r));
+      const late = performance.now() >= until;
+      if (this.outstanding > 0 && !late) {
+        await atMost(new Promise<void>((r) => this.waiting.push(r)));
         continue;
       }
-      const busy = this.o.idle?.();
+      const busy = late ? undefined : this.o.idle?.();
       if (busy) {
-        await busy;
+        await atMost(busy);
         continue;
       }
       const due = this.dueAt - performance.now();
@@ -575,7 +629,7 @@ export class ObliviousRelayPool extends RelayPool {
     if (bytes(text) > requestRoom(url)) throw new Error(`larger than one request (${NOSTR_REQUEST_BYTES} bytes): not sent`);
     // (A read's answer brings more requests: on its way until read. A poll's brings none: its slot counts it until sent.)
     const counted = sent.kind !== 'poll';
-    if (counted) this.outstanding++;
+    const free = counted ? this.hold() : undefined;
     try {
       this.o.onSent?.({ ...sent, url, body: text, sentAt: performance.now() });
       const res = await this.o.fetch(relayHttpUrl(url), {
@@ -593,7 +647,7 @@ export class ObliviousRelayPool extends RelayPool {
       if (!out || typeof out !== 'object') throw new Error('the gateway answered something else');
       return out as Answer;
     } finally {
-      if (counted) this.landed();
+      free?.();
     }
   }
 
@@ -649,6 +703,7 @@ export class ObliviousRelayPool extends RelayPool {
     let more = false;
     let answered = 0;
     let slice = 0;
+    const until = performance.now() + READ_WAIT_MS;
     for (const a of answers) {
       if (a.status === 'rejected') {
         errors.push((a.reason as Error).message);
@@ -661,7 +716,7 @@ export class ObliviousRelayPool extends RelayPool {
       answered++;
       for (const x of a.value.events) {
         if (performance.now() >= slice) {
-          await this.quiet();
+          await this.quiet(until);
           slice = performance.now() + CHECK_SLICE_MS;
         }
         const ev = this.checked(x);
@@ -803,13 +858,13 @@ export class ObliviousRelayPool extends RelayPool {
     if (this.closed) return;
     const page = this.page;
     // (Being started until fetch has it: nothing follows its answer but this page's flags.)
-    this.outstanding++;
+    const free = this.hold();
     let answer: Promise<Response>;
     try {
       this.o.onSent?.({ kind: 'info', ...slot, url, body: '', sentAt: performance.now() });
       answer = this.o.fetch(relayHttpUrl(url), { headers: { Accept: 'application/nostr+json' }, cache: 'reload', credentials: 'omit', signal: AbortSignal.timeout(NOSTR_EOSE_MS + 6000) });
     } finally {
-      this.landed();
+      free();
     }
     try {
       const res = await answer;
@@ -834,6 +889,7 @@ export class ObliviousRelayPool extends RelayPool {
   override newPage() {
     if (this.closed) return;
     this.page++;
+    this.pageId = {};
     clearTimeout(this.timer);
     this.timer = undefined;
     this.dueAt = Infinity;
@@ -846,6 +902,11 @@ export class ObliviousRelayPool extends RelayPool {
     this.infoRead = false;
     this.anchor();
     this.readInfo();
+  }
+
+  /** This page, for publish: taken when the viewer acts, before anything is awaited. */
+  override pageToken(): object {
+    return this.pageId;
   }
 
   /** The next relay reached through OHTTP, in turn. */
@@ -883,10 +944,9 @@ export class ObliviousRelayPool extends RelayPool {
     // follow-up); where the next slots read is set from the answer as it came.
     let relay: string | undefined;
     // (Being started from now until its request is with fetch: nothing is checked between the slot's time and that.)
-    this.outstanding++;
-    let starting = true;
+    const free = this.hold();
     const sent = <T>(p: Promise<T>): Promise<T> => {
-      if (starting) (starting = false), this.landed();
+      free();
       return p;
     };
     const slotRead = async (): Promise<(() => Promise<void>) | undefined> => {
@@ -920,12 +980,12 @@ export class ObliviousRelayPool extends RelayPool {
         for (const s of subs) {
           const frontier = s.frontier.get(url);
           if (frontier === undefined) continue; // (its first round is still under way: it brings these)
-          const newest = newestUnchecked(raw.events, s.filters);
+          const newest = capped(newestUnchecked(raw.events, s.filters), answers);
           // Left out events not older than the frontier: they may be new, so the next slot reads on, to the frontier.
           if (raw.more && after && after[0] >= frontier) {
             s.top.set(url, after);
             s.scanTop.set(url, Math.max(frontier, newest ?? frontier));
-          } else if (newest !== undefined) s.frontier.set(url, Math.max(frontier, newest));
+          } else if (newest !== undefined && !unfinished(answers)) s.frontier.set(url, Math.max(frontier, newest));
         }
       }
       return async () => {
@@ -965,8 +1025,14 @@ export class ObliviousRelayPool extends RelayPool {
       ),
     );
     const raw = unchecked(answers);
-    if (raw.answered) {
-      // (Not answered: the same page next time.)
+    if (unfinished(answers)) {
+      // The same page next time. A scan's, PAGE_TRIES times: then it starts over from the newest, its frontier where it
+      // was, or a page the relay is always slow to answer would keep new events from being looked for.
+      const tries = (sub.tries.get(url) ?? 0) + 1;
+      if (which === 'top' && tries >= PAGE_TRIES) sub.top.delete(url);
+      if (which === 'top') sub.tries.set(url, tries >= PAGE_TRIES ? 0 : tries);
+    } else if (raw.answered) {
+      if (which === 'top') sub.tries.delete(url);
       const next = cursorOf(answers);
       const frontier = sub.frontier.get(url) ?? 0;
       if (raw.more && next && (which === 'deep' || next[0] >= frontier)) sub[which].set(url, next);
@@ -989,35 +1055,37 @@ export class ObliviousRelayPool extends RelayPool {
    */
   private async firstRound(url: string, sub: Sub): Promise<void> {
     const reads: { answers: PromiseSettledResult<Answer>[]; real: boolean }[] = [];
-    let next: Promise<PromiseSettledResult<Answer>[]> = this.request(url, sub.filters);
+    const from = (at?: Cursor) => (at ? this.request(url, sub.filters.map((f) => ({ ...f, until: at[0] })), { after: at }) : this.request(url, sub.filters));
+    let next: Promise<PromiseSettledResult<Answer>[]> = from();
     let real = true;
+    /** Where the read under way starts. */
+    let at: Cursor | undefined;
     for (let page = 1; page <= FIRST_ROUND_READS; page++) {
       const answers: PromiseSettledResult<Answer>[] = await next;
-      const after: Cursor | undefined = real ? cursorOf(answers) : undefined;
       reads.push({ answers, real });
-      if (page < FIRST_ROUND_READS) {
-        real = !!after;
-        next = after
-          ? this.request(
-              url,
-              sub.filters.map((f) => ({ ...f, until: after[0] })),
-              { after },
-            )
-          : this.nothing(url, Math.max(1, answers.length));
-      } else if (after && this.subs.has(sub)) sub.deep.set(url, after);
+      // (A read its relay did not answer in time is asked again, by the next read or the poll slots: round 5.)
+      const again: boolean = real && unfinished(answers);
+      const after: Cursor | undefined = !real ? undefined : again ? at : cursorOf(answers);
+      real = again || !!after;
+      at = after;
+      if (page < FIRST_ROUND_READS) next = real ? from(after) : this.nothing(url, Math.max(1, answers.length));
+      else if (after && this.subs.has(sub)) sub.deep.set(url, after);
     }
     // Checked once the round's last read is answered: no check holds up its next read (review-dec4 follow-up).
-    for (const [i, r] of reads.entries()) {
+    let failed: unknown;
+    let read = 0;
+    for (const r of reads) {
       if (!r.real) continue;
-      const got = await this.read(url, r.answers, sub.filters).catch((e: Error) => {
-        // (Polls then scan from the newest down, all there is if need be.)
-        if (!sub.frontier.has(url)) sub.frontier.set(url, 0);
-        throw e;
-      });
+      const got = await this.read(url, r.answers, sub.filters).catch((e: Error) => void (failed = e));
+      if (!got) continue;
+      read++;
       // Polls look for what is newer than the newest second the first page brought.
-      if (i === 0) sub.frontier.set(url, newestOf(got.events, sub.filters) ?? 0);
+      if (!sub.frontier.has(url) && !unfinished(r.answers)) sub.frontier.set(url, capped(newestOf(got.events, sub.filters), r.answers) ?? 0);
       for (const ev of got.events) sub.deliver(ev, url);
     }
+    // (No page read whole: polls then scan from the newest down, all there is if need be.)
+    if (!sub.frontier.has(url)) sub.frontier.set(url, 0);
+    if (!read) throw failed;
   }
 
   /**
@@ -1079,9 +1147,12 @@ export class ObliviousRelayPool extends RelayPool {
    * on this page's poll: if the page changes or closes first, it is not sent
    * (notSent; review-dec4 finding 2), never with another page's requests nor
    * in a request of its own. Only before this pool has read anything (no
-   * page's poll yet) does it go alone, now.
+   * page's poll yet) does it go alone, now. `page`: the page it was made on
+   * (pageToken, taken before its proof of work was mined): a post ready only
+   * once the viewer has moved on is not sent either (review 2026-12-24 round
+   * 5: it went on the next page's poll, which names the next video).
    */
-  override async publish(ev: NostrEvent, timeoutMs = 4000): Promise<Map<string, { ok: boolean; message: string }>> {
+  override async publish(ev: NostrEvent, timeoutMs = 4000, page: object = this.pageId): Promise<Map<string, { ok: boolean; message: string }>> {
     const out = new Map<string, { ok: boolean; message: string }>();
     await Promise.all(
       this.urls.map(async (url) => {
@@ -1091,6 +1162,7 @@ export class ObliviousRelayPool extends RelayPool {
         const hold = this.holdMs();
         // (The page closed while its relay's route was looked up: alone, it would name its poster.)
         if (this.closed) return void out.set(url, { ok: false, message: NOT_SENT });
+        if (page !== this.pageId) return void out.set(url, { ok: false, message: NOT_SENT_MOVED });
         if (this.anchors) {
           out.set(url, await new Promise((done) => this.riding.set(url, [...(this.riding.get(url) ?? []), { ev, hold, done }])));
           return;
@@ -1130,6 +1202,7 @@ export class ObliviousRelayPool extends RelayPool {
       frontier: new Map(),
       scanTop: new Map(),
       deep: new Map(),
+      tries: new Map(),
       deliver: (ev, relay) => {
         if (!this.subs.has(sub) || seen.has(ev.id) || !filters.some((f) => matchFilter(f, ev))) return;
         seen.add(ev.id);

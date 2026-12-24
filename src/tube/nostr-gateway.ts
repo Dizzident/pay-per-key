@@ -124,15 +124,21 @@ const order = (a: unknown, b: unknown) => {
  * the cursor if one is given (what an earlier page already brought), and
  * whether some were left out. It stops at the first that does not fit, so
  * what is left out comes after all that is kept: the next page asks from the
- * last kept, exactly, even past many events of one second.
+ * last kept, exactly, even past many events of one second. An event too large
+ * for an answer of its own is left out for good, not stopped at: as the
+ * newest, it would else leave every answer empty, with nothing to read on
+ * from (review 2026-12-24 round 5: one free 70 KB offer hid all of a video's;
+ * one of 9 KB, every new one from the polls). A read holds what a poll skips.
  */
 function fitAnswer(events: unknown[], rest: Record<string, unknown>, room = ANSWER_ROOM, after?: [number, string]): { events: unknown[]; more: boolean } {
   let sorted = [...events].sort(order);
   if (after) sorted = sorted.filter((e) => order({ created_at: after[0], id: after[1] }, e) < 0);
-  let used = size({ ...rest, events: [], more: true });
+  const empty = size({ ...rest, events: [], more: true });
+  let used = empty;
   const kept: unknown[] = [];
   for (const ev of sorted) {
     const n = size(ev) + 1;
+    if (empty + n > room) continue;
     if (used + n > room) return { events: kept, more: true };
     used += n;
     kept.push(ev);
@@ -382,10 +388,12 @@ export function nostrServe(o: NostrGatewayOptions): ((inner: Request) => Promise
     const posted = body.event !== undefined ? take(ws, body.event, body.hold, left) : undefined;
     if (req) {
       const [got, post] = await Promise.all([relayRead(ws, req, { ...lim, left }, after), posted]);
-      const rest = { eose: got.eose, ...(got.error ? { error: got.error } : {}), ...(post ?? {}) };
+      // (`now`: so a pool can tell events dated ahead without its own clock, which would show in what it asks next.)
+      const rest = { now: Math.floor(Date.now() / 1000), eose: got.eose, ...(got.error ? { error: got.error } : {}), ...(post ?? {}) };
       const fit = fitAnswer(got.events, rest, poll ? POLL_ROOM : ANSWER_ROOM, after);
-      // (`more` too where the gateway's limit cut, or the relay had not ended by the answer's time: it may have more.)
-      return answer(200, { ...rest, events: fit.events, more: fit.more || got.cut || (!got.eose && fit.events.length > 0) });
+      // (`more` too where the gateway's limit cut, or the relay had not ended by the answer's time, even with nothing
+      // come yet: it may have more. Round 5: an empty answer that said there was no more ended a scan early.)
+      return answer(200, { ...rest, events: fit.events, more: fit.more || got.cut || !got.eose });
     }
     if (posted) return answer(200, await posted);
     return answer(400, { error: 'expected {"req": [filters]}, {"event": event, "hold": ms}, or both' });

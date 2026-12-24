@@ -300,6 +300,9 @@ type Check = { result: Promise<'ok' | 'failed' | 'unknown'>; done?: 'ok' | 'fail
  * Sends requests through an OHTTP relay, encrypted to keys pinned by signed
  * records. The relay can refuse or delay a request, never read it.
  */
+/** How long waiting for a gateway's keys, or an answer's bytes, counts as busy (OhttpClient.idle): what comes at once does. */
+const BRIEF_MS = 50;
+
 export class OhttpClient {
   readonly stats: OhttpStats = { viaRelay: 0, direct: 0, bytesUp: 0, bytesDown: 0, keyFetches: 0, pinned: 0, unauthenticated: 0 };
   readonly relay: string;
@@ -617,6 +620,22 @@ export class OhttpClient {
     return this.busy ? new Promise((r) => this.calm.push(r)) : undefined;
   }
 
+  /**
+   * Wait for the network (a gateway's keys, an answer's bytes) without
+   * counting as busy past BRIEF_MS: a download, or a server that trickles
+   * its bytes, would else hold up the Nostr pool's checks for as long as it
+   * lasts (review 2026-12-24 round 5). Busy again once it has come.
+   */
+  private async brief<T>(p: Promise<T>, on: () => void, off: () => void): Promise<T> {
+    const t = setTimeout(off, BRIEF_MS);
+    try {
+      return await p;
+    } finally {
+      clearTimeout(t);
+      on();
+    }
+  }
+
   private async send(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     let busy = false;
     const on = () => void (!busy && ((busy = true), this.busy++));
@@ -642,7 +661,7 @@ export class OhttpClient {
     for (const h of STRIP) headers.delete(h);
     const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : await req.arrayBuffer();
     const inner = () => new Request(req.url, { method: req.method, headers, body });
-    const keys = await this.keysFor(gateway);
+    const keys = await this.brief(this.keysFor(gateway), on, off);
     if (!('clients' in keys)) throw new TypeError(`${origin}: ${keys.reason} (OHTTP: nothing sent)`);
     let { clients } = keys;
     for (let attempt = 0; ; attempt++) {
@@ -674,12 +693,12 @@ export class OhttpClient {
       if (keys.pinned) {
         if (res.status === 400) this.unread.add(client);
         else if (res.status === 200) this.unread.delete(client);
-      } else if (res.status === 400 && attempt === 0 && headers.has('x-cashu')) await this.relayKey(gateway, true).catch(() => undefined);
+      } else if (res.status === 400 && attempt === 0 && headers.has('x-cashu')) await this.brief(this.relayKey(gateway, true), on, off).catch(() => undefined);
       if (res.status === 400 && attempt === 0 && !headers.has('x-cashu') && (keys.pinned ? clients.length > 1 : true)) {
         void res.body?.cancel();
         if (keys.pinned) clients = clients.slice(1);
         else {
-          const fresh = await this.relayKey(gateway, true);
+          const fresh = await this.brief(this.relayKey(gateway, true), on, off);
           if (!fresh) throw new TypeError(`${origin}: no OHTTP gateway`);
           clients = [fresh];
         }
@@ -690,7 +709,7 @@ export class OhttpClient {
         // Like a network error: the caller's "unreachable" handling applies.
         throw new TypeError(`OHTTP relay or gateway answered ${res.status}${res.status === 400 && keys.pinned ? ' (the gateway does not have the pinned key)' : ''}`);
       }
-      const bytes = await res.arrayBuffer();
+      const bytes = await this.brief(res.arrayBuffer(), on, off);
       this.stats.bytesDown += bytes.byteLength;
       return await context.decapsulateResponse(new Response(bytes, { headers: { 'content-type': MediaType.RESPONSE } }));
     }

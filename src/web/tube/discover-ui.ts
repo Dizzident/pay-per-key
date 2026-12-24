@@ -241,6 +241,7 @@ export function discovery(ctx: DiscoverContext) {
     publish.onclick = async () => {
       if (!title.value.trim() || !picked.size) return void (result.textContent = 'Give it a title and pick at least one video.');
       publish.disabled = true;
+      const page = ctx.pool().pageToken();
       const draft: ListDraft = { title: title.value.trim(), description: desc.value.trim(), videos: [...picked] };
       const template = curationTemplate({ d: 'picks', ...draft });
       // Every post and read to a relay is one size (review-dec F3): a list too long for it is caught here, before mining (review-dec2).
@@ -252,7 +253,7 @@ export function discovery(ctx: DiscoverContext) {
       const ev = await signWithWork(template, sk, await powFor(KIND.videoCuration, ctx.enabledRelays()), (p) => (result.textContent = progressText(p)));
       // It waits for the page's next request to each relay; leaving first, it is not sent, and kept for this page (review-dec4 2).
       result.textContent = waitingText(ctx.enabledRelays().length);
-      const out = postOutcome(await askBeforeClosing(ctx.pool().publish(ev)), ctx.relayName);
+      const out = postOutcome(await askBeforeClosing(ctx.pool().publish(ev, undefined, page)), ctx.relayName);
       publish.disabled = false;
       if (!out.sent) return void (listDrafts.keep('picks', draft), (result.textContent = `${out.text}. ${KEPT_TEXT}`));
       listDrafts.drop('picks');
