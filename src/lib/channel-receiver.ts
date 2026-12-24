@@ -385,7 +385,8 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
    */
   async function execute(id: string, cooperative?: PaymentUpdate, checked?: boolean): Promise<{ proofs: Proof[]; reply: CloseReply }> {
     try {
-      const { proofs, notice } = await rcv.close(id, o.wallet, { cooperative, checked });
+      // `latest`: a give-away that comes while the close's pre-check runs is carried out instead (review C1).
+      const { proofs, notice } = await rcv.close(id, o.wallet, { cooperative, checked, latest: true });
       return { proofs, reply: { ...notice, executed: true } };
     } catch (e) {
       // (bad_randomness: a rerandomized close answered without its R; NUT-07 has it.)

@@ -1506,6 +1506,11 @@ export class ChannelPayer {
           };
           // Twice, as a give-away goes (audit S5). No answer (or none in time, FS6): ask the mint (2.)
           const reply = await this.closeRequest(`${s.keyServer}/channel/${s.channel_id}/close`, body);
+          // Given away while this close was on its way (the tab going: web/give-away.ts), and forgotten (or kept for its
+          // opt-in check): the receiver carries out the give-away instead if it came in time (review C1), and the device
+          // has let the channel go either way. Nothing of it is expected back, and the mint is asked nothing about it
+          // (as after any give-away).
+          if (s.state === 'given' || this.forgotten.has(s.channel_id)) continue;
           // Believed only for a balance we signed (above it, the receiver claims money we never gave), and, when it
           // leaves us no outputs to check, only once the mint shows the funding spent: a reply of "closed at the
           // whole capacity" with nothing in it would otherwise have us forget a channel whose change is still

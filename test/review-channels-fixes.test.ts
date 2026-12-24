@@ -134,7 +134,7 @@ describe('C1: a tab closed while a finished video settles (the R5 fix) (needs th
     await rm(root, { recursive: true, force: true });
   });
 
-  it("the change of a video watched to the end is not lost to everyone: it comes back, stays recoverable, or goes to the creator", { timeout: 60_000, todo: "a trade, for the owner: a tab closed while a channel's close is under way loses its change (kept, it would be taken back later, which links). Made rarer by settling once every key is bought (app.ts), a buffer's length before the end; stated in the channel-mode label (team-lead, round 2)" }, async () => {
+  it("the change of a video watched to the end is not lost to everyone: it comes back, stays recoverable, or goes to the creator", { timeout: 60_000, todo: "a trade, for the owner: a tab closed while a channel's close is under way loses its change (kept, it would be taken back later, which links). Made rarer by settling once every key is bought (app.ts), a buffer's length before the end; stated in the channel-mode label (team-lead, round 2). Since 2026-12-24 a give-away that reaches the key server during that close's pre-check is carried out instead (test/review-c1-giveaway.test.ts); here both requests are slowed on their way to the key server, so the give-away comes after the close is done at the mint, which nothing changes" }, async () => {
     const wallet = await ViewerWallet.open(MINT);
     await wallet.topUp(60);
     const page = entriesLike();

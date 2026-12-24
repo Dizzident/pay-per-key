@@ -484,13 +484,19 @@ export class SpilmanReceiver {
   async close(
     channelId: string,
     wallet: Wallet,
-    /** `checked`: the caller has just checked this commitment (checkCommitments), so skip the pre-check. */
-    opts: { keysetId?: string; cooperative?: PaymentUpdate; checked?: boolean } = {},
+    /**
+     * `checked`: the caller has just checked this commitment (checkCommitments), so skip the pre-check. `latest`: a
+     * payment the sender signs while the pre-check runs (the caller takes none but a give-away then: final = the whole
+     * capacity) replaces the plan, checked in turn: the close carries out the sender's latest word, not the balance it
+     * began with. Until the swap is sent; after, nothing changes it.
+     */
+    opts: { keysetId?: string; cooperative?: PaymentUpdate; checked?: boolean; latest?: boolean } = {},
   ): Promise<{ proofs: Proof[]; notice: CloseNotice }> {
     const rec = this.record(channelId);
     if (rec.status === 'closed') throw new SpilmanError('channel_closed', 'channel already closed');
     if (rec.status === 'blocked') throw new SpilmanError('channel_blocked', 'channel blocked: the mint already signed an output of its close');
     if (normalizeMint(wallet.mint.mintUrl) !== normalizeMint(rec.params.mint)) throw new SpilmanError('wrong_mint', 'wallet is for another mint');
+    const signedAtStart = rec.balance;
     let plan = rec.close;
     if (!plan?.signature) {
       const coop = opts.cooperative;
@@ -501,10 +507,18 @@ export class SpilmanReceiver {
       plan = { balance, signature, keyset_id: opts.keysetId ?? rec.params.keyset_id };
     }
     const ch = this.channelFor(channelId);
-    if (rec.status === 'open' && this.policy.outputCheck && !ch.rerandomized && !opts.checked) {
-      const r = await this.checkCommitment(channelId, wallet, plan.balance);
+    const preCheck = async (balance: number) => {
+      const r = await this.checkCommitment(channelId, wallet, balance);
       if (r === 'blocked') throw new SpilmanError('channel_blocked', 'channel blocked: the mint already signed an output of its close');
       if (r === 'spent') throw new SpilmanError('funding_spent', 'the funding is already spent: someone closed the channel (recoverClose)');
+    };
+    const checks = rec.status === 'open' && this.policy.outputCheck && !ch.rerandomized && !opts.checked;
+    if (checks) await preCheck(plan.balance);
+    // A higher balance signed while that ran (a give-away): closed at it instead, once checked as well. Decided here,
+    // with nothing awaited between this and the record's 'closing' below, so a close is sent once, at one balance.
+    for (let i = 0; opts.latest && !rec.close?.signature && i < 2 && rec.status === 'open' && rec.signature && rec.balance > signedAtStart && rec.balance !== plan.balance; i++) {
+      plan = { balance: rec.balance, signature: rec.signature, keyset_id: plan.keyset_id };
+      if (checks) await preCheck(plan.balance);
     }
     const p = plan as { balance: number; signature: string; keyset_id: string };
     this.update(rec, () => {
