@@ -950,7 +950,7 @@ async function watch(pk: string, d: string, live = false) {
     } else if (e.type === 'busy') {
       announceDemand();
     } else if (e.type === 'mirror' && e.later) {
-      if (e.detail) addLog(`segment ${e.index}: ${mirrorName(e.url)}: ${e.detail}`, 'ok'); // an earlier token, taken back
+      if (e.detail) addLog(`segment ${e.index}: ${mirrorName(e.url)}: ${e.detail}`, /taken back after all/.test(e.detail) ? 'ok' : 'bad'); // an earlier token's outcome
     } else if (e.type === 'mirror') {
       const b = origin(e.url);
       const s = mirrorStats.get(b) ?? { served: 0, refused: 0 };

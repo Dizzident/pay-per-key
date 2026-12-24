@@ -32,6 +32,7 @@ import { startOhttpRelay } from '../src/lib/ohttp-relay.ts';
 import { GATEWAY_PATH, installOhttp } from '../src/lib/ohttp.ts';
 import { createServer } from 'node:http';
 import { blobHost, busyMirror } from './lib/blobs.ts';
+import { Quota } from './quota-store.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
 /** Another mint (fee-free): a token from it is from the wrong mint. */
@@ -646,6 +647,73 @@ describe('token-paid seeders (needs the test mint)', { skip: !up && `no mint at 
       await new Promise<void>((r) => seederSrv.close(() => r()));
       proxy.closeAllConnections();
       await new Promise<void>((r) => proxy.close(() => r()));
+    }
+  });
+
+  it('a seeder that takes the token, answers 200 and drips the bytes (1 KiB/s) is given up within 20 s, not held for the whole time limit (35 s here); the first time it is backed off, not blamed', { timeout: 90_000 }, async () => {
+    const m = video.signed.manifest;
+    const collector = await ViewerWallet.open(MINT);
+    let drips = 0;
+    const drip = createServer(async (req, res) => {
+      const token = req.headers['x-cashu'];
+      if (typeof token !== 'string') return void res.writeHead(402, { 'X-Cashu': new PaymentRequest(undefined, undefined, 1, 'sat', [MINT], undefined, true).toEncodedCreqA() }).end('payment required');
+      await collector.receive(token).catch(() => 0); // redeemed, as a seeder does before it serves
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(2_000_000) });
+      const timer = setInterval(() => (drips++, res.write(Buffer.alloc(1024))), 1_000);
+      res.on('close', () => clearInterval(timer));
+    });
+    await new Promise<void>((r) => drip.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${(drip.address() as { port: number }).port}`;
+    try {
+      const wallet = await ViewerWallet.open(MINT);
+      await wallet.topUp(20);
+      const events: SessionEvent[] = [];
+      const s = new KeySession(m, manifestUrl, wallet, {
+        budget: 100, mode: 'online', seedTokens: true, patienceMs: 0, onEvent: (e) => events.push(e),
+        sources: (i) => [`http://127.0.0.1:1/${m.segments[i]!.cipherSha256}`], seeders: () => [{ url, price: 1 }],
+      });
+      const t0 = Date.now();
+      await assert.rejects(s.fetchCipher(0));
+      const took = Date.now() - t0;
+      const told = events.filter((e) => e.type === 'mirror' && e.url.startsWith(url)).map((e) => (e.type === 'mirror' ? e.detail : '')).join('; ');
+      assert.ok(took < 30_000, `held ${took} ms by a seeder that sent ${drips} KiB (${told})`);
+      assert.match(told, /200, but the bytes came too slowly/);
+      assert.match(told, /the seeder kept the token \(lost 1 sat\); not sending it another for this segment/, 'backed off the first time (its bytes may have been coming), not blamed');
+    } finally {
+      drip.closeAllConnections();
+      await new Promise<void>((r) => drip.close(() => r()));
+    }
+  });
+
+  it('a take-back that finds no room to write itself down says so (the token kept in this page only), and the token comes back once there is room', { timeout: 60_000 }, async () => {
+    const m = video.signed.manifest;
+    const quota = new Quota();
+    const seederSrv = createServer((req, res) => {
+      if (typeof req.headers['x-cashu'] !== 'string') return void res.writeHead(402, { 'X-Cashu': new PaymentRequest(undefined, undefined, 1, 'sat', [MINT], undefined, true).toEncodedCreqA() }).end('payment required');
+      quota.full(); // the device's storage fills up while the paid request is out
+      res.writeHead(503, { 'X-Reason': 'busy' }).end('busy');
+    });
+    await new Promise<void>((r) => seederSrv.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${(seederSrv.address() as { port: number }).port}`;
+    try {
+      const wallet = await ViewerWallet.open(MINT, { store: quota.store() });
+      await wallet.topUp(20);
+      const before = wallet.balance;
+      const events: SessionEvent[] = [];
+      const s = new KeySession(m, manifestUrl, wallet, {
+        budget: 100, mode: 'online', seedTokens: true, patienceMs: 0, onEvent: (e) => events.push(e),
+        sources: (i) => [`http://127.0.0.1:1/${m.segments[i]!.cipherSha256}`], seeders: () => [{ url, price: 1 }],
+      });
+      await assert.rejects(s.fetchCipher(0));
+      const told = () => events.filter((e) => e.type === 'mirror' && e.url.startsWith(url)).map((e) => (e.type === 'mirror' ? e.detail : '')).join('; ');
+      assert.match(told(), /no room on this device to write the take-back down: kept in this page only, so closing it loses it/);
+      assert.doesNotMatch(told(), /not paying it again/, 'not blamed on the seeder');
+      quota.limit = Infinity; // room again
+      await until(() => /token taken back after all/.test(told()), 20_000);
+      assert.equal(s.bandwidth, 0, 'nothing paid to the seeder in the end');
+      assert.equal(s.spent, before - wallet.balance, 'only the fees of making and taking it back');
+    } finally {
+      await new Promise<void>((r) => seederSrv.close(() => r()));
     }
   });
 });

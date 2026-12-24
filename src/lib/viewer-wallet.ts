@@ -311,9 +311,13 @@ const markNothingDone = (e: unknown) => void (typeof e === 'object' && e !== nul
  *   whoever it was given to;
  * - `unsure`: the mint could not be asked, or could not tell whether it carried the take-back
  *   out (so a later "spent" may be this take-back's own doing), or refused it for another
- *   reason with the token unspent. Not the payee's doing: try again later.
+ *   reason with the token unspent. Not the payee's doing: try again later. `idle`: this
+ *   take-back is known to have done nothing (refused with nothing signed, or stopped before
+ *   the mint); `pending`: an input is PENDING at the mint (in a Lightning payment under way,
+ *   which a take-back, a swap, never makes: the payee's); `noRoom`: stopped before the mint
+ *   for want of room to write it down (StorageFull), the token held in memory only.
  */
-export type TakeBack = { back: number } | { spent: true } | { unsure: string };
+export type TakeBack = { back: number } | { spent: true } | { unsure: string; idle?: true; pending?: true; noRoom?: true };
 
 const asOutputData = (o: OutputDataLike) => (o instanceof OutputData ? o : OutputData.deserialize(OutputData.serialize(o)));
 
@@ -1714,17 +1718,6 @@ export class ViewerWallet {
   }
 
   /**
-   * Is every proof of `token` spent at the mint (NUT-07)? False if any is
-   * not (unspent, or pending in a swap under way). Throws if the mint cannot
-   * be asked. Changes nothing.
-   */
-  async tokenSpent(token: string): Promise<boolean> {
-    const proofs = getDecodedToken(token, this.wallet.keyChain.getAllKeysetIds()).proofs;
-    const states = await this.wallet.checkProofsStates(proofs);
-    return states.length === proofs.length && states.every((x) => x.state === 'SPENT');
-  }
-
-  /**
    * Split off exactly `amount` as a cashuB token. Returns the token, `cost`
    * (what left the wallet for it: the token, which carries the payee's fee
    * for redeeming it, and the fee of the swap that made it, if one did), and
@@ -1769,10 +1762,13 @@ export class ViewerWallet {
         try {
           return { back: await this.receive(token) };
         } catch (e) {
+          const unsure = (e as Error).message;
+          if (e instanceof StorageFull) return { unsure, idle: true, noRoom: true };
           // The mint did not answer, or could not tell: perhaps carried out, so never "spent" (it may be ours).
-          if (!didNothing(e)) return { unsure: (e as Error).message };
+          if (!didNothing(e)) return { unsure };
           const states = await this.wallet.checkProofsStates(send).catch(() => undefined);
-          return states?.some((x) => x.state === 'SPENT') ? { spent: true } : { unsure: (e as Error).message };
+          if (states?.some((x) => x.state === 'SPENT')) return { spent: true };
+          return { unsure, idle: true, ...(states?.some((x) => x.state === 'PENDING') && { pending: true as const }) };
         }
       },
     };
