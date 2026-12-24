@@ -318,8 +318,6 @@ const markNothingDone = (e: unknown) => void (typeof e === 'object' && e !== nul
  *   for want of room to write it down (StorageFull), the token held in memory only.
  */
 export type TakeBack = { back: number } | { spent: true } | { unsure: string; idle?: true; pending?: true; noRoom?: true };
-/** A token's state at the mint (NUT-07), as ViewerWallet.pay's `state` reads it: SPENT if any of its proofs is, else PENDING if any is. */
-export type TokenState = 'UNSPENT' | 'PENDING' | 'SPENT';
 
 const asOutputData = (o: OutputDataLike) => (o instanceof OutputData ? o : OutputData.deserialize(OutputData.serialize(o)));
 
@@ -1718,12 +1716,10 @@ export class ViewerWallet {
    * (what left the wallet for it: the token, which carries the payee's fee
    * for redeeming it, and the fee of the swap that made it, if one did), and
    * a `refund` function that reclaims it if the payee rejected it unspent
-   * (false whatever the reason it could not); `takeBack`, which does the
-   * same and tells why not (TakeBack); and `state`, the token's state at the
-   * mint (NUT-07, read-only: nothing is swapped), or undefined if the mint
-   * does not answer.
+   * (false whatever the reason it could not), and `takeBack`, which does the
+   * same and tells why not (TakeBack).
    */
-  async pay(amount: number): Promise<{ token: string; cost: number; refund: () => Promise<boolean>; takeBack: () => Promise<TakeBack>; state: () => Promise<TokenState | undefined> }> {
+  async pay(amount: number): Promise<{ token: string; cost: number; refund: () => Promise<boolean>; takeBack: () => Promise<TakeBack> }> {
     let cost = 0;
     const send = await this.serial(async () => {
       if (amount > this.balance) throw new Error(`insufficient balance: have ${this.balance}, need ${amount}`);
@@ -1768,11 +1764,6 @@ export class ViewerWallet {
           if (states?.some((x) => x.state === 'SPENT')) return { spent: true };
           return { unsure, idle: true, ...(states?.some((x) => x.state === 'PENDING') && { pending: true as const }) };
         }
-      },
-      state: async (): Promise<TokenState | undefined> => {
-        const states = await this.wallet.checkProofsStates(send).catch(() => undefined);
-        if (!states || states.length !== send.length) return undefined;
-        return states.some((x) => x.state === 'SPENT') ? 'SPENT' : states.some((x) => x.state === 'PENDING') ? 'PENDING' : states.every((x) => x.state === 'UNSPENT') ? 'UNSPENT' : undefined;
       },
     };
   }

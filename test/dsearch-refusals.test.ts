@@ -10,8 +10,8 @@
  * - a manifest of another form or tokenizer (an earlier build) is not read, and an update does
  *   not start from one: the publisher is not blamed for what an earlier build made;
  * - (review-dec4) a lookup that gets no answer changes nothing the relay can see in later
- *   searches, and costs no fee per search: its token, still unspent, goes with that node's next
- *   lookups (KEEP_SENDS); a token PENDING after a node had it counts as kept, and is checked
+ *   searches; its token is taken back, and no token goes twice (a node could link the lookups it
+ *   came with); a token PENDING after a node had it counts as kept, and is checked
  *   again (a later "spent" is the node's unless a take-back between may have done it: TakeBack's
  *   `unsure` without `idle`); a refusal held does not take a paid lookup's place, and a token that does not decode
  *   is refused at once and small.
@@ -30,7 +30,7 @@ import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex } from '../src/lib/iso.ts';
 import type { NostrEvent } from '../src/tube/nostr.ts';
 import { TOKENIZER, buildIndex, indexEvent, manifestBytes, parseIndexEvent, sha256Hex, type BuildOptions, type BuiltIndex, type Manifest } from '../src/tube/dsearch/index.ts';
-import { DSearchClient, KEEP_SENDS, LOOKUP_BYTES, TAKE_BACK_AGAIN_MS, parseNodeOffer, type NodeOffer, type SearchWallet } from '../src/tube/dsearch/client.ts';
+import { DSearchClient, LOOKUP_BYTES, TAKE_BACK_AGAIN_MS, parseNodeOffer, type NodeOffer, type SearchWallet } from '../src/tube/dsearch/client.ts';
 import { startSearchNode } from '../src/tube/dsearch/node.ts';
 import { IndexFunder } from '../src/tube/dsearch/funder.ts';
 import type { ChannelPayer } from '../src/lib/channel-payer.ts';
@@ -233,12 +233,13 @@ describe('dsearch refusals: an index of an earlier form', () => {
 });
 
 describe('dsearch refusals: no answer, and PENDING tokens (review-dec4 7, 12, plausible; needs a local test mint)', { skip: !mintUp && `no mint at ${MINT}` }, () => {
-  it('a node whose lookups get no answer is asked as before, with the same token while it is unspent: no fee per search, nothing new for the relay', async () => {
+  it('a node whose lookups get no answer is asked as before, a new token each time, each taken back: never a token twice, nothing new for the relay', async (t) => {
     const root = await mkdtemp(join(tmpdir(), 'ppk-dsr-silent-'));
     const { ev, ns, offers } = await nodes(root, 2, MINT);
     try {
       const wallet = await ViewerWallet.open(MINT);
       await wallet.topUp(20);
+      const before = wallet.balance;
       // The relay loses every lookup to node 0 (it never reaches it); what it sees: which node each lookup goes to.
       const seen: { node: number; token: string }[] = [];
       const relay = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -255,16 +256,28 @@ describe('dsearch refusals: no answer, and PENDING tokens (review-dec4 7, 12, pl
       for (const q of queries) await c.search(q);
       const toSilent = seen.filter((x) => x.node === 0).map((x) => x.token);
       const tokens = [...new Set(toSilent)];
+      const sent = seen.map((x) => x.token);
       assert.deepEqual(
-        { order: seen.map((x) => x.node), tokens: tokens.length, sends: tokens.map((t) => toSilent.filter((x) => x === t).length), flagged: [...c.flagged.keys()] },
-        { order: queries.flatMap(() => [0, 1]), tokens: 2, sends: [KEEP_SENDS, queries.length - KEEP_SENDS], flagged: [] },
-        'every search asks node 0 first, as every session does; one token goes with its first three lookups, then a new one',
+        { order: seen.map((x) => x.node), tokensToSilent: tokens.length, sentTwice: sent.filter((x, i) => sent.indexOf(x) !== i).length, flagged: [...c.flagged.keys()] },
+        { order: queries.flatMap(() => [0, 1]), tokensToSilent: queries.length, sentTwice: 0, flagged: [] },
+        'every search asks node 0 first, as every session does, each time with a new token',
       );
-      // The first token, sent KEEP_SENDS times, was taken back then: spent by that take-back, not by the node.
-      const first = wallet.wallet.decodeToken(tokens[0]!).proofs;
-      assert.deepEqual((await wallet.wallet.checkProofsStates(first)).map((x) => x.state), first.map(() => 'SPENT'));
+      // Each token to node 0 was taken back (spent by that take-back, not by the node): a fee per search.
+      assert.equal(c.stats.takenBack, queries.length);
+      for (const tk of tokens) {
+        const proofs = wallet.wallet.decodeToken(tk).proofs;
+        assert.deepEqual((await wallet.wallet.checkProofsStates(proofs)).map((x) => x.state), proofs.map(() => 'SPENT'));
+      }
       assert.equal(ns[0]!.stats.earned, 0);
-      assert.equal(c.stats.kept, 1, 'the second token is kept for the next lookup to node 0');
+      // The cost: against the same searches in a session where every lookup is answered.
+      const plain = await ViewerWallet.open(MINT);
+      await plain.topUp(20);
+      const plainBefore = plain.balance;
+      const p = new DSearchClient({ commitment: parseIndexEvent(ev)!, nodes: offers, wallet: plain, mode: 'query' });
+      for (const q of queries) await p.search(q);
+      const silent = before - wallet.balance;
+      const answered = plainBefore - plain.balance;
+      t.diagnostic(`${queries.length} searches cost ${silent} sat with node 0 silent, ${answered} sat with every lookup answered: ${((silent - answered) / queries.length).toFixed(1)} sat more a search`);
     } finally {
       for (const n of ns) await n.close();
       await rm(root, { recursive: true, force: true });
@@ -343,7 +356,7 @@ describe('dsearch refusals: a token PENDING after the node had it (review-dec4, 
       if (how === 'silent') throw new TypeError('fetch failed');
       return new Response(' '.repeat(built.manifest.answer), { status: 503 });
     }) as typeof fetch;
-    // Every token's take-back answers from the script, in turn; its state reads PENDING.
+    // Every token's take-back answers from the script, in turn.
     let k = 0;
     const wallet: SearchWallet = {
       pay: async (n: number) => ({
@@ -352,7 +365,6 @@ describe('dsearch refusals: a token PENDING after the node had it (review-dec4, 
           const r = takeBacks[Math.min(k++, takeBacks.length - 1)]!;
           return r === 'PENDING' ? { unsure: 'an input is PENDING', idle: true, pending: true } : r;
         },
-        state: async () => 'PENDING' as const,
       }),
     };
     const c = new DSearchClient({ commitment: parseIndexEvent(ev)!, nodes: [offer], wallet, mode: 'query', fetch: f });

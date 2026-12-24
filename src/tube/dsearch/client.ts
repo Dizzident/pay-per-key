@@ -26,7 +26,7 @@
  */
 import { verifyEvent } from 'nostr-tools/pure';
 import { parseVideo, type NostrEvent } from '../nostr.ts';
-import type { TakeBack, TokenState } from '../../lib/viewer-wallet.ts';
+import type { TakeBack } from '../../lib/viewer-wallet.ts';
 import {
   IndexView, IntegrityError, KIND_SEARCH_NODE, MANIFEST_V, MAX_TERM, TOKENIZER, candidates, decodeDoc, decodeHeader, decodePiece, docBits, docsNeeded, entryTerm, fieldsOf, findEntry, manifestBytes, parseQuery, pieceFits, rank, recordKey, sha256Hex, shardOf, slotEntry, splitRecords, verifyRecord,
   type DocRecord, type Entry, type Header, type IndexCommitment, type Manifest, type Piece, type QueryTerm, type RankedHit, type ShardRef,
@@ -110,12 +110,11 @@ export function fullOffer(m: Manifest, store?: PackStore): { label: string; byte
 
 /**
  * What the client pays with: ViewerWallet, or anything that pays the same way. `takeBack` tells why
- * a token could not be taken back (without it, `refund`'s false is taken as "spent"); `state`, a
- * token's state at the mint (without it, a token that got no answer is taken back at once);
- * `mintUrl` and `unit`, where its tokens can be spent (without them, every node is taken to take them).
+ * a token could not be taken back (without it, `refund`'s false is taken as "spent"); `mintUrl` and
+ * `unit`, where its tokens can be spent (without them, every node is taken to take them).
  */
 export interface SearchWallet {
-  pay(amount: number): Promise<{ token: string; cost: number; refund: () => Promise<boolean>; takeBack?: () => Promise<TakeBack>; state?: () => Promise<TokenState | undefined> }>;
+  pay(amount: number): Promise<{ token: string; cost: number; refund: () => Promise<boolean>; takeBack?: () => Promise<TakeBack> }>;
   readonly mintUrl?: string;
   readonly unit?: string;
 }
@@ -124,13 +123,11 @@ export interface SearchWallet {
 export const TURNED_AWAY_MS = 30_000;
 /** A token whose take-back the mint could not settle, or that is PENDING, is tried again after these delays (then left: with a stored wallet, to "Take it back"). */
 export const TAKE_BACK_AGAIN_MS = [2_000, 10_000, 30_000, 60_000, 120_000];
-/** A token that got no answer and is still unspent goes with that node's next lookups, up to this many in all; then it is taken back. */
-export const KEEP_SENDS = 3;
 /** A node that may have kept this many tokens without answering (the mint says it spent them, or they are PENDING) is caught. */
 export const KEPT_TOKENS = 2;
 
-/** A token paid with, and how to take it back or read its state. */
-type Paid = { token: string; price: number; takeBack: () => Promise<TakeBack>; state?: () => Promise<TokenState | undefined> };
+/** A token paid with, and how to take it back. */
+type Paid = { token: string; price: number; takeBack: () => Promise<TakeBack> };
 
 const sameMint = (a: string, b: string) => a.trim().replace(/\/+$/, '') === b.trim().replace(/\/+$/, '');
 
@@ -206,13 +203,11 @@ export class DSearchClient {
   readonly flagged = new Map<string, string>();
   /**
    * `aside`: tokens whose take-back the mint could not settle yet, or that are PENDING, being tried
-   * again; `kept`: tokens that got no answer, still unspent, kept for their node's next lookup.
+   * again.
    */
-  readonly stats = { requests: 0, paid: 0, bytesUp: 0, bytesDown: 0, takenBack: 0, aside: 0, kept: 0 };
+  readonly stats = { requests: 0, paid: 0, bytesUp: 0, bytesDown: 0, takenBack: 0, aside: 0 };
   /** Nodes that refused a paid request: asked after the others until `until` (per session, doubling). */
   private readonly turnedAway = new Map<string, { until: number; times: number }>();
-  /** Per node and price: a token that got no answer and is still unspent, and how many lookups it has gone with. */
-  private readonly keptFor = new Map<string, { paid: Paid; sends: number }>();
   /** Per node: tokens it may have kept without answering (KEPT_TOKENS). */
   private readonly keptBy = new Map<string, number>();
   private readonly f: typeof fetch;
@@ -260,13 +255,6 @@ export class DSearchClient {
     this.flagged.set(node, why);
     caught.push({ node, why });
     this.o.log?.(`node ${node} caught: ${why}`);
-    // A token kept for its next lookup will not go: taken back.
-    for (const [key, k] of [...this.keptFor]) {
-      if (!key.startsWith(`${node} `)) continue;
-      this.keptFor.delete(key);
-      this.stats.kept--;
-      void this.settle(k.paid.takeBack, undefined);
-    }
   }
 
   /**
@@ -278,32 +266,23 @@ export class DSearchClient {
    *   started), it counts as kept (keptOne), and is checked again until it is spent (the node is
    *   caught) or comes back (watch). If the mint cannot settle the take-back now, the token is set
    *   aside and tried again: not the node's doing.
-   * - no answer: nothing changes in which nodes later searches ask, or in what order. The token's
-   *   state is read at the mint (nothing swapped). Unspent, it is kept and goes with that node's
-   *   next lookup (KEEP_SENDS in all), so a node that never answers costs no fee per search and the
-   *   relay sees the same requests either way. Spent or PENDING, the node may have kept it: at the
-   *   second (KEPT_TOKENS) it is caught. PENDING, it is checked again as above.
+   * - no answer: nothing changes in which nodes later searches ask, or in what order. The token is
+   *   taken back. Back (the node never redeemed it), that is all: a node that never answers costs a
+   *   take-back's fee on each search that asks it, and is never sent a token twice, which would let
+   *   it link those lookups. Spent or PENDING, the node may have kept it: at the second
+   *   (KEPT_TOKENS) it is caught. PENDING, it is checked again as above.
    */
   private async request(node: NodeOffer, path: string, price: number, caught: { node: string; why: string }[], init: RequestInit = {}): Promise<Response> {
     const headers = new Headers(init.headers);
     let paid: Paid | undefined;
-    let sends = 0;
     let tokenLength = 0;
-    const key = `${node.url} ${price}`;
     if (price > 0) {
-      const kept = this.keptFor.get(key);
-      if (kept) {
-        this.keptFor.delete(key);
-        this.stats.kept--;
-        paid = kept.paid;
-        sends = kept.sends + 1;
-      } else {
-        const p = await this.o.wallet.pay(price);
-        const takeBack = p.takeBack ?? (() => p.refund().then((ok): TakeBack => (ok ? { back: p.cost } : { spent: true }), (e: Error): TakeBack => ({ unsure: e.message })));
-        paid = { token: p.token, price, takeBack, state: p.state };
-        sends = 1;
-        this.stats.paid += price;
-      }
+      // A new token for every request, never one sent before: a node that saw a token twice could
+      // link the lookups it came with.
+      const p = await this.o.wallet.pay(price);
+      const takeBack = p.takeBack ?? (() => p.refund().then((ok): TakeBack => (ok ? { back: p.cost } : { spent: true }), (e: Error): TakeBack => ({ unsure: e.message })));
+      paid = { token: p.token, price, takeBack };
+      this.stats.paid += price;
       headers.set('X-Cashu', paid.token);
       tokenLength = paid.token.length;
     }
@@ -324,7 +303,7 @@ export class DSearchClient {
     try {
       res = await this.via(node)(`${node.url}${path}`, { ...init, body, headers });
     } catch (e) {
-      if (paid) await this.unanswered(node.url, key, paid, sends, caught);
+      if (paid) await this.unanswered(node.url, paid, caught);
       throw e;
     }
     if (!res.ok) {
@@ -332,26 +311,15 @@ export class DSearchClient {
       if (paid) {
         const r = await this.settle(paid.takeBack, res.status);
         const why = `took the payment and refused the request (HTTP ${res.status}): the mint says the token is spent`;
-        // A token that went before with no answer may have been redeemed then, late: one more kept, not caught at once.
-        if (r === 'spent' && sends > 1) this.keptOne(node.url, caught);
-        else if (r === 'spent') this.flag(node.url, why, caught);
-        else if (r === 'pending') this.pending(node.url, paid.takeBack, caught, sends === 1 ? why : undefined);
+        if (r === 'spent') this.flag(node.url, why, caught);
+        else if (r === 'pending') this.pending(node.url, paid.takeBack, caught, why);
       }
     }
     return res;
   }
 
   /** A paid request that got no answer (the relay, the network or the node lost it): see `request`. */
-  private async unanswered(node: string, key: string, paid: Paid, sends: number, caught: { node: string; why: string }[]) {
-    const st = paid.state ? await paid.state().catch(() => undefined) : undefined;
-    if (st === 'UNSPENT' && sends < KEEP_SENDS && !this.keptFor.has(key)) {
-      this.keptFor.set(key, { paid, sends });
-      this.stats.kept++;
-      return;
-    }
-    if (st === 'SPENT') return this.keptOne(node, caught);
-    if (st === 'PENDING') return this.pending(node, paid.takeBack, caught);
-    // Unspent after KEEP_SENDS lookups, its state unknown, or a wallet that cannot read it: taken back.
+  private async unanswered(node: string, paid: Paid, caught: { node: string; why: string }[]) {
     const r = await this.settle(paid.takeBack, undefined);
     if (r === 'spent') this.keptOne(node, caught);
     else if (r === 'pending') this.pending(node, paid.takeBack, caught);
