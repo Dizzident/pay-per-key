@@ -91,7 +91,8 @@ const fileStore = (f: string) => ({ load: () => readFile(f, 'utf8').catch(() => 
 await mkdir(join(dir, 'backups'), { recursive: true });
 const wallet = await ViewerWallet.open(network.mint, { store: fileStore(join(dir, 'backup-wallet.json')) });
 if (wallet.balance < 100) await wallet.topUp(200); // test mint: the invoice pays itself
-const payer = await ChannelPayer.load(wallet, fileStore(join(dir, 'backup-channels.json')));
+// A run ends long before a change sweep's later moment (10 min to 12 h), and its timers do not keep it alive: swept at the close.
+const payer = await ChannelPayer.load(wallet, fileStore(join(dir, 'backup-channels.json')), { changeDelaySec: [0, 0] });
 const store = fileStore(join(dir, 'backups', `${video.manifestSha256}.json`));
 // The market: hosts' standing offers, plus quotes made for this request (a host's quote wins over its list price).
 const market = async (pieceBytes: number, pieces: number): Promise<Candidate[]> => {

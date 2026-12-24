@@ -2,7 +2,7 @@
  * Mint operations both parties use: the stage-2 sweep of commitment proofs,
  * and NUT-09 restore of deterministic outputs.
  */
-import { Amount, OutputData, type Proof, type SerializedBlindedMessage, type SerializedOutputData, type Wallet } from '@cashu/cashu-ts';
+import { Amount, OutputData, signP2PKProof, type Proof, type SerializedBlindedMessage, type SerializedOutputData, type Wallet } from '@cashu/cashu-ts';
 import { SpilmanError } from './params.ts';
 import { checkedProof, expectSignatures, type DeterministicOutput, type KeysetInfo, type Role, type SpilmanChannel } from './channel.ts';
 
@@ -49,7 +49,7 @@ export function keysetInfoFromWallet(wallet: Wallet, id?: string): TrustedKeyset
  * change in a keyset few wallets use would be recognised wherever it is
  * spent (test/linkability.test.ts, "two keysets").
  */
-export function outputKeysetId(wallet: Wallet, _channel: SpilmanChannel): string {
+export function outputKeysetId(wallet: Wallet, _channel?: SpilmanChannel): string {
   return wallet.keysetId;
 }
 
@@ -58,7 +58,7 @@ export function outputKeysetId(wallet: Wallet, _channel: SpilmanChannel): string
  * fee). Persist them (OutputData.serialize) before the swap: if its answer is
  * lost, restoreOwnOutputs() gets the proofs back.
  */
-export function sweepOutputsFor(wallet: Wallet, channel: SpilmanChannel, proofs: Proof[]): OutputData[] {
+export function sweepOutputsFor(wallet: Wallet, channel: SpilmanChannel | undefined, proofs: Proof[]): OutputData[] {
   const total = proofs.reduce((s, p) => s + p.amount.toNumber(), 0);
   const fee = wallet.getFeesForProofs(proofs).toNumber();
   if (total <= fee) throw new SpilmanError('dust', `commitment proofs worth ${total} do not cover the ${fee} fee to sweep them`);
@@ -81,10 +81,32 @@ export async function sweepCommitmentProofs(
   outputs?: OutputData[],
 ): Promise<Proof[]> {
   if (!proofs.length) return [];
-  const signed = channel.signCommitmentProofs(proofs, role, naturalSecretKeyHex);
+  return swapSigned(wallet, proofs, channel.signCommitmentProofs(proofs, role, naturalSecretKeyHex), outputs ?? sweepOutputsFor(wallet, channel, proofs));
+}
+
+/**
+ * Stage 2 without the channel: swap commitment proofs into `outputs`, each
+ * input signed with its own key (`keys[i]`, the key that spends `proofs[i]`:
+ * SpilmanChannel.commitmentSecretKey, worked out while the channel was
+ * known). For change kept for a later sweep with nothing of its channel
+ * (ChannelPayer, state 'change'). Persist `outputs` before the swap, as for
+ * sweepCommitmentProofs.
+ */
+export async function sweepWithKeys(wallet: Wallet, proofs: Proof[], keys: string[], outputs: OutputData[]): Promise<Proof[]> {
+  if (!proofs.length) return [];
+  if (keys.length !== proofs.length) throw new SpilmanError('bad_state', `${keys.length} keys for ${proofs.length} proofs`);
+  const signed = proofs.map((p, i) => {
+    const s = signP2PKProof({ ...p, witness: undefined }, keys[i]!);
+    // The mint takes the witness as a JSON string.
+    return { ...s, witness: typeof s.witness === 'string' ? s.witness : JSON.stringify(s.witness) };
+  });
+  return swapSigned(wallet, proofs, signed, outputs);
+}
+
+/** The swap of a sweep: `signed` (the inputs, `proofs` with their witnesses) for `outs`, which must total their value less the input fee. */
+async function swapSigned(wallet: Wallet, proofs: Proof[], signed: Proof[], outs: OutputData[]): Promise<Proof[]> {
   const total = proofs.reduce((s, p) => s + p.amount.toNumber(), 0);
   const fee = wallet.getFeesForProofs(proofs).toNumber();
-  const outs = outputs ?? sweepOutputsFor(wallet, channel, proofs);
   const outTotal = outs.reduce((s, o) => s + o.blindedMessage.amount.toNumber(), 0);
   if (outTotal !== total - fee) throw new SpilmanError('bad_outputs', `sweep outputs must total ${total - fee}, not ${outTotal}`);
   const { signatures } = await wallet.mint.swap({ inputs: signed, outputs: outs.map((o) => o.blindedMessage) });

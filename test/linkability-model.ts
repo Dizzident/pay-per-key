@@ -393,14 +393,17 @@ export function shape(evs: Ev[], tag: string, to: Observer): string[] {
  * page given it as that entry moves it into entries). `ever`: every channel it
  * has stored, even one since forgotten (e.g. given away at pagehide): what an
  * observer can derive from a channel does not go away when the viewer
- * deletes it.
+ * deletes it. (A closed channel's change kept for its later sweep is not a
+ * channel: its record holds that change and the keys that spend it, which
+ * the channel's own record gives already.)
  */
 export const memoryStore = (): ProofStore & { readonly data?: string; ever: Map<string, StoredChannel>; entries: NonNullable<ProofStore['entries']> } => {
   const items = new Map<string, string>();
   let single: string | null = null;
   const ever = new Map<string, StoredChannel>();
   const note = (cs: unknown[]) => {
-    for (const c of cs) if (typeof c === 'object' && c !== null && 'channel_id' in c) ever.set((c as StoredChannel).channel_id, structuredClone(c as StoredChannel));
+    // (Not change kept for its later sweep: no channel any more, only its outputs and their keys, under an id of its own.)
+    for (const c of cs) if (typeof c === 'object' && c !== null && 'channel_id' in c && 'params' in c) ever.set((c as StoredChannel).channel_id, structuredClone(c as StoredChannel));
   };
   return {
     ever,

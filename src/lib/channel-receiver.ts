@@ -170,6 +170,11 @@ export interface ChannelReceiverOptions {
    * expiry − `leadSec` (default 120 s, after our own close at
    * `closeMarginSec`). `payFee` pays the tower's fee for a new channel
    * (an encoded token), or returns undefined to skip that channel.
+   * `takeBack` takes such a token back into our wallet, resolving once it is
+   * back or found spent (the tower took it), and throwing if the mint cannot
+   * tell: for a token made for an upload that got no answer, kept (in the
+   * channel's row) for the next round, and taken back if that round's fee
+   * differs or the channel has closed meanwhile.
    */
   /**
    * A watchtower that closes our channels if this service dies (src/tube/watchtower.ts).
@@ -182,7 +187,7 @@ export interface ChannelReceiverOptions {
    * balance grow payment by payment (the viewer's pace). Channels closed while
    * active (the usual case) never reach it.
    */
-  watchtower?: { url: string; accountSk: string; everyMs?: number; leadSec?: number; idleSec?: number; nearSec?: number; payFee?: (amount: number) => Promise<string | undefined> };
+  watchtower?: { url: string; accountSk: string; everyMs?: number; leadSec?: number; idleSec?: number; nearSec?: number; payFee?: (amount: number) => Promise<string | undefined>; takeBack?: (token: string) => Promise<void> };
 }
 
 export type Send = (status: number, body: string | Uint8Array, headers?: Record<string, string>) => void;
@@ -223,6 +228,12 @@ interface Usage {
    * later (the first failed: the mint was down, say) is still the payer's, for onClosed (review item 9, audit S6).
    */
   payerAsked?: boolean;
+  /**
+   * A token made for the watchtower's fee whose upload got no answer (the tower went down between the quote and
+   * the paid upload): the tower may have it or not. Used for the next round's upload if the fee is the same, else
+   * taken back (watchtower.takeBack), and so at the channel's close.
+   */
+  towerToken?: { fee: number; token: string };
 }
 
 /** One row per channel in the StateDb: the NUT-XX record and our usage of it, written together. */
@@ -238,6 +249,7 @@ interface Row {
   /** Usage.pending, its proofs serialized. */
   pending?: { proofs: ReturnType<typeof serializeProofs>; due: number };
   payerAsked?: boolean;
+  towerToken?: { fee: number; token: string };
 }
 
 /**
@@ -268,18 +280,18 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     if (!table) return;
     const now = Date.now();
     for (const [item, at] of u.bought) if (now - at >= RETRY_MS) u.bought.delete(item);
-    const row: Row = { record: rec, consumed: u.consumed, sales: u.sales, lastPaid: u.lastPaid, bought: [...u.bought], closed: u.closed, towerBalance: u.towerBalance, coded: u.coded, ...(u.payerAsked && { payerAsked: true }), ...(u.pending && { pending: { proofs: serializeProofs(u.pending.proofs), due: u.pending.due } }) };
+    const row: Row = { record: rec, consumed: u.consumed, sales: u.sales, lastPaid: u.lastPaid, bought: [...u.bought], closed: u.closed, towerBalance: u.towerBalance, coded: u.coded, ...(u.payerAsked && { payerAsked: true }), ...(u.pending && { pending: { proofs: serializeProofs(u.pending.proofs), due: u.pending.due } }), ...(u.towerToken && { towerToken: u.towerToken }) };
     // Kept a day past expiry (until then the channel must not be reopened),
-    // and for as long as a close's proofs are not in our wallet yet.
+    // and for as long as a close's proofs are not in our wallet yet, or a tower's fee token not taken back.
     const unswept = (rec.status === 'closed' || rec.status === 'closing') && !rec.swept;
-    table.put(rec.channel_id, row, unswept ? undefined : rec.params.expiry_timestamp + 86_400);
+    table.put(rec.channel_id, row, unswept || u.towerToken ? undefined : rec.params.expiry_timestamp + 86_400);
   }
   const restored: Record<string, ReceiverChannelRecord> = {};
   if (table) {
     o.db!.prune();
     for (const [id, r] of table.all()) {
       restored[id] = r.record;
-      usage.set(id, { consumed: r.consumed, bought: new Map(r.bought), sales: r.sales, lastPaid: r.lastPaid, closed: r.closed ?? undefined, towerBalance: r.towerBalance, coded: r.coded ?? true, ...(r.payerAsked && { payerAsked: true }), ...(r.pending && { pending: { proofs: deserializeProofs(r.pending.proofs), due: r.pending.due } }) });
+      usage.set(id, { consumed: r.consumed, bought: new Map(r.bought), sales: r.sales, lastPaid: r.lastPaid, closed: r.closed ?? undefined, towerBalance: r.towerBalance, coded: r.coded ?? true, ...(r.payerAsked && { payerAsked: true }), ...(r.pending && { pending: { proofs: deserializeProofs(r.pending.proofs), due: r.pending.due } }), ...(r.towerToken && { towerToken: r.towerToken }) });
       if (!keysets.some((k) => k.id === r.record.params.keyset_id)) {
         try {
           keysets.push(keysetInfoFromWallet(o.wallet, r.record.params.keyset_id));
@@ -653,8 +665,25 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
    * changed); the record goes only once the tower has taken the channel (review item 12).
    */
   const towerUnpaid = new Set<string>();
-  /** A token made for a fee whose upload then failed (the tower went down between the two requests): used next time, for the same fee. */
-  const towerTokens = new Map<string, { fee: number; token: string }>();
+  /**
+   * Take back a fee token kept for channel `id` (Usage.towerToken) that will not be used: true once it is back or
+   * the tower has it, false if the mint could not tell (kept for the next round). Without `takeBack` it is dropped,
+   * as before there was one.
+   */
+  async function takeBackTowerToken(id: string, u: Usage): Promise<boolean> {
+    if (!u.towerToken) return true;
+    if (tower?.takeBack) {
+      try {
+        await tower.takeBack(u.towerToken.token);
+      } catch (e) {
+        o.log(`error: taking back a watchtower fee of ${u.towerToken.fee} ${o.unit} (channel ${id.slice(0, 8)}): ${(e as Error).message}; tried again next round`);
+        return false;
+      }
+    }
+    delete u.towerToken;
+    persist(id);
+    return true;
+  }
   async function uploadToTower() {
     if (!tower) return;
     const now = Math.floor(Date.now() / 1000);
@@ -662,7 +691,10 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     for (const rec of Object.values(rcv.state.channels)) {
       const id = rec.channel_id;
       const u = usage.get(id);
-      if (rec.status !== 'open' || !u || u.closed) (towerUnpaid.delete(id), towerTokens.delete(id));
+      if (rec.status !== 'open' || !u || u.closed) {
+        towerUnpaid.delete(id);
+        if (u?.towerToken) await takeBackTowerToken(id, u);
+      }
       if (rec.status !== 'open' || !rec.signature || !u || u.closed || towerSkipped.has(id)) continue;
       if ((u.towerBalance ?? 0) >= rec.balance) continue;
       const closeBy = rec.params.expiry_timestamp - leadSec;
@@ -685,16 +717,23 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
         let res = await post();
         if (res.status === 402) {
           const { fee } = (await res.json()) as { fee: number };
-          const kept = towerTokens.get(id);
-          const token = kept?.fee === fee ? kept.token : await tower.payFee?.(fee).catch(() => undefined);
+          // A token kept from a round whose upload got no answer: used if the fee is the same, else taken back first.
+          if (u.towerToken && u.towerToken.fee !== fee && !(await takeBackTowerToken(id, u))) continue;
+          const token = u.towerToken?.token ?? (await tower.payFee?.(fee).catch(() => undefined));
           if (!token) {
             if (!towerUnpaid.has(id)) o.log(`watchtower: no float to pay its ${fee} ${o.unit} fee; channel ${id.slice(0, 8)} is not watched until there is`);
             towerUnpaid.add(id);
             continue;
           }
-          towerTokens.set(id, { fee, token });
+          // Kept (in the channel's row) before it goes: if no answer comes, it is ours to use or take back later.
+          u.towerToken = { fee, token };
+          persist(id);
           res = await post({ 'X-Cashu': token });
-          towerTokens.delete(id); // answered: taken, or refused (then the tower kept or returned it; not ours to reuse)
+          // Answered: taken, or refused. A refusal may have left it unspent (the tower could not receive it): taken back.
+          if (res.ok) {
+            delete u.towerToken;
+            persist(id);
+          } else await takeBackTowerToken(id, u);
         }
         if (!res.ok) {
           o.log(`error: watchtower refused channel ${id.slice(0, 8)}: ${res.status} ${(await res.text()).slice(0, 200)}`);

@@ -76,6 +76,8 @@ export function sharedLastActivity(key = 'ppk-last-activity'): LastActivity {
 }
 
 const webLocks = (): LockManager | undefined => (typeof navigator === 'undefined' ? undefined : navigator.locks);
+/** A random id for one activity's lock (never leaves the device). */
+const bytesId = () => [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, '0')).join('');
 
 export class ViewingActivity {
   /** Viewings in progress in this tab, with the release of each one's lock. */
@@ -168,6 +170,22 @@ export class ViewingActivity {
   /** Channels settled outside a viewing (left from an earlier visit, or "Close all"): busy 10 minutes more. */
   settledOutside() {
     this.stamp();
+  }
+
+  /**
+   * Any other request the app makes to a mint (a top-up, money received from the viewer's wallet or handed back to
+   * it, payments taken back): busy while `fn` runs and 10 minutes after, as for a viewing, so a scheduled sweep or
+   * check is not seen next to it either (review 2026-12-23 round 2). Its lock and its time are those of a viewing.
+   */
+  async during<T>(fn: () => Promise<T>): Promise<T> {
+    const id = `mint-${bytesId()}`;
+    this.active(id);
+    try {
+      return await fn();
+    } finally {
+      await this.ended(id);
+      this.over.delete(id);
+    }
   }
 
   /**

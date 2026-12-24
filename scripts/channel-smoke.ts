@@ -2,8 +2,9 @@
  * Browser walk-through of payment channels in ppk·tube:
  *   1. On Commons, a viewer switches to channel payments, watches a video:
  *      one mint swap to open, a signature per key, closed at the end; its
- *      change comes back later, alone (review 2026-12-23, item 6): until then
- *      the channel is kept only for that sweep ('change'), then forgotten.
+ *      change comes back later, alone (review 2026-12-23, item 6): the channel
+ *      is forgotten at the close, and only its change kept for that sweep
+ *      ('change', a record of its own), then forgotten too.
  *      Leaving mid-video gives the rest of the channel to the creator; only
  *      a crash leaves one for "Close all".
  *   2. On GameHub, a viewer with an empty wallet watches a sponsored video;
@@ -79,8 +80,13 @@ const recordChannelWrites = (page: Page) =>
       return set.call(this, k, v);
     };
   });
+// (Channels only: change kept for its later sweep is a record of its own, under an id of its own, with no channel in it.)
 const lastChannelWrites = (page: Page) =>
-  page.evaluate(() => Object.values((window as unknown as { lastChannels: Record<string, string> }).lastChannels).map((v) => JSON.parse(v))) as Promise<Saved>;
+  page.evaluate(() =>
+    Object.values((window as unknown as { lastChannels: Record<string, string> }).lastChannels)
+      .map((v) => JSON.parse(v) as { params?: unknown })
+      .filter((c) => c.params !== undefined),
+  ) as Promise<Saved>;
 async function watch(page: Page, title: string) {
   await page.locator('.grid .card', { hasText: title }).click();
   await page.waitForSelector('.checks li:has-text("signature is valid")', { timeout: 15_000 });
