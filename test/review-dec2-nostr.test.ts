@@ -19,11 +19,31 @@ import { KIND, PPK_TAG, RelayPool, commentEvent, pubkeyOf, seedOfferEvent, sign,
 import { IdentityBook } from '../src/tube/identity.ts';
 import { startRelay } from '../src/tube/relay.ts';
 import { startNostrGateway } from '../src/tube/nostr-gateway.ts';
-import { relayHttpUrl } from '../src/tube/nostr-ohttp.ts';
+import { relayHttpUrl, type PoolSent } from '../src/tube/nostr-ohttp.ts';
 import { relayPools } from '../src/web/tube/nostr-reads.ts';
 import type { NetworkPrivacy } from '../src/web/network-privacy.ts';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Waits until `ok()` holds, or `bound` ms: generous, as these tests check what was sent, not how fast. */
+async function until(ok: () => boolean, bound = 20_000): Promise<boolean> {
+  const end = performance.now() + bound;
+  while (!ok()) {
+    if (performance.now() > end) return false;
+    await sleep(10);
+  }
+  return true;
+}
+type Poll = Extract<PoolSent, { kind: 'poll' }>;
+const pollsOf = (sent: PoolSent[]) => sent.filter((x): x is Poll => x.kind === 'poll');
+/** Polls as the page's schedule has them: slot × interval from their anchor, slots rising, none before its time. */
+function onSchedule(polls: Poll[], interval: number, who: string) {
+  for (const [i, p] of polls.entries()) {
+    assert.equal(p.planned, p.slot * interval, `${who}: poll ${i} planned at slot × interval`);
+    assert.ok(p.sentAt >= p.anchoredAt + p.planned, `${who}: poll ${i} sent before its time`);
+    const prev = polls[i - 1];
+    if (prev && prev.anchoredAt === p.anchoredAt) assert.ok(p.slot > prev.slot, `${who}: poll ${i} in a later slot`);
+  }
+}
 const ME = '127.0.0.5';
 const CROWD = ['127.0.0.6', '127.0.0.7', '127.0.0.8', '127.0.0.9', '127.0.0.10', '127.0.0.11'];
 
@@ -72,13 +92,21 @@ describe('review-dec2 nostrohttp: the fixes', () => {
   const connections: string[] = [];
   /** What the gateway received, decrypted: each request's body (what the poll's requests carried). */
   const atGateway: string[] = [];
+  /** NIP-11 reads the gateway received. */
+  let infoReads = 0;
   let keys: Record<string, Awaited<ReturnType<typeof gw.pins>>>;
   const realWebSocket = globalThis.WebSocket;
 
   before(async () => {
     nostr = await startRelay({ name: 'R' });
     nostr.server.on('connection', (s) => connections.push(s.remoteAddress ?? ''));
-    gw = await startNostrGateway({ relays: [nostr.url], inspect: (_outer, inner) => void inner.clone().text().then((body) => atGateway.push(body)) });
+    gw = await startNostrGateway({
+      relays: [nostr.url],
+      inspect: (_outer, inner) => {
+        if (inner.method === 'GET' && (inner.headers.get('accept') ?? '').includes('application/nostr+json')) infoReads++;
+        void inner.clone().text().then((body) => atGateway.push(body));
+      },
+    });
     ohttp = await startOhttpRelay({ inspect: (e) => atRelay.push({ from: e.remoteAddress, gateway: e.gateway, req: e.request.length, res: e.response.length, arrived: e.arrived }) });
     keys = { [gw.gateway]: await gw.pins() };
     const pub = new RelayPool([nostr.url]);
@@ -93,15 +121,19 @@ describe('review-dec2 nostrohttp: the fixes', () => {
     await nostr.close();
   });
 
-  /** A device as app.ts sets it up: its OHTTP client (from its own address) and the app's pool (Required, gateway pinned). */
+  /**
+   * A device as app.ts sets it up: its OHTTP client (from its own address) and the app's pool (Required, gateway
+   * pinned), and what that pool says it sent (to hold against what the OHTTP relay saw from that address).
+   */
   function device(ip: string, o: { pollMs?: number; hold?: [number, number] } = {}) {
     const client = new OhttpClient({ relay: ohttp.url, fetch: fetchFrom(ip), gateways: { [new URL(relayHttpUrl(nostr.url)).origin]: gw.gateway }, keys, check: 'first' });
     const np = { client, mode: 'require', routes: new Map() } as unknown as NetworkPrivacy;
-    return { client, pool: relayPools(np, o)([nostr.url]) };
+    const sent: PoolSent[] = [];
+    return { client, sent, pool: relayPools(np, { ...o, onSent: (x: PoolSent) => sent.push(x) })([nostr.url]) };
   }
   const toGateway = () => atRelay.filter((r) => r.gateway === gw.gateway);
   /** When a note is first stored on the Nostr relay (what anyone reading the public relay sees). */
-  async function appeared(id: string, maxMs = 8000): Promise<number> {
+  async function appeared(id: string, maxMs = 20_000): Promise<number> {
     for (let i = 0; i < maxMs / 5; i++) {
       if (nostr.events().some((e) => e.id === id)) return performance.now();
       await sleep(5);
@@ -109,28 +141,23 @@ describe('review-dec2 nostrohttp: the fixes', () => {
     throw new Error('the note never reached the relay (so the test would not be real)');
   }
 
-  /**
-   * The OHTTP relay's reading of one address's requests to a Nostr gateway: polls (one interval from another
-   * request of that address), and the rest. A page's load is a burst of reads; whatever is neither
-   * a poll nor in a burst (no other request from that address within `burst` ms) is a lone request.
-   */
-  function lone(ts: number[], poll: number, burst = 150): number[] {
-    // A poll has a neighbour one interval away (timers drift, so neighbour by neighbour, not one phase for all).
-    const isPoll = (t: number) => ts.length >= 3 && ts.some((u) => Math.abs(Math.abs(u - t) - poll) <= poll / 4);
-    return ts.filter((t) => !isPoll(t) && !ts.some((u) => u !== t && Math.abs(u - t) < burst));
-  }
-
   it('a post on a page with no subscription polling (a live stream\'s comments, app.ts:990; a curation list, discover-ui.ts:239) adds no request of its own, so the OHTTP relay cannot name its poster', async () => {
+    // Judged on what was sent, not on arrival times a loaded machine skews: each post must go inside a request that
+    // asks something (a poll or a read), and the poster's address must send the OHTTP relay nothing but its page's
+    // reads and its scheduled polls, as every other device with a page open does.
     const POLL = 300;
     const [LO, HI] = [POLL, 8 * POLL]; // the hold (nostr-ohttp.ts holdRange), scaled down with the poll interval
     // Three of the crowd watch a video (seed offers polled every POLL, posts ride on those polls); three watch the
-    // same live stream as me. A stream's page polls nothing (app.ts:990, review P3): after its load, nothing more.
+    // same live stream as me. Before the fix a stream's page polled nothing (app.ts:990, review P3): after its
+    // load, nothing more, so a post was a request of its own.
     const vod = CROWD.slice(0, 3).map((ip) => device(ip, { pollMs: POLL, hold: [LO, HI] }));
     const live = CROWD.slice(3).map((ip) => device(ip, { pollMs: POLL, hold: [LO, HI] }));
     const me = device(ME, { pollMs: POLL, hold: [LO, HI] });
+    const all = [...vod, ...live, me];
     const stops: (() => void)[] = [];
-    const named: string[] = [];
+    const posts: NostrEvent[] = [];
     const n0 = toGateway().length;
+    let loaded = 0;
     try {
       for (const d of vod) {
         stops.push(d.pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [manifestOf('a')] }], () => undefined));
@@ -142,66 +169,78 @@ describe('review-dec2 nostrohttp: the fixes', () => {
         await d.pool.query([{ kinds: [KIND.profile, KIND.blossomServers], authors: [creator] }]);
         await sleep(97);
       }
+      loaded = me.sent.length;
       for (let trial = 0; trial < 4; trial++) {
-        await sleep(400 + Math.random() * 900);
+        await sleep(400 + Math.random() * 900); // (when the viewer clicks: not judged)
         const ev = mined('live', `great stream! (${trial})`);
+        posts.push(ev);
         const res = await me.pool.publish(ev);
         assert.ok([...res.values()][0]!.ok, `taken: ${[...res.values()][0]!.message}`);
-        const t = await appeared(ev.id);
-        // The OHTTP relay's guess: of the addresses with a lone request (not a poll, not a page's burst) to this
-        // Nostr gateway in the hold's window before the note appeared, the latest.
-        const reqs = toGateway().slice(n0);
-        const cands = [...CROWD, ME].flatMap((ip) => lone(reqs.filter((r) => r.from === ip && r.arrived <= t).map((r) => r.arrived), POLL).filter((x) => x >= t - HI - 50 && x <= t - LO + 50).map((x) => ({ ip, x })));
-        const guess = cands.sort((a, b) => b.x - a.x)[0];
-        named.push(guess?.ip === ME ? 'me' : guess?.ip ?? 'nobody');
+        await appeared(ev.id);
       }
     } finally {
       for (const s of stops) s();
-      for (const d of [...vod, ...live, me]) d.pool.close();
+      for (const d of all) d.pool.close();
     }
-    const hits = named.filter((x) => x === 'me').length;
-    const loneBy = Object.fromEntries([...CROWD, ME].map((ip) => [ip === ME ? 'me' : ip, lone(toGateway().slice(n0).filter((r) => r.from === ip).map((r) => r.arrived), POLL).length]));
-    // On a video page a post rides on a poll: every device with a page open is a candidate (1 in 7 here). On a
-    // stream's page it is a request of its own, and only posters send those: the guess is among posters alone.
-    assert.ok(hits <= named.length / 2, `the OHTTP relay named the poster's address for ${hits} of ${named.length} comments on a stream page (a crowd of ${CROWD.length}: 3 polling a video page, 3 with the stream open): ${named.join(', ')}; lone requests (neither a poll nor a page's burst) per address: ${JSON.stringify(loneBy)}`);
+    // What the gateway got: each post inside a request that also asked something.
+    const carriers = posts.map((ev) => atGateway.filter((b) => b.includes(ev.id)));
+    const alone = carriers.filter((c) => c.length !== 1 || !c[0]!.includes('"req"')).length;
+    assert.equal(alone, 0, `${alone} of ${posts.length} comments on a stream page went to the gateway in a request of their own (nothing asked beside them): the OHTTP relay names the poster, the one address with a lone request just before each note appears (a crowd of ${CROWD.length}: 3 polling a video page, 3 with the stream open)`);
+    // What the OHTTP relay saw from each address: exactly what that device's page sent (those still on their way
+    // as the pages closed, once they arrive).
+    const from = (ip: string) => toGateway().slice(n0).filter((r) => r.from === ip).length;
+    const ips = [...CROWD, ME];
+    await until(() => ips.every((ip, i) => from(ip) >= all[i]!.sent.length));
+    const counts = Object.fromEntries(ips.map((ip, i) => [ip === ME ? 'me' : ip, `${from(ip)} seen / ${all[i]!.sent.length} sent`]));
+    assert.ok(ips.every((ip, i) => from(ip) === all[i]!.sent.length), `requests per address at the OHTTP relay against what each page sent: ${JSON.stringify(counts)}`);
+    // Mine, after the page's load: polls only, on the page's schedule, as the others'.
+    const mine = me.sent.slice(loaded);
+    assert.ok(mine.length >= 4 && mine.every((x) => x.kind === 'poll'), `after the page's load my page sent ${mine.map((x) => x.kind).join(', ')}`);
+    for (const [i, d] of all.entries()) onSchedule(pollsOf(d.sent), POLL, ips[i] === ME ? 'me' : ips[i]!);
   });
 
   it('the first post of a session on a video page (its NIP-11 read for proof of work, pow-client.ts relayPow) adds no request off the poll grid', async () => {
+    // Judged on what was sent, not on arrival times a loaded machine skews: the post's NIP-11 read is answered from
+    // the page's own (read with its first requests), so the poster's address sends nothing but its page's requests.
     const POLL = 400;
     const crowd = CROWD.map((ip) => device(ip, { pollMs: POLL, hold: [POLL, 8 * POLL] }));
     const me = device(ME, { pollMs: POLL, hold: [POLL, 8 * POLL] });
+    const all = [...crowd, me];
     const n0 = toGateway().length;
+    const info0 = infoReads;
     const stops: (() => void)[] = [];
-    let myStart = 0;
+    const post = mined('a', 'Great video!');
     try {
       // Every device has a video page open: its seed offers polled every POLL from its page's start.
       for (const d of crowd) {
         stops.push(d.pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [manifestOf('a')] }], () => undefined));
         await sleep(POLL / (CROWD.length + 1));
       }
-      myStart = performance.now();
       stops.push(me.pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [manifestOf('a')] }], () => undefined));
-      // The viewer clicks "Post" between two polls (a click's moment is uniform against the grid; mid-way is typical).
-      await sleep(myStart + 3.5 * POLL - performance.now());
+      // The viewer clicks "Post" a few polls in (counted, not timed; where between two polls is not judged).
+      await until(() => pollsOf(me.sent).length >= 3);
+      await sleep(POLL / 2);
       // powFor -> relayPow: the relay's NIP-11, through the page's fetch (client.fetch), once per session and relay.
       await me.client.fetch(relayHttpUrl(nostr.url), { headers: { Accept: 'application/nostr+json' } }).then((r) => r.arrayBuffer());
-      const res = await me.pool.publish(mined('a', 'Great video!'));
+      const res = await me.pool.publish(post);
       assert.ok([...res.values()][0]!.ok);
-      await sleep(4 * POLL);
+      const k = pollsOf(me.sent).length;
+      await until(() => pollsOf(me.sent).length >= k + 2);
     } finally {
       for (const s of stops) s();
-      for (const d of [...crowd, me]) d.pool.close();
+      for (const d of all) d.pool.close();
     }
-    // The OHTTP relay's view: per address, requests to this gateway that are neither on that address's own poll
-    // grid nor part of a burst (a page's first poll can come late: its key check), i.e. lone ones.
-    const offGrid: Record<string, number> = {};
-    const reqs = toGateway().slice(n0);
-    for (const ip of [...CROWD, ME]) {
-      const ts = reqs.filter((r) => r.from === ip).map((r) => r.arrived).sort((a, b) => a - b);
-      offGrid[ip === ME ? 'me' : ip] = lone(ts.slice(1), POLL).length;
-    }
-    assert.ok(reqs.some((r) => r.from === ME), 'the relay saw my requests (so the test is real)');
-    assert.equal(offGrid.me, 0, `requests to the Nostr gateway off each address's own poll grid, as the OHTTP relay sees them: ${JSON.stringify(offGrid)} (only the poster has one: its NIP-11 read right before the post)`);
+    const from = (ip: string) => toGateway().slice(n0).filter((r) => r.from === ip).length;
+    const ips = [...CROWD, ME];
+    await until(() => ips.every((ip, i) => from(ip) >= all[i]!.sent.length));
+    // NIP-11 at the gateway: one read per page, with its first requests; none of its own for the post.
+    const pageInfo = all.reduce((n, d) => n + d.sent.filter((x) => x.kind === 'info').length, 0);
+    assert.equal(infoReads - info0, pageInfo, `the gateway had ${infoReads - info0} NIP-11 read(s), ${pageInfo} of them with a page's first requests: the rest went on their own, off the poll's rhythm (the first post's proof-of-work ask)`);
+    assert.ok(from(ME) > 0, 'the relay saw my requests (so the test is real)');
+    const counts = Object.fromEntries(ips.map((ip, i) => [ip === ME ? 'me' : ip, `${from(ip)} seen / ${all[i]!.sent.length} sent`]));
+    assert.equal(from(ME), me.sent.length, `requests per address at the OHTTP relay against what each page sent: ${JSON.stringify(counts)} (only the poster's could differ: its NIP-11 read right before the post)`);
+    assert.ok(atGateway.some((b) => b.includes(post.id) && b.includes('"poll":true')), 'the post rode on a poll');
+    onSchedule(pollsOf(me.sent), POLL, 'me');
   });
 
   it('Preferred: a relay whose gateway is known but not pinned is still read through OHTTP (with the key the OHTTP relay hands out), as before, not over WebSocket', async () => {

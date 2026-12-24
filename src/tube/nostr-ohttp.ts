@@ -263,7 +263,26 @@ export interface ObliviousOptions {
   pollMs?: number;
   /** TESTS: how long the gateway holds a post, [shortest, longest] ms (default holdRange(pollMs)). */
   hold?: [number, number];
+  /** TESTS: told of each request as it is sent (what it is, and for a poll its place in the page's schedule). */
+  onSent?: (sent: PoolSent) => void;
 }
+
+/**
+ * A request the pool sent, as onSent tells it. A poll's `slot` is its place
+ * in the schedule of its anchor (the page's start, or its last read or
+ * subscription: `anchoredAt`, performance.now()), and `planned` its planned
+ * time from the anchor, slot × pollMs; `sentAt` is when it went. `body` is
+ * the request's JSON (empty for a NIP-11 read).
+ */
+export type PoolSent = { url: string; body: string; sentAt: number } & (
+  | { kind: 'poll'; slot: number; planned: number; anchoredAt: number }
+  | { kind: 'read' }
+  | { kind: 'info' }
+  | { kind: 'alone' }
+);
+
+/** A poll's place in its anchor's schedule. */
+type Slot = { slot: number; planned: number; anchoredAt: number };
 
 /** A post waiting for the next request to its relay's gateway. */
 type Post = { ev: NostrEvent; hold: number; done: (r: { ok: boolean; message: string }) => void };
@@ -285,6 +304,12 @@ function cursorOf(answers: PromiseSettledResult<Answer>[]): [number, string] | u
   }
   return best;
 }
+
+/** A post's answer when its page closed before the next request to its relay: it is not sent. */
+const NOT_SENT = 'not sent: the page closed before its next request to this relay';
+
+/** A timer that does not keep Node running (a page's poll ends with its page). */
+const unref = <T>(t: T): T => ((t as { unref?: () => void }).unref?.(), t);
 
 /** How many checked events a pool keeps, so as not to check them again. */
 const VERIFIED_KEPT = 5000;
@@ -316,9 +341,12 @@ export class ObliviousRelayPool extends RelayPool {
   private readonly riding = new Map<string, Post[]>();
   /** Events checked here, by id (the oldest dropped past VERIFIED_KEPT). */
   private readonly verified = new Map<string, NostrEvent>();
-  private timer?: ReturnType<typeof setInterval>;
+  private timer?: ReturnType<typeof setTimeout>;
   /** Anchors asked for: only the latest sets the rhythm. */
   private anchors = 0;
+  /** The rhythm's anchor (performance.now()) and the slot of the poll planned next. */
+  private start = 0;
+  private slot = 0;
   private ticking = false;
   /** The relay the next poll asks (round-robin, from the first at each page). */
   private turn = 0;
@@ -361,9 +389,10 @@ export class ObliviousRelayPool extends RelayPool {
   }
 
   /** One request through the gateway: the JSON answer. Refused here if it would not fit the one request size. */
-  private async exchange(url: string, body: Answer, timeoutMs = NOSTR_EOSE_MS + 6000): Promise<Answer> {
+  private async exchange(url: string, body: Answer, sent: { kind: 'read' | 'alone' } | ({ kind: 'poll' } & Slot), timeoutMs = NOSTR_EOSE_MS + 6000): Promise<Answer> {
     const text = JSON.stringify(body);
     if (bytes(text) > requestRoom(url)) throw new Error(`larger than one request (${NOSTR_REQUEST_BYTES} bytes): not sent`);
+    this.o.onSent?.({ ...sent, url, body: text, sentAt: performance.now() });
     const res = await this.o.fetch(relayHttpUrl(url), {
       method: 'POST',
       headers: { 'Content-Type': NOSTR_MEDIA },
@@ -412,16 +441,17 @@ export class ObliviousRelayPool extends RelayPool {
    * few requests as fit (all at once): the answers as they came. With
    * `carry`, the first post waiting for this relay goes in the first request
    * if it fits there (else it waits for the next). `poll`: the smaller answer.
-   * `after`: from after that event (the next page).
+   * `after`: from after that event (the next page). `slot`: a poll, in that
+   * place of the page's schedule.
    */
-  private async request(url: string, filters: Filter[], o: { poll?: boolean; carry?: boolean; after?: [number, string] } = {}): Promise<PromiseSettledResult<Answer>[]> {
-    const poll = !!o.poll;
+  private async request(url: string, filters: Filter[], o: { slot?: Slot; carry?: boolean; after?: [number, string] } = {}): Promise<PromiseSettledResult<Answer>[]> {
+    const poll = !!o.slot;
     const mark = poll ? { poll } : o.after ? { after: o.after } : {};
     const groups = fitRequests(filters, requestRoom(url) - (bytes(JSON.stringify({ req: [], ...mark })) - bytes(JSON.stringify({ req: [] }))));
     const waiting = o.carry ? this.riding.get(url)?.[0] : undefined;
     const post = waiting && this.fits(url, groups[0]!, poll, waiting) ? this.riding.get(url)!.shift() : undefined;
     const bodies: Answer[] = groups.map((g, i) => ({ req: g, ...mark, ...(post && i === 0 ? { event: post.ev, hold: post.hold } : {}) }));
-    const answers = await Promise.allSettled(bodies.map((b) => this.exchange(url, b)));
+    const answers = await Promise.allSettled(bodies.map((b) => this.exchange(url, b, o.slot ? { kind: 'poll', ...o.slot } : { kind: 'read' })));
     if (post) {
       const a = answers[0]!;
       post.done(a.status === 'fulfilled' ? postResult(a.value) : { ok: false, message: (a.reason as Error).message });
@@ -470,7 +500,7 @@ export class ObliviousRelayPool extends RelayPool {
   }
 
   /** request, then read: only events that check and match are kept. */
-  private async ask(url: string, filters: Filter[], o: { poll?: boolean; carry?: boolean } = {}): Promise<{ events: NostrEvent[]; more: boolean; error?: string }> {
+  private async ask(url: string, filters: Filter[], o: { slot?: Slot; carry?: boolean } = {}): Promise<{ events: NostrEvent[]; more: boolean; error?: string }> {
     return await this.read(url, await this.request(url, filters, o), filters);
   }
 
@@ -521,10 +551,33 @@ export class ObliviousRelayPool extends RelayPool {
     const at = ++this.anchors;
     void Promise.all(this.urls.map((u) => this.routeOf(u).catch(() => undefined))).then(() => {
       if (this.closed || at !== this.anchors) return;
-      clearInterval(this.timer);
-      this.timer = setInterval(() => void this.tick(), this.pollMs);
-      (this.timer as { unref?: () => void }).unref?.();
+      clearTimeout(this.timer);
+      this.start = performance.now();
+      this.slot = 0;
+      this.plan();
     });
+  }
+
+  /**
+   * The next poll, at a time fixed from the anchor: start + slot × pollMs,
+   * the first such time not yet past. (A timer that fires late does not move
+   * the rest, as setInterval's would; one too late for its slot, on a busy
+   * device, skips to the next rather than catching up in a burst. Nor does
+   * one go early: a timer set from a stale clock waits out the rest.)
+   */
+  private plan() {
+    const start = this.start;
+    this.slot = Math.max(this.slot + 1, Math.floor((performance.now() - start) / this.pollMs) + 1);
+    const slot = this.slot;
+    const planned = slot * this.pollMs;
+    const fire = () => {
+      if (this.closed) return;
+      const left = start + planned - performance.now();
+      if (left > 0) return void (this.timer = unref(setTimeout(fire, Math.ceil(left))));
+      this.plan();
+      void this.tick({ slot, planned, anchoredAt: start });
+    };
+    this.timer = unref(setTimeout(fire, Math.max(0, Math.ceil(start + planned - performance.now()))));
   }
 
   /**
@@ -538,7 +591,11 @@ export class ObliviousRelayPool extends RelayPool {
     this.infoRead = true;
     for (const url of this.urls)
       void this.routeOf(url)
-        .then((r) => (r.via === 'ohttp' ? this.o.fetch(relayHttpUrl(url), { headers: { Accept: 'application/nostr+json' }, cache: 'reload', credentials: 'omit', signal: AbortSignal.timeout(NOSTR_EOSE_MS + 6000) }).then((res) => res.arrayBuffer()) : undefined))
+        .then((r) => {
+          if (r.via !== 'ohttp' || this.closed) return;
+          this.o.onSent?.({ kind: 'info', url, body: '', sentAt: performance.now() });
+          return this.o.fetch(relayHttpUrl(url), { headers: { Accept: 'application/nostr+json' }, cache: 'reload', credentials: 'omit', signal: AbortSignal.timeout(NOSTR_EOSE_MS + 6000) }).then((res) => res.arrayBuffer());
+        })
         .catch(() => undefined);
   }
 
@@ -575,7 +632,7 @@ export class ObliviousRelayPool extends RelayPool {
    * NOTHING beside it (postTooLarge makes sure that fits). Skipped if the last
    * is still unanswered.
    */
-  private async tick() {
+  private async tick(slot: Slot) {
     if (this.ticking || this.closed) return;
     this.ticking = true;
     try {
@@ -586,7 +643,7 @@ export class ObliviousRelayPool extends RelayPool {
       let filters = all.length ? all : [NOTHING];
       const waiting = this.riding.get(url)?.[0];
       if (waiting && !this.fits(url, this.groups(url, filters, true)[0]!, true, waiting)) filters = [NOTHING];
-      const got = await this.ask(url, filters, { poll: true, carry: true }).catch(() => {
+      const got = await this.ask(url, filters, { slot, carry: true }).catch(() => {
         this.status.set(url, 'failed');
         return undefined;
       });
@@ -658,7 +715,9 @@ export class ObliviousRelayPool extends RelayPool {
         if (r.via === 'none') return void out.set(url, { ok: false, message: r.reason });
         if (r.via === 'websocket') return void out.set(url, (await this.socketPool(url).publish(ev, timeoutMs)).get(url) ?? { ok: false, message: 'no answer' });
         const hold = this.holdMs();
-        if (this.anchors && !this.closed) {
+        // (The page closed while its relay's route was looked up: alone, it would name its poster.)
+        if (this.closed) return void out.set(url, { ok: false, message: NOT_SENT });
+        if (this.anchors) {
           out.set(url, await new Promise((done) => this.riding.set(url, [...(this.riding.get(url) ?? []), { ev, hold, done }])));
           return;
         }
@@ -670,7 +729,7 @@ export class ObliviousRelayPool extends RelayPool {
 
   private async postAlone(url: string, p: Post, timeoutMs = 4000): Promise<{ ok: boolean; message: string }> {
     try {
-      const got = postResult(await this.exchange(url, { event: p.ev, hold: p.hold }, timeoutMs + 6000));
+      const got = postResult(await this.exchange(url, { event: p.ev, hold: p.hold }, { kind: 'alone' }, timeoutMs + 6000));
       this.status.set(url, 'via OHTTP');
       p.done(got);
       return got;
@@ -722,11 +781,11 @@ export class ObliviousRelayPool extends RelayPool {
   /** Stops the page's poll; posts still waiting are not sent (alone, they would name their poster). */
   override close() {
     this.closed = true;
-    clearInterval(this.timer);
+    clearTimeout(this.timer);
     this.timer = undefined;
     for (const s of this.subs) for (const f of s.live.values()) f();
     this.subs.clear();
-    for (const posts of this.riding.values()) for (const p of posts) p.done({ ok: false, message: 'not sent: the page closed before its next request to this relay' });
+    for (const posts of this.riding.values()) for (const p of posts) p.done({ ok: false, message: NOT_SENT });
     this.riding.clear();
     for (const p of this.viaSocket.values()) p.close();
     this.viaSocket.clear();

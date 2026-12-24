@@ -15,7 +15,7 @@
  * Kept apart from network-privacy.ts so the wallet page does not load it.
  */
 import { RelayPool } from '../../tube/nostr.ts';
-import { NOSTR_REQUEST_BYTES, ObliviousRelayPool, relayHttpUrl } from '../../tube/nostr-ohttp.ts';
+import { NOSTR_REQUEST_BYTES, ObliviousRelayPool, relayHttpUrl, type ObliviousOptions } from '../../tube/nostr-ohttp.ts';
 import type { NetworkPrivacy } from '../network-privacy.ts';
 
 const originOf = (u: string) => {
@@ -26,7 +26,7 @@ const originOf = (u: string) => {
   }
 };
 
-export function relayPools(np: NetworkPrivacy, o: { pollMs?: number; hold?: [number, number] } = {}): (urls: string[]) => RelayPool {
+export function relayPools(np: NetworkPrivacy, o: Pick<ObliviousOptions, 'pollMs' | 'hold' | 'onSent'> = {}): (urls: string[]) => RelayPool {
   const client = np.client;
   if (!client || np.mode === 'off') return (urls) => new RelayPool(urls);
   const mode = np.mode;
@@ -34,6 +34,7 @@ export function relayPools(np: NetworkPrivacy, o: { pollMs?: number; hold?: [num
     new ObliviousRelayPool(urls, {
       pollMs: o.pollMs,
       hold: o.hold,
+      onSent: o.onSent,
       fetch: (url, init) => client.fetch(url, init),
       route: async (relay) => {
         // As any other server: a pinned gateway key, checked against the OHTTP relay's shared cache (key consistency);
