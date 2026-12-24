@@ -232,6 +232,7 @@ Goal: search a whole catalogue through nodes paid to host an index, without anyo
 - ✅ Measured at 10k, 100k and 1M synthetic videos; collusion and timing measured; PIR evaluated (ChalametPIR, YPIR+SP, Respire).
 - **Finding:** only `full` reveals nothing more than on-device search. `bucket` reveals the words (the node works them out from the shards). `query` reveals the words to the node, and how common they are to the relay.
 - **Deviation:** no in-app PIR prototype; a Rust harness at the index's shapes instead.
+- ✅ **Follow-up (2026-12-23, branch `search`):** `bucket` dropped as an offered mode (kept as the measured record); `full` made append-only, so a viewer updates by fetching only the packs added (2.7 MB after 1% new videos at 100k); `query` answers made one size (256 KiB) from fixed-size proven pieces, and held to a fixed time, so the relay no longer learns how common the words were. Each with a fail-first test.
 
 ## Phase 16: Amounts and denominations (V2 review items 4 and 5) ✅ COMPLETED (2026-12-22)
 What payment amounts and coin denominations show the mint and the key server, in `online` and channel mode (docs/CHANNELS.md, "Amounts and denominations"). The default payment mode stays `online`.
