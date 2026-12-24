@@ -6,6 +6,7 @@
  *
  * A 'bucket' search fetched, from a node, the term shard of each of its
  * words, then the document shards holding its results (`bucketFetches`).
+ * Measured on indexes of one segment (a fresh build), as the mode was.
  *
  * The node holds the index, so for every word it can compute which document
  * shards a one-word search for it would fetch. A search that fetched term
@@ -45,7 +46,8 @@ export function bucketCandidates(m: Manifest, records: Uint8Array[], docShards: 
  */
 export function bucketFetches(m: Manifest, termShard: (n: number) => Uint8Array[], query: string, limit = 20): { term: number[]; doc: number[] } {
   const q = parseQuery(query);
-  const S = m.termShards.length;
+  if (m.segments.length !== 1) throw new Error('measured on an index of one segment');
+  const S = m.segments[0]!.termShards.length;
   const term = [...new Set(q.lookups.map((t) => shardOf(t, S)))].sort((a, b) => a - b);
   const entries = new Map<string, Entry | null>();
   for (const t of q.lookups) {

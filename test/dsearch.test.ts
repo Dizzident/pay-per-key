@@ -71,7 +71,7 @@ describe('distributed search: integrity (needs a local test mint)', { skip: !up 
     index = buildIndex(cat.videos, cat.names, BUILD);
     older = buildIndex(cat.videos.slice(5), cat.names, { ...BUILD, createdAt: 1_760_000_000 });
     event = indexEvent('videos', index.manifest, publisherSk, 1_760_100_000);
-    assert.ok(index.manifest.termShards.length >= 8 && index.manifest.docShards.length >= 4 && index.manifest.packs.length >= 2, 'several shards and packs (so proofs and placement are exercised)');
+    assert.ok(index.manifest.segments[0]!.termShards.length >= 8 && index.manifest.segments[0]!.docShards.length >= 4 && index.manifest.packs.length >= 2, 'several shards and packs (so proofs and placement are exercised)');
   });
   after(async () => {
     for (const n of nodes) await n.close();

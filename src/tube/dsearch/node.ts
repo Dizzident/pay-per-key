@@ -40,7 +40,7 @@ import { pinTags } from '../../lib/ohttp.ts';
 import { pubkeyOf, sign, type NostrEvent, type RelayPool } from '../nostr.ts';
 import { startStorage } from '../storage.ts';
 import {
-  KIND_SEARCH_NODE, candidates, decodeEntry, docsNeeded, entryTerm, manifestBytes, parseIndexEvent, pathOf, sha256Hex, shardOf, splitRecords, treeLevels,
+  IndexView, KIND_SEARCH_NODE, candidates, decodeEntry, docsNeeded, entryTerm, manifestBytes, parseIndexEvent, pathOf, sha256Hex, shardOf, slotEntry, splitRecords, treeLevels,
   type DocRecord, type Entry, type Manifest, type ShardRef, decodeDoc,
 } from './index.ts';
 
@@ -50,9 +50,11 @@ export interface RecordProof {
   rec: string;
   path: string[];
 }
-/** A term's entry, or the neighbours that show it has none. */
+/** A term's entry in one segment of the index, or the neighbours that show it has none there. */
 export interface TermAnswer {
   term: string;
+  /** Which segment (the manifest's order). */
+  seg: number;
   shard: number;
   found?: RecordProof;
   before?: RecordProof;
@@ -61,6 +63,7 @@ export interface TermAnswer {
   missing?: true;
 }
 export interface DocAnswer {
+  /** The document's slot. */
   no: number;
   proof: RecordProof;
 }
@@ -167,6 +170,12 @@ export async function startSearchNode(o: SearchNodeOptions) {
   const servedFile = join(o.dir, 'served.json');
   for (const s of await readFile(servedFile, 'utf8').then((t) => JSON.parse(t) as Served[], () => [])) served.set(s.manifestSha, s);
   const held = (m: Manifest) => new Set(storage.pieces().map((p) => p.sha256).filter((sha) => m.packs.some((p) => p[0] === sha)));
+  const views = new Map<string, IndexView>();
+  const viewOf = (s: Served) => {
+    let v = views.get(s.manifestSha);
+    if (!v) views.set(s.manifestSha, (v = new IndexView(s.manifest)));
+    return v;
+  };
 
   /** Shards read from packs, with their records and tree (a few recent ones kept). */
   const cache = new Map<string, { recs: Uint8Array[]; levels: Uint8Array[][]; terms?: string[] }>();
@@ -183,8 +192,9 @@ export async function startSearchNode(o: SearchNodeOptions) {
       await fh.close();
     }
   }
-  async function shard(m: Manifest, kind: 't' | 'd', n: number) {
-    const ref = (kind === 't' ? m.termShards : m.docShards)[n];
+  async function shard(m: Manifest, k: number, kind: 't' | 'd', n: number) {
+    const seg = m.segments[k];
+    const ref = seg && (kind === 't' ? seg.termShards : seg.docShards)[n];
     if (!ref) return undefined;
     const key = `${ref[0]}`;
     let c = cache.get(key);
@@ -200,11 +210,16 @@ export async function startSearchNode(o: SearchNodeOptions) {
   }
   const proofOf = (c: { recs: Uint8Array[]; levels: Uint8Array[][] }, i: number, rec?: Uint8Array): RecordProof => ({ index: i, rec: b64(rec ?? c.recs[i]!), path: pathOf(c.levels, i) });
 
-  async function lookup(s: Served, term: string): Promise<{ answer: TermAnswer; entry: Entry | null }> {
+  /** A term in every segment: the answers, and its entry over slots. */
+  async function lookup(s: Served, term: string): Promise<{ answers: TermAnswer[]; entry: Entry | null }> {
+    const parts = await Promise.all(s.manifest.segments.map((_, k) => lookupIn(s, term, k)));
+    return { answers: parts.map((p) => p.answer), entry: slotEntry(term, viewOf(s), parts.map((p, k) => ({ k, entry: p.entry }))) };
+  }
+  async function lookupIn(s: Served, term: string, k: number): Promise<{ answer: TermAnswer; entry: Entry | null }> {
     const m = s.manifest;
-    const n = shardOf(term, m.termShards.length);
-    const c = await shard(m, 't', n);
-    if (!c) return { answer: { term, shard: n, missing: true }, entry: null };
+    const n = shardOf(term, m.segments[k]!.termShards.length);
+    const c = await shard(m, k, 't', n);
+    if (!c) return { answer: { term, seg: k, shard: n, missing: true }, entry: null };
     const terms = c.terms!;
     let lo = 0;
     let hi = terms.length;
@@ -219,27 +234,35 @@ export async function startSearchNode(o: SearchNodeOptions) {
       let entry = decodeEntry(rec);
       if (bad?.kind === 'drop-creator') {
         // Lie: rewrite the entry without that creator's videos (its hash no longer matches).
-        const keep = await Promise.all(entry.docs.map(async (d) => (await docOf(s, d))?.e.pubkey !== bad.pubkey));
+        const lo = viewOf(s).lo(k);
+        const keep = await Promise.all(entry.docs.map(async (d) => (await docOf(s, lo + d))?.e.pubkey !== bad.pubkey));
         entry = { term, docs: entry.docs.filter((_, i) => keep[i]), bits: entry.bits.filter((_, i) => keep[i]) };
         rec = reencode(entry);
       }
-      return { answer: { term, shard: n, found: proofOf(c, lo, rec) }, entry };
+      return { answer: { term, seg: k, shard: n, found: proofOf(c, lo, rec) }, entry };
     }
     // Absent: the neighbours around where it would be (a lying node shows the ones around the real entry).
     const i = lo < terms.length && terms[lo] === term ? lo + 1 : lo;
     const before = lo > 0 ? proofOf(c, lo - 1) : undefined;
     const after = i < terms.length ? proofOf(c, i) : undefined;
-    return { answer: { term, shard: n, before, after }, entry: null };
+    return { answer: { term, seg: k, shard: n, before, after }, entry: null };
+  }
+  /** The shard holding the live copy of document `no` (a slot), and its index there. */
+  async function docAt(s: Served, no: number) {
+    const at = viewOf(s).locate(no);
+    if (!at) return undefined;
+    const dps = s.manifest.docsPerShard;
+    const c = await shard(s.manifest, at.k, 'd', Math.floor(at.pos / dps));
+    const i = at.pos % dps;
+    return c && i < c.recs.length ? { c, i } : undefined;
   }
   async function docOf(s: Served, no: number): Promise<DocRecord | undefined> {
-    const c = await shard(s.manifest, 'd', Math.floor(no / s.manifest.docsPerShard));
-    const rec = c?.recs[no % s.manifest.docsPerShard];
-    return rec ? decodeDoc(rec) : undefined;
+    const d = await docAt(s, no);
+    return d ? decodeDoc(d.c.recs[d.i]!) : undefined;
   }
   async function docProof(s: Served, no: number): Promise<DocAnswer | undefined> {
-    const c = await shard(s.manifest, 'd', Math.floor(no / s.manifest.docsPerShard));
-    const i = no % s.manifest.docsPerShard;
-    return c && i < c.recs.length ? { no, proof: proofOf(c, i) } : undefined;
+    const d = await docAt(s, no);
+    return d ? { no, proof: proofOf(d.c, d.i) } : undefined;
   }
 
   /**
@@ -338,25 +361,25 @@ export async function startSearchNode(o: SearchNodeOptions) {
       const paid = await takePayment(req, o.prices.lookup);
       if (paid) return send(...paid);
       stats.lookups++;
-      const out = await Promise.all(body.terms.map((t) => lookup(s, t)));
+      const out = await Promise.all(body.terms.map((t) => lookup(s, t).then((r) => ({ term: t, ...r }))));
       // The documents the client will need to rank: computed as the client will (it checks them).
       let docs: DocAnswer[] = [];
       if (body.words?.length) {
         const terms = body.words.map(([t, tagOnly]) => ({ t, tagOnly }));
-        const entries = new Map(out.map((x) => [x.answer.term, x.entry]));
+        const entries = new Map(out.map((x) => [x.term, x.entry]));
         const cs = candidates(terms, entries);
         const limit = Math.min(100, Math.max(1, body.limit ?? 20));
         docs = (await Promise.all(docsNeeded(cs, limit, terms.length > 1).map((no) => docProof(s, no)))).filter((d): d is DocAnswer => !!d);
-        if (o.misbehave?.kind === 'invent-doc') docs.unshift({ no: cs[0]?.no ?? 0, proof: { index: (cs[0]?.no ?? 0) % s.manifest.docsPerShard, rec: b64(new TextEncoder().encode(JSON.stringify({ e: o.misbehave.event, n: 'Invented' }))), path: docs[0]?.proof.path ?? [] } });
+        if (o.misbehave?.kind === 'invent-doc') docs.unshift({ no: cs[0]?.no ?? 0, proof: { index: docs[0]?.proof.index ?? 0, rec: b64(new TextEncoder().encode(JSON.stringify({ e: o.misbehave.event, n: 'Invented' }))), path: docs[0]?.proof.path ?? [] } });
         if (o.misbehave?.kind === 'reorder') docs.reverse();
       }
-      return send(200, padJson(JSON.stringify({ terms: out.map((x) => x.answer), docs })), json);
+      return send(200, padJson(JSON.stringify({ terms: out.flatMap((x) => x.answers), docs })), json);
     }
     if (what === 'docs' && req.method === 'POST') {
       let nos: number[];
       try {
         nos = (JSON.parse(await readBody(req, 64 << 10)) as { nos: number[] }).nos;
-        if (!Array.isArray(nos) || nos.length > 200 || nos.some((n) => !Number.isInteger(n) || n < 0)) throw new Error();
+        if (!Array.isArray(nos) || nos.length > 200 || nos.some((n) => !Number.isSafeInteger(n))) throw new Error();
       } catch {
         return send(400, 'expected {"nos": [up to 200 document numbers]}');
       }

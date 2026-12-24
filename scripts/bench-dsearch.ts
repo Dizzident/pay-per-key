@@ -19,10 +19,16 @@
  *   5. for comparison, today's on-device search (LocalIndex) over the same
  *      events: what it must download, and its time per search.
  *
+ * With --update 0.01, the catalogue has 1% more videos, newer than the rest:
+ * version 1 indexes the others, version 2 appends those (one new segment),
+ * and the network run also updates a 'full' copy from version 1 to 2 with
+ * the packs it holds: what the update fetches, against the whole index.
+ *
  * Usage: tsx scripts/bench-dsearch.ts [--sizes 10000,100000,1000000] [--latency 0,50]
  *          [--queries 20] [--modes query,full] [--stats-only] [--no-full-above 2000000]
  *          [--doc-only] (also: which words fit the document shards alone; slow at 1M)
  *          [--free] (nodes charge nothing: their CPU without the payments)
+ *          [--update 0.01] (also version 2 with 1% newer videos appended)
  * Needs the test mint on :3338 (or PPK_MINT). Node needs a big heap at 1M:
  *   NODE_OPTIONS=--max-old-space-size=16384
  */
@@ -39,6 +45,7 @@ import {
   IndexBuilder, decodeEntry, entryTerm, indexEvent, parseQuery, shardOf, splitRecords,
   type BuiltIndex, type Manifest,
 } from '../src/tube/dsearch/index.ts';
+import type { VideoInfo } from '../src/tube/nostr.ts';
 import { synthCatalogue, rng } from './lib/dsearch-synth.ts';
 import { bucketCandidates, docShardSignature } from '../src/tube/dsearch/inference.ts';
 
@@ -69,25 +76,46 @@ interface Stored {
   queries: string[];
   /** Raw event bytes (what on-device search must download: every listing). */
   eventBytes: number;
+  /** With --update: version 2, the newest `m` videos appended. */
+  next?: { m: number; buildMs: number; manifestSha: string; eventJson: string; eventBytes: number };
 }
 
-async function buildOrLoad(n: number): Promise<{ index: BuiltIndex; meta: Stored; dir: string }> {
-  const dir = join(OUT, String(n));
+/** An index from its manifest and its packs (stored by sha256). */
+async function loadIndex(dir: string, file: string, sha: string): Promise<BuiltIndex> {
+  const manifest = JSON.parse(await readFile(join(dir, file), 'utf8')) as Manifest;
+  const packs: Uint8Array[] = [];
+  for (const p of manifest.packs) packs.push(new Uint8Array(await readFile(join(dir, 'packs', `${p[0]}.bin`))));
+  const slice = (r: Manifest['segments'][number]['termShards'][number]) => packs[r[4]]!.subarray(r[5], r[5] + r[3]);
+  return { manifest, manifestSha: sha, segments: manifest.segments.map((g) => ({ termShards: g.termShards.map(slice), docShards: g.docShards.map(slice) })), packs };
+}
+async function saveIndex(dir: string, file: string, index: BuiltIndex) {
+  await mkdir(join(dir, 'packs'), { recursive: true });
+  await writeFile(join(dir, file), JSON.stringify(index.manifest));
+  for (let i = 0; i < index.packs.length; i++) {
+    const f = join(dir, 'packs', `${index.manifest.packs[i]![0]}.bin`);
+    if (!existsSync(f)) await writeFile(f, index.packs[i]!);
+  }
+}
+
+async function buildOrLoad(n: number, update = 0): Promise<{ index: BuiltIndex; next?: BuiltIndex; meta: Stored; dir: string }> {
+  const m = Math.round(n * update);
+  const dir = join(OUT, m ? `${n}-u${m}` : String(n));
   const metaFile = join(dir, 'meta.json');
   if (existsSync(metaFile)) {
     const meta = JSON.parse(await readFile(metaFile, 'utf8')) as Stored;
-    const manifest = JSON.parse(await readFile(join(dir, 'manifest.json'), 'utf8')) as Manifest;
-    const packs: Uint8Array[] = [];
-    for (let i = 0; i < manifest.packs.length; i++) packs.push(new Uint8Array(await readFile(join(dir, `pack-${i}.bin`))));
-    const slice = (r: Manifest['termShards'][number]) => packs[r[4]]!.subarray(r[5], r[5] + r[3]);
-    return { index: { manifest, manifestSha: meta.manifestSha, termShards: manifest.termShards.map(slice), docShards: manifest.docShards.map(slice), packs }, meta, dir };
+    const index = await loadIndex(dir, 'manifest.json', meta.manifestSha);
+    const next = meta.next ? await loadIndex(dir, 'manifest-2.json', meta.next.manifestSha) : undefined;
+    return { index, next, meta, dir };
   }
   await mkdir(dir, { recursive: true });
-  const syn = synthCatalogue(n);
+  // n + m videos, newest first: the newest m arrive in version 2, the other n are version 1.
+  const syn = synthCatalogue(n + m);
+  const fresh: VideoInfo[] = [];
+  for (let i = 0; i < m; i++) fresh.push(syn.video(i));
   const b = new IndexBuilder({ packBytes: PACK_BYTES, createdAt: 1_790_000_000 });
   const t0 = performance.now();
   let eventBytes = 0;
-  for (let i = 0; i < n; i++) {
+  for (let i = m; i < n + m; i++) {
     const v = syn.video(i);
     eventBytes += JSON.stringify(v.event).length;
     b.add(v, syn.names.get(v.pubkey) ?? '');
@@ -107,22 +135,31 @@ async function buildOrLoad(n: number): Promise<{ index: BuiltIndex; meta: Stored
   const publisherSk = bytesToHex(generateSecretKey());
   const ev = indexEvent('videos', index.manifest, publisherSk, 1_790_000_100);
   const meta: Stored = { n, buildMs, manifestSha: index.manifestSha, eventJson: JSON.stringify(ev), publisherSk, queries, eventBytes };
-  await writeFile(join(dir, 'manifest.json'), JSON.stringify(index.manifest));
-  for (let i = 0; i < index.packs.length; i++) await writeFile(join(dir, `pack-${i}.bin`), index.packs[i]!);
+  await saveIndex(dir, 'manifest.json', index);
+  let next: BuiltIndex | undefined;
+  if (m) {
+    const t1 = performance.now();
+    const u = new IndexBuilder({ packBytes: PACK_BYTES, createdAt: 1_790_001_000, previous: index });
+    for (const v of fresh) u.add(v, syn.names.get(v.pubkey) ?? '');
+    next = u.finish();
+    const ev2 = indexEvent('videos', next.manifest, publisherSk, 1_790_001_100);
+    meta.next = { m, buildMs: performance.now() - t1, manifestSha: next.manifestSha, eventJson: JSON.stringify(ev2), eventBytes: fresh.reduce((t, v) => t + JSON.stringify(v.event).length, 0) };
+    await saveIndex(dir, 'manifest-2.json', next);
+  }
   await writeFile(metaFile, JSON.stringify(meta));
-  return { index, meta, dir };
+  return { index, next, meta, dir };
 }
 
 // ------------------------------------------------------------------ the index itself
 
 function indexStats(index: BuiltIndex, meta: Stored) {
   const m = index.manifest;
-  const tsz = m.termShards.map((r) => r[3]);
-  const dsz = m.docShards.map((r) => r[3]);
+  const tsz = m.segments.flatMap((g) => g.termShards.map((r) => r[3]));
+  const dsz = m.segments.flatMap((g) => g.docShards.map((r) => r[3]));
   const total = m.packs.reduce((t, p) => t + p[1], 0);
   // The largest entries (they decide the padded term-shard size).
   const big: { term: string; bytes: number; docs: number }[] = [];
-  for (const f of index.termShards)
+  for (const f of index.segments.flatMap((g) => g.termShards))
     for (const rec of splitRecords(f))
       if (big.length < 5 || rec.length > big.at(-1)!.bytes) {
         big.push({ term: entryTerm(rec), bytes: rec.length, docs: decodeEntry(rec).docs.length });
@@ -132,15 +169,16 @@ function indexStats(index: BuiltIndex, meta: Stored) {
   return {
     docs: m.docs,
     terms: m.terms,
-    termShards: m.termShards.length,
+    segments: m.segments.length,
+    termShards: tsz.length,
     termShardBytes: { p50: med(tsz), p90: pct(tsz, 90), p99: pct(tsz, 99), max: Math.max(...tsz) },
-    docShards: m.docShards.length,
+    docShards: dsz.length,
     docShardBytes: { p50: med(dsz), max: Math.max(...dsz) },
     pad: { term: Math.max(...tsz), doc: Math.max(...dsz) },
     termBytes: tsz.reduce((a, b) => a + b, 0),
     docBytes: dsz.reduce((a, b) => a + b, 0),
     /** What every term shard cost to fetch in the dropped 'bucket' mode: padded to the largest. */
-    termShardsPadded: Math.max(...tsz) * m.termShards.length,
+    termShardsPadded: Math.max(...tsz) * tsz.length,
     packs: m.packs.length,
     indexBytes: total,
     manifestBytes: JSON.stringify(m).length,
@@ -162,8 +200,8 @@ function indexStats(index: BuiltIndex, meta: Stored) {
  */
 function intersection(index: BuiltIndex, queries: string[], docOnly: boolean) {
   const m = index.manifest;
-  const S = m.termShards.length;
-  const recsOf = (s: number) => splitRecords(index.termShards[s]!);
+  const S = m.segments[0]!.termShards.length;
+  const recsOf = (s: number) => splitRecords(index.segments[0]!.termShards[s]!);
   let bySig: Map<string, number> | undefined;
   if (docOnly) {
     bySig = new Map();
@@ -264,14 +302,27 @@ if (process.argv[2] === '--child') {
       free: { type: 'boolean', default: false },
       'no-full-above': { type: 'string', default: '2000000' },
       hop: { type: 'string', default: '0' },
+      update: { type: 'string', default: '0' },
     },
   });
   const report: Record<string, unknown> = {};
   for (const n of a.sizes!.split(',').map(Number)) {
     console.error(`== ${n} videos`);
-    const { index, meta, dir } = await buildOrLoad(n);
+    const { index, next, meta, dir } = await buildOrLoad(n, Number(a.update));
     const stats = indexStats(index, meta);
     console.log(JSON.stringify({ n, index: stats }));
+    if (next) {
+      // The update: which packs version 2 adds, against the whole index.
+      const had = new Set(index.manifest.packs.map((p) => p[0]));
+      const added = next.manifest.packs.filter((p) => !had.has(p[0]));
+      const update = {
+        videos: meta.next!.m, buildS: meta.next!.buildMs / 1000, segments: next.manifest.segments.length,
+        kept: next.manifest.packs.length - added.length, packsAdded: added.length, bytesAdded: added.reduce((t, p) => t + p[1], 0),
+        indexBytes: next.manifest.packs.reduce((t, p) => t + p[1], 0), manifestBytes: JSON.stringify(next.manifest).length,
+      };
+      console.log(JSON.stringify({ n, update }));
+      report[`${n}-update`] = update;
+    }
     const inter = intersection(index, meta.queries, a['doc-only']!);
     const uniq = inter.filter((x) => x.consistent === 1).length;
     const docOnly = inter.filter((x) => x.docOnly !== undefined);
@@ -279,7 +330,7 @@ if (process.argv[2] === '--child') {
     report[n] = { index: stats, intersection: inter };
     if (a['stats-only']) continue;
     const { runNetwork } = await import('./bench-dsearch-net.ts');
-    report[`${n}-net`] = await runNetwork({ n, index, meta, dir, latencies: a.latency!.split(',').map(Number), queries: Number(a.queries), modes: a.modes!.split(',') as never, full: n <= Number(a['no-full-above']), hop: Number(a.hop), mint: MINT, startChild, free: a.free! });
+    report[`${n}-net`] = await runNetwork({ n, index, next, meta, dir, latencies: a.latency!.split(',').map(Number), queries: Number(a.queries), modes: a.modes!.split(',') as never, full: n <= Number(a['no-full-above']), hop: Number(a.hop), mint: MINT, startChild, free: a.free! });
   }
   await mkdir(OUT, { recursive: true });
   await writeFile(join(OUT, `report-${Date.now()}.json`), JSON.stringify(report, null, 1));

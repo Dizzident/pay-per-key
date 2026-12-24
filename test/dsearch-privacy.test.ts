@@ -165,13 +165,13 @@ describe('distributed search: what each mode reveals, and to whom (needs a local
     // A 'bucket' search fetched the term shard of its word, then the document shards of its results.
     // The node holds the whole index: for each word of that term shard it can compute which document
     // shards a search for it fetches, and keep the words that match what was fetched.
-    const shardRecords = (n: number) => splitRecords(index.termShards[n]!);
+    const shardRecords = (n: number) => splitRecords(index.segments[0]!.termShards[n]!);
     let identified = 0;
     const tried = ['chess', 'drifting', 'math', 'politics', 'fractal'];
     for (const w of tried) {
       const f = bucketFetches(index.manifest, shardRecords, w);
       assert.equal(f.term.length, 1);
-      assert.equal(f.term[0], shardOf(w, index.manifest.termShards.length));
+      assert.equal(f.term[0], shardOf(w, index.manifest.segments[0]!.termShards.length));
       const all = shardRecords(f.term[0]!);
       const words = bucketCandidates(index.manifest, all, f.doc);
       assert.ok(words.includes(w), `the real word is among the candidates for "${w}"`);
