@@ -12,7 +12,7 @@
  *    old key's version.
  */
 import { decodePaymentRequest } from '@cashu/cashu-ts';
-import { ChannelPayer } from '../../lib/channel-payer.ts';
+import { CHANGE_LATER, ChannelPayer } from '../../lib/channel-payer.ts';
 import { checksPossible } from '../give-away.ts';
 import { localStore } from '../local-store.ts';
 import { MultiMintWallet, chooseMint, normalizeMint } from '../../lib/multi-mint.ts';
@@ -42,8 +42,8 @@ export class TubeMints {
     const payers = new Map<string, ChannelPayer>();
     // Change is swept later, each at its own moment, by the page's scheduler (give-away.ts scheduleChecks), which keeps
     // it alone and away from viewings (review 2026-12-23, item 6). Without Web Locks nothing is scheduled: swept at
-    // the close, as until then.
-    const sweeps = checksPossible() ? { sweepsBy: 'caller' as const } : { changeDelaySec: [0, 0] as [number, number] };
+    // the close, as until then. CHANGE_LATER is the one setting for it (an opt-in would read the viewer's here).
+    const sweeps = CHANGE_LATER && checksPossible() ? { sweepsBy: 'caller' as const } : { changeDelaySec: [0, 0] as [number, number] };
     for (const m of mw.mints) payers.set(m, await ChannelPayer.load(mw.get(m)!, ls(key('tube-channels', m)), sweeps));
     return new TubeMints(mw, payers, normalizeMint(primary));
   }
@@ -132,8 +132,11 @@ export class TubeMints {
     return { wallet: w, channels: this.payers.get(mint)!, why };
   }
 
-  /** The network page's wallet section: balance per mint, the preferred mint, a top-up and an empty button per mint. */
-  panel(onChange: () => void): HTMLElement {
+  /**
+   * The network page's wallet section: balance per mint, the preferred mint, a top-up and an empty button per mint.
+   * `around` runs each top-up (the app keeps scheduled sweeps and checks away from it: ViewingActivity.during).
+   */
+  panel(onChange: () => void, around: <T>(fn: () => Promise<T>) => Promise<T> = (fn) => fn()): HTMLElement {
     const el = (tag: string, text = '', attrs: Record<string, string> = {}) => {
       const e = document.createElement(tag);
       e.textContent = text;
@@ -152,7 +155,7 @@ export class TubeMints {
       const top = el('button', 'Top up 100', { class: 'secondary' });
       top.onclick = async () => {
         top.setAttribute('disabled', '');
-        await w.topUp(100).catch(() => undefined);
+        await around(() => w.topUp(100)).catch(() => undefined);
         onChange();
       };
       const empty = el('button', 'Empty', { class: 'secondary' });

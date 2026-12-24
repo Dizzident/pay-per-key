@@ -1,10 +1,15 @@
-import { deserializeProofs, serializeProofs, type Proof } from '@cashu/cashu-ts';
+import { OutputData, deserializeProofs, serializeProofs, type Proof } from '@cashu/cashu-ts';
+import { bytesToHex } from './iso.ts';
 import {
   AmountRules,
+  SpilmanError,
   SpilmanSender,
   keysetAmounts,
   keysetInfoFromWallet,
   normalizeMint,
+  restoreOwnOutputs,
+  sweepOutputsFor,
+  sweepWithKeys,
   type CloseNotice,
   type CommitmentMode,
   type SenderState,
@@ -45,10 +50,15 @@ interface Stored extends SenderState {
    * (`checkGiven`, from `checkAfter`); never paid from, settled or left over.
    * change: closed, and our change (`change`) waits to be swept into the
    * wallet at its own moment (`sweepAfter`; ChannelPayerOptions.changeDelaySec).
+   * Such a record is not the channel any more (see bareChange): it keeps only
+   * what the sweep needs (`change`, `changeKeys`, `sweepAfter`,
+   * `sweep_outputs`), under an id of its own; none of the other fields.
    */
   state: 'open' | 'closed-remote' | 'closed' | 'given' | 'change';
   /** Our outputs of the close (state 'change'), as the receiver's close notice gave them: swept later without asking the mint about them first. */
   change?: ReturnType<typeof serializeProofs>;
+  /** The key that spends each of `change`'s proofs (state 'change'), worked out at the close: the sweep needs nothing of the channel. */
+  changeKeys?: string[];
   /** When `change` is swept (unix seconds), not before. */
   sweepAfter?: number;
   /** A given channel's check: not before this (unix seconds), after the channel's lifetime. */
@@ -137,7 +147,8 @@ export interface ChannelPayerOptions {
    * Each is done at least a day before its proofs' keyset expires (NUT-02 final_expiry). Our commitment outputs
    * are P2PK to our own blinded keys, with no locktime and no refund path: waiting puts nothing at risk but that
    * expiry. Only change the receiver's close notice gave is kept for later; change fetched from the mint (NUT-09)
-   * has shown the mint the split already, and is swept at once.
+   * has shown the mint the split already, and is swept at once. Default [0, 0] when CHANGE_LATER is false, and for
+   * a payer with no store: kept in memory only, waiting change would be lost when the process ends.
    */
   changeDelaySec?: [number, number];
   /**
@@ -148,7 +159,15 @@ export interface ChannelPayerOptions {
   sweepsBy?: 'timer' | 'caller';
 }
 
-/** ChannelPayerOptions.changeDelaySec's default. */
+/**
+ * The one setting for the viewer's later change sweep (review 2026-12-23, item 6). true: change the receiver's close
+ * notice gave is swept 10 min to 12 h after the close (changeDelaySec's default; in the app, by its scheduler, which
+ * reads this too). false: at the close, as until then, everywhere. The owner has not yet decided (2026-12-24)
+ * whether it stays the default or becomes a labelled opt-in: either is a change here, or, for an opt-in, the app
+ * reading the viewer's setting where it reads this (web/tube/resilience.ts).
+ */
+export const CHANGE_LATER = true;
+/** ChannelPayerOptions.changeDelaySec's default (with CHANGE_LATER). */
 const CHANGE_DELAY_SEC: [number, number] = [600, 43_200];
 /** Change is swept at least this long before its keyset expires (NUT-02 final_expiry), whatever its delay. */
 const SWEEP_BEFORE_KEYSET_EXPIRY = 86_400;
@@ -196,7 +215,10 @@ const COLLECT_WAIT_MS = 1000;
  */
 export class ChannelRefused extends Error {}
 
-const isCurrent = (x: unknown): x is Stored => typeof x === 'object' && x !== null && 'channel_id' in x && 'sender_secret_key' in x;
+const isCurrent = (x: unknown): x is Stored =>
+  typeof x === 'object' && x !== null && 'channel_id' in x && ('sender_secret_key' in x || (x as { state?: unknown }).state === 'change');
+/** Kept for its change's later sweep, with nothing of its channel (bareChange): no params, keys, funding or key server. */
+const bare = (c: Stored) => (c as Partial<Stored>).params === undefined;
 /** Closed, and its money stored in the wallet: nothing about it is needed again (audit Q1). */
 const settled = (c: Stored) => c.state === 'closed' && c.unstored === undefined;
 
@@ -521,22 +543,28 @@ export class ChannelPayer {
 
   private used = (c: Stored) => c.used ?? c.balance;
 
-  /** Channels, with what is still unspent in each. */
+  /**
+   * Channels, with what is still unspent in each. Change waiting for its sweep (state 'change') is listed with its
+   * amount and moment only: its record keeps nothing else (bareChange), so its key server is '' and its numbers 0.
+   */
   list() {
-    return this.channels.map((s) => ({
-      channelId: s.channel_id,
-      keyServer: s.keyServer,
-      state: s.state,
-      capacity: s.params.capacity,
-      balance: s.balance,
-      used: this.used(s),
-      expiry: s.params.expiry_timestamp,
-      unit: s.params.unit,
-      mode: s.params.commitment_mode ?? ('ordinary' as const),
-      scope: s.scope,
-      checkAfter: s.checkAfter,
-      ...(s.state === 'change' && { change: s.change ? sum(deserializeProofs(s.change)) : 0, sweepAfter: s.sweepAfter }),
-    }));
+    return this.channels.map((s) => {
+      const p = (s as Partial<Stored>).params;
+      return {
+        channelId: s.channel_id,
+        keyServer: s.keyServer ?? '',
+        state: s.state,
+        capacity: p?.capacity ?? 0,
+        balance: s.balance ?? 0,
+        used: this.used(s) ?? 0,
+        expiry: p?.expiry_timestamp ?? 0,
+        unit: p?.unit ?? '',
+        mode: p?.commitment_mode ?? ('ordinary' as const),
+        scope: s.scope,
+        checkAfter: s.checkAfter,
+        ...(s.state === 'change' && { change: s.change ? sum(deserializeProofs(s.change)) : 0, sweepAfter: s.sweepAfter }),
+      };
+    });
   }
 
   /**
@@ -880,7 +908,8 @@ export class ChannelPayer {
   private async recoverUnstored(scoped: boolean): Promise<number> {
     const now = Math.floor(Date.now() / 1000);
     let fetched = 0;
-    for (const s of this.channels.filter((c) => c.state === 'closed' && c.unstored !== undefined && !this.awaiting.has(c.channel_id) && (scoped || c.scope === undefined))) {
+    // (Swept change whose record was bare: as a viewing's, only by "Close all", since it may have been one.)
+    for (const s of this.channels.filter((c) => c.state === 'closed' && c.unstored !== undefined && !this.awaiting.has(c.channel_id) && (scoped || (c.scope === undefined && !bare(c))))) {
       const fetchBack = async () => {
         // Decided under its lock, from storage as it is then (audit round 3): the tab that kept it may have
         // stored the change, forgotten the channel and spent the change while this one waited for the lock;
@@ -896,8 +925,11 @@ export class ChannelPayer {
           const next = JSON.parse(now) as Stored;
           if (next.state !== 'closed' || next.unstored === undefined) return;
         }
-        const sender = this.sender(s);
-        const proofs = s.status === 'refunded' ? await sender.refundProofs(this.wallet.wallet) : await sender.sweptProofs(this.wallet.wallet);
+        const proofs = bare(s)
+          ? s.sweep_outputs && (await restoreOwnOutputs(this.wallet.wallet, s.sweep_outputs))
+          : s.status === 'refunded'
+            ? await this.sender(s).refundProofs(this.wallet.wallet)
+            : await this.sender(s).sweptProofs(this.wallet.wallet);
         const before = this.wallet.balance + (this.wallet.unsavedBalance ?? 0);
         if (proofs?.length) await this.wallet.add(proofs);
         fetched += this.wallet.balance + (this.wallet.unsavedBalance ?? 0) - before;
@@ -1040,14 +1072,21 @@ export class ChannelPayer {
     });
   }
 
+  /** ChannelPayerOptions.changeDelaySec, or its default. */
+  private changeDelaySec(): [number, number] {
+    if (this.opts.changeDelaySec) return this.opts.changeDelaySec;
+    // No store: nothing would keep waiting change past this process.
+    return CHANGE_LATER && this.store ? CHANGE_DELAY_SEC : [0, 0];
+  }
+
   /** The latest a change sweep may wait (ms; 0: none waits). */
   private changeDelayMax() {
-    return Math.max(0, (this.opts.changeDelaySec ?? CHANGE_DELAY_SEC)[1]) * 1000;
+    return Math.max(0, this.changeDelaySec()[1]) * 1000;
   }
 
   /** A fresh random delay for sweeping `proofs` (ms): uniform over changeDelaySec, capped a day before their keyset expires. */
   private changeDelay(proofs: Proof[]): number {
-    const [min, max] = (this.opts.changeDelaySec ?? CHANGE_DELAY_SEC).map((x) => Math.max(0, x) * 1000) as [number, number];
+    const [min, max] = this.changeDelaySec().map((x) => Math.max(0, x) * 1000) as [number, number];
     const r = crypto.getRandomValues(new Uint32Array(2));
     let ms = min + ((r[0]! * 2 ** 32 + r[1]!) / 2 ** 64) * Math.max(0, max - min);
     for (const id of new Set(proofs.map((p) => p.id))) {
@@ -1063,38 +1102,74 @@ export class ChannelPayer {
   }
 
   /**
-   * At load: change waiting to be swept is put on this payer's timers (sweepsBy 'timer'). One found overdue (the
-   * process was down at its moment) gets a fresh delay of its own over the whole window, so a restart does not
-   * sweep them together.
+   * A closed channel, now only its change waiting to be swept (state 'change'): the record keeps what the sweep
+   * needs and nothing else (review 2026-12-23 round 2, item 12). Not the key server (it names the creator), the
+   * viewing, what was bought or signed, the channel's keys, parameters or funding, nor its id: the record gets an id
+   * of its own, since a channel's id is enough to ask its key server about it (GET /channel/<id>). What stays is
+   * our outputs of the close, the key that spends each (worked out now, while the channel is known), when to sweep
+   * them, and the sweep's own outputs once made: none of it names the channel to someone who looks at the device,
+   * and the mint knew all of it but the keys already. The channel's own record goes in the same save.
    */
-  private async armSweeps() {
-    if (this.opts.sweepsBy === 'caller') return;
-    let moved = false;
-    for (const c of this.channels.filter((x) => x.state === 'change')) {
-      if ((c.sweepAfter ?? 0) * 1000 <= Date.now() && c.change) {
-        c.sweepAfter = Math.floor((Date.now() + this.changeDelay(deserializeProofs(c.change))) / 1000);
-        moved = true;
-      }
-      this.armSweep(c);
-    }
-    if (moved) await this.save().catch(() => undefined);
+  private bareChange(s: Stored, proofs: Proof[], sweepAfter: number): Stored {
+    const sender = this.sender(s);
+    const kept = {
+      channel_id: bytesToHex(crypto.getRandomValues(new Uint8Array(32))),
+      state: 'change',
+      change: serializeProofs(proofs),
+      changeKeys: proofs.map((p) => sender.channel.commitmentSecretKey(p, 'sender', s.sender_secret_key)),
+      sweepAfter,
+      ...(s.sweep_outputs && { sweep_outputs: s.sweep_outputs }),
+    } as Stored;
+    const i = this.channels.indexOf(s);
+    if (i >= 0) this.channels.splice(i, 1, kept);
+    this.senders.delete(s.channel_id);
+    this.forgotten.add(s.channel_id);
+    clearTimeout(this.sweepTimers.get(s.channel_id));
+    this.sweepTimers.delete(s.channel_id);
+    return kept;
   }
 
-  /** Sweep `s`'s change at its moment, on this payer's timer (sweepsBy 'timer'); a failed sweep is tried again later. */
+  /**
+   * At load: change waiting to be swept is put on this payer's timers (sweepsBy 'timer'). Change found overdue (the
+   * process or page was not running at its moment) gets a fresh delay of its own over the whole window, so a restart
+   * does not sweep it together. In the app (sweepsBy 'caller'), one of the overdue, picked at random, stays due: one
+   * viewing's change per visit, not every viewing's since the last (review 2026-12-23 round 2, item 11). A record
+   * from before item 12 (the whole channel kept) is made bare first.
+   */
+  private async armSweeps() {
+    let moved = false;
+    for (const c of this.channels.filter((x) => x.state === 'change' && !bare(x) && x.change && !x.changeKeys)) {
+      try {
+        this.bareChange(c, deserializeProofs(c.change!), c.sweepAfter ?? 0);
+        moved = true;
+      } catch {
+        /* its keyset unknown to the wallet now: left as it is */
+      }
+    }
+    const now = Date.now();
+    const overdue = this.channels.filter((x) => x.state === 'change' && x.change && (x.sweepAfter ?? 0) * 1000 <= now);
+    const keep = this.opts.sweepsBy === 'caller' && overdue.length ? overdue[crypto.getRandomValues(new Uint32Array(1))[0]! % overdue.length] : undefined;
+    for (const c of overdue)
+      if (c !== keep) {
+        c.sweepAfter = Math.floor((now + this.changeDelay(deserializeProofs(c.change!))) / 1000);
+        moved = true;
+      }
+    if (moved) await this.save().catch(() => undefined);
+    if (this.opts.sweepsBy !== 'caller') for (const c of this.channels.filter((x) => x.state === 'change')) this.armSweep(c);
+  }
+
+  /** Sweep `s`'s change at its moment, on this payer's timer (sweepsBy 'timer'); a failed sweep is tried again later, and so is one that threw (a store that refused a write, say). */
   private armSweep(s: Stored, atMs = (s.sweepAfter ?? 0) * 1000) {
     if (this.opts.sweepsBy === 'caller') return;
     const id = s.channel_id;
     clearTimeout(this.sweepTimers.get(id));
+    const again = () => {
+      const c = this.channels.find((x) => x.channel_id === id && x.state === 'change');
+      if (c?.change) this.armSweep(c, Date.now() + Math.max(SWEEP_RETRY_MIN * 1000, this.changeDelay(deserializeProofs(c.change))));
+    };
     const t = setTimeout(() => {
       this.sweepTimers.delete(id);
-      void this.sweepChange(id).then(
-        (r) => {
-          if (r.done) return;
-          const c = this.channels.find((x) => x.channel_id === id && x.state === 'change');
-          if (c?.change) this.armSweep(c, Date.now() + Math.max(SWEEP_RETRY_MIN * 1000, this.changeDelay(deserializeProofs(c.change))));
-        },
-        () => undefined,
-      );
+      void this.sweepChange(id).then((r) => void (r.done || again()), again);
     }, Math.max(0, atMs - Date.now()));
     (t as { unref?: () => void }).unref?.();
     this.sweepTimers.set(id, t);
@@ -1154,26 +1229,65 @@ export class ChannelPayer {
   /** sweepChange's work, in this payer's queue. */
   private async sweepOne(s: Stored): Promise<{ returned: number; done: boolean }> {
     if (!s.change) return { returned: 0, done: true };
+    if (!s.changeKeys) {
+      // From before item 12 (see armSweeps), its keyset unknown to the wallet then.
+      if (bare(s)) return { returned: 0, done: false };
+      try {
+        s = this.bareChange(s, deserializeProofs(s.change), s.sweepAfter ?? 0);
+        await this.save();
+      } catch {
+        return { returned: 0, done: false };
+      }
+    }
     clearTimeout(this.sweepTimers.get(s.channel_id));
     this.sweepTimers.delete(s.channel_id);
     const w = this.wallet;
     const held = () => w.balance + (w.unsavedBalance ?? 0);
-    const proofs = deserializeProofs(s.change);
-    const sender = this.sender(s);
+    const proofs = deserializeProofs(s.change!);
     const before = held();
     try {
-      await w.add(await sender.sweep(w.wallet, proofs));
-    } catch {
-      // Spent already, and not by our sweep (its outputs unsigned): another tab or process with these keys swept it.
-      const states = await w.wallet.checkProofsStates(proofs).catch(() => undefined);
-      const spent = !!states?.length && states.every((x) => x.state === 'SPENT');
-      if (!spent) return { returned: 0, done: false };
-      const ours = await sender.sweptProofs(w.wallet).catch(() => null);
-      if (ours === null) return { returned: 0, done: false };
-      if (ours?.length) await w.adopt(ours);
+      // A sweep of ours that reached the mint, its answer or this record's removal lost (a crash, a page killed between
+      // the two writes): its proofs again, from the mint, perhaps spent since. Taken in only if unspent (adopt), never
+      // added as fresh (review 2026-12-23 round 2, item 4; as the settle's sweep, audit round 3, A1).
+      const swept = s.sweep_outputs ? await restoreOwnOutputs(w.wallet, s.sweep_outputs) : undefined;
+      if (swept) {
+        if (swept.length) await w.adopt(swept);
+      } else {
+        // Outputs saved for a sweep that never reached the mint are used again, unless their keyset is no longer the
+        // active one (rotated since: the mint signs nothing in it now, and never signed these): new ones, saved first.
+        let outs = s.sweep_outputs?.map((o) => OutputData.deserialize(o));
+        if (!outs || outs.some((o) => !this.activeKeyset(o.blindedMessage.id))) {
+          outs = sweepOutputsFor(w.wallet, undefined, proofs);
+          s.sweep_outputs = outs.map((o) => OutputData.serialize(o));
+          await this.save();
+        }
+        try {
+          await w.add(await sweepWithKeys(w.wallet, proofs, s.changeKeys!, outs));
+        } catch {
+          // Spent already, and not by our sweep (its outputs unsigned): another tab or process with these keys swept it.
+          const states = await w.wallet.checkProofsStates(proofs).catch(() => undefined);
+          const spent = !!states?.length && states.every((x) => x.state === 'SPENT');
+          if (!spent) return { returned: 0, done: false };
+          const ours = await restoreOwnOutputs(w.wallet, s.sweep_outputs!).catch(() => null);
+          if (ours === null) return { returned: 0, done: false };
+          if (ours?.length) await w.adopt(ours);
+        }
+      }
+    } catch (e) {
+      // (Worth nothing any more, the fee having risen above it: nothing to wait for.)
+      if (!(e instanceof SpilmanError && e.code === 'dust')) return { returned: 0, done: false };
     }
     await this.retire(s);
     return { returned: Math.max(0, held() - before), done: true };
+  }
+
+  /** Does the mint sign in keyset `id` now (as the wallet last loaded its keysets)? */
+  private activeKeyset(id: string) {
+    try {
+      return this.wallet.wallet.getKeyset(id).isActive;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -1325,11 +1439,9 @@ export class ChannelPayer {
             // From the receiver's notice, the mint has not been shown which outputs are ours: swept later, at its own
             // moment, so it does not show the mint the split right after the close (review 2026-12-23, item 6).
             if (worth && noticed && opts.only === undefined && !opts.now && this.changeDelayMax() > 0) {
-              s.state = 'change';
-              s.change = serializeProofs(proofs);
-              s.sweepAfter = Math.floor((Date.now() + this.changeDelay(proofs)) / 1000);
+              const kept = this.bareChange(s, proofs, Math.floor((Date.now() + this.changeDelay(proofs)) / 1000));
               await this.save();
-              this.armSweep(s);
+              this.armSweep(kept);
               later += sum(proofs);
               closed++;
               peers.push(s.keyServer);

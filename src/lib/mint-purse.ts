@@ -157,14 +157,18 @@ export class MintPurse {
     this.proofs = next;
   }
 
-  /** Redeem a token or proofs at this mint (one swap) into the purse. */
-  redeem(token: Parameters<Wallet['receive']>[0], privkey?: string): Promise<number> {
+  /**
+   * Redeem a token or proofs at this mint (one swap) into the purse. `income: false`: our own money coming back (a
+   * fee token taken back), not counted as earned nor written to the earnings file.
+   */
+  redeem(token: Parameters<Wallet['receive']>[0], privkey?: string, opts: { income?: boolean } = {}): Promise<number> {
     return this.serial(async () => {
       this.hooks.stats.mintRedemptions++;
       const received = await this.wallet.receive(token, privkey ? { privkey } : undefined);
       if (this.hooks.crashNow?.()) throw new Error('simulated crash after the mint answered');
       this.commit([...this.proofs, ...received]);
       const amount = sum(received);
+      if (opts.income === false) return amount;
       this.hooks.stats.earned += amount;
       await this.hooks.onRedeemed?.(received);
       return amount;

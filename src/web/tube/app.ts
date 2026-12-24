@@ -14,7 +14,7 @@ import { npubEncode } from 'nostr-tools/nip19';
 import { bytesToHex, sha256Hex } from '../../lib/iso.ts';
 import { hlsMaster, hlsPlaylist, levelCount, segmentAt, verifyManifest, type Manifest, type SignedManifest } from '../../lib/manifest.ts';
 import { ViewerWallet } from '../../lib/viewer-wallet.ts';
-import { ChannelPayer } from '../../lib/channel-payer.ts';
+import { CHANGE_LATER, ChannelPayer } from '../../lib/channel-payer.ts';
 import { CHANNEL_SEGMENTS, KeySession, type SessionEvent } from '../session.ts';
 import { payingLoader } from '../paying-loader.ts';
 import { vaultRequest } from '../vault-client.ts';
@@ -415,11 +415,14 @@ $('topup').addEventListener('click', async (e) => {
   btn.disabled = true;
   btn.textContent = vault ? 'Asking your wallet…' : 'Paying invoice…';
   try {
-    if (vault) {
-      const r = await vaultRequest(vault, { type: 'allowance', amount: 50, purpose: `${site.name}: money to watch videos with (it can spend only this)` });
-      if (!r.ok || !r.token) throw new Error(r.ok ? 'no token' : r.error);
-      await wallet.receive(r.token);
-    } else await wallet.topUp(100);
+    // A request to the mint like a viewing's: no scheduled sweep or check next to it (viewing-activity.ts).
+    await activity.during(async () => {
+      if (vault) {
+        const r = await vaultRequest(vault, { type: 'allowance', amount: 50, purpose: `${site.name}: money to watch videos with (it can spend only this)` });
+        if (!r.ok || !r.token) throw new Error(r.ok ? 'no token' : r.error);
+        await wallet!.receive(r.token);
+      } else await wallet!.topUp(100);
+    });
   } catch (err) {
     // Paid, not received yet (PaidNotReceived): kept on this device, not failed; its message says so.
     alertBar((err as Error).name === 'PaidNotReceived' ? (err as Error).message : `${vault ? 'Your wallet gave nothing' : 'Top-up failed'}: ${(err as Error).message}`);
@@ -433,17 +436,24 @@ $('topup').addEventListener('click', async (e) => {
 ($('topup') as HTMLButtonElement).disabled = false;
 $('topup').removeAttribute('title');
 if (vault) {
-  const back = h('button', { class: 'secondary', id: 'return', title: 'Hand everything this site holds back to your wallet' }, 'Return');
+  const back = h('button', { class: 'secondary', id: 'return', title: 'Hand everything this site holds back to your wallet (change still on its way back from finished videos comes here at its own moment: return it once it is here)' }, 'Return');
   $('topup').after(back);
   back.addEventListener('click', async () => {
     if (!wallet || !wallet.balance) return;
     back.disabled = true;
-    const token = await wallet.withdraw();
-    const r = await vaultRequest(vault, { type: 'deposit', token });
-    if (!r.ok) {
-      await wallet.receive(token).catch(() => undefined); // still ours: take it back
-      alertBar(`Could not return the money: ${r.error}`);
-    }
+    await activity.during(async () => {
+      const token = await wallet!.withdraw();
+      const r = await vaultRequest(vault, { type: 'deposit', token });
+      if (!r.ok) {
+        await wallet!.receive(token).catch(() => undefined); // still ours: take it back
+        alertBar(`Could not return the money: ${r.error}`);
+        return;
+      }
+      // Change waiting for its own moment is not swept for this: that would show the mint those viewings' change
+      // together, and next to this (review 2026-12-23 round 2). It comes here later; the viewer returns it then.
+      const waiting = tubeMints?.changePending ?? 0;
+      if (waiting) alertBar(`Returned. ${waiting} sat of change from finished videos is still on its way back, each part at its own moment; return it once it is here.`);
+    });
     back.disabled = false;
     refreshBalance();
   });
@@ -1482,7 +1492,7 @@ function network() {
         )
       : null,
     tubeMints && tubeMints.mints.length > 1
-      ? tubeMints.panel(() => (refreshBalance(), network()))
+      ? tubeMints.panel(() => (refreshBalance(), network()), (fn) => activity.during(fn))
       : h('p', {}, `Mint: ${config.mint} (test mint; its Lightning invoices settle themselves). Balance: ${wallet?.balance ?? '–'} sat. `, h('button', { class: 'secondary', onclick: async () => (await wallet?.clear(), refreshBalance(), network()) }, 'Empty wallet')),
     // Payments or top-ups a page left unfinished (audit Q2): they wait, as left-over channels do, until the viewer says.
     ...(tubeMints?.interrupted
@@ -1492,7 +1502,7 @@ function network() {
             { class: 'muted small' },
             `${tubeMints.interrupted} sat are set aside by a payment or top-up that was interrupted (the page went, or the mint did not answer, before its result was saved). They are not taken back by themselves: taking them back asks the mint what became of that payment, which tells the mint that whoever made it is back now.`,
           ),
-          h('button', { class: 'secondary', onclick: async () => (await tubeMints?.takeBackInterrupted(), refreshBalance(), network()) }, 'Take it back'),
+          h('button', { class: 'secondary', onclick: async () => (await activity.during(async () => tubeMints?.takeBackInterrupted()), refreshBalance(), network()) }, 'Take it back'),
         ]
       : []),
     h('h2', {}, 'Paying'),
@@ -1501,7 +1511,7 @@ function network() {
     mode(
       'channel',
       'Payment channel',
-      `(a new channel for each video, of ${CHANNEL_SEGMENTS} keys: one swap to open each, a signature per key and no mint call, closed when you leave the video, change back. Closing the tab mid-video gives what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, to the creator (and what is left in a paid seeder's channel to that seeder): taking it back later would tell the creator and the mint that the viewer of that video is back. A tab closed in the moment a video's channels are being closed (once its last key is bought, as it ends, or as you leave it here) loses their change. Far fewer mint operations, but it links what per-segment tokens do not: the key server sees one video's keys as one payer, and your pace; the mint sees each channel's funding and close, the close when you leave; each paid seeder sees your purchases from it as one payer; the relay sees a finished video's close and a closed tab's give-away alike (two copies each, answers of one size). A finished video's change comes back later, at a moment of its own (10 minutes to 12 hours after, while a page of this site is open and no video is busy), alone: swept at once, it would show the mint how many keys you bought. See GAPS V2)`,
+      `(a new channel for each video, of ${CHANNEL_SEGMENTS} keys: one swap to open each, a signature per key and no mint call, closed when you leave the video, change back. Closing the tab mid-video gives what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, to the creator (and what is left in a paid seeder's channel to that seeder): taking it back later would tell the creator and the mint that the viewer of that video is back. A tab closed in the moment a video's channels are being closed (once its last key is bought, as it ends, or as you leave it here) loses their change. Far fewer mint operations, but it links what per-segment tokens do not: the key server sees one video's keys as one payer, and your pace; the mint sees each channel's funding and close, the close when you leave; each paid seeder sees your purchases from it as one payer; the relay sees a finished video's close and a closed tab's give-away alike (two copies each, answers of one size).${CHANGE_LATER ? " A finished video's change comes back later, at a moment of its own (10 minutes to 12 hours after, while a page of this site is open and no video is busy or was in the last 10 minutes), alone: swept at once, it would show the mint how many keys you bought." : " A finished video's change comes back at once, which shows the mint how many keys you bought."} See GAPS V2)`,
     ),
     ...(channels?.list().length
       ? [
@@ -1513,7 +1523,10 @@ function network() {
               'tbody',
               {},
               channels.list().map((c) =>
-                h('tr', {}, h('td', { class: 'small mono' }, c.keyServer), h('td', { class: 'small' }, `${c.state}: paid ${c.balance} of ${c.capacity} ${c.unit}`), h('td', { class: 'small' }, `expires ${new Date(c.expiry * 1000).toLocaleTimeString()}`)),
+                c.state === 'change'
+                  ? // (Its record keeps nothing of its channel: not whose it was.)
+                    h('tr', {}, h('td', { class: 'small muted' }, 'a closed channel'), h('td', { class: 'small' }, `change: ${c.change} sat on its way back`), h('td', { class: 'small' }, `not before ${new Date((c.sweepAfter ?? 0) * 1000).toLocaleTimeString()}`))
+                  : h('tr', {}, h('td', { class: 'small mono' }, c.keyServer), h('td', { class: 'small' }, `${c.state}: paid ${c.balance} of ${c.capacity} ${c.unit}`), h('td', { class: 'small' }, `expires ${new Date(c.expiry * 1000).toLocaleTimeString()}`)),
               ),
             ),
           ),

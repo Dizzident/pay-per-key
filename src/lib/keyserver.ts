@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { appendFile, mkdir, readFile, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { P2PKBuilder, PaymentRequest, deserializeProofs, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
+import { P2PKBuilder, PaymentRequest, deserializeProofs, getDecodedToken, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { verifyEvent, type Event as NostrEvent } from 'nostr-tools/pure';
 import { acceptLockedProofs, secpPublicKey } from './locked.ts';
 import { readBytes, startChannelReceiver } from './channel-receiver.ts';
@@ -400,7 +400,22 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       if (token) log(`paid a watchtower ${amount} ${unit} to watch a channel`);
       return token;
     };
-    const watchtower = opts.channels?.watchtower && { ...opts.channels.watchtower, payFee: payTowerFee };
+    /**
+     * Take back a watchtower fee token that will not be used (its upload got no answer, and the fee has changed or
+     * the channel closed since): into the primary purse, or found spent (the tower received it). Throws if the mint
+     * cannot tell: the receiver keeps it for its next round.
+     */
+    const takeBackTowerFee = async (token: string) => {
+      try {
+        const back = await primary.redeem(token, undefined, { income: false });
+        log(`took back an unused watchtower fee (${back} ${unit})`);
+      } catch (e) {
+        const proofs = getDecodedToken(token, (await primary.wallet.keyChain.getKeysets()).map((k) => k.id)).proofs;
+        const states = await primary.wallet.checkProofsStates(proofs);
+        if (!states.length || !states.every((x) => x.state === 'SPENT')) throw e;
+      }
+    };
+    const watchtower = opts.channels?.watchtower && { ...opts.channels.watchtower, payFee: payTowerFee, takeBack: takeBackTowerFee };
     /**
      * One channel receiver per mint, each with its own tables (the primary's
      * keep the old names). Only the primary's channels are handed to the
