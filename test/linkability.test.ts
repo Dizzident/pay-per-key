@@ -55,9 +55,14 @@ import { signCloseRequest, type ChannelOffer } from '../src/lib/channel-wire.ts'
 import type { Manifest } from '../src/lib/manifest.ts';
 import { startLive } from '../src/lib/live-packager.ts';
 import { liveManifest, liveSegment, verifyLiveEntry, verifyLiveStart, type LiveWindow } from '../src/lib/live.ts';
+import { generateSecretKey } from 'nostr-tools/pure';
+import { bytesToHex } from '../src/lib/iso.ts';
+import { RelayPool } from '../src/tube/nostr.ts';
+import { startSeeder as startPaidSeeder } from '../src/tube/seeder.ts';
+import { blobHost, busyMirror } from './lib/blobs.ts';
 import {
   amountFlow, amountShape, analyse, anonymitySets, catalogue, device, learnKeysets, mintLoad, observe, predictAmounts, shape, skews, state, summarise, tampers, viewingAmounts, why,
-  type Device, type Ending, type Ev, type Sizing, type StoredChannel, type View,
+  type Device, type Ending, type Ev, type Seeded, type Sizing, type StoredChannel, type View,
 } from './linkability-model.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
@@ -112,6 +117,11 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
     /** A key server whose channels last 4 s and that never closes them (refunds after expiry). */
     let ksShort: Awaited<ReturnType<typeof startKeyServer>>;
     let files: Awaited<ReturnType<typeof startSeeder>>;
+    /** A paid seeder holding every video (src/tube/seeder.ts), copied from a free mirror that serves them by hash. */
+    let paid: Awaited<ReturnType<typeof startPaidSeeder>> | undefined;
+    let blobs: Awaited<ReturnType<typeof blobHost>> | undefined;
+    /** A free mirror that answers busy to everything. */
+    let busy: Awaited<ReturnType<typeof busyMirror>> | undefined;
     let tower: Awaited<ReturnType<typeof startWatchtower>>;
     /** A site that refers viewers (10% commission): what it serves them, and what the key server tells it it is owed. */
     let site: { url: string; close: () => Promise<void> };
@@ -150,6 +160,17 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
       observe(MINT, 'mint');
       for (const k of [ks, ksCloser, ksShort]) observe(k.url, 'ks');
       observe(tower.url, 'tower');
+      if (kind !== 'two keysets') {
+        blobs = await blobHost(videos);
+        busy = await busyMirror();
+        paid = await startPaidSeeder({
+          name: 'Seeder', dir: join(root, 'paid-seeder'), nostrSk: bytesToHex(generateSecretKey()), channelSk: newSecpKey().sk, mintUrl: MINT,
+          price: 1, relays: new RelayPool([]), seedOnDemand: false, idleSec: 3600, checkMs: 3_600_000, ohttp: false, log: log('seeder'),
+        });
+        for (const v of videos) await paid.seed(blobs.manifestSha(v), [blobs.url]);
+        await until(() => paid!.stats.fetched === videos.length, 60_000, () => 'the paid seeder did not copy every video');
+        observe(paid.url, 'seeder');
+      }
       // The creator allows sites 10% on every video.
       for (const v of videos) await writeFile(join(root, 'private', v.contentId, 'terms.json'), JSON.stringify({ commission: { max: 10 } }));
       // The site: its pages (the viewer loads one at each visit), and its own look at what it is owed (POST /poll).
@@ -164,6 +185,9 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
     });
     after(async () => {
       for (const k of [ks, ksCloser, ksShort]) await k.close();
+      await paid?.close();
+      await blobs?.close();
+      await busy?.close();
       await files.close();
       await site.close();
       await tower.close();
@@ -174,19 +198,24 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
     /** The video as sold by another of our key servers (same keys, same files). */
     const at = (v: PackageResult, server: { url: string }): PackageResult => ({ ...v, signed: { ...v.signed, manifest: { ...v.signed.manifest, keyServer: server.url } as Manifest } });
 
-    interface WatchOpts { keys?: number; settle?: boolean; scope?: string; budget?: number; ahead?: number; mode?: 'online' | 'channel' | 'locked'; viaSite?: boolean }
+    /** `seeded`: every free mirror is busy, and the segments are bought from the paid seeder (in `online` mode, with a token each). */
+    interface WatchOpts { keys?: number; settle?: boolean; scope?: string; budget?: number; ahead?: number; mode?: 'online' | 'channel' | 'locked'; viaSite?: boolean; seeded?: boolean }
     /** Watch a video's first `keys` keys as the app does; `settle`: the viewing ends (video ended, or the viewer left the page in the app). */
     async function watch(d: Device, tag: string, v: PackageResult, o: WatchOpts = {}) {
       const mode = o.mode ?? 'channel';
+      const m = v.signed.manifest;
+      // As the app builds a session: seeders as offered, the channel payer in every mode; token-paid seeders on.
+      const seeded = o.seeded && { sources: (i: number) => [`${busy!.url}/${m.segments[i]!.cipherSha256}`], seeders: () => [{ url: paid!.url, price: 1 }], seedPayer: d.payer(), seedTokens: true };
       return d.run(tag, async () => {
         // Through the site: the viewer loads its page, and every key request names it (10% commission).
         if (o.viaSite) void (await fetch(`${site.url}/`)).body?.cancel();
-        const s = new KeySession(v.signed.manifest, manifestUrl(v), d.wallet, { budget: o.budget ?? 100, mode, channels: d.payer(), aheadSegments: o.ahead, onEvent: () => undefined, channelScope: o.scope, ...(o.viaSite && { referral: { pubkey: SITE, percent: 10 } }) });
+        const s = new KeySession(m, manifestUrl(v), d.wallet, { budget: o.budget ?? 100, mode, channels: d.payer(), aheadSegments: o.ahead, onEvent: () => undefined, channelScope: o.scope, ...(o.viaSite && { referral: { pubkey: SITE, percent: 10 } }), ...seeded });
         // Not settled here: the viewing is live (its Web Lock held) until the page goes, at the next reload.
         d.onPageGone(() => s.pageGone());
-        const n = o.keys ?? v.signed.manifest.segments.length;
+        const n = o.keys ?? m.segments.length;
         for (let i = 0; i < n; i++) await s.buyKey(i);
         assert.equal(s.keys.size, n);
+        if (o.seeded) assert.equal(s.bandwidth, n, 'every segment bought from the seeder');
         // A wallet short of a whole channel paid per key (ShortOfFunds): nothing to close.
         if (o.settle && mode === 'channel') assert.equal((await d.payer().settle(v.signed.manifest.keyServer, { scope: s.scope })).closed, s.channelRefused ? 0 : 1, 'its channel closed and the change swept');
         return s;
@@ -307,6 +336,32 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           await watch(me, 'B', videos[1]!, { mode: 'online' });
         }, { crowdMode: 'online', skew: 23_000 });
         assert.deepEqual(r, none);
+      });
+
+      // ---------------------------------------------------------------- token-paid seeders (docs/SEEDING.md)
+
+      /** Every observer of a viewing whose bytes come from a paid seeder, alone and together. */
+      const SEED_VIEWS: View[] = ['ks', 'seeder', 'mint', 'ks+seeder', 'ks+mint', 'seeder+mint', 'ks+seeder+mint'];
+      const noneSeen = Object.fromEntries(SEED_VIEWS.map((v) => [v, []]));
+      it('online, every free mirror busy: segments bought from a paid seeder with a fresh token each (keys as always): links nothing more than online with free mirrors, for the key server, the seeder, the mint, or any of them together', async () => {
+        const sold = paid!.stats.tokenPayments;
+        const { r, me } = await scenario('online, seeder paid by token', async (me) => {
+          await watch(me, 'A', videos[0]!, { mode: 'online', seeded: true });
+          await watch(me, 'B', videos[1]!, { mode: 'online', seeded: true });
+          // And one from free mirrors, as before.
+          await watch(me, 'C', videos[2]!, { mode: 'online', keys: 3 });
+        }, { crowdView: (d) => watch(d, 'A', videos[0]!, { mode: 'online', seeded: d.name === 'c1' }), views: SEED_VIEWS });
+        assert.equal(paid!.stats.tokenPayments - sold, 4 + 4 + 4, 'the seeder sold 12 segments for tokens (4 to a viewer in the crowd, 8 to the device under test)');
+        assert.equal(me.store.ever.size, 0, 'no channel was ever opened (review R4)');
+        assert.deepEqual(r, noneSeen);
+      });
+
+      it('online, from a seeder by token, from a device whose clock is 23 s fast: still nothing', async () => {
+        const { r } = await scenario('online, seeder paid by token, clock 23 s fast', async (me) => {
+          await watch(me, 'A', videos[0]!, { mode: 'online', seeded: true });
+          await watch(me, 'B', videos[1]!, { mode: 'online', seeded: true });
+        }, { crowdView: (d) => watch(d, 'A', videos[0]!, { mode: 'online', seeded: true }), skew: 23_000, views: SEED_VIEWS });
+        assert.deepEqual(r, noneSeen);
       });
 
       it("a channel per creator, reused (as V2 describes): the key server links the two viewings, and so do the key server and mint together", async () => {
@@ -753,9 +808,12 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         const rules = await mintRules();
         const sizing = appSizing();
         const D = videos[3]!; // 20 keys at 2 sat: two channels
-        const plan: { tag: string; v: PackageResult; mode: 'online' | 'channel'; keys: number; end: Ending }[] = [
+        const plan: { tag: string; v: PackageResult; mode: 'online' | 'channel'; keys: number; end: Ending; seeded?: boolean }[] = [
           { tag: 'onA', v: videos[0]!, mode: 'online', keys: 4, end: 'end' },
           { tag: 'onD', v: D, mode: 'online', keys: 7, end: 'left' },
+          // Every free mirror busy: each segment from the paid seeder (1 sat) for a token, beside each key's token.
+          { tag: 'onSeedA', v: videos[0]!, mode: 'online', keys: 4, end: 'end', seeded: true },
+          { tag: 'onSeedD', v: D, mode: 'online', keys: 7, end: 'left', seeded: true },
           { tag: 'endA', v: videos[0]!, mode: 'channel', keys: 4, end: 'end' },
           { tag: 'endD', v: D, mode: 'channel', keys: 20, end: 'end' },
           { tag: 'leftC', v: videos[2]!, mode: 'channel', keys: 3, end: 'left' },
@@ -769,7 +827,7 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         let ended = 0;
         const { r, events: evs } = await scenario('amounts: recorded viewings', async (me) => {
           for (const p of plan) {
-            const s = await watch(me, p.tag, p.v, { mode: p.mode, keys: p.keys });
+            const s = await watch(me, p.tag, p.v, { mode: p.mode, keys: p.keys, seeded: p.seeded });
             if (p.mode !== 'channel') continue;
             if (p.end === 'given') await giveAway(me, p.tag, s);
             else await me.run(p.tag, () => s.settleChannels());
@@ -782,10 +840,11 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         for (const p of plan) {
           const seen = viewingAmounts(whileEnding, p.tag);
           console.log(`    ${p.tag.padEnd(7)} ${seen.join(' | ')}`);
-          assert.deepEqual(seen, predictAmounts(p.mode, videoOf(p.v), p.keys, p.end, rules, sizing), `${p.tag}: what the mint saw while the viewing ended`);
+          const seeder = p.seeded ? { price: 1, segments: p.keys } : undefined;
+          assert.deepEqual(seen, predictAmounts(p.mode, videoOf(p.v), p.keys, p.end, rules, sizing, { seeder }), `${p.tag}: what the mint saw while the viewing ended`);
           const eventually = viewingAmounts(evs, p.tag);
           if (p.end === 'given') console.log(`    ${''.padEnd(7)} with the key server's later closes: ${eventually.join(' | ')}`);
-          assert.deepEqual(eventually, predictAmounts(p.mode, videoOf(p.v), p.keys, p.end, rules, sizing, { later: true }), `${p.tag}: what the mint saw, the key server's later closes included (what the catalogue counts)`);
+          assert.deepEqual(eventually, predictAmounts(p.mode, videoOf(p.v), p.keys, p.end, rules, sizing, { later: true, seeder }), `${p.tag}: what the mint saw, the key server's later closes included (what the catalogue counts)`);
         }
         assert.deepEqual(r, none, `links: ${JSON.stringify(r)}`);
       });
@@ -913,6 +972,28 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
             for (const t of ['A', 'B']) assert.ok(like(me, t) >= leastAlike(t), `(c) ${t}: its whole viewing is less like the others' than any ordinary viewer's`);
           });
 
+        it("amounts (a), token-paid seeders: over the catalogue, an online viewing that bought segments from a paid seeder with tokens is narrowed no more by what it pays than one served by free mirrors, even by a mint that tells the seeder's redemptions from the key server's", async () => {
+          const rules = await mintRules();
+          const cat = catalogue();
+          const lines: string[] = [];
+          const worse: Record<string, number> = {};
+          for (const end of ['end', 'left', 'given'] as const) {
+            const online = anonymitySets(cat, 'online', end, rules, appSizing());
+            await breathe();
+            lines.push(row(`online, free mirrors, ${end}`, online));
+            const total = online.weights.reduce((t, w) => t + w, 0);
+            for (const seeded of [{ price: 1, share: 1 }, { price: 1, share: 0.5 }, { price: 3, share: 1 }] satisfies Seeded[]) {
+              const x = anonymitySets(cat, 'online', end, rules, appSizing(), seeded);
+              await breathe();
+              lines.push(row(`  + seeder at ${seeded.price} sat, ${seeded.share * 100}% of segments`, x));
+              const share = (narrower: (i: number) => boolean) => Math.round((1000 * online.weights.reduce((t, w, i) => t + (narrower(i) ? w : 0), 0)) / total) / 10;
+              worse[`${end}, ${seeded.price} sat, ${seeded.share}`] = Math.max(share((i) => x.perUnit[i]! < online.perUnit[i]!), share((i) => x.grouped[i]! < online.grouped[i]!));
+            }
+          }
+          console.log(`    anonymity sets with token-paid seeders (videos of 10,000 the mint cannot tell apart):\n${lines.join('\n')}`);
+          assert.deepEqual(Object.values(worse).filter((w) => w > 0), [], `narrower than online with free mirrors, % of viewings: ${JSON.stringify(worse)}`);
+        });
+
         it(
           "amounts (a), open: request by request, a channel that ends below its capacity shows the mint something of how many keys it sold (its close; no longer the key server's sweep)",
           { todo: 'inherent to closing at the balance: hidden only by paying up to the capacity, or by a mint that hides amounts. Since 2026-12-23 the key server sweeps later, so only the close shows it, split into outputs with the change' },
@@ -986,7 +1067,7 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
       });
 
     after(() => {
-      const rows = Object.entries(results).map(([k, r]) => `  ${k.padEnd(46)} ${VIEWS.map((v) => `${v}: ${(r[v] ?? []).join(',') || 'none'}`).join('; ')}`);
+      const rows = Object.entries(results).map(([k, r]) => `  ${k.padEnd(46)} ${Object.keys(r).map((v) => `${v}: ${(r[v] ?? []).join(',') || 'none'}`).join('; ')}`);
       console.log(`\n  ${MINT}${kind === 'plain' ? '' : ` (${kind})`}: cross-activity links per observer:\n${rows.join('\n')}`);
       if (Object.keys(loads).length) console.log(`\n  mint requests per viewing:\n${Object.entries(loads).filter(([, n]) => n.viewerSwaps + n.serviceSwaps + n.restores + n.checks > 0).map(([k, n]) => `  ${k.padEnd(48)} ${JSON.stringify(n)}`).join('\n')}`);
     });

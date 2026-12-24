@@ -157,7 +157,7 @@ How publishing and discovery work, and the limitations, are in [docs/TUBE.md](do
 | `src/cli/tube-demo.ts`, `tube-publish.ts`, `tube-backup.ts` | Run the demo network; publish a video to it; back it up, watch it, restore it |
 | `scripts/channel-smoke.ts` | Browser walk-through of channel payments: a viewer, and prepaying and leaving early, a site sponsoring through its channel (15 checks) |
 | `scripts/measure-channels.ts` | An hour of channel payments on the sat and msat mints, per-payment CPU, state size, projection to a billion viewers |
-| `scripts/seed-smoke.ts` | Browser walk-through of paid seeding: busy mirrors, a wanted note, seeders coming in, paid playback (13 checks) |
+| `scripts/seed-smoke.ts` | Browser walk-through of paid seeding: busy mirrors, a wanted note, seeders coming in, paid playback (13 checks); `--online`: a Per-segment viewer pays seeders a fresh token per segment, no channel |
 | `scripts/swarm-sim.ts` | A wave of demand against a small free mirror and six seeders (`--fake`: a flood of fake demand) |
 | `src/tube/discovery.ts`, `curation.ts`, `curator.ts`, `search-index.ts`, `src/web/tube/discover-ui.ts`, `local-state.ts`, `src/cli/tube-curate.ts` | Discovery without surveillance: recommendations ranked in the browser from fixed requests, curators' NIP-51 lists (and their commission), search on the device, local-only history; `scripts/discovery-privacy-check.ts` records the app's requests in a browser |
 | `src/lib/pow.ts`, `src/tube/demand.ts`, `src/web/tube/pow-client.ts`, `scripts/pow-bench.ts` | Against spam and fake demand: NIP-13 checks and mining; how seeders weigh wanted notes; mining in Web Workers and filtering comments in the app; mining speed in Node and a browser |

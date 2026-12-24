@@ -131,6 +131,13 @@ const store = {
     localStorage.setItem(`tube:${k}`, JSON.stringify(v));
   },
 };
+/**
+ * Token-paid seeders in "Per segment" mode (docs/SEEDING.md): off unless the viewer turns them on. They link no two
+ * viewings (test/linkability.test.ts), but the mint sees a seeder take the viewer's token a moment after it is made,
+ * so it learns that the viewing bought bytes from that seeder, whose public offers name the few videos it holds: free
+ * mirrors show the mint nothing. Privacy first: the default stays the most private.
+ */
+const SEED_TOKENS_DEFAULT = false;
 const settings = {
   disabledRelays: new Set(store.get<string[]>('disabledRelays', [])),
   disabledMirrors: new Set(store.get<string[]>('disabledMirrors', [])),
@@ -142,6 +149,8 @@ const settings = {
   ahead: store.get<number>('ahead', 1),
   /** Buy encrypted bytes from paid seeders when no free mirror can serve them. */
   seeders: store.get<boolean>('seeders', true),
+  /** "Per segment" mode: pay seeders a fresh token per segment (docs/SEEDING.md: what it shows the mint). */
+  seedTokens: store.get<boolean>('seedTokens', SEED_TOKENS_DEFAULT),
   /** Opt-in: keep channels given away at pagehide, and check later (alone, at random moments) that the give-away arrived. */
   checkGiven: store.get<boolean>('checkGiven', false),
 };
@@ -183,6 +192,7 @@ function saveSettings() {
   store.set('budget', settings.budget);
   store.set('ahead', settings.ahead);
   store.set('seeders', settings.seeders);
+  store.set('seedTokens', settings.seedTokens);
   store.set('checkGiven', settings.checkGiven);
 }
 
@@ -907,7 +917,7 @@ async function watch(pk: string, d: string, live = false) {
       }
       if (e.state === 'verified') addLog(`segment ${e.index}: ${e.detail?.startsWith('paid by') ? e.detail : `you paid ${e.detail}`}, key verified (${e.ms?.toFixed(0)} ms)`, 'ok');
       if (e.state === 'failed') addLog(`segment ${e.index}: ${e.detail}`, 'bad');
-      if (e.state === 'fetching' && e.detail) status.textContent = `Buffering segment ${e.index}: ${e.detail}. Waiting for a seeder…`;
+      if (e.state === 'fetching' && e.detail) status.textContent = `Buffering segment ${e.index}: ${e.detail}. Waiting for a free mirror${settings.seeders && (mode === 'channel' || (mode === 'online' && settings.seedTokens)) ? ' or a seeder' : ''}…`;
     } else if (e.type === 'busy') {
       announceDemand();
     } else if (e.type === 'mirror') {
@@ -921,7 +931,7 @@ async function watch(pk: string, d: string, live = false) {
         if (!(e.busy && s.refused > 1)) addLog(`segment ${e.index}: ${mirrorName(e.url)} refused (${e.detail}); trying the next source`, 'bad'); // busy: said once
       }
       mirrorStats.set(b, s);
-      if (e.ok) addLog(`segment ${e.index}: encrypted bytes from ${mirrorName(e.url)}${e.paid ? `, bought for ${e.paid} sat by channel signature` : ''}, hash ok`, e.paid ? 'ok' : '');
+      if (e.ok) addLog(`segment ${e.index}: encrypted bytes from ${mirrorName(e.url)}${e.paid ? `, bought for ${e.paid} sat ${e.how === 'token' ? 'with a fresh ecash token' : 'by channel signature'}` : ''}, hash ok`, e.paid ? 'ok' : '');
     } else if (e.type === 'sponsor-declined') {
       addLog(`${site.name} stopped paying (${e.reason}); you pay from here`, 'bad');
       status.textContent = `${site.name} stopped paying: ${e.reason}. Your wallet pays from here.`;
@@ -1009,6 +1019,7 @@ async function watch(pk: string, d: string, live = false) {
     sources,
     seeders: seederList,
     seedPayer: channels,
+    seedTokens: settings.seedTokens,
     referral: terms.percent > 0 ? { pubkey: terms.pubkey, percent: terms.percent } : undefined,
     sponsor: sponsored
       ? async (index) => {
@@ -1388,8 +1399,19 @@ function network() {
       'label',
       { class: 'radio' },
       h('input', { type: 'checkbox', checked: settings.seeders, onchange: (e: Event) => ((settings.seeders = (e.target as HTMLInputElement).checked), saveSettings()) }),
-      ' Buy from paid seeders when no free mirror can serve a segment (payment-channel mode only) ',
-      h('span', { class: 'muted small' }, `(seeders take only payment channels, so only in payment-channel mode: a channel per seeder per video, and each seeder sees your purchases from it as one payer; closing the tab mid-video gives what is left in it, up to ${CHANNEL_SEGMENTS} segments’ worth, to that seeder. Their bytes are checked like any mirror’s. When free mirrors are busy you post an anonymous “wanted” note, and seeders come in for videos in demand)`),
+      ' Buy from paid seeders when no free mirror can serve a segment ',
+      h('span', { class: 'muted small' }, `(in payment-channel mode, by channel: a channel per seeder per video, and each seeder sees your purchases from it as one payer; closing the tab mid-video gives what is left in it, up to ${CHANNEL_SEGMENTS} segments’ worth, to that seeder. In Per-segment mode, only with the option below. Their bytes are checked like any mirror’s. When free mirrors are busy you post an anonymous “wanted” note, and seeders come in for videos in demand)`),
+    ),
+    h(
+      'label',
+      { class: 'radio' },
+      h('input', { type: 'checkbox', checked: settings.seedTokens, onchange: (e: Event) => ((settings.seedTokens = (e.target as HTMLInputElement).checked), saveSettings()) }),
+      ' In Per-segment mode too: pay a seeder a fresh ecash token for each segment ',
+      h(
+        'span',
+        { class: 'muted small' },
+        '(off unless you turn it on. No payment channel, and nothing links one viewing to another, but the mint sees the seeder redeem your token a moment after you make it: it learns that this viewing bought bytes from that seeder, and seeders’ offers are public, so that narrows the video to the few that seeder holds. Free mirrors show the mint nothing. While free mirrors are busy, having it on also sets you apart from viewers who left it off. Cost: the seeder’s price, plus the mint’s fee for redeeming each token, which you pay on top (1 sat on this test mint), plus often a swap to make the token: about 2.7 sat for a 1-sat segment here, as for a key. Off: a video whose free mirrors are all busy waits for one)',
+      ),
     ),
     seenSeeders.size
       ? h(
@@ -1433,7 +1455,7 @@ function network() {
         ]
       : []),
     h('h2', {}, 'Paying'),
-    mode('online', 'Per segment', '(a fresh ecash token for each key; it opens no payment channel, so no paid seeder: when every free mirror is busy, a video waits for one)'),
+    mode('online', 'Per segment', '(a fresh ecash token for each key, and never a payment channel. When every free mirror is busy, a video waits for one; with “In Per-segment mode too” under Paid seeders, it buys that segment from a paid seeder with a fresh token as well, about 2.7 sat for a 1-sat segment on this mint, and the mint then learns which seeder you bought from)'),
     mode('locked', 'Prepaid batch', '(one swap up front, locked to the creator; fewer fees, but unused keys stay locked for an hour)'),
     mode(
       'channel',

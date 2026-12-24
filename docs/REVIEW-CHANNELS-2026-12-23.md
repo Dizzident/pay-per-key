@@ -374,6 +374,7 @@ Every finding R1 to R10 is fixed. `test/review-channels.test.ts` passes 13 of 13
 **Costs of these fixes, for the owner:**
 
 - **R4:** a default-mode viewer can no longer buy from paid seeders. With every free mirror busy, the video waits. Token-paid seeders would restore this without a channel.
+  - **Built (2026-12-23, branch `tseed`):** seeders also take a fresh token per segment, and a default-mode viewer can buy from them that way, never by channel (SEEDING.md, "Token-paid seeders"). R4's test is unchanged and passes. It links no two activities for any observer or pair, and amounts narrow no video more. But the mint learns which seeder a viewing bought from, and seeders' offers name the few videos they hold, so it is **opt-in** ("In Per-segment mode too", off by default), and its label says so.
 - **R9:** a wallet that can fund one channel but not the whole viewing pays per key, with more fees, so it watches less. In the test: 11 keys, not 17 or more.
 - **R2:** a key server offering a lifetime under 2 minutes makes each key cost a channel's open and close.
 

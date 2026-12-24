@@ -2,7 +2,7 @@ import { createServer, type Server } from 'node:http';
 import { mkdir, readFile, rm, writeFile, appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { serializeProofs } from '@cashu/cashu-ts';
+import { PaymentRequest, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { startChannelReceiver, type ChannelStats } from '../lib/channel-receiver.ts';
 import { ChannelPayer } from '../lib/channel-payer.ts';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
@@ -122,6 +122,10 @@ export interface SeederStats extends ChannelStats {
   segmentsBought: number;
   /** Requests refused for want of payment. */
   unpaid: number;
+  /** Segments sold for a fresh ecash token, redeemed at the mint before serving (included in segmentsSold). */
+  tokenPayments: number;
+  /** Tokens refused: another mint or unit, too little after the mint's fee, malformed, or refused by the mint (spent already). */
+  tokensRefused: number;
   busy: number;
   earned: number;
   dropped: number;
@@ -132,7 +136,8 @@ export interface SeederStats extends ChannelStats {
  * (viewers whose free mirrors are busy), fetches the video's encrypted
  * segments when demand passes a threshold, checks every byte against the
  * creator's signed manifest, announces an offer, and sells the segments per
- * request over payment channels. When a video stops selling, the seeder drops
+ * request, over payment channels or for a fresh ecash token each (redeemed at
+ * the mint before it serves). When a video stops selling, the seeder drops
  * it and its offer lapses: supply follows demand. Notes count only with
  * proof of work, and only sales keep a video (demand.ts, GAPS D8).
  *
@@ -170,6 +175,8 @@ export async function startSeeder(o: SeederOptions) {
     spentUpstream: 0,
     segmentsBought: 0,
     unpaid: 0,
+    tokenPayments: 0,
+    tokensRefused: 0,
     busy: 0,
     earned: 0,
     dropped: 0,
@@ -232,6 +239,8 @@ export async function startSeeder(o: SeederOptions) {
     if (t !== windowStart) [windowStart, inWindow] = [t, 0];
     return ++inWindow > o.perSecond;
   };
+  /** Its capacity for this second is used up (asked by a free check, which does not count against it). */
+  const busyNow = () => !!o.perSecond && Math.floor(Date.now() / 1000) === windowStart && inWindow >= o.perSecond;
   /** Price per segment now; it moves with demand (see priceCeiling). */
   let price = o.price;
   /** The price before the last change, accepted until `until` (ms). */
@@ -253,6 +262,54 @@ export async function startSeeder(o: SeederOptions) {
   }
 
   const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+
+  /**
+   * A segment paid with a fresh ecash token (`X-Cashu`, NUT-24 style), as the
+   * key server takes them in `online` mode: at our mint and unit, worth the
+   * price after the mint's fee for taking it in (or the price before a change,
+   * within its grace period), and redeemed at the mint before anything is
+   * served, so a token spent already (a replay, the same token sent twice at
+   * once, a double spend) is refused by the mint. It goes in through the same
+   * deterministic wallet as channel earnings: a crash between the mint's
+   * answer and saving loses nothing. Nothing of the token is kept: no list of
+   * tokens or proofs seen, no log line; only the counts in `stats`.
+   */
+  async function takeToken(token: string): Promise<{ charge: number } | { error: string }> {
+    const refuse = (error: string) => (stats.tokensRefused++, { error });
+    let proofs: Proof[];
+    try {
+      const meta = getTokenMetadata(token);
+      if (meta.mint.replace(/\/+$/, '') !== o.mintUrl.replace(/\/+$/, '')) return refuse(`token from another mint (this seeder takes ${o.mintUrl})`);
+      if ((meta.unit ?? 'sat') !== unit) return refuse(`token in another unit (this seeder takes ${unit})`);
+      proofs = collector.decodeToken(token).proofs;
+    } catch {
+      return refuse('malformed token');
+    }
+    const fee = collector.getFeesForProofs(proofs).toNumber();
+    const net = proofs.reduce((t, p) => t + p.amount.toNumber(), 0) - fee;
+    // Paid at the price it last saw advertised, within the grace period after a change (as for channels).
+    const charge = net >= price ? price : Date.now() < previous.until && net >= previous.price ? previous.price : undefined;
+    if (charge === undefined) return refuse(`insufficient: ${price} ${unit} per segment after the mint's fee of ${fee} for taking the token in`);
+    const run = collecting.then(async () => {
+      stats.mintRedemptions++;
+      const got = await collector.receive(token);
+      await vw.add(got); // earnings become working capital
+      dw.markSaved();
+      return got;
+    });
+    collecting = run.catch(() => undefined);
+    let got: Proof[];
+    try {
+      got = await run;
+    } catch (e) {
+      return refuse(`payment rejected: ${(e as Error).message}`);
+    }
+    const n = got.reduce((t, p) => t + p.amount.toNumber(), 0);
+    stats.earned += n;
+    stats.tokenPayments++;
+    if (o.earningsFile) await appendFile(o.earningsFile, JSON.stringify(serializeProofs(got)) + '\n', { mode: 0o600 });
+    return { charge };
+  }
 
   /** Other seeders' live offers for a video, cheapest first. */
   async function upstreamOffers(manifestSha: string) {
@@ -465,9 +522,9 @@ export async function startSeeder(o: SeederOptions) {
   const server: Server = createServer(work.serve(async (req, res) => {
     const headers: Record<string, string> = {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Headers': 'X-PPK-Channel, X-PPK-Bid, Content-Type',
+      'Access-Control-Allow-Headers': 'X-PPK-Channel, X-Cashu, X-PPK-Bid, Content-Type',
       'Access-Control-Allow-Methods': 'GET, PUT, POST, OPTIONS',
-      'Access-Control-Expose-Headers': 'X-Reason, X-PPK-Channels, X-PPK-Price',
+      'Access-Control-Expose-Headers': 'X-Reason, X-PPK-Channels, X-PPK-Price, X-Cashu',
     };
     // Nothing leaves before the state it depends on is on disk (group commit, src/lib/state-db.ts).
     const send = async (status: number, body: string | Uint8Array, h: Record<string, string> = {}) => {
@@ -494,25 +551,42 @@ export async function startSeeder(o: SeederOptions) {
         // The manifest is free (it is small and lets the viewer check everything else).
         if (sha === v.manifestSha256) return send(200, bytes, { 'Content-Type': 'application/json' });
         const header = req.headers['x-ppk-channel'];
-        if (typeof header === 'string' && overCapacity()) {
-          // Refused before the payment is looked at: the payer takes it back.
+        const cashu = req.headers['x-cashu'];
+        const token = typeof header !== 'string' && typeof cashu === 'string' && cashu ? cashu : undefined;
+        if ((typeof header === 'string' || token) && overCapacity()) {
+          // Refused before the payment is looked at: the payer takes it back (a token is not redeemed).
           stats.busy++;
           return send(503, 'busy: over upload capacity');
         }
-        if (typeof header !== 'string') {
+        if (typeof header !== 'string' && !token) {
+          // The free check: busy says so (it counts nothing against the capacity), so no payment is made in vain.
+          if (busyNow()) {
+            stats.busy++;
+            return send(503, 'busy: over upload capacity');
+          }
           stats.unpaid++;
-          return send(402, `payment required: ${price} ${unit} per segment, by payment channel`, { 'X-PPK-Channels': '/channel/info', 'X-PPK-Price': `${price} ${unit}` });
+          // What to pay: a channel payment, or a fresh token for the price (a NUT-18 request, as the key server's).
+          const request = new PaymentRequest(undefined, undefined, price, unit, [o.mintUrl], undefined, true);
+          return send(402, `payment required: ${price} ${unit} per segment, by payment channel or a fresh ecash token`, { 'X-Cashu': request.toEncodedCreqA(), 'X-PPK-Channels': '/channel/info', 'X-PPK-Price': `${price} ${unit}` });
         }
         let charge = price;
-        let paid = await receiver.pay(header, path, sha, charge);
-        if (paid.error?.startsWith('balance must cover') && Date.now() < previous.until && previous.price < price) {
-          charge = previous.price; // paid at the price it last saw advertised
-          paid = await receiver.pay(header, path, sha, charge);
+        let retry = false;
+        if (token) {
+          const took = await takeToken(token);
+          if ('error' in took) return send(400, took.error);
+          charge = took.charge;
+        } else {
+          let paid = await receiver.pay(header as string, path, sha, charge);
+          if (paid.error?.startsWith('balance must cover') && Date.now() < previous.until && previous.price < price) {
+            charge = previous.price; // paid at the price it last saw advertised
+            paid = await receiver.pay(header as string, path, sha, charge);
+          }
+          if (paid.error !== undefined) return send(400, paid.error);
+          retry = paid.retry;
         }
-        if (paid.error !== undefined) return send(400, paid.error);
         stats.bytesServed += bytes.length;
-        // An exact retry of the latest payment (its answer was lost) gets the bytes again, and is not a sale.
-        if (!paid.retry) {
+        // An exact retry of the latest channel payment (its answer was lost) gets the bytes again, and is not a sale.
+        if (!retry) {
           stats.segmentsSold++;
           v.sales++;
           v.earned += charge;
