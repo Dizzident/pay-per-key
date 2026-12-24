@@ -134,6 +134,46 @@ export interface QueryResult {
   more?: boolean;
 }
 
+/** What a query may ask besides its filters (RelayPool.query). */
+export interface QueryOptions {
+  /** Through OHTTP only, where an answer is one size (ObliviousRelayPool): up to this many pages per relay. */
+  pages?: number;
+  /**
+   * A lookup that follows the read (its authors' names): called once, as soon
+   * as every relay's first answer is in and before any of it is checked, with
+   * the authors of the events in them as they came, newest first. Checking
+   * waits until the promise it returns settles, so the lookup leaves at the
+   * same time whatever the answers hold (review-dec4 cross-check). They are
+   * unchecked: anyone can be among them (as anyone can sign an event from a
+   * fresh key), so good for a lookup, not for what is shown. (Over WebSocket,
+   * where events are checked as they come, the checked events' authors, once
+   * the read is done.)
+   */
+  onAuthors?: (authors: string[]) => Promise<unknown> | void;
+}
+
+/** The authors of these events as they came (unchecked: anything with a hex pubkey), newest first. */
+export function authorsOf(events: unknown[]): string[] {
+  const out: { pubkey: string; at: number }[] = [];
+  for (const x of events) {
+    const e = (x && typeof x === 'object' ? x : {}) as { pubkey?: unknown; created_at?: unknown };
+    if (typeof e.pubkey === 'string' && /^[0-9a-f]{64}$/.test(e.pubkey)) out.push({ pubkey: e.pubkey, at: Number.isSafeInteger(e.created_at) ? (e.created_at as number) : 0 });
+  }
+  return out.sort((a, b) => b.at - a.at).map((e) => e.pubkey);
+}
+
+/** Calls a QueryOptions.onAuthors: settles once its lookup has, never throws. */
+export function lookupOf(onAuthors: NonNullable<QueryOptions['onAuthors']>, authors: string[]): Promise<void> {
+  try {
+    return Promise.resolve(onAuthors(authors)).then(
+      () => undefined,
+      () => undefined,
+    );
+  } catch {
+    return Promise.resolve();
+  }
+}
+
 type Listener = (msg: unknown[]) => void;
 
 /**
@@ -204,9 +244,9 @@ export class RelayPool {
 
   /**
    * Ask every relay, wait for each one's end-of-stored-events (or a timeout), merge and verify.
-   * (`pages`: through OHTTP only, where an answer is one size: ObliviousRelayPool.)
+   * (QueryOptions: `pages`, through OHTTP only; `onAuthors`, a lookup that follows.)
    */
-  async query(filters: Filter[], timeoutMs = 4000, _opts: { pages?: number } = {}): Promise<QueryResult> {
+  async query(filters: Filter[], timeoutMs = 4000, opts: QueryOptions = {}): Promise<QueryResult> {
     const byId = new Map<string, NostrEvent>();
     const seenOn = new Map<string, string[]>();
     const errors = new Map<string, string>();
@@ -246,8 +286,9 @@ export class RelayPool {
       }),
     );
     // Relays that ignore NIP-50 return everything: apply the search here too.
-    const events = [...byId.values()].filter((ev) => filters.some((f) => matchFilter(f, ev)));
-    return { events: newestVersions(events).sort((a, b) => b.created_at - a.created_at), seenOn, errors };
+    const events = newestVersions([...byId.values()].filter((ev) => filters.some((f) => matchFilter(f, ev)))).sort((a, b) => b.created_at - a.created_at);
+    if (opts.onAuthors) await lookupOf(opts.onAuthors, authorsOf(events));
+    return { events, seenOn, errors };
   }
 
   /** Send an event to every relay; returns each relay's OK / refusal message. */

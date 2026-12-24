@@ -32,7 +32,7 @@ import { startOhttpRelay } from '../src/lib/ohttp-relay.ts';
 import { GATEWAY_PATH, OhttpClient } from '../src/lib/ohttp.ts';
 import { KIND, PPK_TAG, RelayPool, pubkeyOf, sign } from '../src/tube/nostr.ts';
 import { startRelay } from '../src/tube/relay.ts';
-import { startNostrGateway } from '../src/tube/nostr-gateway.ts';
+import { NOSTR_ANSWER_MS, startNostrGateway } from '../src/tube/nostr-gateway.ts';
 import { relayHttpUrl } from '../src/tube/nostr-ohttp.ts';
 import { relayPools } from '../src/web/tube/nostr-reads.ts';
 import type { NetworkPrivacy } from '../src/web/network-privacy.ts';
@@ -225,7 +225,8 @@ describe('linkability with Nostr relays: over WebSocket (main) and through OHTTP
         assert.equal(t.length, 3, `${name}: three polls of ${d}'s offers in 2.5 intervals`);
         for (let i = 1; i < t.length; i++) assert.ok(Math.abs(t[i]! - t[i - 1]! - POLL_MS) < POLL_MS / 3, `${name}: polls ${POLL_MS} ms apart (${(t[i]! - t[i - 1]!).toFixed(0)})`);
         // The first poll comes with the page's other reads: its phase is the page's opening, which those reads show anyway.
-        assert.ok(t[0]! - starts(tag(d.toUpperCase())) < POLL_MS / 2, `${name}: ${d}'s polls start with its page`);
+        // (After the two reads before it, each answered at the gateway's fixed time: review-dec4 finding 3.)
+        assert.ok(t[0]! - starts(tag(d.toUpperCase())) < POLL_MS / 2 + 2 * NOSTR_ANSWER_MS, `${name}: ${d}'s polls start with its page`);
       }
       // And B's polls do not keep A's rhythm: none of A's are left once B opens.
       assert.ok(Math.max(...polls(tag('A'), 'a')) < starts(tag('B')), `${name}: no poll of A after B opened`);

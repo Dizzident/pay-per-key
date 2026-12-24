@@ -319,6 +319,11 @@ export class OhttpClient {
   private readonly infoDocs = new Map<string, Promise<InfoDoc>>();
   /** NIP-11 documents whose page's read (cache: 'reload') failed: reads waiting for the next. */
   private readonly infoAgain = new Map<string, ((next: Promise<InfoDoc>) => void)[]>();
+  /** The last NIP-11 document each relay's gateway answered well: what other reads have while a page's read fails. */
+  private readonly infoGood = new Map<string, InfoDoc>();
+  /** Requests being encrypted and sent, answers being read and decrypted (not those waiting at their gateway), and who waits for none. */
+  private busy = 0;
+  private calm: (() => void)[] = [];
 
   constructor(private readonly opts: OhttpOptions) {
     this.relay = opts.relay.replace(/\/$/, '');
@@ -555,8 +560,10 @@ export class OhttpClient {
    * requests) asks the gateway and keeps the answer; any other is answered
    * from it if there is one. So a post's proof-of-work ask adds no request
    * of its own, off the page's poll (review-dec2 finding 3). If the page's
-   * last read of it failed, any other waits for the next (the pool's, on a
-   * poll slot), within the caller's signal, rather than ask on its own.
+   * last read of it failed, any other has the last one read well (an
+   * earlier page's: review-dec4 finding 10), or, if none was, waits for the
+   * next (the pool's, on a poll slot), within the caller's signal, rather
+   * than ask on its own.
    */
   async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const req = new Request(input, init);
@@ -565,6 +572,8 @@ export class OhttpClient {
     const reload = req.cache === 'reload' || req.cache === 'no-cache' || req.cache === 'no-store';
     let doc = reload ? undefined : this.infoDocs.get(url);
     const waiting = this.infoAgain.get(url);
+    const good = this.infoGood.get(url);
+    if (!reload && good) doc = doc ? doc.then((d) => (d.status >= 400 ? good : d), () => good) : Promise.resolve(good);
     if (!doc && !reload && waiting) doc = new Promise<InfoDoc>((resolve, reject) => waiting.push((next) => next.then(resolve, reject)));
     if (!doc) {
       doc = this.send(input, init).then(async (r) => ({ status: r.status, headers: [...r.headers], body: await r.arrayBuffer() }));
@@ -579,7 +588,7 @@ export class OhttpClient {
             if (this.infoDocs.get(url) === kept) this.infoDocs.delete(url);
             if (!this.infoAgain.has(url)) this.infoAgain.set(url, []);
           };
-          kept.then((d) => void (d.status >= 400 && failed()), failed);
+          kept.then((d) => void (d.status >= 400 ? failed() : this.infoGood.set(url, d)), failed);
         } else kept.catch(() => this.infoDocs.get(url) === kept && this.infoDocs.delete(url));
       }
     }
@@ -594,7 +603,34 @@ export class OhttpClient {
     return new Response([101, 204, 205, 304].includes(d.status) ? null : d.body.slice(0), { status: d.status, headers: d.headers });
   }
 
+  /**
+   * While a request is being encrypted and sent, or an answer read and
+   * decrypted, a promise that resolves once none is; else undefined. For
+   * work that must not hold either up (the Nostr pool's checks: review-dec4
+   * follow-up): a request waiting at its gateway does not count.
+   */
+  idle(): Promise<void> | undefined {
+    return this.busy ? new Promise((r) => this.calm.push(r)) : undefined;
+  }
+
   private async send(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+    let busy = false;
+    const on = () => void (!busy && ((busy = true), this.busy++));
+    const off = () => {
+      if (!busy) return;
+      busy = false;
+      if (--this.busy === 0) for (const go of this.calm.splice(0)) go();
+    };
+    on();
+    try {
+      return await this.sendBusy(input, init, on, off);
+    } finally {
+      off();
+    }
+  }
+
+  /** send(): `off` once the request has gone (it waits at its gateway), `on` again once its answer comes. */
+  private async sendBusy(input: RequestInfo | URL, init: RequestInit | undefined, on: () => void, off: () => void): Promise<Response> {
     const req = new Request(input, init);
     const origin = new URL(req.url).origin;
     const gateway = this.gatewayFor(origin);
@@ -612,7 +648,7 @@ export class OhttpClient {
       // As prepare() sends (no credentials, no referrer), so the relay cannot tell the two apart; with keepalive if
       // the caller asked for it (a close sent as a give-away is: ChannelPayer, audit S5), so it outlives the page.
       const keepalive = init?.keepalive ?? (input instanceof Request ? input.keepalive : false);
-      const res = await this.f(`${this.relay}/relay?gateway=${encodeURIComponent(gateway)}`, {
+      const answer = this.f(`${this.relay}/relay?gateway=${encodeURIComponent(gateway)}`, {
         ...outer,
         signal: init?.signal ?? (input instanceof Request ? input.signal : undefined),
         credentials: 'omit',
@@ -620,6 +656,9 @@ export class OhttpClient {
         cache: 'no-store',
         ...(keepalive && { keepalive: true }),
       });
+      off();
+      const res = await answer;
+      on();
       this.stats.viaRelay++;
       this.stats.bytesUp += sent;
       if (keys.pinned) this.stats.pinned++;
@@ -643,7 +682,7 @@ export class OhttpClient {
       }
       const bytes = await res.arrayBuffer();
       this.stats.bytesDown += bytes.byteLength;
-      return context.decapsulateResponse(new Response(bytes, { headers: { 'content-type': MediaType.RESPONSE } }));
+      return await context.decapsulateResponse(new Response(bytes, { headers: { 'content-type': MediaType.RESPONSE } }));
     }
   }
 }

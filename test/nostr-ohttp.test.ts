@@ -20,7 +20,9 @@ import { OhttpClient } from '../src/lib/ohttp.ts';
 import { KIND, PPK_TAG, RelayPool, commentEvent, seedOfferEvent, sign, pubkeyOf, type NostrEvent, type VideoInfo } from '../src/tube/nostr.ts';
 import { startRelay } from '../src/tube/relay.ts';
 import { nostrPadding, nostrServe, startNostrGateway } from '../src/tube/nostr-gateway.ts';
-import { FIRST_ROUND_READS, NOSTR_ANSWER_BYTES, NOSTR_POLL_ANSWER_BYTES, NOSTR_REQUEST_BYTES, NOTHING, ObliviousRelayPool, PAGE_AUTHORS, packFilters, pageAuthors, postTooLarge, relayHttpUrl, unpackFilter, type PoolSent } from '../src/tube/nostr-ohttp.ts';
+import { FIRST_ROUND_READS, NOSTR_ANSWER_BYTES, NOSTR_POLL_ANSWER_BYTES, NOSTR_REQUEST_BYTES, NOTHING, ObliviousRelayPool, PAGE_AUTHORS, notSent, packFilters, pageAuthors, postTooLarge, relayHttpUrl, unpackFilter, type PoolSent } from '../src/tube/nostr-ohttp.ts';
+import { mineSync } from '../src/lib/pow.ts';
+import { postOutcome } from '../src/web/tube/post-status.ts';
 import { relayPow } from '../src/web/tube/pow-client.ts';
 import { setupNetworkPrivacy, type OhttpConfig } from '../src/web/network-privacy.ts';
 import { relayPools } from '../src/web/tube/nostr-reads.ts';
@@ -594,7 +596,7 @@ describe('Nostr reads and the viewer\'s address', () => {
     assert.equal(toGw.filter((r) => r.response.length === NOSTR_ANSWER_BYTES + 32).length, reads(got.small).length + reads(got.big).length, 'the reads, a read\'s answer size');
   });
 
-  it('a page whose NIP-11 read failed reads it again on its relay\'s next poll slot; meanwhile a proof-of-work ask waits for that read rather than asking on its own', async () => {
+  it('a page whose NIP-11 read failed reads it again on its relay\'s next poll slot (once); meanwhile a proof-of-work ask has the last one read well, or, with none, waits for that read rather than asking on its own', async () => {
     const real = nostrServe({ relays: [nostr.url] });
     let gets = 0;
     let fail = 0;
@@ -672,5 +674,39 @@ describe('Nostr reads and the viewer\'s address', () => {
     assert.equal(atGateway.filter((g) => g.body.includes('"kinds"')).length, 1, 'one request');
     assert.ok(atGateway.find((g) => g.body.includes('"kinds"'))!.body.includes('"hex32"'), 'packed');
     assert.match(String((got.bad as { error?: string }).error), /packed list is malformed/);
+  });
+
+  it("a post short of its relay's proof-of-work ask is refused by the gateway at once, so the viewer sees it was not sent (not by the relay after the hold, unseen); one with enough is held (review-dec4 finding 10)", async () => {
+    const strict = await startRelay({ name: 'S', minPow: { [KIND.comment]: 8 } });
+    const sgw = await startNostrGateway({ relays: [strict.url] });
+    const client = new OhttpClient({ relay: relay.url, gateways: { [new URL(relayHttpUrl(strict.url)).origin]: sgw.gateway }, keys: { [sgw.gateway]: await sgw.pins() }, check: 'off' });
+    const pool = new ObliviousRelayPool([strict.url], { fetch: (u, i) => client.fetch(u, i), pollMs: 300 });
+    const sk = bytesToHex(generateSecretKey());
+    const mined = (bits: number) => {
+      const t = commentEvent({ address: `${KIND.video}:${creator}:v`, pubkey: creator, event: { kind: KIND.video, id: 'e'.repeat(64) } } as unknown as VideoInfo, `worked ${bits}`);
+      const m = mineSync({ pubkey: pubkeyOf(sk), created_at: Math.floor(Date.now() / 1000), kind: t.kind, tags: t.tags, content: t.content }, bits);
+      return sign({ kind: m.kind, created_at: m.created_at, tags: m.tags, content: m.content }, sk);
+    };
+    try {
+      pool.newPage();
+      const short = [...(await pool.publish(mined(4))).values()][0]!;
+      assert.equal(short.ok, false, JSON.stringify(short));
+      assert.match(short.message, /^pow: /, 'the relay\'s own words for it');
+      assert.equal(sgw.held(), 0, 'not held');
+      const enough = [...(await pool.publish(mined(8))).values()][0]!;
+      assert.ok(enough.ok && enough.message.startsWith('held'), JSON.stringify(enough));
+      assert.equal(sgw.held(), 1, 'held');
+    } finally {
+      pool.close();
+      await sgw.close();
+      await strict.close();
+    }
+    // What the page says (post-status.ts): any relay that took it, else not sent, and the draft kept.
+    const said = postOutcome(new Map([['ws://r1', { ok: false, message: 'not sent: you left the page before its next poll of this relay' }], ['ws://r2', { ok: false, message: 'pow: committed target 4 is less than 8' }]]), (u) => u);
+    assert.equal(said.sent, false);
+    assert.match(said.text, /ws:\/\/r1: not sent \(you left the page/);
+    assert.match(said.text, /ws:\/\/r2: refused \(pow: /);
+    assert.equal(postOutcome(new Map([['ws://r1', { ok: true, message: 'held 30 s, then sent to the relay' }]]), (u) => u).sent, true);
+    assert.ok(!notSent('held 30 s') && notSent('not sent: the page closed before its next poll of this relay'));
   });
 });

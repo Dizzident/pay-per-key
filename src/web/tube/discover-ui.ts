@@ -28,6 +28,11 @@ import { judgeVideo, type CommissionTerms, type SitePolicy } from '../../tube/si
 import { LocalState } from './local-state.ts';
 import { powFor, progressText, signWithWork } from './pow-client.ts';
 import { postTooLarge } from '../../tube/nostr-ohttp.ts';
+import { Drafts, KEPT_TEXT, askBeforeClosing, postOutcome, waitingText } from './post-status.ts';
+
+/** A list not sent (the viewer left its page before the relay's poll, or a relay refused it): offered again there only. */
+type ListDraft = { title: string; description: string; videos: string[] };
+const listDrafts = new Drafts<ListDraft>();
 
 type Child = Node | string | number | null | undefined | false;
 type H = <K extends keyof HTMLElementTagNameMap>(tag: K, attrs?: Record<string, unknown>, ...children: (Child | Child[])[]) => HTMLElementTagNameMap[K];
@@ -219,9 +224,10 @@ export function discovery(ctx: DiscoverContext) {
   function myList(c: Candidates) {
     const sk = state.curatorKey(() => bytesToHex(generateSecretKey()));
     const mine = c.lists.find((l) => l.curator === pubkeyOf(sk) && l.d === 'picks');
-    const title = h('input', { value: mine?.title ?? '', placeholder: 'Title of your list' }) as HTMLInputElement;
-    const desc = h('input', { value: mine?.description ?? '', placeholder: 'What it is about' }) as HTMLInputElement;
-    const picked = new Set(mine?.videos ?? []);
+    const kept = listDrafts.get('picks');
+    const title = h('input', { value: kept?.title ?? mine?.title ?? '', placeholder: 'Title of your list' }) as HTMLInputElement;
+    const desc = h('input', { value: kept?.description ?? mine?.description ?? '', placeholder: 'What it is about' }) as HTMLInputElement;
+    const picked = new Set(kept?.videos ?? mine?.videos ?? []);
     const boxes = c.videos
       .slice()
       .sort((a, b) => b.publishedAt - a.publishedAt)
@@ -230,12 +236,13 @@ export function discovery(ctx: DiscoverContext) {
         b.onchange = () => (b.checked ? picked.add(v.address) : picked.delete(v.address));
         return h('label', { class: 'small', style: 'display:block' }, b, ` ${v.title} `, h('span', { class: 'muted' }, `· ${ctx.nameOf(v.pubkey)}`));
       });
-    const result = h('div', { class: 'muted small' });
+    const result = h('div', { class: 'muted small' }, kept ? KEPT_TEXT : '');
     const publish = h('button', {}, mine ? 'Update my list' : 'Publish my list');
     publish.onclick = async () => {
       if (!title.value.trim() || !picked.size) return void (result.textContent = 'Give it a title and pick at least one video.');
       publish.disabled = true;
-      const template = curationTemplate({ d: 'picks', title: title.value.trim(), description: desc.value.trim(), videos: [...picked] });
+      const draft: ListDraft = { title: title.value.trim(), description: desc.value.trim(), videos: [...picked] };
+      const template = curationTemplate({ d: 'picks', ...draft });
       // Every post and read to a relay is one size (review-dec F3): a list too long for it is caught here, before mining (review-dec2).
       const tooLarge = postTooLarge(template, ctx.enabledRelays());
       if (tooLarge) {
@@ -243,10 +250,13 @@ export function discovery(ctx: DiscoverContext) {
         return void (result.textContent = `This list is ${tooLarge}. Pick fewer videos, or shorten the description.`);
       }
       const ev = await signWithWork(template, sk, await powFor(KIND.videoCuration, ctx.enabledRelays()), (p) => (result.textContent = progressText(p)));
-      result.textContent = 'Sending…';
-      const res = await ctx.pool().publish(ev);
-      result.textContent = [...res].map(([u, r]) => `${ctx.relayName(u)}: ${r.ok ? (r.message.startsWith('held') ? r.message : 'saved') : `refused (${r.message})`}`).join(' · ');
+      // It waits for the page's next request to each relay; leaving first, it is not sent, and kept for this page (review-dec4 2).
+      result.textContent = waitingText(ctx.enabledRelays().length);
+      const out = postOutcome(await askBeforeClosing(ctx.pool().publish(ev)), ctx.relayName);
       publish.disabled = false;
+      if (!out.sent) return void (listDrafts.keep('picks', draft), (result.textContent = `${out.text}. ${KEPT_TEXT}`));
+      listDrafts.drop('picks');
+      result.textContent = out.text;
       cands = undefined;
     };
     return h(
