@@ -1,0 +1,27 @@
+/**
+ * An OHTTP gateway for Nostr relays (src/tube/nostr-gateway.ts): viewers'
+ * reads and writes reach the relays through an OHTTP relay and this gateway,
+ * which runs them over WebSocket, so the relays never see a viewer's address.
+ * Run by the relays' operator (it reads the filters, which the relay reads
+ * anyway), never by the OHTTP relay's operator.
+ *
+ *   tsx src/cli/nostr-gateway.ts --relay ws://127.0.0.1:7001 [--relay …] [--port 7511] [--key-file f] [--rotate]
+ *
+ * Its keys are pinned by whoever vouches for it (a site's config.json):
+ * `--rotate` makes a new key and keeps the old ones a week.
+ */
+import { parseArgs } from 'node:util';
+import { rotateGatewayKey } from '../lib/ohttp-gateway.ts';
+import { startNostrGateway } from '../tube/nostr-gateway.ts';
+
+const { values: a } = parseArgs({
+  options: { relay: { type: 'string', multiple: true }, port: { type: 'string', default: '7511' }, host: { type: 'string', default: '127.0.0.1' }, 'key-file': { type: 'string' }, rotate: { type: 'boolean' } },
+});
+if (!a.relay?.length || (a.rotate && !a['key-file'])) {
+  console.error('usage: nostr-gateway --relay <ws url> [--relay …] [--port 7511] [--key-file file [--rotate]]');
+  process.exit(1);
+}
+if (a.rotate) await rotateGatewayKey(a['key-file']!);
+const gw = await startNostrGateway({ relays: a.relay, port: Number(a.port), host: a.host, keyFile: a['key-file'] });
+console.log(`Nostr OHTTP gateway ${gw.gateway} for ${a.relay.join(', ')}`);
+for (const sig of ['SIGINT', 'SIGTERM'] as const) process.on(sig, () => void gw.close().then(() => process.exit(0)));

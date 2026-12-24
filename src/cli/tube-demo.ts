@@ -28,6 +28,7 @@ import { loadOrCreateCurator, publishList } from '../tube/curator.ts';
 import { POW, RelayPool, pubkeyOf } from '../tube/nostr.ts';
 import { creatorDir, entrustKeys, listCreators, loadOrCreateCreator, publishProfile, publishVideo, refreshOhttpPins } from '../tube/publish.ts';
 import { fetchGatewayPins, type PinnedKey } from '../lib/ohttp.ts';
+import { relayHttpUrl } from '../tube/nostr-ohttp.ts';
 import { answersOk, probe } from './probe.ts';
 import { startReleaseAgent } from '../tube/release-agent.ts';
 import { startWatchtower } from '../tube/watchtower.ts';
@@ -52,7 +53,7 @@ const { values: a } = parseArgs({
     fresh: { type: 'boolean', default: false },
     /** Segments per second each mirror serves before answering "busy" (default: unlimited). */
     'mirror-capacity': { type: 'string' },
-    /** Run without the OHTTP relay and the mint's gateway (GAPS V1): every server then sees viewers' addresses. */
+    /** Run without the OHTTP relay and the gateways (GAPS V1): every server and Nostr relay then sees viewers' addresses. */
     'no-ohttp': { type: 'boolean', default: false },
   },
 });
@@ -81,9 +82,10 @@ const say = (m: string) => console.log(m);
 
 // Network privacy (GAPS V1, D9): an Oblivious HTTP relay run by an independent
 // operator, in its own process, and a gateway in front of each mint, run by
-// the mint's operator (Nutshell serves none itself). Key servers, mirrors and
-// seeders serve their own gateways. Viewers' requests reach them through the
-// relay, so none of them sees a viewer's address, and the relay sees no request.
+// the mint's operator (Nutshell serves none itself), and of each Nostr relay.
+// Key servers, mirrors and seeders serve their own gateways. Viewers' requests
+// reach them through the relay, so none of them sees a viewer's address, and
+// the relay sees no request.
 const children: ChildProcess[] = [];
 /** Each probe of a service's ready URL gives up after this: a process that takes the connection and never answers must not hang the demo. */
 const PROBE_MS = 2000;
@@ -114,7 +116,17 @@ if (!a['no-ohttp']) {
     await service(`OHTTP gateway for ${m}`, './ohttp-gateway.ts', ['--target', m, '--port', String(port), '--key-file', join(root, 'ohttp', `mint-gateway-${i + 1}.key`)], `http://127.0.0.1:${port}/.well-known/ohttp-gateway`);
     gateways[new URL(m).origin] = `http://127.0.0.1:${port}/.well-known/ohttp-gateway`;
   }
-  // The mint gateways' keys, pinned for the wallet page (sites pin theirs, and their mirrors', in config.json).
+  // A gateway beside each Nostr relay (src/tube/nostr-gateway.ts), run by that relay's operator (the general
+  // relays' operators, and each site for its own relay), never by the OHTTP relay's: viewers read and post
+  // through the OHTTP relay, so no Nostr relay sees their address. The relays speak only WebSocket; the
+  // gateway runs each request over one of its own. Sites pin these gateways' keys in config.json.
+  const nostrRelays = ['ws://127.0.0.1:7001', 'ws://127.0.0.1:7002', ...SITES.filter((s) => s.relayPort).map((s) => `ws://127.0.0.1:${s.relayPort}`)];
+  for (const [i, r] of nostrRelays.entries()) {
+    const port = 7511 + i;
+    await service(`Nostr gateway for ${r}`, './nostr-gateway.ts', ['--relay', r, '--port', String(port), '--key-file', join(root, 'ohttp', `nostr-gateway-${i + 1}.key`)], `http://127.0.0.1:${port}/.well-known/ohttp-gateway`);
+    gateways[new URL(relayHttpUrl(r)).origin] = `http://127.0.0.1:${port}/.well-known/ohttp-gateway`;
+  }
+  // The gateways' keys, pinned for the wallet page (sites pin theirs, and their mirrors', in config.json).
   const keys: Record<string, PinnedKey[]> = {};
   for (const g of Object.values(gateways)) keys[g] = await fetchGatewayPins(g);
   ohttp = { relay: relayUrl, gateways, keys };
@@ -322,7 +334,7 @@ Network up:
   general relays ${generalRelays.map((r) => `${r.url} (${r.name}: ${r.note})`).join('\n                 ')}
   mirrors        ${mirrors.map((m) => `${m.url} (${m.name}: ${m.note})`).join('\n                 ')}
   mint           ${mint}
-  OHTTP          ${ohttp ? `relay ${ohttp.relay} (an independent operator: sees addresses, not requests); mint gateway${allMints.length > 1 ? 's' : ''} ${Object.values(ohttp.gateways).join(', ')}` : 'off (--no-ohttp): servers see viewers\' addresses'}
+  OHTTP          ${ohttp ? `relay ${ohttp.relay} (an independent operator: sees addresses, not requests); gateways for the mint${allMints.length > 1 ? 's' : ''} and the Nostr relays ${Object.values(ohttp.gateways).join(', ')}` : 'off (--no-ohttp): servers and Nostr relays see viewers\' addresses'}
 
 Sites (same open network, different rules):
 ${sites.map((s) => `  ${s.url}/  ${s.spec.policy(creatorPk).name}${s.relayUrl ? ` (relay ${s.relayUrl})` : ''}  policy: ${s.policyFile}`).join('\n')}

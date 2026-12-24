@@ -33,6 +33,8 @@ export interface RelayOptions {
   /** Called for every published event with the relay's decision (a site's submissions log). */
   onSubmission?: (ev: NostrEvent, accepted: boolean, reason: string) => void;
   log?: (msg: string) => void;
+  /** TEST ONLY: every message a client sends, with the connection it came on. */
+  inspect?: (msg: unknown[], conn: { remoteAddress?: string; remotePort?: number }) => void;
 }
 
 /**
@@ -85,7 +87,8 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
   });
   const wss = new WebSocketServer({ server, maxPayload: 256 * 1024 });
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, req) => {
+    const conn = { remoteAddress: req.socket.remoteAddress, remotePort: req.socket.remotePort };
     subs.set(ws, new Map());
     const send = (msg: unknown[]) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(msg));
     ws.on('close', () => subs.delete(ws));
@@ -97,6 +100,7 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
       } catch {
         return send(['NOTICE', 'invalid: not a JSON array']);
       }
+      opts.inspect?.(msg, conn);
       if (msg[0] === 'EVENT') {
         const ev = msg[1] as NostrEvent;
         if (!ev || typeof ev.id !== 'string' || !verifyEvent(ev)) return send(['OK', ev?.id ?? '', false, 'invalid: bad signature or id']);
