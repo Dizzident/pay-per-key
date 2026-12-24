@@ -36,7 +36,7 @@
  *   hosts are paid to keep (src/tube/storage.ts: a Merkle root over 4 KiB
  *   chunks).
  * - The **manifest** lists every segment (its slots, and every shard's
- *   hash, root, size, place and largest record), every pack, which copies
+ *   hash, root, size, place, largest record and largest header), every pack, which copies
  *   are dead (edited or removed since), the piece size and the one size of
  *   every 'query' answer. Its sha256 is what the publisher signs, in a
  *   Nostr event (kind 30069, below). Everything else is checked against it.
@@ -52,7 +52,7 @@ import { merkleRoot } from '../../lib/merkle.ts';
 export const KIND_INDEX = 30069;
 /** pay-per-key (non-standard), replaceable per node: "I serve these indexes, at these prices", with its OHTTP gateway keys. */
 export const KIND_SEARCH_NODE = 10069;
-export const TOKENIZER = 'ppk-tokens-2';
+export const TOKENIZER = 'ppk-tokens-3';
 /**
  * Packs are at most this large by default: half of one OHTTP message (16 MiB,
  * src/lib/ohttp.ts), so a full copy can be fetched through the relay, pack by
@@ -182,6 +182,16 @@ export const DEFAULT_ANSWER_BYTES = 256 * 1024;
  * its own, and one over a piece long could not be stored at all.
  */
 export const MAX_TERM = 100;
+/**
+ * The most distinct terms one document adds to the index. A video's words and
+ * their prefixes come to a few hundred (the synthetic catalogue: at most 465;
+ * a description of 5,000 characters, every word different: 3,563); without
+ * a cap, one event of 600 distinct 100-letter words added about 59,000, and
+ * grew a 400-video index from 476 KB to 4 MB. Above the cap a document
+ * keeps, in this order, its whole words, then its prefixes shortest first
+ * (docTerms).
+ */
+export const MAX_DOC_TERMS = 4096;
 
 /**
  * Every record of a term shard has a key, (term, part): part 0 is the term's
@@ -479,11 +489,58 @@ export function decodeDoc(b: Uint8Array): DocRecord {
   return d;
 }
 
+/** The most distinct terms a document's fields could make (below MAX_DOC_TERMS, docTerms keeps every one). */
+function termsAtMost(fields: string[][], minPrefix: number): number {
+  const min = Math.max(2, minPrefix);
+  let n = 0;
+  for (const ws of fields) for (const w of ws) n += 1 + Math.max(0, Math.min(w.length, MAX_TERM + 1) - min);
+  return n;
+}
+
+/**
+ * A document's terms and the field bits of each, as its entries say: every
+ * word of up to MAX_TERM letters, and every shorter prefix of a word from
+ * `minPrefix` letters up to MAX_TERM. More than MAX_DOC_TERMS distinct terms:
+ * the first so many in this order: whole words (title, tags, creator name,
+ * description, each in order), then prefixes, shortest first. (A term kept
+ * still gets every bit the document gives it.)
+ */
+export function docTerms(fields: string[][], minPrefix = 2): Map<string, number> {
+  const mine = new Map<string, number>();
+  const capped = termsAtMost(fields, minPrefix) > MAX_DOC_TERMS;
+  const or = (s: string, b: number) => {
+    const had = mine.get(s);
+    if (had === undefined && capped && mine.size >= MAX_DOC_TERMS) return;
+    mine.set(s, (had ?? 0) | b);
+  };
+  const min = Math.max(2, minPrefix);
+  const prefix = (f: number, w: string, k: number) => {
+    const s = w.slice(0, k);
+    if (!/[\ud800-\udbff]$/.test(s)) or(s, 1 << (f + PREFIX)); // never ends inside a character
+  };
+  for (let f = 0; f < 4; f++) for (const w of fields[f]!) if (w.length <= MAX_TERM) or(w, (1 << f) | (w.length >= 2 ? 1 << (f + PREFIX) : 0));
+  if (!capped) {
+    // Every term is kept: the order does not matter.
+    for (let f = 0; f < 4; f++) for (const w of fields[f]!) for (let k = min; k < Math.min(w.length, MAX_TERM + 1); k++) prefix(f, w, k);
+    return mine;
+  }
+  let longest = 0;
+  for (const ws of fields) for (const w of ws) longest = Math.max(longest, Math.min(MAX_TERM, w.length - 1));
+  for (let k = min; k <= longest; k++) for (let f = 0; f < 4; f++) for (const w of fields[f]!) if (k < w.length) prefix(f, w, k);
+  return mine;
+}
+const cappedTerms = new WeakMap<string[][], { minPrefix: number; all: Map<string, number> }>();
+
 /**
  * The field bits a document has for term `s` (what its entry must say), or 0
- * if it has no entry for it: as IndexBuilder.add sets them.
+ * if it has no entry for it: as docTerms (IndexBuilder.add) sets them.
  */
 export function docBits(fields: string[][], s: string, minPrefix = 2): number {
+  if (termsAtMost(fields, minPrefix) > MAX_DOC_TERMS) {
+    let c = cappedTerms.get(fields);
+    if (c?.minPrefix !== minPrefix) cappedTerms.set(fields, (c = { minPrefix, all: docTerms(fields, minPrefix) }));
+    return c.all.get(s) ?? 0;
+  }
   let bits = 0;
   for (let f = 0; f < 4; f++) {
     for (const w of fields[f]!) {
@@ -503,11 +560,12 @@ export function fieldsOf(v: Pick<VideoInfo, 'title' | 'hashtags' | 'summary'>, n
 
 /**
  * A shard: [sha256 of its file, Merkle root of its records, records, bytes,
- * pack, offset in the pack, its largest record]. From the largest, a 'query'
- * answer is filled knowing, before fetching a record, whether it fits
- * (src/tube/dsearch/answer.ts), and the client checks the same.
+ * pack, offset in the pack, its largest record, its largest header (a term
+ * shard's largest part-0 record; 0 in a document shard)]. From these, a
+ * 'query' answer is filled knowing, before fetching a record, whether it
+ * fits (src/tube/dsearch/answer.ts), and the client checks the same.
  */
-export type ShardRef = [sha: string, root: string, count: number, size: number, pack: number, offset: number, largest: number];
+export type ShardRef = [sha: string, root: string, count: number, size: number, pack: number, offset: number, largest: number, largestHeader: number];
 
 /**
  * A segment: the documents one version of the index added (or several
@@ -761,21 +819,7 @@ class SegmentBuilder {
     if (this.rels.length && rel <= this.rels.at(-1)!) throw new Error('documents must be added in slot order');
     this.rels.push(rel);
     this.ids.push(v.event.id);
-    const fields = fieldsOf(v, name);
-    const mine = new Map<string, number>();
-    const or = (s: string, b: number) => mine.set(s, (mine.get(s) ?? 0) | b);
-    for (let f = 0; f < 4; f++) {
-      for (const w of fields[f]!) {
-        // A word longer than MAX_TERM: its prefixes up to that length only.
-        if (w.length <= MAX_TERM) or(w, (1 << f) | (w.length >= 2 ? 1 << (f + PREFIX) : 0));
-        for (let k = Math.max(2, this.minPrefix); k < Math.min(w.length, MAX_TERM + 1); k++) {
-          const s = w.slice(0, k);
-          if (/[\ud800-\udbff]$/.test(s)) continue; // never ends inside a character
-          or(s, 1 << (f + PREFIX));
-        }
-      }
-    }
-    for (const [s, bits] of mine) {
+    for (const [s, bits] of docTerms(fieldsOf(v, name), this.minPrefix)) {
       let p = this.postings.get(s);
       if (!p) this.postings.set(s, (p = { g: new Growable(8), last: 0, n: 0 }));
       putVarint(p.g, rel - p.last);
@@ -815,12 +859,12 @@ class SegmentBuilder {
       list.sort((a, b) => (a.term < b.term ? -1 : a.term > b.term ? 1 : 0));
       const recs = list.flatMap((e) => e.recs);
       termShards.push(joinRecords(recs));
-      termMeta.push([treeRoot(treeLevels(recs)), recs.length, largest(recs)]);
+      termMeta.push([treeRoot(treeLevels(recs)), recs.length, largest(recs), largest(list.map((e) => e.recs[0]!))]);
     }
     const docShards = this.docShardFiles;
     const docMeta: ShardMeta[] = docShards.map((f) => {
       const recs = splitRecords(f);
-      return [treeRoot(treeLevels(recs)), recs.length, largest(recs)];
+      return [treeRoot(treeLevels(recs)), recs.length, largest(recs), 0];
     });
     const runs: [number, number][] = [];
     for (const r of this.rels) {
@@ -844,8 +888,8 @@ interface SegmentData {
   docMeta: ShardMeta[];
   ids: string[];
 }
-/** A shard's Merkle root, its records, and its largest record. */
-type ShardMeta = [root: string, count: number, largest: number];
+/** A shard's Merkle root, its records, its largest record and its largest header (0: a document shard). */
+type ShardMeta = [root: string, count: number, largest: number, largestHeader: number];
 
 /** A segment of the version before, kept as it is: its manifest entry, its shards, its packs. */
 interface KeptSegment {
@@ -997,7 +1041,7 @@ export class IndexBuilder {
           packs.push(x.bytes);
           packEntries.push(x.entry);
         }
-        const re = (r: ShardRef): ShardRef => [r[0], r[1], r[2], r[3], renum.get(r[4])!, r[5], r[6]];
+        const re = (r: ShardRef): ShardRef => [r[0], r[1], r[2], r[3], renum.get(r[4])!, r[5], r[6], r[7]];
         segments.push({ ...p.seg, termShards: p.seg.termShards.map(re), docShards: p.seg.docShards.map(re) });
         files.push(p.files);
         ids.push(p.files.ids ?? p.files.docShards.flatMap((f) => splitRecords(f).map((r) => decodeDoc(r).e.id)));
@@ -1021,7 +1065,7 @@ export class IndexBuilder {
         curSize += f.length;
         return at;
       };
-      const ref = (f: Uint8Array, x: ShardMeta): ShardRef => [sha256Hex(f), x[0], x[1], f.length, ...place(f), x[2]];
+      const ref = (f: Uint8Array, x: ShardMeta): ShardRef => [sha256Hex(f), x[0], x[1], f.length, ...place(f), x[2], x[3]];
       const termShards: ShardRef[] = p.termShards.map((f, i) => ref(f, p.termMeta[i]!));
       const docShards: ShardRef[] = p.docShards.map((f, i) => ref(f, p.docMeta[i]!));
       flush();

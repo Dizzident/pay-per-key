@@ -28,7 +28,7 @@ import { verifyEvent } from 'nostr-tools/pure';
 import { parseVideo, type NostrEvent } from '../nostr.ts';
 import type { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import {
-  IndexView, IntegrityError, KIND_SEARCH_NODE, MAX_TERM, candidates, decodeDoc, decodeHeader, decodePiece, docBits, docsNeeded, entryTerm, fieldsOf, findEntry, manifestBytes, parseQuery, pieceFits, rank, sha256Hex, shardOf, slotEntry, splitRecords, verifyRecord,
+  IndexView, IntegrityError, KIND_SEARCH_NODE, MAX_TERM, candidates, decodeDoc, decodeHeader, decodePiece, docBits, docsNeeded, entryTerm, fieldsOf, findEntry, manifestBytes, parseQuery, pieceFits, rank, recordKey, sha256Hex, shardOf, slotEntry, splitRecords, verifyRecord,
   type DocRecord, type Entry, type Header, type IndexCommitment, type Manifest, type Piece, type QueryTerm, type RankedHit, type ShardRef,
 } from './index.ts';
 import { MAX_RESULTS, MAX_WORDS, canonical, evaluate, knowledge, replayAnswer, replayOver, type Received, type TermKnowledge } from './answer.ts';
@@ -43,7 +43,7 @@ export const MODES: readonly Mode[] = ['full', 'query'];
 export const REVEALS: Record<Mode, string> = {
   full: 'Nothing about your searches: every viewer downloads the same whole index, and searches it on this device. The node learns only that this index was downloaded, and when; when you update it, also which earlier version you held (from which packs you fetch).',
   query:
-    'Your search words, to the node that answers (and the results it sends). Not your address (OHTTP), not who paid. The relay, which knows your address, sees one request and one answer per search, each of one fixed size: that you searched, and when, not how common your words are. A node that also runs a key server, or works with one, can guess from timing which result you then watch.',
+    'Your search words, to the node that answers (and the results it sends), and to a second node if the first fails, is caught lying, or says the words need more than one answer. Not your address (OHTTP), not who paid. The relay, which knows your address, sees requests and answers of one fixed size, one of each per search: that you searched, and when, not how common your words are. A second (rare) shows it that a node failed or lied, or that your words were too common for one answer. A node that also runs a key server, or works with one, can guess from timing which result you then watch.',
 };
 
 export interface NodeOffer {
@@ -145,7 +145,6 @@ export interface SearchResult {
 
 /** Requests are padded so that the relay sees one size per kind of request (see `request`). */
 const TOKEN_PAD = 1536;
-const BODY_PAD = 2048;
 /** Shard and pack numbers are written with a fixed width, for the same reason. */
 const num = (n: number) => String(n).padStart(7, '0');
 
@@ -156,6 +155,16 @@ const b64 = (b: Uint8Array) => {
   return btoa(s);
 };
 const utf8 = new TextEncoder();
+/**
+ * Every lookup's body, in bytes: room for the longest the client sends (MAX_WORDS words of MAX_TERM
+ * letters, as terms and again as words, each letter at most 3 bytes in UTF-8: a pair of UTF-16 units
+ * is 4), rounded up to a KiB. 20 KiB, against 256 KiB for the answer.
+ */
+export const LOOKUP_BYTES = (() => {
+  const w = '\uffff'.repeat(MAX_TERM);
+  const most = utf8.encode(JSON.stringify({ terms: Array<string>(MAX_WORDS).fill(w), words: Array<[string, boolean]>(MAX_WORDS).fill([w, false]), limit: MAX_RESULTS, loose: true })).length;
+  return Math.ceil(most / 1024) * 1024;
+})();
 
 /** A node's answer checked: a record of a shard, proven against the shard's root in the signed manifest. */
 function provenRecord(ref: ShardRef, p: RecordProof | undefined): Uint8Array | undefined {
@@ -210,7 +219,11 @@ export class DSearchClient {
     this.o.log?.(`node ${node} caught: ${why}`);
   }
 
-  private async request(node: NodeOffer, path: string, price: number, init: RequestInit = {}): Promise<Response> {
+  /**
+   * A paid request. Refused (not 2xx): the token is taken back; if it cannot be (the node redeemed
+   * it), the node is caught, or every search would pay it again.
+   */
+  private async request(node: NodeOffer, path: string, price: number, caught: { node: string; why: string }[], init: RequestInit = {}): Promise<Response> {
     const headers = new Headers(init.headers);
     let refund: (() => Promise<boolean>) | undefined;
     let tokenLength = 0;
@@ -222,19 +235,21 @@ export class DSearchClient {
       this.stats.paid += price;
     }
     // Every request of a kind the same size (the relay sees sizes, and the viewer's address):
-    // the token padded to TOKEN_PAD, a body to a multiple of BODY_PAD bytes (in UTF-8, as sent).
+    // the token padded to TOKEN_PAD, a body (a lookup's) to LOOKUP_BYTES (in UTF-8, as sent).
     headers.set('X-PPK-Pad', 'x'.repeat(Math.max(1, TOKEN_PAD - tokenLength)));
     let body = init.body;
     let up = 0;
     if (typeof body === 'string') {
       const n = utf8.encode(body).length;
-      up = Math.ceil(Math.max(1, n) / BODY_PAD) * BODY_PAD;
+      if (n > LOOKUP_BYTES) throw new Error(`a request of ${n} bytes is not sent: every one is ${LOOKUP_BYTES}`);
+      up = LOOKUP_BYTES;
       body = body + ' '.repeat(up - n);
     }
     this.stats.requests++;
     this.stats.bytesUp += up;
     const res = await this.via(node)(`${node.url}${path}`, { ...init, body, headers });
-    if (!res.ok && refund) await refund().catch(() => false);
+    if (!res.ok && refund && (await refund().catch(() => false)) === false)
+      this.flag(node.url, `took the payment and refused the request (HTTP ${res.status}): the token could not be taken back`, caught);
     return res;
   }
 
@@ -301,15 +316,18 @@ export class DSearchClient {
     if (a.found) {
       const rec = provenRecord(ref, a.found);
       if (!rec) return undefined;
+      let h: Header;
       try {
-        const h = decodeHeader(rec);
-        if (h.term !== term) return undefined;
-        // Its pieces must be the records right after it, inside the shard.
-        if (h.pieces && a.found.index + h.pieces.length >= ref[2]) return undefined;
-        return { answer: canonical.term(a, { found: proofOf(a.found, rec) }), header: h };
+        h = decodeHeader(rec);
       } catch {
         return undefined;
       }
+      if (h.term !== term) return undefined;
+      // Its pieces must be the records right after it, inside the shard.
+      if (h.pieces && a.found.index + h.pieces.length >= ref[2]) return undefined;
+      // Proven, so the publisher's: what 'over' is checked by must hold.
+      if (rec.length > ref[7]) throw new IntegrityError('publisher', `a header of ${rec.length} bytes is in a shard whose largest header, the manifest says, is ${ref[7]}`);
+      return { answer: canonical.term(a, { found: proofOf(a.found, rec) }), header: h };
     }
     if (ref[2] === 0) return { answer: canonical.term(a, {}), header: null }; // an empty shard
     const before = a.before && provenRecord(ref, a.before);
@@ -324,6 +342,9 @@ export class DSearchClient {
     else if (after) ok = a.after!.index === 0 && term < at!;
     else if (before) ok = a.before!.index === ref[2] - 1 && bt! < term;
     if (!ok) return undefined;
+    // The record after where it would be starts the next word: its header (as headerBound counts on).
+    if (after && (recordKey(after).part !== 0 || after.length > ref[7]))
+      throw new IntegrityError('publisher', `the record after where "${term}" would be is not a header of at most ${ref[7]} bytes (the shard's largest header, the manifest says)`);
     return { answer: canonical.term(a, { before: before ? proofOf(a.before!, before) : undefined, after: after ? proofOf(a.after!, after) : undefined }), header: null };
   }
 
@@ -411,12 +432,14 @@ export class DSearchClient {
     const wanted = Math.max(1, this.o.crossCheck ?? 1);
     let result: { hits: RankedHit[]; proven: number; complete: boolean } | undefined;
     let agreed = 0;
-    let over = false;
+    /** An 'over' checked: the node, how many headers it sent, whether that is certain, and whether another node said the same. */
+    let over: { node: string; sent: number; sure: boolean; confirmed?: boolean } | undefined;
+    const holdsAll = "said the words' headers do not fit ('over'), but another node's answer, every part proven, holds";
     for (const n of tries) {
       if (this.flagged.has(n.url)) continue;
       let bytes: Uint8Array;
       try {
-        const res = await this.request(n, `/dsearch/${this.x}/lookup`, n.prices.lookup, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ terms, words, limit, ...(loose ? { loose } : {}) }) });
+        const res = await this.request(n, `/dsearch/${this.x}/lookup`, n.prices.lookup, caught, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ terms, words, limit, ...(loose ? { loose } : {}) }) });
         if (!res.ok) continue;
         bytes = new Uint8Array(await res.arrayBuffer());
       } catch {
@@ -428,14 +451,33 @@ export class DSearchClient {
         continue;
       }
       const r = await this.checkAnswer(q, qt, terms, bytes, limit, loose);
-      if (r === 'over') {
-        // Checked: the words' headers alone do not fit. Every node holds the same records, so every node would say so.
-        over = true;
-        break;
-      }
       if (typeof r === 'string') {
         this.flag(n.url, r, caught);
         continue;
+      }
+      if ('over' in r) {
+        // Checked: the first headers, in order, and the next might not have fitted. Every node holds
+        // the same records, so every honest node sends the same. Certain, it is the answer; else
+        // (the next header's size is not known) another node is asked: an answer holding more
+        // headers, proven, shows this one stopped early.
+        if (result) {
+          this.flag(n.url, `${holdsAll} them all`, caught);
+          continue;
+        }
+        const said = { node: n.url, sent: r.over, sure: r.sure };
+        if (over && said.sent !== over.sent) {
+          const [early, more] = said.sent < over.sent ? [said, over] : [over, said];
+          this.flag(early.node, `${holdsAll} ${more.sent} of them, not ${early.sent}`, caught);
+          over = more;
+        } else if (over) over.confirmed = true;
+        else over = said;
+        if (over.sure || over.confirmed) break;
+        continue;
+      }
+      if (over) {
+        // Every header, every part proven: the 'over' was not so.
+        this.flag(over.node, `${holdsAll} them all`, caught);
+        over = undefined;
       }
       if (result) {
         // A second node for comparison: there is one right answer, so any disagreement is a lie.
@@ -445,7 +487,7 @@ export class DSearchClient {
       } else result = r;
       if (++agreed >= wanted) break;
     }
-    if (!result && over) throw new Error(`a search of ${terms.length} words needs more than one answer can hold`);
+    if (!result && over) throw new Error(`a search of ${terms.length} words needs more than one answer can hold${over.sure || over.confirmed ? '' : ' (one node said so; no other answered)'}`);
     if (!result) throw new Error(`no node answered for ${terms.length} word(s) with a valid proof`);
     return result;
   }
@@ -453,12 +495,13 @@ export class DSearchClient {
   /**
    * A node's answer checked: every part against the signed manifest, then
    * the whole against the one answer the fill gives over those parts
-   * (replayAnswer); and what it proves. 'over': the headers do not fit,
-   * checked. A string: why it is refused.
+   * (replayAnswer); and what it proves. `over`: the headers do not fit,
+   * checked (how many it sent, and whether that is certain: replayOver). A
+   * string: why it is refused.
    */
   private async checkAnswer(
     q: ReturnType<typeof parseQuery>, qt: QueryTerm[], terms: string[], bytes: Uint8Array, limit: number, loose: boolean,
-  ): Promise<{ hits: RankedHit[]; proven: number; complete: boolean } | 'over' | string> {
+  ): Promise<{ hits: RankedHit[]; proven: number; complete: boolean } | { over: number; sure: boolean } | string> {
     const m = this.manifest!;
     const view = this.view!;
     let body: LookupAnswer;
@@ -492,7 +535,7 @@ export class DSearchClient {
     if (body.over !== undefined) {
       const r = replayOver(m, qt, sent);
       if ('wrong' in r) return r.wrong;
-      return exactly(r.json) ? 'over' : notTheAnswer;
+      return exactly(r.json) ? { over: sent.length, sure: r.sure } : notTheAnswer;
     }
     if (sent.length < order.length) return `its answer has no header for "${order[sent.length]!.t}"`;
     if (!Array.isArray(body.pieces) || !Array.isArray(body.docs)) return 'its answer is not in the form every node sends';
@@ -578,7 +621,8 @@ export class DSearchClient {
   async sync(): Promise<{ bytes: number; packs: number }> {
     this.o.router?.begin();
     const m = await this.load();
-    const caught: { node: string; why: string }[] = [];
+    // Nodes caught here are reported with the next search, as those caught loading the manifest.
+    const caught = this.loadCaught;
     const store = this.o.packs;
     let bytes = 0;
     let fetched = 0;
@@ -590,7 +634,7 @@ export class DSearchClient {
       if (!got) {
         for (const n of await this.nodesFor([i])) {
           try {
-            const res = await this.request(n, `/dsearch/${this.x}/pack/${num(i)}`, n.prices.pack);
+            const res = await this.request(n, `/dsearch/${this.x}/pack/${num(i)}`, n.prices.pack, caught);
             if (!res.ok) continue;
             const b = new Uint8Array(await res.arrayBuffer());
             this.stats.bytesDown += b.length;

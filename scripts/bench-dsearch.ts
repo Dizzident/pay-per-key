@@ -51,7 +51,7 @@ import {
   splitRecords, treeLevels,
   type BuiltIndex, type DocRecord, type Entry, type Header, type Manifest, type Piece, type RecordKey,
 } from '../src/tube/dsearch/index.ts';
-import { evaluate, fillAnswer, knowledge, replayAnswer, type AnswerSource, type LookupAnswer, type Received, type TermKnowledge } from '../src/tube/dsearch/answer.ts';
+import { evaluate, fillAnswer, knowledge, replayAnswer, replayOver, type AnswerSource, type LookupAnswer, type Received, type TermKnowledge } from '../src/tube/dsearch/answer.ts';
 import type { VideoInfo } from '../src/tube/nostr.ts';
 import { synthCatalogue, rng } from './lib/dsearch-synth.ts';
 import { bucketCandidates, docShardSignature } from '../src/tube/dsearch/inference.ts';
@@ -353,7 +353,7 @@ function recording(src: AnswerSource) {
 }
 
 async function answers(index: BuiltIndex, queries: string[], sizes: number[], limit = 20) {
-  const rows: { query: string; before: number; at: { answer: number; proven: number; complete: boolean; shown: number; pieces: number; docs: number; ms: number; replayMs: number; unused?: number; over?: boolean }[] }[] = [];
+  const rows: { query: string; before: number; at: { answer: number; proven: number; complete: boolean; shown: number; pieces: number; docs: number; ms: number; replayMs: number; unused?: number; over?: boolean; overSure?: boolean }[] }[] = [];
   const views = sizes.map((answer) => new IndexView({ ...index.manifest, answer }));
   // One source for every answer, its shards cached as a node's are (the views differ only in answer size).
   const src = offlineSource(index, views[0]!);
@@ -395,7 +395,10 @@ async function answers(index: BuiltIndex, queries: string[], sizes: number[], li
       const { out } = await fillAnswer(view, words, limit, rec, { loose });
       const ms = performance.now() - t0;
       if (out.over) {
-        row.at.push({ answer: view.m.answer, proven: 0, complete: false, shown: 0, pieces: 0, docs: 0, ms, replayMs: 0, over: true });
+        // Certain from the manifest alone, or not (then the client asks a second node to confirm it).
+        const r = replayOver(view.m, words, out.terms);
+        if (!('json' in r) || r.json !== JSON.stringify(out)) throw new Error(`"${query}": the client would refuse an honest 'over'`);
+        row.at.push({ answer: view.m.answer, proven: 0, complete: false, shown: 0, pieces: 0, docs: 0, ms, replayMs: 0, over: true, overSure: r.sure });
         continue;
       }
       // The client's check of the whole answer: the same fill, over what was sent (its proofs not counted).
@@ -417,6 +420,8 @@ async function answers(index: BuiltIndex, queries: string[], sizes: number[], li
       queries: at.length,
       complete: at.filter((x) => x.complete).length,
       over: at.filter((x) => x.over).length,
+      /** Of those, not certain from the manifest: the client asks a second node. */
+      overUnsure: at.filter((x) => x.over && !x.overSure).length,
       /** Of the results shown, the share proven to be the top ones. */
       provenShare: at.reduce((t, x) => t + x.proven, 0) / Math.max(1, at.reduce((t, x) => t + x.shown, 0)),
       fillMs: { p50: med(at.map((x) => x.ms)), p90: pct(at.map((x) => x.ms), 90), max: Math.max(...at.map((x) => x.ms)) },

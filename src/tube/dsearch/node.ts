@@ -101,7 +101,8 @@ export interface SearchNodeOptions {
    * searcher's address, sees when the answer leaves, and a node takes longer
    * to fill an answer for very common words. From the payment, not the
    * request's arrival, so a slow mint does not use the time up. A refused
-   * request (no payment taken) is held as long from its arrival.
+   * request is held as long: a malformed one from its arrival, a refused
+   * payment from when it was refused (after the mint, if it was asked).
    */
   answerMs?: number;
   /** TEST ONLY: everything the node's handler received (path, headers, body), to check what it learns. */
@@ -377,7 +378,9 @@ export async function startSearchNode(o: SearchNodeOptions) {
 
     if (what === 'lookup' && req.method === 'POST') {
       // Whatever is answered (an answer, a refusal, an error) is the index's one answer size, and
-      // leaves no sooner than answerMs after the payment (a refusal: after it arrived).
+      // leaves no sooner than answerMs after the payment was taken or refused (a malformed request:
+      // after it arrived). (Headers differ, a 402's payment request among them; through OHTTP they
+      // are inside the encapsulated response, padded with it, src/lib/ohttp-gateway.ts.)
       const hold = async (from: number) => {
         // (Again until it is so: a timer can fire up to a millisecond early.)
         for (let wait: number; (wait = (o.answerMs ?? DEFAULT_ANSWER_MS) - (performance.now() - from)) > 0; ) await new Promise((r) => setTimeout(r, Math.ceil(wait)));
@@ -395,7 +398,10 @@ export async function startSearchNode(o: SearchNodeOptions) {
         return send(400, pad(`expected {"terms": [up to ${MAX_WORDS} words of up to ${MAX_TERM} letters], "words"?: [[word, tag only], …], "limit"?}`, size));
       }
       const paid = await takePayment(req, o.prices.lookup);
-      if (paid) return send(...paid);
+      if (paid) {
+        await hold(performance.now());
+        return send(paid[0], pad(paid[1].slice(0, 200), size), paid[2]);
+      }
       // From here: the mint has been and gone, so how long it took does not use the hold up.
       const at = performance.now();
       stats.lookups++;

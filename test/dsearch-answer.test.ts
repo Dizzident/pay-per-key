@@ -13,8 +13,12 @@
  * - A node cannot make a result count as proven that is not: it can only
  *   leave things out, and leaving out what it had room for is caught.
  * - A word longer than MAX_TERM does not stop the index being built.
+ * - One event adds at most MAX_DOC_TERMS terms, and the client's checks
+ *   know which.
  * - What a node would refuse is not sent; what it refuses is the one size,
  *   and leaves no sooner than an answer would.
+ * - 'over' (the words' headers alone do not fit): taken when certain; when
+ *   the next header might have fitted, another node is asked.
  *
  * The first part needs nothing; the second the local test mint (npm run mint:start).
  */
@@ -30,9 +34,11 @@ import { ChannelPayer } from '../src/lib/channel-payer.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
 import { LocalIndex } from '../src/tube/search-index.ts';
 import {
-  MAX_TERM, buildIndex, decodeHeader, decodePiece, indexEvent, parseIndexEvent, pieceFits, recordKey, shardEntries, splitRecords,
+  MAX_DOC_TERMS, MAX_TERM, buildIndex, compareKeys, decodeHeader, decodePiece, docBits, docTerms, fieldsOf, indexEvent, parseIndexEvent, pathOf, pieceFits, recordKey, shardEntries,
+  shardOf, splitRecords, treeLevels,
   type BuildOptions, type BuiltIndex, type Entry,
 } from '../src/tube/dsearch/index.ts';
+import { headerLeast, type TermAnswer } from '../src/tube/dsearch/answer.ts';
 import { startSearchNode, type Misbehaviour } from '../src/tube/dsearch/node.ts';
 import { DSearchClient, parseNodeOffer, type NodeOffer } from '../src/tube/dsearch/client.ts';
 import { IndexFunder } from '../src/tube/dsearch/funder.ts';
@@ -97,6 +103,39 @@ describe('distributed search: term entries in fixed-size pieces', () => {
     const terms = new Set(index!.segments.flatMap((g) => g.termShards.flatMap((f) => splitRecords(f).map((r) => recordKey(r).term))));
     assert.ok(terms.has(long.slice(0, MAX_TERM)) && !terms.has(long.slice(0, MAX_TERM + 1)) && !terms.has(long), `prefixes up to ${MAX_TERM} letters, no longer`);
     for (const g of index!.manifest.segments) for (const r of [...g.termShards, ...g.docShards]) assert.ok(r[6] > 0 && (g.termShards.includes(r) ? r[6] <= index!.manifest.piece : true));
+  });
+
+  it(`one event adds at most ${MAX_DOC_TERMS} terms (its words, then its shortest prefixes), and what its entries say is what the client checks`, () => {
+    // A description of 600 distinct 100-letter words (60.6 KB): before, about 59,000 terms of its
+    // own, and the index of 400 videos grew from 476 KB to about 4 MB.
+    let x = 7;
+    const letter = () => ((x = (x * 1103515245 + 12345) >>> 0), String.fromCharCode(97 + ((x >>> 16) % 26)));
+    const spam = Array.from({ length: 600 }, () => Array.from({ length: 100 }, letter).join(''));
+    const base = buildIndex(cat.videos, cat.names, BUILD as BuildOptions);
+    const videos = cat.videos.map((v, i) => (i === 7 ? { ...v, summary: spam.join(' ') } : v));
+    const index = buildIndex(videos, cat.names, BUILD as BuildOptions);
+    const size = (b: BuiltIndex) => b.packs.reduce((n, p) => n + p.length, 0);
+    const terms = (b: BuiltIndex) => b.manifest.segments.reduce((n, g) => n + g.terms, 0);
+    const grew = size(index) - size(base);
+    assert.ok(grew < 2 * spam.join(' ').length, `the index grew by ${grew} bytes (${size(base)} to ${size(index)}), for an event of ${spam.join(' ').length}`);
+    assert.ok(terms(index) <= terms(base) + MAX_DOC_TERMS, `terms ${terms(base)} to ${terms(index)}`);
+    // Its entries say exactly what docBits says (what the client checks a document's event against).
+    const v = videos[7]!;
+    const fields = fieldsOf(v, cat.names.get(v.event.pubkey) ?? '');
+    const kept = docTerms(fields, index.manifest.minPrefix);
+    assert.equal(kept.size, MAX_DOC_TERMS);
+    for (const w of spam) assert.ok(kept.has(w) && kept.has(w.slice(0, 5)) && !kept.has(w.slice(0, 50)), 'every whole word kept, and short prefixes before long ones');
+    const slot = index.segments[0]!.ids!.indexOf(v.event.id);
+    const entries = allEntries(index);
+    const wrong: string[] = [];
+    const every = new Set(fields.flat().flatMap((w) => [w, ...Array.from({ length: Math.min(w.length, MAX_TERM + 1) - 2 }, (_, k) => w.slice(0, k + 2))]));
+    for (const t of every) {
+      const e = entries.get(t);
+      const i = e ? e.docs.indexOf(slot) : -1;
+      const said = i < 0 ? 0 : e!.bits[i]!;
+      if (said !== docBits(fields, t, index.manifest.minPrefix)) wrong.push(`${t.slice(0, 12)}: entry ${said}, docBits ${docBits(fields, t, index.manifest.minPrefix)}`);
+    }
+    assert.deepEqual(wrong.slice(0, 5), [], `${wrong.length} of ${every.size} terms`);
   });
 });
 
@@ -198,4 +237,76 @@ describe("distributed search: one answer size for 'query' (needs a local test mi
       assert.equal(r.caught[0]!.node, liar.url);
     });
   }
+});
+
+/** Word t's header in segment k, or its absence, as a node proves it (src/tube/dsearch/node.ts). */
+function headerAnswer(index: BuiltIndex, t: string, k: number): TermAnswer {
+  const shard = shardOf(t, index.manifest.segments[k]!.termShards.length);
+  const recs = splitRecords(index.segments[k]!.termShards[shard]!);
+  const levels = treeLevels(recs);
+  const proof = (i: number) => ({ index: i, rec: Buffer.from(recs[i]!).toString('base64'), path: pathOf(levels, i) });
+  let lo = 0;
+  while (lo < recs.length && compareKeys(recordKey(recs[lo]!), { term: t, part: 0 }) < 0) lo++;
+  if (lo < recs.length && recordKey(recs[lo]!).term === t) return { term: t, seg: k, shard, found: proof(lo) };
+  return { term: t, seg: k, shard, before: lo > 0 ? proof(lo - 1) : undefined, after: lo < recs.length ? proof(lo) : undefined };
+}
+
+describe("distributed search: 'over', the words' headers alone do not fit (needs a local test mint)", { skip: !up && `no mint at ${MINT}` }, () => {
+  // An answer of the first header and 'over'. The client knows the largest the next header can be
+  // (headerBound) and the least (headerLeast), not its size. Below the least, 'over' is certain; above
+  // the largest, it is a lie; between, another node is asked, and its answer settles it.
+  let root: string;
+  let wallet: ViewerWallet;
+  const nodes: Awaited<ReturnType<typeof startSearchNode>>[] = [];
+  const bytesOf = (x: unknown) => Buffer.byteLength(JSON.stringify(x));
+  const q = 'art pixel tutorial';
+  const words = ['art', 'pixel', 'tutorial'];
+  before(async () => {
+    root = await mkdtemp(join(tmpdir(), 'ppk-dsearch-over-'));
+    wallet = await ViewerWallet.open(MINT);
+    await wallet.topUp(300);
+  });
+  after(async () => {
+    for (const n of nodes) await n.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  /** The index at answer size `answer`, served by `count` honest nodes. */
+  async function served(answer: number, count: number) {
+    const index = buildIndex(cat.videos, cat.names, { ...BUILD, answerBytes: answer } as BuildOptions);
+    const event = indexEvent('videos', index.manifest, newSk());
+    const offers: NodeOffer[] = [];
+    for (let i = 0; i < count; i++) {
+      const name = `over-${answer}-${i}`;
+      const n = await startSearchNode({ name, dir: join(root, name), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 1, pack: 1 }, storage: { pricePerGBMonth: 10, periodSec: 3600 }, ohttp: false, answerMs: 0 });
+      nodes.push(n);
+      await new IndexFunder({ payer: await ChannelPayer.load(wallet), index, event }).place(n.url);
+      offers.push(parseNodeOffer(await n.offer())!);
+    }
+    return { index, offers, client: (o = offers) => new DSearchClient({ commitment: parseIndexEvent(event)!, nodes: o, wallet, mode: 'query' }) };
+  }
+  /** The answer sizes at which an honest answer is the first header and 'over': certain, and not. */
+  function sizes() {
+    const index = buildIndex(cat.videos, cat.names, BUILD as BuildOptions);
+    const [first, next] = [headerAnswer(index, words[0]!, 0), headerAnswer(index, words[1]!, 0)];
+    const one = bytesOf({ terms: [first], pieces: [], docs: [], over: true });
+    // The next header fits from one + 1 + its size; it cannot from one + 1 + its least.
+    return { sure: one + headerLeast(index.manifest, words[1]!, 0), unsure: one + bytesOf(next) };
+  }
+  const tries = async (c: DSearchClient) => {
+    const before = c.stats.requests;
+    const r = await c.search(q).then((x) => `${x.hits.length} hits`, (e: Error) => e.message);
+    return { r, lookups: c.stats.requests - before, flagged: [...c.flagged.keys()] };
+  };
+
+  it('certain: taken from one node, as before', async () => {
+    const s = await served(sizes().sure, 2);
+    assert.deepEqual(await tries(s.client()), { r: 'a search of 3 words needs more than one answer can hold', lookups: 1, flagged: [] });
+  });
+
+  it('not certain: a second node is asked, and says the same (one lookup more, for the relay to see)', async () => {
+    const s = await served(sizes().unsure, 2);
+    assert.deepEqual(await tries(s.client()), { r: 'a search of 3 words needs more than one answer can hold', lookups: 2, flagged: [] });
+    // With no other node to ask, the one node is taken at its word, and the search says so.
+    assert.deepEqual(await tries(s.client(s.offers.slice(0, 1))), { r: 'a search of 3 words needs more than one answer can hold (one node said so; no other answered)', lookups: 1, flagged: [] });
+  });
 });

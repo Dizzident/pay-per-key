@@ -491,14 +491,33 @@ export function docBound(view: IndexView, slot: number): number | undefined {
   const d = l && view.docRef(l.k, l.pos);
   return d && bytesOf({ no: slot, proof: proofAtMost(d.index, d.ref[2], d.ref[6]) }) + 1;
 }
-/** Word t's header in segment k, or the two neighbours that show it absent. */
+/**
+ * Word t's header in segment k, or the two neighbours that show it absent. Its place is not known
+ * (so the longest path), but what it can be is: a header, at most the shard's largest header; or,
+ * absent, the record before where it would be (the last of the word before: a header or a piece,
+ * at most the shard's largest record) and the record after (the next word's header).
+ */
 export function headerBound(m: Manifest, t: string, k: number): number {
   const S = m.segments[k]!.termShards.length;
   const shard = shardOf(t, S);
   const ref = m.segments[k]!.termShards[shard]!;
   if (!ref[2]) return bytesOf({ term: t, seg: k, shard }) + 1;
-  const p = proofAtMost(ref[2] - 1, ref[2], ref[6], pathLength(0, ref[2]));
-  return Math.max(bytesOf({ term: t, seg: k, shard, found: p }), bytesOf({ term: t, seg: k, shard, before: p, after: p })) + 1;
+  const path = pathLength(0, ref[2]);
+  const header = proofAtMost(ref[2] - 1, ref[2], ref[7], path);
+  const any = proofAtMost(ref[2] - 1, ref[2], ref[6], path);
+  return Math.max(bytesOf({ term: t, seg: k, shard, found: header }), bytesOf({ term: t, seg: k, shard, before: any, after: header })) + 1;
+}
+/**
+ * The least word t's header in segment k can take (its JSON, no comma): one proof (found, or one
+ * neighbour at an end of the shard), of a one-byte record at index 0, with the shortest path any
+ * record of the shard has (the last record's: it alone can lack a sibling, at every level).
+ */
+export function headerLeast(m: Manifest, t: string, k: number): number {
+  const S = m.segments[k]!.termShards.length;
+  const shard = shardOf(t, S);
+  const n = m.segments[k]!.termShards[shard]![2];
+  if (!n) return bytesOf({ term: t, seg: k, shard });
+  return bytesOf({ term: t, seg: k, shard, found: { index: 0, rec: 'AA==', path: Array<string>(pathLength(n - 1, n)).fill(HEX0) } });
 }
 
 /**
@@ -655,15 +674,20 @@ class LeftOut extends Error {}
 
 /**
  * Over: the headers alone do not fit. What the node sent (the first headers, in order, as checked)
- * is right if, with them, the next header might not have fitted. Returns the JSON, or why not.
+ * is right if, with them, the next header did not fit. The client cannot know the next header's
+ * size without it: if even its largest (headerBound) would have fitted, the node is wrong; if even
+ * its least (headerLeast) would not have, the node is right (`sure`); between the two, it may be
+ * either, and only an answer holding more headers shows it wrong (the client asks another node).
+ * Returns the JSON, or why it is wrong.
  */
-export function replayOver(m: Manifest, words: QueryTerm[], sent: TermAnswer[]): { json: string } | { wrong: string } {
+export function replayOver(m: Manifest, words: QueryTerm[], sent: TermAnswer[]): { json: string; sure: boolean } | { wrong: string } {
   const order = [...new Set(words.map((w) => w.t))].flatMap((t) => m.segments.map((_, k) => ({ t, k })));
   if (sent.length >= order.length) return { wrong: 'it said the headers do not fit, and sent them all' };
   const over: LookupAnswer = { terms: sent, pieces: [], docs: [], over: true };
   const next = order[sent.length]!;
-  if (bytesOf(over) + headerBound(m, next.t, next.k) <= m.answer) return { wrong: `it said the headers do not fit, with room for the next one ("${next.t}")` };
-  return { json: JSON.stringify(over) };
+  const size = bytesOf(over) + (sent.length ? 1 : 0);
+  if (size + headerBound(m, next.t, next.k) - 1 <= m.answer) return { wrong: `it said the headers do not fit, with room for the next one ("${next.t}")` };
+  return { json: JSON.stringify(over), sure: size + headerLeast(m, next.t, next.k) > m.answer };
 }
 
 /** The parts of an answer as a node writes them (the client rebuilds what it checked the same way). */
