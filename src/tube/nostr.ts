@@ -130,6 +130,8 @@ export interface QueryResult {
   seenOn: Map<string, string[]>;
   /** Relay -> why it returned nothing (unreachable, timed out, CLOSED reason). */
   errors: Map<string, string>;
+  /** Some relay left events out (through OHTTP an answer is one size: ObliviousRelayPool): older ones need `until`. */
+  more?: boolean;
 }
 
 type Listener = (msg: unknown[]) => void;
@@ -200,8 +202,11 @@ export class RelayPool {
     return () => this.listeners.get(url)?.delete(key);
   }
 
-  /** Ask every relay, wait for each one's end-of-stored-events (or a timeout), merge and verify. */
-  async query(filters: Filter[], timeoutMs = 4000): Promise<QueryResult> {
+  /**
+   * Ask every relay, wait for each one's end-of-stored-events (or a timeout), merge and verify.
+   * (`pages`: through OHTTP only, where an answer is one size: ObliviousRelayPool.)
+   */
+  async query(filters: Filter[], timeoutMs = 4000, _opts: { pages?: number } = {}): Promise<QueryResult> {
     const byId = new Map<string, NostrEvent>();
     const seenOn = new Map<string, string[]>();
     const errors = new Map<string, string>();

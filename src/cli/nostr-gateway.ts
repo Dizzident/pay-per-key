@@ -7,8 +7,10 @@
  *
  *   tsx src/cli/nostr-gateway.ts --relay ws://127.0.0.1:7001 [--relay …] [--port 7511] [--key-file f] [--rotate]
  *
- * Its keys are pinned by whoever vouches for it (a site's config.json):
- * `--rotate` makes a new key and keeps the old ones a week.
+ * Its keys are pinned by whoever vouches for it (a site's config.json), with
+ * the one size every request to it must have (served as OHTTP-Request-Size):
+ * `--rotate` makes a new key and keeps the old ones a week. Posts are held in
+ * memory as long as each asks (up to 10 minutes): stopping it loses those.
  */
 import { parseArgs } from 'node:util';
 import { rotateGatewayKey } from '../lib/ohttp-gateway.ts';

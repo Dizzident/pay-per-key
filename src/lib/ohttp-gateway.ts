@@ -61,6 +61,14 @@ export interface GatewayOptions {
    * floor (at most 12% more).
    */
   padding?: Padding;
+  /**
+   * Every request must be padded to exactly this many bytes of Binary HTTP
+   * (any other size is refused, 400): for a gateway whose requests must all
+   * look alike to the relay (a Nostr gateway, where a post must not stand out
+   * from a read). Served with the keys (OHTTP-Request-Size) and put in its
+   * pins, so clients pad to it.
+   */
+  requestSize?: number;
 }
 
 /** How long a gateway key is valid, and how long before its end a successor is made (so pins can be republished in time). */
@@ -174,7 +182,7 @@ export async function ohttpGateway(o: GatewayOptions & ({ route: (url: URL) => s
       body: KeyConfig.serializeMultiple(configs),
       // Not standard: lets whoever pins these keys (a creator, a site) say until when.
       expiresHeader: keys.map((k) => `${k.id}=${k.expires}`).join(', '),
-      pins: configs.map((c, i) => pinOf(c, keys[i]!.expires)),
+      pins: configs.map((c, i) => ({ ...pinOf(c, keys[i]!.expires), ...(o.requestSize ? { requestSize: o.requestSize } : {}) })),
       at: Date.now(),
     };
   };
@@ -194,7 +202,7 @@ export async function ohttpGateway(o: GatewayOptions & ({ route: (url: URL) => s
     if (path !== GATEWAY_PATH) return false;
     if (req.method === 'GET' || req.method === 'HEAD') {
       const { body: keys, expiresHeader } = await fresh();
-      res.writeHead(200, { 'Content-Type': MediaType.KEYS, 'Content-Length': String(keys.length), 'Cache-Control': 'public, max-age=3600', 'OHTTP-Key-Expires': expiresHeader });
+      res.writeHead(200, { 'Content-Type': MediaType.KEYS, 'Content-Length': String(keys.length), 'Cache-Control': 'public, max-age=3600', 'OHTTP-Key-Expires': expiresHeader, ...(o.requestSize ? { 'OHTTP-Request-Size': String(o.requestSize) } : {}) });
       res.end(req.method === 'HEAD' ? undefined : keys);
       return true;
     }
@@ -223,6 +231,8 @@ export async function ohttpGateway(o: GatewayOptions & ({ route: (url: URL) => s
       res.end(out);
       return true;
     };
+    // (A client that did not pad to the one size would show the relay what kind of request it sent.)
+    if (o.requestSize && inner.request.length !== o.requestSize) return reply(new Response(`every request to this gateway is padded to ${o.requestSize} bytes (Binary HTTP), as its pins say`, { status: 400 }));
     let request: Request;
     try {
       request = decoder.decodeRequest(inner.request);

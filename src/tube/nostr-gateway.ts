@@ -3,10 +3,20 @@
  * Relays speak only WebSocket, so the gateway translates: it takes a REQ (or
  * an EVENT) inside an OHTTP request, runs it against the relay over a
  * WebSocket of its own, collects events until the relay's end of stored
- * events (at most NOSTR_EOSE_MS), and returns them in one answer, padded to a
- * size class. The relay sees the gateway's address and a fresh connection per
- * request with no headers of the viewer's; the gateway sees the filters and
- * the OHTTP relay's address, never the viewer's.
+ * events (at most NOSTR_EOSE_MS), and returns them in one answer of the one
+ * answer size (NOSTR_ANSWER_BYTES: what does not fit is left out, newest
+ * kept, and the answer says `more`). Requests are all one size too
+ * (NOSTR_REQUEST_BYTES, pinned with its keys; any other is refused). The
+ * relay sees the gateway's address and a fresh connection per request with
+ * no headers of the viewer's; the gateway sees the filters and the OHTTP
+ * relay's address, never the viewer's.
+ *
+ * Posts are held: a post comes with the time to hold it, chosen by the
+ * viewer's app (nostr-ohttp.ts holdRange), and the gateway answers at once
+ * and sends it to the relay when that time is up, on a connection of its own.
+ * So the moment it appears on the relay is not the moment the OHTTP relay
+ * passed the request that brought it (review-dec finding 4). Held posts are
+ * kept in memory: a restart loses them.
  *
  * Who runs it: **the Nostr relay's operator** (beside its relay, as key
  * servers and mirrors run their own gateways), or, for a relay that runs
@@ -27,7 +37,7 @@ import { randomBytes } from 'node:crypto';
 import { WebSocket } from 'ws';
 import { listenGateway, ohttpGateway, type GatewayOptions, type StandaloneGateway } from '../lib/ohttp-gateway.ts';
 import { directFetch } from '../lib/ohttp.ts';
-import { MAX_FILTERS, NOSTR_EOSE_MS, NOSTR_MEDIA, RESPONSE_FLOOR, relayHttpUrl, relayKey, relayWsUrl, sizeClass } from './nostr-ohttp.ts';
+import { ANSWER_ROOM, MAX_FILTERS, MAX_HOLD_MS, NOSTR_ANSWER_BYTES, NOSTR_EOSE_MS, NOSTR_MEDIA, NOSTR_REQUEST_BYTES, checkedEvent, relayHttpUrl, relayKey, relayWsUrl } from './nostr-ohttp.ts';
 
 export interface NostrGatewayOptions {
   /** The relays it serves (ws:// or wss:// URLs, as viewers name them): inner requests naming any other are refused (403). */
@@ -39,13 +49,37 @@ export interface NostrGatewayOptions {
   connectTo?: Record<string, string>;
   /** How long to wait for the relay's end of stored events, or its OK (default NOSTR_EOSE_MS). */
   eoseMs?: number;
-  /** Most events, and bytes of events, in one answer. */
+  /** Most events, and bytes of events, read from the relay for one request. */
   maxEvents?: number;
   maxBytes?: number;
+  /** Most posts held at once (default 10 000): past that, posts are refused until some have gone. */
+  maxHeld?: number;
 }
 
-/** Answers padded to RESPONSE_FLOOR, then powers of two. */
-export const nostrPadding = (n: number) => sizeClass(n, RESPONSE_FLOOR);
+/** Every answer NOSTR_ANSWER_BYTES (nostrServe keeps its answers within ANSWER_ROOM; above, powers of two, never reached). */
+export const nostrPadding = (n: number) => (n <= NOSTR_ANSWER_BYTES ? NOSTR_ANSWER_BYTES : 2 ** Math.ceil(Math.log2(n)));
+
+const size = (x: unknown) => Buffer.byteLength(JSON.stringify(x));
+type Ev = { id?: unknown; created_at?: unknown };
+
+/**
+ * The events that fit one answer beside the rest of it, newest first, and
+ * whether some were left out. It stops at the first that does not fit, so
+ * what is left out is older than all that is kept (the next page: until).
+ */
+function fitAnswer(events: unknown[], rest: Record<string, unknown>): { events: unknown[]; more: boolean } {
+  const t = (e: unknown) => (typeof (e as Ev).created_at === 'number' ? ((e as Ev).created_at as number) : 0);
+  const sorted = [...events].sort((a, b) => t(b) - t(a) || String((a as Ev).id).localeCompare(String((b as Ev).id)));
+  let used = size({ ...rest, events: [], more: true });
+  const kept: unknown[] = [];
+  for (const ev of sorted) {
+    const n = size(ev) + 1;
+    if (used + n > ANSWER_ROOM) return { events: kept, more: true };
+    used += n;
+    kept.push(ev);
+  }
+  return { events: kept, more: false };
+}
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': NOSTR_MEDIA } });
 
@@ -125,41 +159,84 @@ function runEvent(ws: string, ev: { id: string }, o: Limits): Promise<{ ok: bool
   });
 }
 
-/** The handler behind the gateway: inner requests to the relays it serves, run over WebSocket. */
-export function nostrServe(o: NostrGatewayOptions): (inner: Request) => Promise<Response | undefined> {
+/** The handler behind the gateway: inner requests to the relays it serves, run over WebSocket; `stop` drops the posts it holds. */
+export function nostrServe(o: NostrGatewayOptions): ((inner: Request) => Promise<Response | undefined>) & { stop: () => void; held: () => number } {
   const local = new Map(Object.entries(o.connectTo ?? {}).map(([k, v]) => [relayKey(k), v]));
   const served = new Map(o.relays.map((r) => [relayKey(r), relayWsUrl(relayHttpUrl(local.get(relayKey(r)) ?? r))]));
   const lim = { eoseMs: o.eoseMs ?? NOSTR_EOSE_MS, maxEvents: o.maxEvents ?? 5000, maxBytes: o.maxBytes ?? 8 * 1024 * 1024 };
-  return async (inner) => {
+  const held = new Set<ReturnType<typeof setTimeout>>();
+  /** A post: checked here, then held as long as asked (or sent now, and the relay's OK awaited, if no hold). */
+  const take = async (ws: string, x: unknown, hold: unknown): Promise<{ ok: boolean; message: string }> => {
+    const ev = checkedEvent(x);
+    if (!ev) return { ok: false, message: 'invalid: not a signed Nostr event' };
+    const ms = hold ?? 0;
+    if (typeof ms !== 'number' || !Number.isSafeInteger(ms) || ms < 0 || ms > MAX_HOLD_MS) return { ok: false, message: `invalid: hold is 0 to ${MAX_HOLD_MS} ms` };
+    if (!ms) return runEvent(ws, ev, lim);
+    if (held.size >= (o.maxHeld ?? 10_000)) return { ok: false, message: 'the gateway is holding too many posts: try again later' };
+    const timer = setTimeout(() => {
+      held.delete(timer);
+      void runEvent(ws, ev, lim);
+    }, ms);
+    timer.unref?.();
+    held.add(timer);
+    return { ok: true, message: `held ${Math.round(ms / 1000)} s, then sent to the relay` };
+  };
+  const handler = async (inner: Request): Promise<Response | undefined> => {
     const ws = served.get(relayKey(inner.url));
     if (!ws) return undefined;
     if (inner.method === 'GET' || inner.method === 'HEAD') {
       // NIP-11 only: the relay's information document (its proof-of-work asks). Nothing of the client's goes on.
       if (!(inner.headers.get('accept') ?? '').includes('application/nostr+json')) return json(406, { error: 'NIP-11 (Accept: application/nostr+json) or POST' });
       const r = await directFetch(relayHttpUrl(ws), { headers: { Accept: 'application/nostr+json' }, redirect: 'error', signal: AbortSignal.timeout(lim.eoseMs) });
-      return new Response(inner.method === 'HEAD' ? null : await r.arrayBuffer(), { status: r.status, headers: { 'Content-Type': 'application/nostr+json' } });
+      const doc = await r.arrayBuffer();
+      if (doc.byteLength > ANSWER_ROOM) return json(502, { error: 'the relay\'s NIP-11 document is larger than one answer' });
+      return new Response(inner.method === 'HEAD' ? null : doc, { status: r.status, headers: { 'Content-Type': 'application/nostr+json' } });
     }
     if (inner.method !== 'POST') return json(405, { error: 'GET (NIP-11) or POST' });
-    let body: { req?: unknown; event?: unknown };
+    let body: { req?: unknown; event?: unknown; hold?: unknown };
     try {
       body = (await inner.json()) as typeof body;
     } catch {
       return json(400, { error: 'not JSON' });
     }
+    if (!body || typeof body !== 'object') return json(400, { error: 'not a JSON object' });
+    if (body.req !== undefined && (!Array.isArray(body.req) || !body.req.length || body.req.length > MAX_FILTERS || !body.req.every(isFilter))) return json(400, { error: `1 to ${MAX_FILTERS} filters` });
+    const posted = body.event !== undefined ? take(ws, body.event, body.hold) : undefined;
     if (Array.isArray(body.req)) {
-      if (!body.req.length || body.req.length > MAX_FILTERS || !body.req.every(isFilter)) return json(400, { error: `1 to ${MAX_FILTERS} filters` });
-      return json(200, await runReq(ws, body.req, lim));
+      const [got, post] = await Promise.all([runReq(ws, body.req, lim), posted]);
+      const rest = { eose: got.eose, ...(got.error ? { error: got.error } : {}), ...(post ?? {}) };
+      const fit = fitAnswer(got.events, rest);
+      return json(200, { ...rest, events: fit.events, more: fit.more });
     }
-    const ev = body.event as { id?: unknown } | undefined;
-    if (ev && typeof ev === 'object' && typeof ev.id === 'string') return json(200, await runEvent(ws, ev as { id: string }, lim));
-    return json(400, { error: 'expected {"req": [filters]} or {"event": event}' });
+    if (posted) return json(200, await posted);
+    return json(400, { error: 'expected {"req": [filters]}, {"event": event, "hold": ms}, or both' });
   };
+  return Object.assign(handler, {
+    stop: () => {
+      for (const t of held) clearTimeout(t);
+      held.clear();
+    },
+    held: () => held.size,
+  });
 }
 
-/** The gateway as a request handler (ohttpGateway), for a server that has one already. */
-export const nostrGateway = (o: GatewayOptions & NostrGatewayOptions) => ohttpGateway({ ...o, serve: nostrServe(o), padding: o.padding ?? nostrPadding });
+/** The gateway as a request handler (ohttpGateway), for a server that has one already; `stop` drops the posts it holds. */
+export async function nostrGateway(o: GatewayOptions & NostrGatewayOptions) {
+  const serve = nostrServe(o);
+  const gw = await ohttpGateway({ ...o, serve, padding: o.padding ?? nostrPadding, requestSize: o.requestSize ?? NOSTR_REQUEST_BYTES });
+  return Object.assign(gw, { stop: serve.stop, held: serve.held });
+}
 
 /** A standalone Nostr gateway, on its own port: for the operator of the relays it serves. */
-export async function startNostrGateway(o: GatewayOptions & NostrGatewayOptions & { port?: number; host?: string }): Promise<StandaloneGateway> {
-  return listenGateway(await nostrGateway(o), o);
+export async function startNostrGateway(o: GatewayOptions & NostrGatewayOptions & { port?: number; host?: string }): Promise<StandaloneGateway & { held: () => number }> {
+  const gw = await nostrGateway(o);
+  const s = await listenGateway(gw, o);
+  return {
+    ...s,
+    held: gw.held,
+    close: async () => {
+      gw.stop();
+      await s.close();
+    },
+  };
 }

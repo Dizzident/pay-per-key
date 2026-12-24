@@ -88,7 +88,17 @@ export function bodySize(body: BodyInit | null | undefined): number | undefined 
 export interface PinnedKey {
   config: string;
   expires: number;
+  /**
+   * Every request to this gateway is padded to exactly this many bytes of
+   * Binary HTTP, and one that does not fit is not sent: for a gateway whose
+   * requests must all look alike to the relay (a Nostr gateway: a post and a
+   * read). The gateway says so (OHTTP-Request-Size) and refuses any other size.
+   */
+  requestSize?: number;
 }
+
+/** A request size a pin may set: 1 KiB to 64 KiB. */
+const validRequestSize = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 1024 && (n as number) <= 65536;
 
 /** Tag name in signed Nostr records: ["ohttp", <origin>, <key config, base64url>, <expires, unix seconds>]. */
 export const PIN_TAG = 'ohttp';
@@ -180,8 +190,10 @@ export async function fetchGatewayPins(gateway: string, f: typeof fetch = direct
     throw new Error(`${gateway}: no key configuration (${res.status})`);
   }
   const expiry = new Map((res.headers.get('ohttp-key-expires') ?? '').split(',').map((kv) => kv.trim().split('=').map(Number) as [number, number]));
+  // Ours too: the one size every request to it must have (a Nostr gateway), pinned with the keys.
+  const size = Number(res.headers.get('ohttp-request-size') ?? NaN);
   return KeyConfig.parseMultiple(new Uint8Array(await res.arrayBuffer()))
-    .map((k) => pinOf(k, expiry.get(k.keyId) || now() + defaultDays * 86_400))
+    .map((k) => ({ ...pinOf(k, expiry.get(k.keyId) || now() + defaultDays * 86_400), ...(validRequestSize(size) ? { requestSize: size } : {}) }))
     .filter((p) => p.expires > now());
 }
 
@@ -360,15 +372,24 @@ export class OhttpClient {
     return { key: 'none', from: p.from, check: 'off', reason: p.conflict ? 'signed records pin different keys' : 'no pinned key' };
   }
 
-  private clientOf(config: string): OHTTPClient | undefined {
-    let c = this.clients.get(config);
+  private clientOf(config: string, requestSize?: number): OHTTPClient | undefined {
+    const size = validRequestSize(requestSize) ? requestSize : undefined;
+    const id = `${config} ${size ?? ''}`;
+    let c = this.clients.get(id);
     if (!c) {
+      // A pinned request size: every request exactly that size; a bigger one is not sent (it would stand out).
+      const padding = size
+        ? (n: number) => {
+            if (n > size) throw new RangeError(`a ${n}-byte request does not fit this gateway's one request size (${size} bytes): not sent`);
+            return size;
+          }
+        : undefined;
       try {
-        c = new OHTTPClient(OHTTP_SUITE, KeyConfig.select(OHTTP_SUITE, [KeyConfig.parse(b64urlDecode(config))]), { maxMessageSize: OHTTP_MAX_MESSAGE });
+        c = new OHTTPClient(OHTTP_SUITE, KeyConfig.select(OHTTP_SUITE, [KeyConfig.parse(b64urlDecode(config))]), { maxMessageSize: OHTTP_MAX_MESSAGE, ...(padding ? { padding } : {}) });
       } catch {
         return undefined; // not a configuration this client can use
       }
-      this.clients.set(config, c);
+      this.clients.set(id, c);
     }
     return c;
   }
@@ -450,7 +471,7 @@ export class OhttpClient {
       if (check === 'first' && (await c.result) === 'failed') return { reason: this.failed.get(gateway)! };
       if (c.done === 'ok') keys = [...keys.filter((k) => c.served.has(k.config)), ...keys.filter((k) => !c.served.has(k.config))];
     }
-    const clients = keys.map((k) => this.clientOf(k.config)).filter((c): c is OHTTPClient => !!c);
+    const clients = keys.map((k) => this.clientOf(k.config, k.requestSize)).filter((c): c is OHTTPClient => !!c);
     if (clients.length) return { clients, pinned: true };
     if (this.opts.unpinned === 'relay') {
       const c = await this.relayKey(gateway);

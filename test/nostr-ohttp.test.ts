@@ -17,10 +17,10 @@ import { bytesToHex } from '../src/lib/iso.ts';
 import { startOhttpRelay } from '../src/lib/ohttp-relay.ts';
 import { listenGateway, ohttpGateway } from '../src/lib/ohttp-gateway.ts';
 import { OhttpClient } from '../src/lib/ohttp.ts';
-import { KIND, PPK_TAG, RelayPool, sign, pubkeyOf, type NostrEvent } from '../src/tube/nostr.ts';
+import { KIND, PPK_TAG, RelayPool, commentEvent, sign, pubkeyOf, type NostrEvent, type VideoInfo } from '../src/tube/nostr.ts';
 import { startRelay } from '../src/tube/relay.ts';
 import { nostrPadding, nostrServe, startNostrGateway } from '../src/tube/nostr-gateway.ts';
-import { ObliviousRelayPool, RESPONSE_FLOOR, relayHttpUrl } from '../src/tube/nostr-ohttp.ts';
+import { NOSTR_ANSWER_BYTES, NOSTR_REQUEST_BYTES, ObliviousRelayPool, postTooLarge, relayHttpUrl } from '../src/tube/nostr-ohttp.ts';
 import { relayPow } from '../src/web/tube/pow-client.ts';
 import { setupNetworkPrivacy, type OhttpConfig } from '../src/web/network-privacy.ts';
 import { relayPools } from '../src/web/tube/nostr-reads.ts';
@@ -108,10 +108,10 @@ describe('Nostr reads and the viewer\'s address', () => {
     atRelay.length = 0;
   };
   /** The app's pool, set up as app.ts sets it up (the viewer's fetch, from VIEWER_IP). */
-  async function asTheApp<T>(fn: (pool: RelayPool, np: ReturnType<typeof setupNetworkPrivacy>) => Promise<T>, c: OhttpConfig = config, pollMs?: number): Promise<T> {
+  async function asTheApp<T>(fn: (pool: RelayPool, np: ReturnType<typeof setupNetworkPrivacy>) => Promise<T>, c: OhttpConfig = config, pollMs?: number, hold?: [number, number]): Promise<T> {
     globalThis.fetch = viewerFetch;
     const np = setupNetworkPrivacy(c, [], [], [nostr.url]);
-    const pool = relayPools(np, { pollMs })([nostr.url]);
+    const pool = relayPools(np, { pollMs, hold })([nostr.url]);
     try {
       return await fn(pool, np);
     } finally {
@@ -162,20 +162,67 @@ describe('Nostr reads and the viewer\'s address', () => {
       }
   });
 
-  it('answers are padded to size classes, requests too: a video\'s offers, its comments and an empty answer look alike to the OHTTP relay', async () => {
+  it('one size each way (review-dec F3, F8): every request to the gateway (a read, NIP-11, a post) is one size, and every answer, whatever it holds; a request of another size is refused', async () => {
     reset();
-    await asTheApp(async (pool) => {
-      await pool.query([{ kinds: [KIND.seedOffer], '#d': [manifestOf('a')] }]);
-      await pool.query([{ kinds: [KIND.comment], '#A': [addr('b')], limit: 200 }]);
-      await pool.query([{ kinds: [KIND.comment], '#A': [addr('nothing here')], limit: 200 }]);
-      await pool.query([{ kinds: [KIND.keyRelease], authors: [creator], '#d': ['0'.repeat(32)] }]);
-    });
-    const reads = atRelay.filter((r) => r.gateway === gw.gateway);
-    assert.equal(reads.length, 4);
-    assert.equal(new Set(reads.map((r) => r.response.length)).size, 1, `one answer size: ${reads.map((r) => r.response.length).join(', ')}`);
-    assert.ok(reads[0]!.response.length >= RESPONSE_FLOOR, 'at least the floor');
-    assert.equal(new Set(reads.map((r) => r.request.length)).size, 1, `one request size: ${reads.map((r) => r.request.length).join(', ')}`);
-    assert.equal(nostrPadding(RESPONSE_FLOOR + 1), 2 * RESPONSE_FLOOR, 'above the floor, powers of two');
+    const quiet = await asTheApp(
+      async (pool) => {
+        await pool.query([{ kinds: [KIND.seedOffer], '#d': [manifestOf('a')] }]);
+        await pool.query([{ kinds: [KIND.comment], '#A': [addr('b')], limit: 200 }]);
+        await pool.query([{ kinds: [KIND.comment], '#A': [addr('nothing here')], limit: 200 }]);
+        await pool.query([{ kinds: [KIND.keyRelease], authors: [creator], '#d': ['0'.repeat(32)] }]);
+        await relayPow(nostr.url);
+        // (Held past the end of this file: it never reaches the relay.)
+        return pool.publish(sign({ kind: KIND.comment, content: 'x'.repeat(1500), tags: [['A', addr('held')]] }, bytesToHex(generateSecretKey())));
+      },
+      config,
+      undefined,
+      [600_000, 600_000],
+    );
+    assert.ok([...quiet.values()][0]!.ok, 'the post was taken');
+    const toGw = atRelay.filter((r) => r.gateway === gw.gateway);
+    assert.equal(toGw.length, 6);
+    assert.deepEqual([...new Set(toGw.map((r) => r.request.length))], [NOSTR_REQUEST_BYTES + 55], 'one request size (its Binary HTTP padded, and the OHTTP header, key share and tag)');
+    assert.deepEqual([...new Set(toGw.map((r) => r.response.length))], [NOSTR_ANSWER_BYTES + 32], 'one answer size (and the nonce and tag)');
+    // A client whose pins lack the size (it would pad as for any server): refused, not served at a size of its own.
+    const bare = new OhttpClient({ relay: relay.url, gateways: { [new URL(relayHttpUrl(nostr.url)).origin]: gw.gateway }, keys: { [gw.gateway]: (await gw.pins()).map((k) => ({ config: k.config, expires: k.expires })) }, check: 'off' });
+    const res = await bare.fetch(relayHttpUrl(nostr.url), { method: 'POST', body: JSON.stringify({ req: [{ kinds: [1] }] }) });
+    assert.equal(res.status, 400, 'a request of another size is refused');
+    assert.match(await res.text(), /padded to 8192 bytes/);
+  });
+
+  it('the one request size fits a full comment: 2000 characters of any script (6000 bytes of UTF-8), mined, goes through; one that cannot fit is caught before mining', async () => {
+    const video = { address: addr('a'), pubkey: creator, event: { kind: KIND.video, id: 'e'.repeat(64) } } as unknown as VideoInfo;
+    const longest = commentEvent(video, '漢'.repeat(2000));
+    assert.equal(postTooLarge(longest, [nostr.url]), undefined, '2000 CJK characters fit');
+    assert.equal(postTooLarge(commentEvent(video, '😀'.repeat(1000)), [nostr.url]), undefined, '1000 emoji (2000 UTF-16 units) fit');
+    assert.match(postTooLarge(commentEvent(video, '\u0001'.repeat(2000)), [nostr.url]) ?? '', /too long by \d+ bytes/, 'control characters (6 bytes each, escaped) do not');
+    reset();
+    const ev = sign({ ...longest, tags: [...longest.tags, ['nonce', '12345678901234567890', '255']] }, bytesToHex(generateSecretKey()));
+    const res = await asTheApp((pool) => pool.publish(ev), config, undefined, [600_000, 600_000]);
+    assert.ok([...res.values()][0]!.ok, `taken: ${[...res.values()][0]!.message}`);
+    assert.deepEqual([...new Set(atRelay.filter((r) => r.gateway === gw.gateway).map((r) => r.request.length))], [NOSTR_REQUEST_BYTES + 55]);
+  });
+
+  it('an answer holds the newest events that fit and says `more`; older ones come with `until`, by `pages` (a listing) or on request; a filter too large for one request is split, each the one size', async () => {
+    const pub = new RelayPool([nostr.url]);
+    for (let i = 0; i < 120; i++) await pub.publish(sign({ kind: KIND.comment, created_at: 1_700_000_000 + i, content: `${i} `.padEnd(500, 'x'), tags: [['A', addr('many')]] }, bytesToHex(generateSecretKey())));
+    pub.close();
+    reset();
+    const got = await asTheApp(async (pool) => ({
+      one: await pool.query([{ kinds: [KIND.comment], '#A': [addr('many')], limit: 200 }]),
+      all: await pool.query([{ kinds: [KIND.comment], '#A': [addr('many')], limit: 200 }], undefined, { pages: 4 }),
+      split: await pool.query([{ kinds: [KIND.profile], authors: [creator, ...Array.from({ length: 300 }, () => pubkeyOf(bytesToHex(generateSecretKey())))] }]),
+    }));
+    assert.ok(got.one.more, 'more');
+    assert.ok(got.one.events.length > 50 && got.one.events.length < 120, `${got.one.events.length} of 120 in one answer`);
+    assert.equal(Math.min(...got.one.events.map((e) => e.created_at)), 1_700_000_000 + 120 - got.one.events.length, 'the newest');
+    assert.equal(got.all.events.length, 120, 'all of them, a page at a time');
+    assert.ok(!got.all.more);
+    assert.equal(got.split.errors.size, 0, [...got.split.errors.values()].join('; '));
+    const toGw = atRelay.filter((r) => r.gateway === gw.gateway);
+    assert.ok(toGw.length >= 1 + 2 + 3, `${toGw.length} requests`);
+    assert.deepEqual([...new Set(toGw.map((r) => r.request.length))], [NOSTR_REQUEST_BYTES + 55]);
+    assert.deepEqual([...new Set(toGw.map((r) => r.response.length))], [NOSTR_ANSWER_BYTES + 32]);
   });
 
   it('Required (the default): a relay with no pinned gateway key is not contacted at all; Preferred reaches it over WebSocket and says so', async () => {
@@ -253,15 +300,60 @@ describe('Nostr reads and the viewer\'s address', () => {
     }
   });
 
-  it('writes go the same way: a comment is posted through the gateway, and the relay\'s proof-of-work ask (NIP-11) is read through it', async () => {
+  it('writes go the same way, held (review-dec F4): a comment is posted through the gateway, which answers at once and sends it to the relay a random time later; the relay\'s proof-of-work ask (NIP-11) is read through it', async () => {
     reset();
     const comment = sign({ kind: KIND.comment, content: 'posted obliviously', tags: [['A', addr('a')], ['K', String(KIND.video)]] }, bytesToHex(generateSecretKey()));
-    const { results, pow } = await asTheApp(async (pool) => ({ results: await pool.publish(comment), pow: await relayPow(nostr.url) }));
-    assert.deepEqual([...results.values()], [{ ok: true, message: '' }]);
-    assert.ok(nostr.events().some((e) => e.id === comment.id), 'the relay stored it');
+    const stored = () => nostr.events().some((e) => e.id === comment.id);
+    const { results, pow, early, waited } = await asTheApp(
+      async (pool) => {
+        const results = await pool.publish(comment);
+        const early = stored();
+        const t = performance.now();
+        const pow = await relayPow(nostr.url);
+        for (let i = 0; i < 200 && !stored(); i++) await sleep(10);
+        return { results, pow, early, waited: performance.now() - t };
+      },
+      config,
+      undefined,
+      [500, 800],
+    );
+    const r = [...results.values()];
+    assert.equal(r.length, 1);
+    assert.ok(r[0]!.ok);
+    assert.match(r[0]!.message, /^held \d+ s, then sent to the relay$/);
+    assert.ok(!early, 'not on the relay when the gateway answered');
+    assert.ok(stored(), 'on the relay once the hold was up');
+    assert.ok(waited > 300, `held (${waited.toFixed(0)} ms after the answer)`);
     assert.deepEqual(pow, { '*': 0 }, 'NIP-11 read through the gateway');
     assert.ok(!connections.includes(VIEWER_IP), 'the relay never saw the viewer');
     assert.ok(atGateway.some((g) => g.body.includes(comment.id)), 'the comment went through the gateway');
+  });
+
+  it('a post goes with the next poll of a subscription: no request of its own', async () => {
+    reset();
+    const POLL = 300;
+    const ev = sign({ kind: KIND.comment, content: 'rides along', tags: [['A', addr('ride')]] }, bytesToHex(generateSecretKey()));
+    const got = await asTheApp(
+      async (pool) => {
+        const stop = pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [manifestOf('c')] }], () => undefined);
+        await sleep(POLL * 1.5);
+        const before = atGateway.length;
+        const result = await pool.publish(ev);
+        const after = atGateway.length;
+        stop();
+        await sleep(50);
+        return { before, after, result };
+      },
+      config,
+      POLL,
+      [100, 200],
+    );
+    assert.equal(got.after - got.before, 1, 'one request: the poll');
+    const carried = atGateway.find((g) => g.body.includes(ev.id))!;
+    assert.ok(carried.body.includes(manifestOf('c')), 'the poll carried it');
+    assert.ok([...got.result.values()][0]!.ok);
+    for (let i = 0; i < 100 && !nostr.events().some((e) => e.id === ev.id); i++) await sleep(10);
+    assert.ok(nostr.events().some((e) => e.id === ev.id), 'and it reached the relay');
   });
 
   it('a subscription polls at a fixed interval from its start, the same for every viewer, and stops when stopped', async () => {
