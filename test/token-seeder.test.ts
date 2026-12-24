@@ -18,7 +18,7 @@ import { generateCreatorKeys } from '../src/lib/crypto.ts';
 import { packageContent, type PackageResult } from '../src/lib/packager.ts';
 import { startKeyServer } from '../src/lib/keyserver.ts';
 import { startSeeder as startFiles } from '../src/lib/seeder.ts';
-import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
+import { ViewerWallet, type ProofStore } from '../src/lib/viewer-wallet.ts';
 import { ChannelPayer } from '../src/lib/channel-payer.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
 import { proofY } from '../src/lib/spilman/index.ts';
@@ -492,6 +492,103 @@ describe('token-paid seeders (needs the test mint)', { skip: !up && `no mint at 
     } finally {
       await s3.close();
       await new Promise<void>((r) => proxy.close(() => r()));
+    }
+  });
+
+  /** A wallet store with entries, as the app's (localStorage): an operation the mint could not settle is held aside in it. */
+  const entriesStore = (): ProofStore => {
+    const items = new Map<string, string>();
+    let single: string | null = null;
+    return {
+      load: async () => single,
+      save: async (d) => void (single = d || null),
+      entries: { all: () => new Map(items), get: (id) => items.get(id) ?? null, set: (id, d) => void items.set(id, d), remove: (id) => void items.delete(id) },
+    };
+  };
+
+  it("a token the viewer cannot take back because the mint does not answer is tried again, and the seeder that turned it away is not blamed for it", { timeout: 60_000 }, async () => {
+    const m = video.signed.manifest;
+    // The mint through a proxy (no NUT-19, so no retry) that can stop answering everything sent to it.
+    let down = false;
+    const proxy = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', async () => {
+        if (down) return void req.socket.destroy();
+        const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : Buffer.concat(chunks);
+        const r = await fetch(`${MINT}${req.url}`, { method: req.method, headers: { 'Content-Type': 'application/json' }, body }).catch(() => undefined);
+        if (!r) return void res.writeHead(502).end();
+        let out = Buffer.from(await r.arrayBuffer());
+        if (req.url === '/v1/info') {
+          const info = JSON.parse(out.toString());
+          delete info.nuts['19'];
+          out = Buffer.from(JSON.stringify(info));
+        }
+        res.writeHead(r.status, { 'Content-Type': 'application/json' }).end(out);
+      });
+    });
+    await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r));
+    const mint = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
+    // A seeder that asks for a token and turns the paid request away (503) without redeeming it, just as the mint goes quiet.
+    const seederSrv = createServer((req, res) => {
+      if (typeof req.headers['x-cashu'] !== 'string') return void res.writeHead(402, { 'X-Cashu': new PaymentRequest(undefined, undefined, 1, 'sat', [mint], undefined, true).toEncodedCreqA() }).end('payment required');
+      down = true;
+      res.writeHead(503, { 'X-Reason': 'busy' }).end('busy');
+    });
+    await new Promise<void>((r) => seederSrv.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${(seederSrv.address() as { port: number }).port}`;
+    try {
+      const wallet = await ViewerWallet.open(mint, { store: entriesStore() });
+      await wallet.topUp(20);
+      const before = wallet.balance;
+      const events: SessionEvent[] = [];
+      const s = new KeySession(m, manifestUrl, wallet, {
+        budget: 100, mode: 'online', seedTokens: true, patienceMs: 0, onEvent: (e) => events.push(e),
+        sources: (i) => [`http://127.0.0.1:1/${m.segments[i]!.cipherSha256}`], seeders: () => [{ url, price: 1 }],
+      });
+      await assert.rejects(s.fetchCipher(0));
+      const told = events.filter((e) => e.type === 'mirror' && e.url.startsWith(url)).map((e) => (e.type === 'mirror' ? e.detail : '')).join('; ');
+      assert.match(told, /503 busy; the mint could not be asked to take the token back: trying again/);
+      assert.doesNotMatch(told, /not paying it again/, 'not blamed on the seeder');
+      assert.equal(s.spent, before - wallet.balance, 'counted in the budget meanwhile, as what left the wallet');
+      down = false;
+      await until(() => events.some((e) => e.type === 'mirror' && /token taken back after all/.test(e.detail ?? '')), 15_000);
+      assert.equal(s.bandwidth, 0, 'nothing paid to the seeder in the end');
+      assert.equal(s.spent, before - wallet.balance, 'only the fees of making and taking it back');
+      assert.ok(s.spent <= 3, `${s.spent} sat`);
+    } finally {
+      down = false;
+      await new Promise<void>((r) => seederSrv.close(() => r()));
+      await new Promise<void>((r) => proxy.close(() => r()));
+    }
+  });
+
+  it('a seeder that never answers the paid request holds the segment 15 s, not undici\'s 300 s; its token comes back', { timeout: 60_000 }, async () => {
+    const m = video.signed.manifest;
+    const silent = createServer((req, res) => {
+      if (typeof req.headers['x-cashu'] !== 'string') return void res.writeHead(402, { 'X-Cashu': new PaymentRequest(undefined, undefined, 1, 'sat', [MINT], undefined, true).toEncodedCreqA() }).end('payment required');
+      // ...and never a word for the paid request.
+    });
+    await new Promise<void>((r) => silent.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${(silent.address() as { port: number }).port}`;
+    try {
+      const wallet = await ViewerWallet.open(MINT);
+      await wallet.topUp(20);
+      const events: SessionEvent[] = [];
+      const s = new KeySession(m, manifestUrl, wallet, {
+        budget: 100, mode: 'online', seedTokens: true, patienceMs: 0, onEvent: (e) => events.push(e),
+        sources: (i) => [`http://127.0.0.1:1/${m.segments[i]!.cipherSha256}`], seeders: () => [{ url, price: 1 }],
+      });
+      const t0 = Date.now();
+      await assert.rejects(s.fetchCipher(0));
+      const took = Date.now() - t0;
+      assert.ok(took >= 14_000 && took < 25_000, `gave up after ${took} ms`);
+      const told = events.filter((e) => e.type === 'mirror' && e.url.startsWith(url)).map((e) => (e.type === 'mirror' ? e.detail : '')).join('; ');
+      assert.match(told, /no answer \(no answer in 15 s\); token taken back/);
+      assert.equal(s.bandwidth, 0, 'nothing paid to it');
+    } finally {
+      silent.closeAllConnections();
+      await new Promise<void>((r) => silent.close(() => r()));
     }
   });
 });
