@@ -28,7 +28,7 @@ import { creatorDir, loadOrCreateCreator, publishProfile, publishVideo } from '.
 import { startRelay } from '../src/tube/relay.ts';
 import { startSeeder } from '../src/tube/seeder.ts';
 import { startReleaseAgent } from '../src/tube/release-agent.ts';
-import { analyse, device, learnKeysets, observe, state, type Device, type View } from './linkability-model.ts';
+import { analyse, device, learnKeysets, observe, skews, state, trueNow, type Device, type View } from './linkability-model.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
 /** A second mint (fee-free), for viewers paying a creator at two mints. */
@@ -212,6 +212,28 @@ describe('linkability with release agents, two mints, and a sponsor (needs local
     const { r } = await analyse('release agents', [...crowd, me], ['agent', 'mint', 'agent+mint']);
     results['release agents'] = r;
     for (const [v, l] of Object.entries(r)) assert.deepEqual(l, [], `${v}: ${l.join(',')}`);
+  });
+
+  it('release agents, the crowd prepaying just before an hour and the device just after: nothing links (each prepay\'s locktime counts from the agent\'s clock, not this hour)', async () => {
+    // Deterministic form of a flake: refund locktimes rounded up to the hour on the device's clock are shared by every
+    // prepay in that hour, so a device whose two viewings fall in the hour after the crowd's has a value no one else has.
+    // The crowd's clocks read 10 minutes before the nearest hour boundary, the device's 1 s after it (both within an hour of the agents').
+    state.events = [];
+    const viaAgents = (v: PackageResult) => ({ mode: 'online' as const, release: { ...terms.get(v.contentId)!, prefer: true } });
+    const boundary = Math.round(trueNow() / 3_600_000) * 3_600_000;
+    try {
+      const crowd = [await device('c1', MINT, { skew: boundary - 600_000 - trueNow() }), await device('c2', MINT, { skew: boundary - 600_000 - trueNow() })];
+      for (const c of crowd) await watch(c, 'A', videos[0]!, 4, viaAgents(videos[0]!));
+      const me = await device('me', MINT, { skew: boundary + 1_000 - trueNow() });
+      await watch(me, 'A', videos[0]!, 2, viaAgents(videos[0]!));
+      await watch(me, 'B', videos[1]!, 2, viaAgents(videos[1]!));
+      await spendAll([me]);
+      const { r } = await analyse('release agents, hour boundary', [...crowd, me], ['agent', 'mint', 'agent+mint']);
+      results['release agents, hour boundary'] = r;
+      for (const [v, l] of Object.entries(r)) assert.deepEqual(l, [], `${v}: ${l.join(',')}`);
+    } finally {
+      skews.clear();
+    }
   });
 
   it('two mints (A paid at one, B at the other, channels at both): nothing links', async () => {

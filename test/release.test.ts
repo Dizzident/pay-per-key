@@ -9,7 +9,7 @@ import { generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import { bytesToHex } from '../src/lib/iso.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
-import { buyKeyFromAgents, combineShares, payShare, prepayAgent, releaseKeyPrice, splitKeys, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../src/lib/release.ts';
+import { agentClock, buyKeyFromAgents, combineShares, payShare, prepayAgent, releaseKeyPrice, splitKeys, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../src/lib/release.ts';
 import { keyReleaseEvent } from '../src/tube/nostr.ts';
 import { collectFromAgents, startReleaseAgent } from '../src/tube/release-agent.ts';
 
@@ -90,6 +90,13 @@ test('release agents: a key from 2 of 3 agents, none of which can keep the creat
   assert.match(await (await at(1, token)).text(), /already presented/);
   const challenge = await fetch(`${agents[1]!.url}/release/${author}/${terms.contentId}/share/0`);
   assert.equal(challenge.status, 402);
+
+  // ---- the refund locktime counts from the agent's clock (its Date header), not this device's rounded to the hour.
+  const clock = await agentClock(a1);
+  assert.ok(clock !== undefined && Math.abs(clock - Date.now() / 1000) < 5, `the agent's clock, from its Date header: ${clock}`);
+  const p2 = await prepayAgent(wallet, terms, a1, 1, 3600, clock);
+  assert.equal(p2.refundAfter, Math.floor(clock!) + 3600, 'an hour from the agent\'s time, to the second');
+  assert.equal(await agentClock({ ...a1, url: 'http://127.0.0.1:1' }), undefined, 'an agent that does not answer: no time (the purse then rounds up to the hour)');
 
   // ---- an agent cannot spend what it holds for the creator.
   const owedRows = ((await (await fetch(`${agents[1]!.url}/release/owed/${creatorLock.pk}`)).json()) as { proofs: string[] }).proofs;

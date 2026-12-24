@@ -8,7 +8,7 @@ import { levelCount, segmentAt, type Manifest, type SegmentEntry } from '../lib/
 import type { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { ChannelRefused, ShortOfFunds, ViewingEnded, type ChannelPayer } from '../lib/channel-payer.ts';
 import { holdViewing } from '../lib/viewing-lock.ts';
-import { buyKeyFromAgents, prepayAgent, releaseKeyPrice, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../lib/release.ts';
+import { agentClock, buyKeyFromAgents, prepayAgent, releaseKeyPrice, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../lib/release.ts';
 
 /** Verified encrypted bytes of one segment at one quality level. */
 type Cipher = { index: number; level: number; bytes: ArrayBuffer };
@@ -827,7 +827,8 @@ export class KeySession {
             const remaining = this.left(index);
             const affordable = Math.floor((this.opts.budget - this.spent) / Math.max(1, price));
             const count = Math.max(1, Math.min(remaining, affordable, 20));
-            purses.set(agent.pubkey, (p = await prepayAgent(this.wallet, t, agent, count)));
+            // The refund locktime counts from the agent's clock, read just before (as locked proofs count from the key server's).
+            purses.set(agent.pubkey, (p = await prepayAgent(this.wallet, t, agent, count, 3600, await agentClock(agent))));
             this.opts.onEvent({ type: 'prepaid', count, amount: count * (t.sharePrice + agent.fee) });
           }
           return p;
