@@ -349,7 +349,7 @@ describe('dsearch refusals: a token PENDING after the node had it (review-dec4, 
         token: `cashuBfake${k}`, cost: n, refund: async () => false,
         takeBack: async (): Promise<TakeBack> => {
           const r = takeBacks[Math.min(k++, takeBacks.length - 1)]!;
-          return r === 'PENDING' ? { pending: true } : r;
+          return r === 'PENDING' ? { unsure: 'an input is PENDING', idle: true, pending: true } : r;
         },
         state: async () => 'PENDING' as const,
       }),
