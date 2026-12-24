@@ -103,3 +103,11 @@ No money or privacy regression.
 - **One edge case, fixed:** a window request given up while its answer was being read or decrypted could still add entries, since the abort no longer reaches a body that has fully arrived. In the worst case, a late end record arriving while the video was paused, the viewing settled only at navigation. The fix: liveFetch checks the abort after reading, before anything it does synchronously.
 - **Sound:** the request token, the settle on a failed check, the new upload promise, and the signal handling.
 - **Flaky test:** `test/review-live3-signals.test.ts` failed once in 15 runs, which looks like a pseudo-terminal timing flake in the test harness.
+
+## Round 5: the merge-time fixes reviewed (9df087a)
+
+No money or privacy regression in the two fixes the live smoke led to (a stopped viewing settles at once; "Keep watching" keeps its keys).
+- **Carried keys:** used only for the same stream's next viewing (its address, with the start record's id checked), kept in page memory only, cleared at the next watch. The key server sees no repeat purchase of the overlap, which says the viewings follow on a little more exactly than timing does; the page already says it can tell.
+- **Budget and give-away:** unchanged. The keys are a cache, so the next viewing has a fresh budget, and the give-away works on channels, not keys.
+- **Settling at every stop:** better for money in every case. A budget stop, a refused channel, or a wrongly sold key now gets the change back instead of leaving it to a closed tab.
+- **Info, not changed:** a settle that fails (the key server unreachable) ends the tab-close give-away, so the channel waits for the key server to close it and the rest for "Close all": the money is kept, and closing links, as labelled. This was already so at navigation and on stalls; more stop reasons reach it now.
