@@ -395,7 +395,7 @@ Platforms recommend by watching everyone. Here nothing is watched: recommendatio
 
 ### Beyond the device: distributed, paid search (research)
 
-On-device search covers what the device holds. [DISTRIBUTED_SEARCH.md](DISTRIBUTED_SEARCH.md) explores searching a whole catalogue through nodes paid to keep an index (`src/tube/dsearch/`): downloading the whole index (`full`, reveals nothing more, 197 MB at 100,000 videos), asking a node through an OHTTP relay (`query`, reveals the words to the node but not who asked), fetching only the shards a search needs (`bucket`, which turned out to reveal the words too), and PIR. None of it is in the app; on-device search stays the default.
+On-device search covers what the device holds. [DISTRIBUTED_SEARCH.md](DISTRIBUTED_SEARCH.md) explores searching a whole catalogue through nodes paid to keep an index (`src/tube/dsearch/`): downloading the whole index (`full`, reveals nothing more, 197 MB at 100,000 videos), asking a node through an OHTTP relay (`query`, reveals the words to the node but not who asked), fetching only the shards a search needs (`bucket`, which turned out to reveal the words too, so it was dropped), and PIR. None of it is in the app; on-device search stays the default.
 
 ### Tests
 

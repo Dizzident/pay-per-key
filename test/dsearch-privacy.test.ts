@@ -12,7 +12,10 @@
  * mode may be offered only opt-in unless it reveals nothing more, so:
  * - 'full' must send the node the same requests whatever is searched (and
  *   the same as a viewer who searches nothing);
- * - 'bucket' and 'query' reveal more, and the label must say exactly what.
+ * - 'query' reveals more, and the label must say exactly what.
+ * - 'bucket' (fetch only the shards a search needs) is no longer offered:
+ *   from the shards fetched the node works out the words. That measurement
+ *   stays, offline, as the record.
  * The relay sees the viewer's address, so it must not be able to tell
  * searches apart by the sizes it sees either.
  *
@@ -32,9 +35,10 @@ import { newSecpKey } from '../src/lib/locked.ts';
 import { startOhttpRelay } from '../src/lib/ohttp-relay.ts';
 import { GATEWAY_PATH, OhttpClient, pinScope, pinsFromTags } from '../src/lib/ohttp.ts';
 import { buildIndex, indexEvent, parseIndexEvent, parseQuery, shardOf, splitRecords, type BuiltIndex } from '../src/tube/dsearch/index.ts';
-import { bucketCandidates } from '../src/tube/dsearch/inference.ts';
+import { bucketCandidates, bucketFetches } from '../src/tube/dsearch/inference.ts';
 import { sign, videoEvent, parseVideo } from '../src/tube/nostr.ts';
-import { padJson, startSearchNode } from '../src/tube/dsearch/node.ts';
+import { startSearchNode } from '../src/tube/dsearch/node.ts';
+import * as searchNode from '../src/tube/dsearch/node.ts';
 import { DSearchClient, REVEALS, parseNodeOffer, type Mode, type NodeOffer } from '../src/tube/dsearch/client.ts';
 import { IndexFunder } from '../src/tube/dsearch/funder.ts';
 import { catalogue } from './lib/dsearch-fixture.ts';
@@ -62,7 +66,7 @@ const viewerFetch: typeof fetch = async (input, init) => {
 
 interface Seen {
   node: { what: string; address?: string; text: string }[];
-  relay: { up: number; down: number; from?: string }[];
+  relay: { up: number; down: number; from?: string; ms: number }[];
   /** Where each search's requests start in `node` (searches after a sync or a first one). */
   marks: number[];
 }
@@ -79,10 +83,11 @@ describe('distributed search: what each mode reveals, and to whom (needs a local
 
   before(async () => {
     root = await mkdtemp(join(tmpdir(), 'ppk-dsearch-priv-'));
-    index = buildIndex(cat.videos, cat.names, { termShardBytes: 1024, docsPerShard: 8, packBytes: 24 * 1024 });
+    // Small pieces, so the common words' entries are split as a large catalogue's are.
+    index = buildIndex(cat.videos, cat.names, { termShardBytes: 1024, docsPerShard: 8, packBytes: 24 * 1024, pieceBytes: 256 });
     event = indexEvent('videos', index.manifest, newSk());
     node = await startSearchNode({
-      name: 'node', dir: join(root, 'node'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 1, docs: 1, shard: 1, pack: 1 },
+      name: 'node', dir: join(root, 'node'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 1, pack: 1 },
       storage: { pricePerGBMonth: 10, periodSec: 3600 },
       inspect: (r) => {
         if (!r.path.startsWith('/dsearch/') || r.path === '/dsearch/serve') return;
@@ -95,7 +100,7 @@ describe('distributed search: what each mode reveals, and to whom (needs a local
     await funderWallet.topUp(100);
     await new IndexFunder({ payer: await ChannelPayer.load(funderWallet), index, event }).place(node.url);
     offer = parseNodeOffer(await node.offer())!;
-    relay = await startOhttpRelay({ inspect: (e) => seen.relay.push({ up: e.request.length, down: e.response.length, from: e.remoteAddress }) });
+    relay = await startOhttpRelay({ inspect: (e) => seen.relay.push({ up: e.request.length, down: e.response.length, from: e.remoteAddress, ms: performance.now() - e.arrived }) });
   });
   after(async () => {
     await relay.close();
@@ -125,7 +130,7 @@ describe('distributed search: what each mode reveals, and to whom (needs a local
   const words = (qs: string[]) => qs.flatMap((q) => parseQuery(q).lookups).filter((w) => w.length >= 3);
 
   it('no node sees the viewer’s address, in any mode; only the relay does', async () => {
-    for (const mode of ['full', 'bucket', 'query'] as Mode[]) {
+    for (const mode of ['full', 'query'] as Mode[]) {
       const s = await viewer(mode, ['fractal']);
       assert.ok(s.node.length > 0 && s.relay.length > 0);
       assert.ok(s.relay.every((r) => r.from === VIEWER_IP), 'the relay saw the viewer (so the test is real)');
@@ -143,14 +148,7 @@ describe('distributed search: what each mode reveals, and to whom (needs a local
     assert.deepEqual(a.relay.map((r) => [r.up, r.down]), none.relay.map((r) => [r.up, r.down]), 'and the relay sees the same sizes');
   });
 
-  it('the relay, which knows the address, cannot tell which shard was fetched, or which words were sent, from the sizes it sees', async () => {
-    const shape = (s: Seen) => [...new Set(s.relay.map((r) => `${r.up}/${r.down}`))].sort();
-    // 'bucket': every term shard answer one size, every document shard another; every request one size.
-    const a = await viewer('bucket', ['fractal']);
-    const b = await viewer('bucket', ['piano lesson']);
-    const c = await viewer('bucket', ['#retro speedrun']);
-    assert.deepEqual(shape(a), shape(b));
-    assert.deepEqual(shape(a), shape(c));
+  it('the relay, which knows the address, cannot tell which words were sent from the sizes it sees', async () => {
     // 'query': requests of one size whatever the words; answers padded to a power of two (at least 16 KiB),
     // so the relay learns the size class of the answer at most.
     const sizes = new Set<number>();
@@ -165,53 +163,25 @@ describe('distributed search: what each mode reveals, and to whom (needs a local
     assert.ok(classes.length <= 2 && classes.every((k) => k >= 14), `answers in at most two power-of-two classes from 16 KiB: ${[...sizes]}`);
   });
 
-  it("'bucket' reveals which shards hold the words and the results, and nothing else", async () => {
-    const q = 'drifting across';
-    const a = await viewer('bucket', [q]);
-    const b = await viewer('bucket', ['piano lesson']);
-    assert.notDeepEqual(a.node.map((r) => r.what), b.node.map((r) => r.what), 'different searches, different requests: more than on-device search reveals');
-    const S = index.manifest.termShards.length;
-    const asked = a.node.map((r) => /\/shard\/t\/(\d+)/.exec(r.what)?.[1]).filter(Boolean).map(Number);
-    assert.deepEqual(new Set(asked), new Set(parseQuery(q).lookups.map((w) => shardOf(w, S))), 'exactly the shards of its words');
-    for (const w of words([q])) assert.ok(!a.node.some((r) => r.text.includes(w)), `"${w}" itself never reaches the node`);
-    assert.ok(a.node.every((r) => r.what.startsWith('GET ')), 'nothing but shard (and manifest) downloads');
-  });
-
-  it("'bucket': the node works out the word from the shards it served, and the label says so (opt-in)", async () => {
-    // A node holds the whole index: for each word of the term shard fetched, it can compute which
-    // document shards a search for it fetches, and keep the words that match what was fetched.
+  it("'bucket' (dropped; kept as the record): from the shards such a search fetched, the node works out the word", () => {
+    // A 'bucket' search fetched the term shard of its word, then the document shards of its results.
+    // The node holds the whole index: for each word of that term shard it can compute which document
+    // shards a search for it fetches, and keep the words that match what was fetched.
+    const shardRecords = (n: number) => splitRecords(index.segments[0]!.termShards[n]!);
     let identified = 0;
     const tried = ['chess', 'drifting', 'math', 'politics', 'fractal'];
     for (const w of tried) {
-      const s = await viewer('bucket', [w]);
-      const term = s.node.map((r) => /\/shard\/t\/(\d+)/.exec(r.what)?.[1]).filter(Boolean).map(Number);
-      const docs = s.node.map((r) => /\/shard\/d\/(\d+)/.exec(r.what)?.[1]).filter(Boolean).map(Number);
-      assert.equal(term.length, 1);
-      const shardWords = splitRecords(index.termShards[term[0]!]!);
-      const words = bucketCandidates(index.manifest, shardWords, docs);
+      const f = bucketFetches(index.manifest, shardRecords, w);
+      assert.equal(f.term.length, 1);
+      assert.equal(f.term[0], shardOf(w, index.manifest.segments[0]!.termShards.length));
+      const all = shardRecords(f.term[0]!);
+      const words = bucketCandidates(index.manifest, all, f.doc);
       assert.ok(words.includes(w), `the real word is among the candidates for "${w}"`);
-      assert.ok(words.length * 3 <= shardWords.length, `"${w}": ${words.length} of the shard's ${shardWords.length} words fit what was fetched`);
+      assert.ok(words.length * 3 <= all.length, `"${w}": ${words.length} of the shard's ${all.length} words fit what was fetched`);
       // Only the word, or prefixes of it that find the same videos.
       if (words.every((x) => w.startsWith(x) || x.startsWith(w))) identified++;
     }
     assert.ok(identified >= 3, `the node worked out ${identified} of ${tried.length} words exactly`);
-    assert.match(REVEALS.bucket, /work out your search words/, 'the label says the node can work out the words');
-    assert.match(REVEALS.bucket, /Not your address/);
-  });
-
-  it("'bucket': a search's requests depend only on its own words, not on the order typed or on what this session searched before", async () => {
-    // 'fractal' and 'drifting across' share a result (video 0), so they share a document shard.
-    const after = await viewer('bucket', ['fractal', 'drifting across']);
-    const alone = await viewer('bucket', ['drifting across']);
-    const swapped = await viewer('bucket', ['across drifting']);
-    // (A session's first search also fetches the manifest and the node's info page, the same for everyone.)
-    const shards = (s: Seen, k: number) => search(s, k).filter((w) => w.includes('/shard/'));
-    assert.deepEqual(shards(after, 1), shards(alone, 0), 'the same requests as a viewer who searched only that');
-    assert.deepEqual(shards(swapped, 0), shards(alone, 0), 'word order does not show');
-    for (const kind of ['t', 'd']) {
-      const nums = shards(alone, 0).map((w) => w.split('/shard/')[1]!).filter((x) => x.startsWith(kind));
-      assert.deepEqual(nums, [...nums].sort(), `${kind} shards in order of their numbers, not of the words or of the ranking`);
-    }
   });
 
   it("'query': two ways of typing the same search send the node the same request, and never the text as typed", async () => {
@@ -231,7 +201,7 @@ describe('distributed search: what each mode reveals, and to whom (needs a local
     const bigIndex = buildIndex(big, new Map(), { createdAt: 1_760_000_000 });
     assert.ok(bigIndex.manifest.packs.reduce((t, p) => t + p[1], 0) > 16 * 1024 * 1024, 'larger than one OHTTP message');
     const bigEvent = indexEvent('big', bigIndex.manifest, newSk());
-    const n = await startSearchNode({ name: 'big', dir: join(root, 'big'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 1, docs: 1, shard: 1, pack: 1 }, storage: { pricePerGBMonth: 10, periodSec: 3600 } });
+    const n = await startSearchNode({ name: 'big', dir: join(root, 'big'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 1, pack: 1 }, storage: { pricePerGBMonth: 10, periodSec: 3600 } });
     try {
       const w = await ViewerWallet.open(MINT);
       await w.topUp(50);
@@ -247,6 +217,34 @@ describe('distributed search: what each mode reveals, and to whom (needs a local
     }
   });
 
+  it("'bucket' is not offered: the client refuses it, and there is no label for it", () => {
+    // Measured, the node works out the words from the shards fetched (inference.ts, kept as the record);
+    // it reveals about what 'query' reveals at many times the price, so it was dropped as a mode.
+    const make = () => new DSearchClient({ commitment: parseIndexEvent(event)!, nodes: [offer], wallet: {} as ViewerWallet, mode: 'bucket' as Mode });
+    assert.throws(make, /not offered|bucket/);
+    assert.deepEqual(Object.keys(REVEALS).sort(), ['full', 'query']);
+  });
+
+  it("'query': every answer is the same size, whether the words are rare or very common", async () => {
+    // A word in one video, and a prefix in most of them: the answers differ in what they hold,
+    // but the relay, which knows the viewer's address, must not see that in their sizes.
+    const rare = await viewer('query', ['sierpinski']);
+    const common = await viewer('query', ['fr']);
+    const answers = (s: Seen) => s.relay.slice(2).map((r) => r.down); // after the manifest and the info page
+    assert.deepEqual(answers(rare), answers(common), `answer sizes the relay saw: rare ${answers(rare)}, common ${answers(common)}`);
+    assert.deepEqual([...new Set(rare.relay.slice(2).map((r) => r.up))], [...new Set(common.relay.slice(2).map((r) => r.up))], 'and requests of one size');
+  });
+
+  it("'query': every answer leaves the node no sooner than its fixed time, whatever the words", async () => {
+    // The relay sees when an answer comes back; a node takes longer to fill one for very common words.
+    const floor = searchNode.DEFAULT_ANSWER_MS;
+    for (const q of ['sierpinski', 'fr', 'fr f x']) {
+      const s = await viewer('query', [q]);
+      const t = s.relay.slice(2).map((r) => r.ms);
+      assert.ok(floor > 0 && t.length === 1 && t[0]! >= floor, `"${q}": answered after ${t.map((x) => x.toFixed(0))} ms (fixed time: ${floor ?? 'none'})`);
+    }
+  });
+
   it("'query' reveals the words to the node: as its label says, so it stays opt-in", async () => {
     const a = await viewer('query', ['piano lesson']);
     assert.ok(a.node.some((r) => r.text.includes('piano') && r.text.includes('lesson')), 'the node reads the words');
@@ -254,14 +252,12 @@ describe('distributed search: what each mode reveals, and to whom (needs a local
     assert.match(REVEALS.query, /Not your address/);
   });
 
-  it("'query': the relay, which knows the address, learns how common the words were from the answer's size class, and the label says so", async () => {
-    // At this fixture's size every answer fits the 16 KiB floor. At scale it does not: a word in most
-    // of a million videos has an entry of 1.8 MB, a rare one a few bytes, so the answer's power-of-two
-    // class (16 KiB to 4 MiB, measured by scripts/bench-dsearch.ts) tells the relay roughly how common
-    // the searched words were. The label must say so, and to whom.
-    const common = '{"terms":[],"docs":[]' + ' '.repeat(40_000) + '}';
-    assert.ok(padJson(common).length > padJson('{}').length, 'a larger answer goes to a larger class');
-    assert.match(REVEALS.query, /how common your search words are/);
+  it("'query': the label says what the relay learns now: one answer of one size per search, not how common the words are", () => {
+    // Before, answers came in power-of-two size classes (16 KiB to 4 MiB at a million videos), which told
+    // the relay roughly how common the searched words were. Now every answer is the index's one size.
+    assert.equal(index.manifest.answer, 256 * 1024);
+    assert.match(REVEALS.query, /one fixed size/);
+    assert.match(REVEALS.query, /not how common your words are/);
     assert.match(REVEALS.query, /relay/);
   });
 });

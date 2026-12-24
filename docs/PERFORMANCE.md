@@ -278,11 +278,13 @@ That is about five round trips. Nothing here needs fixing at this scale. A real 
 | Per search, median, latency 0 | 10k videos | 100k | 1M |
 |---|---|---|---|
 | `query`: time, download, node CPU | 116 ms, 66 KB, 27 ms | 161 ms, 262 KB, 45 ms | 232 ms, 524 KB, 108 ms |
-| `bucket`: time, download, requests | 0.4 s, 0.8 MB, 5 | 2.6 s, 6.0 MB, 34 | 1.9 s, 6.2 MB, 24 |
+| `bucket` (dropped): time, download, requests | 0.4 s, 0.8 MB, 5 | 2.6 s, 6.0 MB, 34 | 1.9 s, 6.2 MB, 24 |
 | `full`: search after a sync of | 14 ms; 22 MB in 0.8 s | 73 ms; 197 MB in 4.1 s | 99 ms; 1.83 GB in 30 s |
 | On-device over all events: search, memory | 3.4 ms, 141 MB | 49 ms, 763 MB | 502 ms, 6.1 GB |
 
 Paying is most of the time of a `query` (21 ms free against 116 ms paid at 10k) and nearly all of `bucket`'s: two swaps per request. One mint (about 100 swaps a second) carries about 50 paid requests a second.
+
+Since then (2026-12-23, on a more loaded machine): every `query` answer is 256 KiB and leaves the node no sooner than 250 ms after its request, so a `query` takes 0.4 to 0.6 s; `full` updates by fetching only what was added, 290 KB and 2.7 MB after 1% new videos at 10k and 100k. `bucket` is no longer offered.
 
 ## Not measured yet
 

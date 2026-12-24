@@ -1,19 +1,21 @@
 /**
- * Searching a distributed index (docs/DISTRIBUTED_SEARCH.md), in one of three
+ * Searching a distributed index (docs/DISTRIBUTED_SEARCH.md), in one of two
  * ways, each saying plainly what it reveals and to whom:
  *
  * - 'full': download every pack of the index (the same requests, in the same
  *   order, for every viewer, whatever they search), then search on the
  *   device. Reveals nothing more than the on-device search of today.
- * - 'bucket': download only the shards that hold the query's words, and the
- *   document shards that hold its results. The node learns which shards, and
- *   from them can usually work out the words: a term shard mixes many
- *   unrelated words, but the document shards fetched next fit only one of
- *   them (src/tube/dsearch/inference.ts). Each search fetches its shards
- *   afresh and in the order of their numbers, so its requests depend on its
- *   own words only, not on earlier searches or the order typed.
- * - 'query': send the words to a node, which answers with their entries and
- *   the top documents. The node reads the words.
+ * - 'query': send the words to a node, in one request; it answers with one
+ *   answer of exactly the index's answer size, whatever was asked: the
+ *   words' headers, the pieces of their entries and the documents that
+ *   prove the top results (src/tube/dsearch/answer.ts). The node reads the
+ *   words; the relay learns only that a search was made.
+ *
+ * A third way, 'bucket' (download only the shards holding the query's words
+ * and results), is no longer offered: measured, the node works out the words
+ * from which shards were fetched nearly every time, so it reveals about what
+ * 'query' reveals at many times the price. src/tube/dsearch/inference.ts
+ * keeps the measurement.
  *
  * Every request is paid with a fresh ecash token (ViewerWallet.pay: no DLEQ
  * proofs, so the node and the mint together cannot tell which earlier swap
@@ -26,21 +28,22 @@ import { verifyEvent } from 'nostr-tools/pure';
 import { parseVideo, type NostrEvent } from '../nostr.ts';
 import type { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import {
-  KIND_SEARCH_NODE, candidates, decodeDoc, decodeEntry, docBits, docsNeeded, entryTerm, fieldsOf, manifestBytes, parseQuery, rank, sha256Hex, shardOf, splitRecords, verifyRecord,
-  type DocRecord, type Entry, type IndexCommitment, type Manifest, type RankedHit, type ShardRef,
+  IndexView, IntegrityError, KIND_SEARCH_NODE, candidates, decodeDoc, decodeHeader, decodePiece, docBits, docsNeeded, entryTerm, fieldsOf, findEntry, manifestBytes, parseQuery, pieceFits, rank, sha256Hex, shardOf, slotEntry, splitRecords, verifyRecord,
+  type DocRecord, type Entry, type Header, type IndexCommitment, type Manifest, type Piece, type RankedHit, type ShardRef,
 } from './index.ts';
-import type { DocAnswer, RecordProof, TermAnswer } from './node.ts';
+import { evaluate, knowledge, type TermKnowledge } from './answer.ts';
+import type { DocAnswer, LookupAnswer, RecordProof, TermAnswer } from './node.ts';
 import type { Router } from './routes.ts';
 
-export type Mode = 'full' | 'bucket' | 'query';
+/** The ways offered. ('bucket' was dropped: see the top of this file.) */
+export type Mode = 'full' | 'query';
+export const MODES: readonly Mode[] = ['full', 'query'];
 
 /** What each way of searching reveals, and to whom: the label the app shows (and the tests check). */
 export const REVEALS: Record<Mode, string> = {
-  full: 'Nothing about your searches: every viewer downloads the same whole index; the node learns only that this index was downloaded, and when.',
-  bucket:
-    'In practice, your search words: from which shards you fetch (the shard of each word, then the shards of its results), the node that serves them can work out your search words (measured on synthetic catalogues: the word exactly in 24 of 26 one-word searches at 10,000 videos, 29 of 31 at 100,000, 32 of 32 at 1,000,000). Not your address (OHTTP), not who paid.',
+  full: 'Nothing about your searches: every viewer downloads the same whole index, and searches it on this device. The node learns only that this index was downloaded, and when; when you update it, also which earlier version you held (from which packs you fetch).',
   query:
-    'Your search words, to the node that answers (and the results it sends). Not your address (OHTTP), not who paid. The relay, which knows your address, learns from the size of the answer roughly how common your search words are. A node that also runs a key server, or works with one, can guess from timing which result you then watch.',
+    'Your search words, to the node that answers (and the results it sends). Not your address (OHTTP), not who paid. The relay, which knows your address, sees one request and one answer per search, each of one fixed size: that you searched, and when, not how common your words are. A node that also runs a key server, or works with one, can guess from timing which result you then watch.',
 };
 
 export interface NodeOffer {
@@ -49,7 +52,7 @@ export interface NodeOffer {
   name: string;
   mint: string;
   unit: string;
-  prices: { lookup: number; docs: number; shard: number; pack: number };
+  prices: { lookup: number; pack: number };
   serves: string[];
   event: NostrEvent;
 }
@@ -63,21 +66,46 @@ export function parseNodeOffer(ev: NostrEvent): NodeOffer | undefined {
   if (!url || !price || !mint) return undefined;
   const n = (i: number) => Math.max(0, Number(price[i] ?? 0) || 0);
   return {
-    url, pubkey: ev.pubkey, name: t('name')?.[1] ?? url, mint, unit: price[5] ?? 'sat',
-    prices: { lookup: n(1), docs: n(2), shard: n(3), pack: n(4) },
+    url, pubkey: ev.pubkey, name: t('name')?.[1] ?? url, mint, unit: price[3] ?? 'sat',
+    prices: { lookup: n(1), pack: n(2) },
     serves: ev.tags.filter((x) => x[0] === 'x').map((x) => x[1]!),
     event: ev,
   };
 }
 
-export class IntegrityError extends Error {
-  constructor(
-    readonly who: 'node' | 'publisher',
-    msg: string,
-    readonly node?: string,
-  ) {
-    super(msg);
-  }
+export { IntegrityError };
+
+/**
+ * Packs kept between sessions, by sha256 (in the app, IndexedDB): 'full'
+ * fetches only the packs of a new version it does not hold, and checks
+ * every one it takes from here against the signed manifest.
+ */
+export type PackStore = Map<string, Uint8Array>;
+
+/** Bytes, as the app shows them. */
+export function formatBytes(n: number): string {
+  if (n < 1e3) return `${n} B`;
+  if (n < 1e6) return `${Math.round(n / 1e3)} KB`;
+  if (n < 1e9) return `${n < 1e7 ? (n / 1e6).toFixed(1) : Math.round(n / 1e6)} MB`;
+  return `${(n / 1e9).toFixed(2)} GB`;
+}
+
+/**
+ * How 'full' is offered: opt-in, off by default, because of its size (it
+ * reveals nothing about searches). The label says what it costs to fetch:
+ * the whole index, or, for a viewer holding an earlier version's packs,
+ * only the packs added since.
+ */
+export function fullOffer(m: Manifest, store?: PackStore): { label: string; bytes: number; packs: number; reveals: string } {
+  const missing = m.packs.filter((p) => !store?.has(p[0]));
+  const bytes = missing.reduce((t, p) => t + p[1], 0);
+  const update = missing.length < m.packs.length;
+  return {
+    label: update ? `Update the search index (${formatBytes(bytes)})` : `Download the search index (${formatBytes(bytes)})`,
+    bytes,
+    packs: missing.length,
+    reveals: REVEALS.full,
+  };
 }
 
 export interface ClientOptions {
@@ -93,11 +121,22 @@ export interface ClientOptions {
   router?: Router;
   /** Ask this many nodes the same lookup and compare ('query' mode; each one reads the words). Default 1. */
   crossCheck?: number;
+  /** 'full': packs kept from earlier versions; the sync fetches only the others, and adds them here. */
+  packs?: PackStore;
   log?: (m: string) => void;
 }
 
 export interface SearchResult {
   hits: RankedHit[];
+  /**
+   * How many of the first hits are proven to be the top ones. 'full': all.
+   * 'query': all, unless the one fixed-size answer ran out of room first
+   * (several very common words): the rest are real matches, ranked among
+   * themselves exactly, but better ones may exist.
+   */
+  proven: number;
+  /** Every hit proven, and as many as asked for (or every match there is). */
+  complete: boolean;
   /** What this search revealed, and to whom. */
   reveals: string;
   /** Nodes caught lying during this search, and how. */
@@ -121,21 +160,19 @@ function provenRecord(ref: ShardRef, p: RecordProof | undefined): Uint8Array | u
 
 export class DSearchClient {
   manifest?: Manifest;
+  private view?: IndexView;
   readonly flagged = new Map<string, string>();
   readonly stats = { requests: 0, paid: 0, bytesUp: 0, bytesDown: 0 };
   private readonly f: typeof fetch;
   private holdings = new Map<string, Set<string>>();
-  /**
-   * Shards held: the whole index after a sync ('full'), or those fetched for
-   * the current search ('bucket', forgotten after it: a later search fetches
-   * what it needs again, so what it asks for shows nothing of earlier ones).
-   */
+  /** Shards held: the whole index, after a sync ('full'). */
   private shards = new Map<string, Uint8Array[]>();
   private synced = false;
   /** Nodes caught while loading the manifest: reported with the next search. */
   private loadCaught: { node: string; why: string }[] = [];
 
   constructor(private readonly o: ClientOptions) {
+    if (!MODES.includes(o.mode)) throw new Error(`search mode '${String(o.mode)}' is not offered (only ${MODES.join(', ')})`);
     this.f = o.fetch ?? fetch;
   }
 
@@ -193,9 +230,11 @@ export class DSearchClient {
           this.flag(n.url, 'served a manifest that is not the signed one (another index, or an older one)', this.loadCaught);
           continue;
         }
-        this.manifest = JSON.parse(new TextDecoder().decode(bytes)) as Manifest;
-        if (sha256Hex(manifestBytes(this.manifest)) !== this.x) throw new Error('manifest does not round-trip');
-        return this.manifest;
+        const m = JSON.parse(new TextDecoder().decode(bytes)) as Manifest;
+        if (m.v !== 2 || sha256Hex(manifestBytes(m)) !== this.x) throw new Error('manifest does not round-trip');
+        this.view = new IndexView(m);
+        this.manifest = m;
+        return m;
       } catch {
         /* next node */
       }
@@ -229,17 +268,24 @@ export class DSearchClient {
 
   // ---------------------------------------------------------------- checks
 
-  /** A term's answer, checked: its entry, or null if it is proven absent; undefined if the proof fails. */
-  private checkTerm(term: string, a: TermAnswer | undefined): Entry | null | undefined {
-    const m = this.manifest!;
-    const S = m.termShards.length;
-    if (!a || a.term !== term || a.shard !== shardOf(term, S)) return undefined;
-    const ref = m.termShards[a.shard]!;
+  /** A term's answer for segment k, checked: its header there, or null if it is proven absent; undefined if the proof fails. */
+  private checkTerm(term: string, k: number, a: TermAnswer | undefined): Header | null | undefined {
+    const seg = this.manifest!.segments[k]!;
+    const S = seg.termShards.length;
+    if (!a || a.term !== term || a.seg !== k || a.shard !== shardOf(term, S)) return undefined;
+    const ref = seg.termShards[a.shard]!;
     if (a.found) {
       const rec = provenRecord(ref, a.found);
       if (!rec) return undefined;
-      const e = decodeEntry(rec);
-      return e.term === term ? e : undefined;
+      try {
+        const h = decodeHeader(rec);
+        if (h.term !== term) return undefined;
+        // Its pieces must be the records right after it, inside the shard.
+        if (h.pieces && a.found.index + h.pieces.length >= ref[2]) return undefined;
+        return h;
+      } catch {
+        return undefined;
+      }
     }
     if (ref[2] === 0) return null; // an empty shard
     const before = a.before && provenRecord(ref, a.before);
@@ -255,12 +301,12 @@ export class DSearchClient {
     return undefined;
   }
 
-  /** A document's answer, checked against its doc shard's root. */
+  /** A document's answer, checked against the root of the shard holding its live copy. */
   private checkDoc(no: number, a: DocAnswer | undefined): DocRecord | undefined {
-    const m = this.manifest!;
-    const ref = m.docShards[Math.floor(no / m.docsPerShard)];
-    if (!ref || !a || a.no !== no || a.proof?.index !== no % m.docsPerShard) return undefined;
-    const rec = provenRecord(ref, a.proof);
+    const at = this.view!.locate(no);
+    const dr = at && this.view!.docRef(at.k, at.pos);
+    if (!dr || !a || a.no !== no || a.proof?.index !== dr.index) return undefined;
+    const rec = provenRecord(dr.ref, a.proof);
     return rec ? decodeDoc(rec) : undefined;
   }
 
@@ -287,173 +333,171 @@ export class DSearchClient {
     }
   }
 
-  // ---------------------------------------------------------------- the three ways
+  // ---------------------------------------------------------------- the two ways
 
   async search(query: string, limit = 20): Promise<SearchResult> {
     this.o.router?.begin();
     await this.load();
     // A full copy first: never a shard fetched because of what was searched.
     if (this.o.mode === 'full' && !this.synced) await this.sync();
-    if (!this.synced) this.shards.clear();
     const q = parseQuery(query);
     const caught = this.loadCaught.splice(0);
-    if (!q.terms.length) return { hits: [], reveals: REVEALS[this.o.mode], caught };
-    let entries: Map<string, Entry | null>;
-    let docs: Map<number, DocRecord>;
-    const getDocs = async (cs: ReturnType<typeof candidates>, given = new Map<number, DocRecord>()) => {
-      const need = docsNeeded(cs, limit, q.terms.length > 1).filter((no) => !given.has(no));
-      if (!need.length) return given;
-      const more = this.o.mode === 'query' ? await this.docsByQuery(need, caught) : await this.docsByShard(need, caught);
-      return new Map([...given, ...more]);
-    };
-    if (this.o.mode === 'query') {
-      const r = await this.lookup(q, limit, caught);
-      entries = r.entries;
-      docs = await getDocs(candidates(q.terms, entries), r.docs);
-    } else {
-      entries = await this.entriesByShard(q.lookups, caught);
-      docs = await getDocs(candidates(q.terms, entries));
-    }
+    const reveals = REVEALS[this.o.mode];
+    if (!q.terms.length) return { hits: [], proven: 0, complete: true, reveals, caught };
+    if (this.o.mode === 'query') return { ...(await this.lookup(q, limit, caught)), reveals, caught };
+    const entries = this.entriesByShard(q.lookups);
+    const cs = candidates(q.terms, entries);
+    const docs = this.docsByShard(docsNeeded(cs, limit, q.terms.length > 1));
     this.checkPublisher(docs, entries);
-    return { hits: rank(candidates(q.terms, entries), docs, q.phrase, q.terms.length > 1, limit), reveals: REVEALS[this.o.mode], caught };
+    const hits = rank(cs, docs, q.phrase, q.terms.length > 1, limit);
+    return { hits, proven: hits.length, complete: true, reveals, caught };
   }
 
   /**
-   * 'query': the words to a node, which answers with proven entries and the
-   * top documents. Only the normalised words go, sorted, with which are tags
-   * only (what the node needs to choose the documents): not the text as
-   * typed, nor the words' order.
+   * 'query': the words to a node, in one request; one answer of exactly the
+   * index's answer size (src/tube/dsearch/answer.ts), every part of it
+   * proven against the signed manifest. Only the normalised words go,
+   * sorted, with which are tags only (what the node needs to choose what to
+   * send): not the text as typed, nor the words' order.
    */
-  private async lookup(q: ReturnType<typeof parseQuery>, limit: number, caught: { node: string; why: string }[]) {
+  private async lookup(q: ReturnType<typeof parseQuery>, limit: number, caught: { node: string; why: string }[]): Promise<{ hits: RankedHit[]; proven: number; complete: boolean }> {
     const m = this.manifest!;
     const terms = [...q.lookups].sort();
     const words = q.terms.map((x) => [x.t, x.tagOnly] as [string, boolean]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : Number(a[1]) - Number(b[1])));
-    const packs = [...new Set(terms.map((t) => m.termShards[shardOf(t, m.termShards.length)]![4]))];
-    const tries = await this.nodesFor(packs);
+    // A phrase that is not the words in order ("foo#bar"): the node cannot rule the phrase bonus out.
+    const loose = q.phrase !== q.terms.map((x) => x.t).join(' ');
+    // A node holding every pack: an answer may need any piece or document.
+    const tries = await this.nodesFor(m.packs.map((_, i) => i));
     const wanted = Math.max(1, this.o.crossCheck ?? 1);
-    let result: { entries: Map<string, Entry | null>; docs: Map<number, DocRecord> } | undefined;
+    let result: { hits: RankedHit[]; proven: number; complete: boolean } | undefined;
     let agreed = 0;
+    let over = 0;
     for (const n of tries) {
       if (this.flagged.has(n.url)) continue;
-      let body: { terms: TermAnswer[]; docs: DocAnswer[] };
+      let body: LookupAnswer;
+      let used: number;
       try {
-        const res = await this.request(n, `/dsearch/${this.x}/lookup`, n.prices.lookup, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ terms, words, limit }) });
+        const res = await this.request(n, `/dsearch/${this.x}/lookup`, n.prices.lookup, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ terms, words, limit, ...(loose ? { loose } : {}) }) });
         if (!res.ok) continue;
-        const text = await res.text();
-        this.stats.bytesDown += text.length;
-        body = JSON.parse(text) as typeof body;
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        this.stats.bytesDown += bytes.length;
+        if (bytes.length !== m.answer) {
+          this.flag(n.url, `its answer is ${bytes.length} bytes, not the index's one size (${m.answer}): the relay could learn from it`, caught);
+          continue;
+        }
+        used = bytes.length;
+        while (used > 0 && bytes[used - 1] === 0x20) used--;
+        body = JSON.parse(new TextDecoder().decode(bytes)) as LookupAnswer;
       } catch {
         continue;
       }
-      const entries = new Map<string, Entry | null>();
-      let bad: string | undefined;
-      for (const t of terms) {
-        const e = this.checkTerm(t, body.terms?.find((a) => a.term === t));
-        if (e === undefined) {
-          bad = `its answer for "${t}" does not match the signed index`;
-          break;
-        }
-        entries.set(t, e);
-      }
-      const docs = new Map<number, DocRecord>();
-      for (const a of bad ? [] : (body.docs ?? [])) {
-        const d = this.checkDoc(a?.no, a);
-        if (!d) {
-          bad = `document ${a?.no} it sent is not in the signed index`;
-          break;
-        }
-        docs.set(a.no, d);
-      }
-      if (bad) {
-        this.flag(n.url, bad, caught);
+      if (body.over) {
+        // The words' headers alone do not fit (many very common words); another node would say the same, unless this one lies.
+        over++;
         continue;
       }
+      const r = this.checkAnswer(q, terms, body, limit, loose);
+      if (typeof r === 'string') {
+        this.flag(n.url, r, caught);
+        continue;
+      }
+      // Short of proving every result, the node must have run out of room: what would prove the next
+      // one (a piece, at most the index's piece size, or a document, at most its largest) did not fit.
+      if (!r.complete && r.next) {
+        const item = (rec: number) => Math.ceil(rec / 3) * 4 + 32 * 67 + 200 + terms.join('').length * 6;
+        const need = item(r.next.missing.length ? m.piece : m.maxDoc);
+        if (m.answer - used >= need) {
+          this.flag(n.url, `it left out what would prove more results, with ${m.answer - used} bytes of its answer to spare`, caught);
+          continue;
+        }
+      }
       if (result) {
-        // A second node for comparison: proofs make disagreement impossible, so any is a lie.
-        const same = [...entries].every(([t, e]) => JSON.stringify(e) === JSON.stringify(result!.entries.get(t)));
-        if (!same) this.flag(n.url, 'disagrees with another node (with valid proofs: impossible)', caught);
-      } else result = { entries, docs };
+        // A second node for comparison: proofs make disagreeing on what is proven impossible, so any is a lie.
+        const p = Math.min(result.proven, r.proven);
+        const key = (x: { hits: RankedHit[] }) => x.hits.slice(0, p).map((h) => `${h.no} ${h.score}`).join(',');
+        if (key(result) !== key(r)) this.flag(n.url, 'disagrees with another node (with valid proofs: impossible)', caught);
+      } else result = { hits: r.hits, proven: r.proven, complete: r.complete };
       if (++agreed >= wanted) break;
     }
+    if (!result && over) throw new Error(`a search of ${terms.length} words needs more than one answer can hold`);
     if (!result) throw new Error(`no node answered for ${terms.length} word(s) with a valid proof`);
     return result;
   }
 
-  private async docsByQuery(nos: number[], caught: { node: string; why: string }[]): Promise<Map<number, DocRecord>> {
+  /** A node's answer checked, part by part, and what it proves; or why it is refused. */
+  private checkAnswer(q: ReturnType<typeof parseQuery>, terms: string[], body: LookupAnswer, limit: number, loose: boolean): { hits: RankedHit[]; proven: number; complete: boolean; next?: { missing: string[] } } | string {
     const m = this.manifest!;
-    const packs = [...new Set(nos.map((no) => m.docShards[Math.floor(no / m.docsPerShard)]![4]))];
-    for (const n of await this.nodesFor(packs)) {
-      if (this.flagged.has(n.url)) continue;
-      try {
-        const res = await this.request(n, `/dsearch/${this.x}/docs`, n.prices.docs, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ nos }) });
-        if (!res.ok) continue;
-        const text = await res.text();
-        this.stats.bytesDown += text.length;
-        const body = JSON.parse(text) as { docs: DocAnswer[] };
-        const out = new Map<number, DocRecord>();
-        for (const no of nos) {
-          const d = this.checkDoc(no, body.docs.find((a) => a.no === no));
-          if (!d) throw new IntegrityError('node', `document ${no} missing or not in the signed index`, n.url);
-          out.set(no, d);
-        }
-        return out;
-      } catch (e) {
-        if (e instanceof IntegrityError) this.flag(n.url, e.message, caught);
+    const view = this.view!;
+    const headers = new Map<string, (Header | null)[]>();
+    const at = new Map<string, number[]>();
+    for (const t of terms) {
+      const hs: (Header | null)[] = [];
+      const idx: number[] = [];
+      for (let k = 0; k < m.segments.length; k++) {
+        const a = body.terms?.find((x) => x?.term === t && x.seg === k);
+        const h = this.checkTerm(t, k, a);
+        if (h === undefined) return `its answer for "${t}" does not match the signed index`;
+        hs.push(h);
+        idx.push(a?.found?.index ?? -1);
       }
+      headers.set(t, hs);
+      at.set(t, idx);
     }
-    throw new Error('no node served the documents with valid proofs');
-  }
-
-  /** A whole shard, from any node holding it, checked against its hash in the manifest (the node strips nothing: the padding is cut here). */
-  private async shard(kind: 't' | 'd', n: number, caught: { node: string; why: string }[]): Promise<Uint8Array[]> {
-    const m = this.manifest!;
-    const key = `${kind}${n}`;
-    const have = this.shards.get(key);
-    if (have) return have;
-    const ref = (kind === 't' ? m.termShards : m.docShards)[n]!;
-    for (const node of await this.nodesFor([ref[4]])) {
+    const got = new Map<string, Map<number, Piece>[]>(terms.map((t) => [t, m.segments.map(() => new Map<number, Piece>())]));
+    for (const p of body.pieces ?? []) {
+      const h = headers.get(p?.term)?.[p?.seg];
+      const seg = m.segments[p?.seg];
+      if (!h?.pieces || !seg) return `it sent a piece of "${p?.term}" that the signed index does not have`;
+      const rec = provenRecord(seg.termShards[shardOf(p.term, seg.termShards.length)]!, p.proof);
+      let piece: Piece | undefined;
       try {
-        const res = await this.request(node, `/dsearch/${this.x}/shard/${kind}/${num(n)}`, node.prices.shard);
-        if (!res.ok) continue;
-        const bytes = new Uint8Array(await res.arrayBuffer());
-        this.stats.bytesDown += bytes.length;
-        const real = bytes.subarray(0, ref[3]);
-        if (sha256Hex(real) !== ref[0]) {
-          this.flag(node.url, `shard ${kind}${n} is not the signed one`, caught);
-          continue;
-        }
-        const recs = splitRecords(real);
-        this.shards.set(key, recs);
-        return recs;
+        piece = rec && decodePiece(rec);
       } catch {
-        /* next */
+        piece = undefined;
       }
+      // Proven, right after its header, and saying what the header says of it.
+      if (!piece || piece.term !== p.term || p.proof.index !== at.get(p.term)![p.seg]! + piece.part) return `a piece of "${p.term}" it sent is not in the signed index`;
+      if (!pieceFits(h, piece)) throw new IntegrityError('publisher', `a piece of "${p.term}" does not match its header`);
+      got.get(p.term)![p.seg]!.set(piece.part, piece);
     }
-    throw new Error(`no node served shard ${kind}${n}`);
+    const docs = new Map<number, DocRecord>();
+    for (const a of body.docs ?? []) {
+      const d = this.checkDoc(a?.no, a);
+      if (!d) return `document ${a?.no} it sent is not in the signed index`;
+      docs.set(a.no, d);
+    }
+    const know = new Map<string, TermKnowledge[]>(terms.map((t) => [t, m.segments.map((_, k) => knowledge(view, k, headers.get(t)![k]!, got.get(t)![k]!))]));
+    const ev = evaluate(q.terms, know, docs, view, m.minPrefix, limit, { phrase: q.phrase, check: true, loose });
+    const shown = ev.results.slice(0, limit);
+    // Every result shown is its creator's signed event (the others only bound what is proven, and their words were checked against the index).
+    for (const r of shown) if (!verifyEvent(r.d.e)) throw new IntegrityError('publisher', `document ${r.no} is not a validly signed event`);
+    const hits = shown.map((r) => ({ no: r.no, v: r.v, name: r.d.n, score: r.score }));
+    return { hits, proven: ev.proven, complete: ev.complete, next: ev.next };
   }
 
-  private async entriesByShard(terms: string[], caught: { node: string; why: string }[]) {
+  /** Shard n of segment k, of the copy held ('full': every shard is held after the sync). */
+  private shard(k: number, kind: 't' | 'd', n: number): Uint8Array[] {
+    const have = this.shards.get(`${k}${kind}${n}`);
+    if (!have) throw new Error(`shard ${k}${kind}${n} is not held: sync first`);
+    return have;
+  }
+
+  private entriesByShard(terms: string[]) {
     const m = this.manifest!;
-    const S = m.termShards.length;
-    // In the order of the shards' numbers, not of the words.
-    for (const n of [...new Set(terms.map((t) => shardOf(t, S)))].sort((a, b) => a - b)) await this.shard('t', n, caught);
     const out = new Map<string, Entry | null>();
     for (const t of terms) {
-      const recs = await this.shard('t', shardOf(t, S), caught);
-      const rec = recs.find((r) => entryTerm(r) === t);
-      out.set(t, rec ? decodeEntry(rec) : null);
+      const parts = m.segments.map((g, k) => ({ k, entry: findEntry(this.shard(k, 't', shardOf(t, g.termShards.length)), t) }));
+      out.set(t, slotEntry(t, this.view!, parts));
     }
     return out;
   }
 
-  private async docsByShard(nos: number[], caught: { node: string; why: string }[]) {
-    const m = this.manifest!;
-    // In the order of the shards' numbers, not of the ranking.
-    for (const n of [...new Set(nos.map((no) => Math.floor(no / m.docsPerShard)))].sort((a, b) => a - b)) await this.shard('d', n, caught);
+  private docsByShard(nos: number[]) {
     const out = new Map<number, DocRecord>();
     for (const no of nos) {
-      const recs = await this.shard('d', Math.floor(no / m.docsPerShard), caught);
-      const rec = recs[no % m.docsPerShard];
+      const at = this.view!.locate(no);
+      if (!at) continue;
+      const rec = this.shard(at.k, 'd', Math.floor(at.pos / this.manifest!.docsPerShard))[at.pos % this.manifest!.docsPerShard];
       if (rec) out.set(no, decodeDoc(rec));
     }
     return out;
@@ -461,35 +505,44 @@ export class DSearchClient {
 
   /**
    * 'full': every pack, in order, the same requests for every viewer, before
-   * any search (and again when a new index is published). After this,
-   * searches make no requests at all.
+   * any search. With a pack store, only the packs it does not hold are
+   * fetched (after an update: those the new version added), each checked
+   * against the signed manifest. After this, searches make no requests.
    */
-  async sync(): Promise<{ bytes: number }> {
+  async sync(): Promise<{ bytes: number; packs: number }> {
     this.o.router?.begin();
     const m = await this.load();
     const caught: { node: string; why: string }[] = [];
+    const store = this.o.packs;
     let bytes = 0;
+    let fetched = 0;
     const packs: Uint8Array[] = [];
     for (let i = 0; i < m.packs.length; i++) {
-      let got: Uint8Array | undefined;
-      for (const n of await this.nodesFor([i])) {
-        try {
-          const res = await this.request(n, `/dsearch/${this.x}/pack/${num(i)}`, n.prices.pack);
-          if (!res.ok) continue;
-          const b = new Uint8Array(await res.arrayBuffer());
-          this.stats.bytesDown += b.length;
-          if (sha256Hex(b) !== m.packs[i]![0]) {
-            this.flag(n.url, `pack ${i} is not the signed one`, caught);
-            continue;
+      const sha = m.packs[i]![0];
+      let got = store?.get(sha);
+      if (got && sha256Hex(got) !== sha) got = undefined; // a damaged copy: fetch it again
+      if (!got) {
+        for (const n of await this.nodesFor([i])) {
+          try {
+            const res = await this.request(n, `/dsearch/${this.x}/pack/${num(i)}`, n.prices.pack);
+            if (!res.ok) continue;
+            const b = new Uint8Array(await res.arrayBuffer());
+            this.stats.bytesDown += b.length;
+            if (sha256Hex(b) !== sha) {
+              this.flag(n.url, `pack ${i} is not the signed one`, caught);
+              continue;
+            }
+            got = b;
+            break;
+          } catch {
+            /* next */
           }
-          got = b;
-          break;
-        } catch {
-          /* next */
         }
+        if (!got) throw new Error(`no node served pack ${i}`);
+        bytes += got.length;
+        fetched++;
+        store?.set(sha, got);
       }
-      if (!got) throw new Error(`no node served pack ${i}`);
-      bytes += got.length;
       packs.push(got);
     }
     const cut = (ref: ShardRef) => {
@@ -497,9 +550,12 @@ export class DSearchClient {
       if (sha256Hex(b) !== ref[0]) throw new IntegrityError('publisher', 'a shard is not where the manifest says');
       return splitRecords(b);
     };
-    m.termShards.forEach((r, i) => this.shards.set(`t${i}`, cut(r)));
-    m.docShards.forEach((r, i) => this.shards.set(`d${i}`, cut(r)));
+    this.shards.clear();
+    m.segments.forEach((g, k) => {
+      g.termShards.forEach((r, i) => this.shards.set(`${k}t${i}`, cut(r)));
+      g.docShards.forEach((r, i) => this.shards.set(`${k}d${i}`, cut(r)));
+    });
     this.synced = true;
-    return { bytes };
+    return { bytes, packs: fetched };
   }
 }

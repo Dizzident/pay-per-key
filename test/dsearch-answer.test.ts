@@ -1,0 +1,154 @@
+/**
+ * Distributed search (docs/DISTRIBUTED_SEARCH.md): one answer size for
+ * 'query', made of fixed-size, proven pieces.
+ *
+ * - A large term entry is split into pieces of at most the index's piece
+ *   size, each a record of its own under the shard's Merkle root; its header
+ *   says where each piece starts and the OR of its documents' field bits.
+ *   Put together, the pieces are exactly the entry.
+ * - Every answer is exactly the index's answer size. When that is too small
+ *   to prove every result (several very common words), the client says how
+ *   many it proved, and those are exactly the top ones on-device search
+ *   finds; the rest are real matches.
+ * - A node cannot make a result count as proven that is not: it can only
+ *   leave things out, and leaving out what it had room for is caught.
+ *
+ * The first part needs nothing; the second the local test mint (npm run mint:start).
+ */
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { generateSecretKey } from 'nostr-tools/pure';
+import { bytesToHex } from '../src/lib/iso.ts';
+import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
+import { ChannelPayer } from '../src/lib/channel-payer.ts';
+import { newSecpKey } from '../src/lib/locked.ts';
+import { LocalIndex } from '../src/tube/search-index.ts';
+import {
+  buildIndex, decodeHeader, decodePiece, indexEvent, parseIndexEvent, pieceFits, recordKey, shardEntries, splitRecords,
+  type BuildOptions, type BuiltIndex, type Entry,
+} from '../src/tube/dsearch/index.ts';
+import { startSearchNode, type Misbehaviour } from '../src/tube/dsearch/node.ts';
+import { DSearchClient, parseNodeOffer, type NodeOffer } from '../src/tube/dsearch/client.ts';
+import { IndexFunder } from '../src/tube/dsearch/funder.ts';
+import { QUERIES, catalogue } from './lib/dsearch-fixture.ts';
+
+const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
+const up = await fetch(`${MINT}/v1/info`).then((r) => r.ok, () => false);
+const newSk = () => bytesToHex(generateSecretKey());
+const cat = catalogue(400, 5);
+const BUILD = { termShardBytes: 4096, docsPerShard: 16, packBytes: 64 * 1024, createdAt: 1_760_300_000 };
+
+/** Every term's whole entry, from every term shard of an index's segments. */
+function allEntries(index: BuiltIndex): Map<string, Entry> {
+  const out = new Map<string, Entry>();
+  for (const g of index.segments) for (const f of g.termShards) for (const [t, e] of shardEntries(splitRecords(f))) out.set(t, e);
+  return out;
+}
+
+describe('distributed search: term entries in fixed-size pieces', () => {
+  it('no record is larger than a piece, and the pieces put together are exactly the entry', () => {
+    const whole = buildIndex(cat.videos, cat.names, { ...BUILD, pieceBytes: 1 << 20 } as BuildOptions);
+    const split = buildIndex(cat.videos, cat.names, { ...BUILD, pieceBytes: 128 } as BuildOptions);
+    let pieces = 0;
+    for (const g of split.segments)
+      for (const f of g.termShards)
+        for (const r of splitRecords(f)) {
+          assert.ok(r.length <= 128, `a record of ${r.length} bytes`);
+          if (recordKey(r).part > 0) pieces++;
+        }
+    assert.ok(pieces > 100, `common words are split (${pieces} pieces)`);
+    assert.deepEqual(allEntries(split), allEntries(whole));
+  });
+
+  it("a piece that does not say what its header says of it does not fit", () => {
+    const split = buildIndex(cat.videos, cat.names, { ...BUILD, pieceBytes: 128 } as BuildOptions);
+    const recs = split.segments.flatMap((g) => g.termShards.flatMap((f) => splitRecords(f)));
+    // A word split into pieces whose first piece lacks some field bit.
+    const at = recs.findIndex((r) => recordKey(r).part === 0 && (decodeHeader(r).pieces?.length ?? 0) >= 2 && decodeHeader(r).pieces![0]!.or !== 0xff);
+    const h = decodeHeader(recs[at]!);
+    const p1 = decodePiece(recs[at + 1]!);
+    const p2 = decodePiece(recs[at + 2]!);
+    assert.ok(pieceFits(h, p1) && pieceFits(h, p2));
+    assert.ok(!pieceFits(h, { ...p2, part: 1 }), 'another piece in its place');
+    const missing = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => 1 << i).find((b) => !(h.pieces![0]!.or & b))!;
+    assert.ok(!pieceFits(h, { ...p1, bits: p1.bits.map((b, i) => (i ? b : b | missing)) }), 'bits its header does not count');
+    assert.ok(!pieceFits(h, { ...p1, docs: p1.docs.slice(1), bits: p1.bits.slice(1) }), 'a document left out');
+  });
+});
+
+describe("distributed search: one answer size for 'query' (needs a local test mint)", { skip: !up && `no mint at ${MINT}` }, () => {
+  let root: string;
+  const ANSWER = 48 * 1024;
+  let index: BuiltIndex;
+  let event: ReturnType<typeof indexEvent>;
+  let wallet: ViewerWallet;
+  const nodes: Awaited<ReturnType<typeof startSearchNode>>[] = [];
+  const local = new LocalIndex(100_000);
+
+  before(async () => {
+    root = await mkdtemp(join(tmpdir(), 'ppk-dsearch-ans-'));
+    // Answers far smaller than the default, so common words do not fit, as at scale.
+    index = buildIndex(cat.videos, cat.names, { ...BUILD, pieceBytes: 256, answerBytes: ANSWER } as BuildOptions);
+    event = indexEvent('videos', index.manifest, newSk());
+    wallet = await ViewerWallet.open(MINT);
+    await wallet.topUp(300);
+    for (const [pk, name] of cat.names) local.setName(pk, name);
+    local.add(cat.videos);
+  });
+  after(async () => {
+    for (const n of nodes) await n.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  async function node(name: string, misbehave?: Misbehaviour): Promise<NodeOffer> {
+    const n = await startSearchNode({ name, dir: join(root, name), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 1, pack: 1 }, storage: { pricePerGBMonth: 10, periodSec: 3600 }, ohttp: false, misbehave, answerMs: 0 });
+    nodes.push(n);
+    await new IndexFunder({ payer: await ChannelPayer.load(wallet), index, event }).place(n.url);
+    return parseNodeOffer(await n.offer())!;
+  }
+  const client = (offers: NodeOffer[]) => new DSearchClient({ commitment: parseIndexEvent(event)!, nodes: offers, wallet, mode: 'query' });
+  const key = (h: { v: { address: string }; score: number }) => `${h.v.address} ${h.score.toFixed(6)}`;
+
+  it('every answer is the one size; what is proven is exactly the top of what on-device search finds; the rest are real matches', async () => {
+    const c = client([await node('honest')]);
+    await c.load();
+    let partial = 0;
+    let complete = 0;
+    for (const q of [...QUERIES, 'art', 'live', 'calm river', 'game art', 'fr f']) {
+      const before = c.stats.bytesDown;
+      const r = await c.search(q, 20);
+      if (process.env.SHOW) console.log(JSON.stringify(q), 'hits', r.hits.length, 'proven', r.proven, 'complete', r.complete, 'matches', local.search(q, 100_000).length);
+      assert.equal(c.stats.bytesDown - before, ANSWER, `"${q}": one answer of the index's size`);
+      const all = local.search(q, 100_000).map(key);
+      const got = r.hits.map(key);
+      assert.deepEqual(got.slice(0, r.proven), all.slice(0, r.proven), `"${q}": the ${r.proven} proven are the top ones`);
+      for (const h of got) assert.ok(all.includes(h), `"${q}": ${h} is a real match, with its real score`);
+      if (r.complete) {
+        assert.deepEqual(got, all.slice(0, 20), `"${q}": complete`);
+        complete++;
+      } else partial++;
+    }
+    assert.ok(complete >= 10, `most searches are complete (${complete})`);
+    assert.ok(partial >= 1, `and very common words do not fit (${partial} partial)`);
+  });
+
+  for (const lie of [
+    { label: "a node that sends another word's record as a piece", m: (): Misbehaviour => ({ kind: 'foreign-piece' }) },
+    { label: 'a node that leaves out what it has room for', m: (): Misbehaviour => ({ kind: 'withhold' }) },
+  ]) {
+    it(`${lie.label} is caught, and the answer comes from an honest node`, async () => {
+      const liar = await node(`liar-${lie.m().kind}`, lie.m());
+      const honest = await node(`honest-for-${lie.m().kind}`);
+      const want = await client([honest]).search('art');
+      const c = client([liar, honest]);
+      const r = await c.search('art');
+      assert.deepEqual(r.hits.map(key), want.hits.map(key));
+      assert.equal(r.proven, want.proven);
+      assert.equal(r.caught.length, 1, JSON.stringify(r.caught));
+      assert.equal(r.caught[0]!.node, liar.url);
+    });
+  }
+});

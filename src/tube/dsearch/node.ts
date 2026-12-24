@@ -11,11 +11,17 @@
  *   GET  /dsearch/info                     what it serves, its prices (free)
  *   POST /dsearch/serve                    { event, manifest }: start serving an index (its funder)
  *   GET  /dsearch/<x>/manifest             the manifest (free; the same for everyone)
- *   POST /dsearch/<x>/lookup   (paid)      { terms, limit? }: entries or absence, with Merkle proofs,
- *                                          and the top documents (option a: the node reads the query)
- *   POST /dsearch/<x>/docs     (paid)      { nos }: documents with Merkle proofs
- *   GET  /dsearch/<x>/shard/t|d/<n> (paid) a whole shard, padded to the index's shard size (option b)
+ *   POST /dsearch/<x>/lookup   (paid)      { terms, words, limit?, loose? }: one answer of exactly the
+ *                                          index's answer size: each word's header (or absence)
+ *                                          in every segment, then the pieces and documents that
+ *                                          decide the top results, with Merkle proofs
+ *                                          (src/tube/dsearch/answer.ts; the node reads the words)
  *   GET  /dsearch/<x>/pack/<i> (paid)      a whole pack (a full copy of the index)
+ *
+ * (It no longer serves single shards: that was the 'bucket' mode, dropped
+ * because the node could work out the words from the shards fetched. Nor
+ * documents on their own: every 'query' search is one request and one
+ * answer of one size.)
  *
  * Every answer can be checked by the client against the publisher's signed
  * manifest; the node cannot add, drop or change an entry or a document
@@ -38,30 +44,13 @@ import { pinTags } from '../../lib/ohttp.ts';
 import { pubkeyOf, sign, type NostrEvent, type RelayPool } from '../nostr.ts';
 import { startStorage } from '../storage.ts';
 import {
-  KIND_SEARCH_NODE, candidates, decodeEntry, docsNeeded, entryTerm, manifestBytes, parseIndexEvent, pathOf, sha256Hex, shardOf, splitRecords, treeLevels,
-  type DocRecord, type Entry, type Manifest, type ShardRef, decodeDoc,
+  IndexView, KIND_SEARCH_NODE, compareKeys, decodeHeader, decodePiece, manifestBytes, parseIndexEvent, pathOf, recordKey, sha256Hex, shardOf, splitRecords, treeLevels,
+  type DocRecord, type Manifest, type QueryTerm, type RecordKey, type ShardRef, decodeDoc,
 } from './index.ts';
+import { fillAnswer, type AnswerSource, type RecordProof, type TermAnswer } from './answer.ts';
 
 /** A proof that record `index` of a shard is `rec` (base64). */
-export interface RecordProof {
-  index: number;
-  rec: string;
-  path: string[];
-}
-/** A term's entry, or the neighbours that show it has none. */
-export interface TermAnswer {
-  term: string;
-  shard: number;
-  found?: RecordProof;
-  before?: RecordProof;
-  after?: RecordProof;
-  /** This node does not hold that shard. */
-  missing?: true;
-}
-export interface DocAnswer {
-  no: number;
-  proof: RecordProof;
-}
+export type { DocAnswer, LookupAnswer, PieceAnswer, RecordProof, TermAnswer } from './answer.ts';
 
 /** Ways a node can lie, for tests: the client must catch each one. */
 export type Misbehaviour =
@@ -69,6 +58,8 @@ export type Misbehaviour =
   | { kind: 'deny-term'; term: string } // says a term is in no video
   | { kind: 'invent-doc'; event: NostrEvent } // adds a video of its own to the results
   | { kind: 'reorder' } // returns the documents in another order
+  | { kind: 'withhold' } // sends the words' headers and nothing else, though it has room
+  | { kind: 'foreign-piece' } // sends, as a word's piece, another word's record (with its valid proof)
   | { kind: 'stale'; manifestSha: string }; // answers from an older index
 
 export interface SearchNodeOptions {
@@ -81,8 +72,8 @@ export interface SearchNodeOptions {
   channelSk: string;
   mintUrl: string;
   unit?: string;
-  /** Per lookup (option a), per document request, per shard (option b), per pack (a full copy). */
-  prices: { lookup: number; docs: number; shard: number; pack: number };
+  /** Per lookup ('query'), per pack (a full copy). */
+  prices: { lookup: number; pack: number };
   storage: { pricePerGBMonth: number; periodSec: number; graceSec?: number; capacityBytes?: number; maxBytes?: number };
   /** Serve an OHTTP gateway (default true). */
   ohttp?: boolean;
@@ -104,6 +95,13 @@ export interface SearchNodeOptions {
   relayInspect?: (e: { gateway: string; request: Uint8Array; remoteAddress?: string; arrived: number }) => void;
   relays?: RelayPool;
   misbehave?: Misbehaviour;
+  /**
+   * Every 'query' answer leaves no sooner than this many milliseconds after
+   * its request arrived (default DEFAULT_ANSWER_MS): the relay, which knows
+   * the searcher's address, sees when the answer leaves, and a node takes
+   * longer to fill an answer for very common words.
+   */
+  answerMs?: number;
   /** TEST ONLY: everything the node's handler received (path, headers, body), to check what it learns. */
   inspect?: (r: { method: string; path: string; headers: IncomingMessage['headers']; body: string; address?: string }) => void;
   log?: (m: string) => void;
@@ -111,8 +109,6 @@ export interface SearchNodeOptions {
 
 export interface SearchNodeStats extends ChannelStats {
   lookups: number;
-  docRequests: number;
-  shards: number;
   packs: number;
   /** Ecash taken for answers (after the mint's fee). */
   earned: number;
@@ -137,7 +133,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
   const work = new InFlight((m) => log(`${o.name}: ${m}`));
   const unit = o.unit ?? 'sat';
   await mkdir(o.dir, { recursive: true });
-  const stats: SearchNodeStats = { channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0, mintRedemptions: 0, rejected: 0, lookups: 0, docRequests: 0, shards: 0, packs: 0, earned: 0, unpaid: 0, refused: 0, relayEarned: 0 };
+  const stats: SearchNodeStats = { channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0, mintRedemptions: 0, rejected: 0, lookups: 0, packs: 0, earned: 0, unpaid: 0, refused: 0, relayEarned: 0 };
 
   // Ecash taken for answers, and the storage channels' earnings, both land here.
   const purse = await ViewerWallet.open(o.mintUrl, { unit });
@@ -166,9 +162,15 @@ export async function startSearchNode(o: SearchNodeOptions) {
   const servedFile = join(o.dir, 'served.json');
   for (const s of await readFile(servedFile, 'utf8').then((t) => JSON.parse(t) as Served[], () => [])) served.set(s.manifestSha, s);
   const held = (m: Manifest) => new Set(storage.pieces().map((p) => p.sha256).filter((sha) => m.packs.some((p) => p[0] === sha)));
+  const views = new Map<string, IndexView>();
+  const viewOf = (s: Served) => {
+    let v = views.get(s.manifestSha);
+    if (!v) views.set(s.manifestSha, (v = new IndexView(s.manifest)));
+    return v;
+  };
 
   /** Shards read from packs, with their records and tree (a few recent ones kept). */
-  const cache = new Map<string, { recs: Uint8Array[]; levels: Uint8Array[][]; terms?: string[] }>();
+  const cache = new Map<string, { recs: Uint8Array[]; levels: Uint8Array[][]; keys?: RecordKey[] }>();
   async function shardBytes(m: Manifest, ref: ShardRef): Promise<Uint8Array | undefined> {
     const pack = m.packs[ref[4]];
     if (!pack || !storage.pieces().some((p) => p.sha256 === pack[0])) return undefined;
@@ -182,8 +184,9 @@ export async function startSearchNode(o: SearchNodeOptions) {
       await fh.close();
     }
   }
-  async function shard(m: Manifest, kind: 't' | 'd', n: number) {
-    const ref = (kind === 't' ? m.termShards : m.docShards)[n];
+  async function shard(m: Manifest, k: number, kind: 't' | 'd', n: number) {
+    const seg = m.segments[k];
+    const ref = seg && (kind === 't' ? seg.termShards : seg.docShards)[n];
     if (!ref) return undefined;
     const key = `${ref[0]}`;
     let c = cache.get(key);
@@ -191,7 +194,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
       const bytes = await shardBytes(m, ref);
       if (!bytes) return undefined;
       const recs = splitRecords(bytes);
-      c = { recs, levels: treeLevels(recs), terms: kind === 't' ? recs.map(entryTerm) : undefined };
+      c = { recs, levels: treeLevels(recs), keys: kind === 't' ? recs.map(recordKey) : undefined };
       cache.set(key, c);
       if (cache.size > 256) cache.delete(cache.keys().next().value!);
     }
@@ -199,46 +202,91 @@ export async function startSearchNode(o: SearchNodeOptions) {
   }
   const proofOf = (c: { recs: Uint8Array[]; levels: Uint8Array[][] }, i: number, rec?: Uint8Array): RecordProof => ({ index: i, rec: b64(rec ?? c.recs[i]!), path: pathOf(c.levels, i) });
 
-  async function lookup(s: Served, term: string): Promise<{ answer: TermAnswer; entry: Entry | null }> {
+  /** A term's header in segment k, with its proof, and where it is (its pieces follow it); or the proof that it is absent there. */
+  async function lookupIn(s: Served, term: string, k: number) {
     const m = s.manifest;
-    const n = shardOf(term, m.termShards.length);
-    const c = await shard(m, 't', n);
-    if (!c) return { answer: { term, shard: n, missing: true }, entry: null };
-    const terms = c.terms!;
+    const n = shardOf(term, m.segments[k]!.termShards.length);
+    const c = await shard(m, k, 't', n);
+    if (!c) return { answer: { term, seg: k, shard: n, missing: true } as TermAnswer, header: null };
+    const keys = c.keys!;
+    const key = { term, part: 0 };
     let lo = 0;
-    let hi = terms.length;
+    let hi = keys.length;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if (terms[mid]! < term) lo = mid + 1;
+      if (compareKeys(keys[mid]!, key) < 0) lo = mid + 1;
       else hi = mid;
     }
     const bad = o.misbehave;
-    if (lo < terms.length && terms[lo] === term && !(bad?.kind === 'deny-term' && bad.term === term)) {
+    const found = lo < keys.length && keys[lo]!.term === term;
+    if (found && !(bad?.kind === 'deny-term' && bad.term === term)) {
       let rec = c.recs[lo]!;
-      let entry = decodeEntry(rec);
-      if (bad?.kind === 'drop-creator') {
+      let header = decodeHeader(rec);
+      if (bad?.kind === 'drop-creator' && header.inline) {
         // Lie: rewrite the entry without that creator's videos (its hash no longer matches).
-        const keep = await Promise.all(entry.docs.map(async (d) => (await docOf(s, d))?.e.pubkey !== bad.pubkey));
-        entry = { term, docs: entry.docs.filter((_, i) => keep[i]), bits: entry.bits.filter((_, i) => keep[i]) };
-        rec = reencode(entry);
+        const base = viewOf(s).lo(k);
+        const keep = await Promise.all(header.inline.docs.map(async (d) => (await docOf(s, base + d))?.e.pubkey !== bad.pubkey));
+        const docs = header.inline.docs.filter((_, i) => keep[i]);
+        const bits = header.inline.bits.filter((_, i) => keep[i]);
+        header = { term, count: docs.length, inline: { docs, bits } };
+        rec = reencode(term, docs, bits);
       }
-      return { answer: { term, shard: n, found: proofOf(c, lo, rec) }, entry };
+      return { answer: { term, seg: k, shard: n, found: proofOf(c, lo, rec) } as TermAnswer, header, c, at: lo };
     }
     // Absent: the neighbours around where it would be (a lying node shows the ones around the real entry).
-    const i = lo < terms.length && terms[lo] === term ? lo + 1 : lo;
+    const i = found ? lo + 1 : lo;
     const before = lo > 0 ? proofOf(c, lo - 1) : undefined;
-    const after = i < terms.length ? proofOf(c, i) : undefined;
-    return { answer: { term, shard: n, before, after }, entry: null };
+    const after = i < keys.length ? proofOf(c, i) : undefined;
+    return { answer: { term, seg: k, shard: n, before, after } as TermAnswer, header: null };
+  }
+
+  /**
+   * A 'query' answer (src/tube/dsearch/answer.ts): every word's header (or
+   * absence) in every segment, then, while there is room, whatever proves
+   * the next result, as the client will evaluate it. Exactly the index's
+   * answer size.
+   */
+  async function answerQuery(s: Served, words: QueryTerm[], limit: number, loose: boolean): Promise<string> {
+    const view = viewOf(s);
+    const bad = o.misbehave;
+    const found = new Map<string, Awaited<ReturnType<typeof lookupIn>>>();
+    const src: AnswerSource = {
+      header: async (t, k) => {
+        const f = await lookupIn(s, t, k);
+        found.set(`${k} ${t}`, f);
+        return f;
+      },
+      piece: async (t, k, part) => {
+        const f = found.get(`${k} ${t}`)!;
+        const at = f.at! + part;
+        // (Lie: the record after the word's pieces, or before its header: another word's.)
+        const after = f.at! + 1 + f.header!.pieces!.length;
+        const other = after < f.c!.recs.length ? after : f.at! - 1;
+        return { answer: { term: t, seg: k, proof: proofOf(f.c!, bad?.kind === 'foreign-piece' && other >= 0 ? other : at) }, piece: decodePiece(f.c!.recs[at]!) };
+      },
+      doc: async (slot) => {
+        const d = await docAt(s, slot);
+        return d && { answer: { no: slot, proof: proofOf(d.c, d.i) }, doc: decodeDoc(d.c.recs[d.i]!) };
+      },
+    };
+    const { out } = await fillAnswer(view, words, limit, src, { loose, withhold: bad?.kind === 'withhold' });
+    if (bad?.kind === 'invent-doc' && out.docs[0])
+      out.docs.unshift({ no: out.docs[0].no, proof: { index: out.docs[0].proof.index, rec: b64(new TextEncoder().encode(JSON.stringify({ e: bad.event, n: 'Invented' }))), path: out.docs[0].proof.path } });
+    if (bad?.kind === 'reorder') out.docs.reverse();
+    return pad(JSON.stringify(out), s.manifest.answer);
+  }
+  /** The shard holding the live copy of document `no` (a slot), and its index there. */
+  async function docAt(s: Served, no: number) {
+    const at = viewOf(s).locate(no);
+    if (!at) return undefined;
+    const dps = s.manifest.docsPerShard;
+    const c = await shard(s.manifest, at.k, 'd', Math.floor(at.pos / dps));
+    const i = at.pos % dps;
+    return c && i < c.recs.length ? { c, i } : undefined;
   }
   async function docOf(s: Served, no: number): Promise<DocRecord | undefined> {
-    const c = await shard(s.manifest, 'd', Math.floor(no / s.manifest.docsPerShard));
-    const rec = c?.recs[no % s.manifest.docsPerShard];
-    return rec ? decodeDoc(rec) : undefined;
-  }
-  async function docProof(s: Served, no: number): Promise<DocAnswer | undefined> {
-    const c = await shard(s.manifest, 'd', Math.floor(no / s.manifest.docsPerShard));
-    const i = no % s.manifest.docsPerShard;
-    return c && i < c.recs.length ? { no, proof: proofOf(c, i) } : undefined;
+    const d = await docAt(s, no);
+    return d ? decodeDoc(d.c.recs[d.i]!) : undefined;
   }
 
   /**
@@ -316,7 +364,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
       if (!paid.retry) stats.relayEarned += amount;
       return send(200, JSON.stringify({ paid: amount }), json);
     }
-    const m = /^\/dsearch\/([0-9a-f]{64})\/(manifest|lookup|docs|shard\/([td])\/(\d+)|pack\/(\d+))$/.exec(path);
+    const m = /^\/dsearch\/([0-9a-f]{64})\/(manifest|lookup|pack\/(\d+))$/.exec(path);
     if (!m) return send(404, 'not found');
     let s = served.get(m[1]!);
     if (!s) return send(404, 'not serving that index');
@@ -326,7 +374,8 @@ export async function startSearchNode(o: SearchNodeOptions) {
     if (o.misbehave?.kind === 'stale' && served.has(o.misbehave.manifestSha)) s = served.get(o.misbehave.manifestSha)!;
 
     if (what === 'lookup' && req.method === 'POST') {
-      let body: { terms: string[]; words?: [string, boolean][]; limit?: number };
+      const arrived = performance.now();
+      let body: { terms: string[]; words?: [string, boolean][]; limit?: number; loose?: boolean };
       try {
         body = JSON.parse(await readBody(req, 64 << 10)) as typeof body;
         if (!Array.isArray(body.terms) || body.terms.length > 32 || body.terms.some((t) => typeof t !== 'string' || t.length > 100)) throw new Error();
@@ -337,47 +386,14 @@ export async function startSearchNode(o: SearchNodeOptions) {
       const paid = await takePayment(req, o.prices.lookup);
       if (paid) return send(...paid);
       stats.lookups++;
-      const out = await Promise.all(body.terms.map((t) => lookup(s, t)));
-      // The documents the client will need to rank: computed as the client will (it checks them).
-      let docs: DocAnswer[] = [];
-      if (body.words?.length) {
-        const terms = body.words.map(([t, tagOnly]) => ({ t, tagOnly }));
-        const entries = new Map(out.map((x) => [x.answer.term, x.entry]));
-        const cs = candidates(terms, entries);
-        const limit = Math.min(100, Math.max(1, body.limit ?? 20));
-        docs = (await Promise.all(docsNeeded(cs, limit, terms.length > 1).map((no) => docProof(s, no)))).filter((d): d is DocAnswer => !!d);
-        if (o.misbehave?.kind === 'invent-doc') docs.unshift({ no: cs[0]?.no ?? 0, proof: { index: (cs[0]?.no ?? 0) % s.manifest.docsPerShard, rec: b64(new TextEncoder().encode(JSON.stringify({ e: o.misbehave.event, n: 'Invented' }))), path: docs[0]?.proof.path ?? [] } });
-        if (o.misbehave?.kind === 'reorder') docs.reverse();
-      }
-      return send(200, padJson(JSON.stringify({ terms: out.map((x) => x.answer), docs })), json);
-    }
-    if (what === 'docs' && req.method === 'POST') {
-      let nos: number[];
-      try {
-        nos = (JSON.parse(await readBody(req, 64 << 10)) as { nos: number[] }).nos;
-        if (!Array.isArray(nos) || nos.length > 200 || nos.some((n) => !Number.isInteger(n) || n < 0)) throw new Error();
-      } catch {
-        return send(400, 'expected {"nos": [up to 200 document numbers]}');
-      }
-      const paid = await takePayment(req, o.prices.docs);
-      if (paid) return send(...paid);
-      stats.docRequests++;
-      const docs = (await Promise.all(nos.map((n) => docProof(s, n)))).filter((d): d is DocAnswer => !!d);
-      return send(200, padJson(JSON.stringify({ docs })), json);
+      const words = body.words?.length ? body.words.map(([t, tagOnly]) => ({ t, tagOnly })) : body.terms.map((t) => ({ t, tagOnly: false }));
+      const answer = await answerQuery(s, words, Math.min(100, Math.max(1, body.limit ?? 20)), body.loose === true);
+      const wait = (o.answerMs ?? DEFAULT_ANSWER_MS) - (performance.now() - arrived);
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+      return send(200, answer, json);
     }
     if (m[3] && req.method === 'GET') {
-      const kind = m[3] as 't' | 'd';
-      const ref = (kind === 't' ? s.manifest.termShards : s.manifest.docShards)[Number(m[4])];
-      if (!ref) return send(404, 'no such shard');
-      const bytes = await shardBytes(s.manifest, ref);
-      if (!bytes) return send(404, 'not holding that shard');
-      const paid = await takePayment(req, o.prices.shard);
-      if (paid) return send(...paid);
-      stats.shards++;
-      return send(200, pad(bytes, kind === 't' ? s.manifest.pad.term : s.manifest.pad.doc), { 'Content-Type': 'application/octet-stream' });
-    }
-    if (m[5] && req.method === 'GET') {
-      const pack = s.manifest.packs[Number(m[5])];
+      const pack = s.manifest.packs[Number(m[3])];
       if (!pack) return send(404, 'no such pack');
       const bytes = await readFile(pieceFile(pack[0])).catch(() => undefined);
       if (!bytes) return send(404, 'not holding that pack');
@@ -440,7 +456,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
           ['url', base],
           ['name', o.name],
           ['mint', o.mintUrl],
-          ['price', String(o.prices.lookup), String(o.prices.docs), String(o.prices.shard), String(o.prices.pack), unit],
+          ['price', String(o.prices.lookup), String(o.prices.pack), unit],
           ...[...served.keys()].map((x) => ['x', x]),
           ...(relay ? [['relay', relay.url]] : []),
           ...(o.family?.length ? [['family', ...o.family]] : []),
@@ -523,28 +539,22 @@ export async function startSearchNode(o: SearchNodeOptions) {
   };
 }
 
-/** Pad a shard to the index's shard size: through OHTTP the relay sees only sizes, and every shard then looks alike. */
-function pad(b: Uint8Array, to: number): Uint8Array {
-  if (b.length >= to) return b;
-  const out = new Uint8Array(to);
-  out.set(b);
-  return out;
-}
-
-/** The smallest size a lookup or document answer is padded to. */
-export const ANSWER_FLOOR = 16 * 1024;
 /**
- * A JSON answer padded with trailing spaces (still valid JSON) to a power of
- * two of at least ANSWER_FLOOR: the relay learns only which size class.
+ * The time every 'query' answer takes, at least (SearchNodeOptions.answerMs):
+ * above what nearly every answer takes to fill and pay for, measured by
+ * scripts/bench-dsearch.ts (docs/DISTRIBUTED_SEARCH.md).
  */
-export function padJson(text: string): string {
-  let to = ANSWER_FLOOR;
-  while (to < text.length) to *= 2;
-  return text + ' '.repeat(to - text.length);
+export const DEFAULT_ANSWER_MS = 250;
+
+/** A JSON answer padded with trailing spaces (still valid JSON) to exactly `to` bytes: the relay learns nothing from its size. */
+export function pad(text: string, to: number): string {
+  const n = Buffer.byteLength(text);
+  if (n > to) throw new Error(`an answer of ${n} bytes does not fit in ${to}`);
+  return text + ' '.repeat(to - n);
 }
 
-function reencode(e: Entry): Uint8Array {
-  // Same format as IndexBuilder: varint term length, term, varint count, (varint delta, bits)*.
+/** A header record with its entry inline (as IndexBuilder writes it): for a node that lies, in tests. */
+function reencode(term: string, docs: number[], bits: number[]): Uint8Array {
   const out: number[] = [];
   const v = (n: number) => {
     while (n >= 0x80) {
@@ -553,14 +563,16 @@ function reencode(e: Entry): Uint8Array {
     }
     out.push(n);
   };
-  const t = new TextEncoder().encode(e.term);
+  const t = new TextEncoder().encode(term);
   v(t.length);
   out.push(...t);
-  v(e.docs.length);
+  v(0); // part 0: the header
+  v(docs.length);
+  v(0); // no pieces: inline
   let last = 0;
-  e.docs.forEach((d, i) => {
+  docs.forEach((d, i) => {
     v(d - last);
-    out.push(e.bits[i]!);
+    out.push(bits[i]!);
     last = d;
   });
   return new Uint8Array(out);

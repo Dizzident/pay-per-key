@@ -34,7 +34,7 @@ import { QUERIES, catalogue } from './lib/dsearch-fixture.ts';
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
 const up = await fetch(`${MINT}/v1/info`).then((r) => r.ok, () => false);
 const newSk = () => bytesToHex(generateSecretKey());
-const FREE = { lookup: 0, docs: 0, shard: 0, pack: 0 };
+const FREE = { lookup: 0, pack: 0 };
 const BUILD = { termShardBytes: 1024, docsPerShard: 8, packBytes: 24 * 1024, createdAt: 1_760_100_000 };
 type Node = Awaited<ReturnType<typeof startSearchNode>>;
 
@@ -50,7 +50,7 @@ describe('distributed search: integrity (needs a local test mint)', { skip: !up 
   const offers = new Map<Node, NodeOffer>();
 
   async function node(name: string, misbehave?: Misbehaviour, prices = FREE) {
-    const n = await startSearchNode({ name, dir: join(root, name), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices, storage: { pricePerGBMonth: 10, periodSec: 3600 }, misbehave, ohttp: false });
+    const n = await startSearchNode({ name, dir: join(root, name), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices, storage: { pricePerGBMonth: 10, periodSec: 3600 }, misbehave, ohttp: false, answerMs: 0 });
     nodes.push(n);
     const funder = new IndexFunder({ payer: await ChannelPayer.load(funderWallet), index, event });
     if (misbehave?.kind === 'stale') {
@@ -71,7 +71,7 @@ describe('distributed search: integrity (needs a local test mint)', { skip: !up 
     index = buildIndex(cat.videos, cat.names, BUILD);
     older = buildIndex(cat.videos.slice(5), cat.names, { ...BUILD, createdAt: 1_760_000_000 });
     event = indexEvent('videos', index.manifest, publisherSk, 1_760_100_000);
-    assert.ok(index.manifest.termShards.length >= 8 && index.manifest.docShards.length >= 4 && index.manifest.packs.length >= 2, 'several shards and packs (so proofs and placement are exercised)');
+    assert.ok(index.manifest.segments[0]!.termShards.length >= 8 && index.manifest.segments[0]!.docShards.length >= 4 && index.manifest.packs.length >= 2, 'several shards and packs (so proofs and placement are exercised)');
   });
   after(async () => {
     for (const n of nodes) await n.close();
@@ -95,12 +95,13 @@ describe('distributed search: integrity (needs a local test mint)', { skip: !up 
     const local = new LocalIndex(10_000);
     for (const [pk, name] of cat.names) local.setName(pk, name);
     local.add(cat.videos);
-    for (const mode of ['query', 'bucket', 'full'] as Mode[]) {
+    for (const mode of ['query', 'full'] as Mode[]) {
       const c = client(mode, honest);
       for (const q of QUERIES) {
         const want = local.search(q, 20).map((h) => `${h.v.address} ${h.score.toFixed(6)}`);
         const r = await c.search(q, 20);
         assert.deepEqual(r.hits.map((h) => `${h.v.address} ${h.score.toFixed(6)}`), want, `${mode}: "${q}"`);
+        assert.ok(r.complete && r.proven === r.hits.length, `${mode}: "${q}": every result proven`);
         assert.deepEqual(r.caught, []);
       }
     }
@@ -111,6 +112,7 @@ describe('distributed search: integrity (needs a local test mint)', { skip: !up 
     { label: 'a node that says a word is in no video', m: (): Misbehaviour => ({ kind: 'deny-term', term: 'fractal' }), q: 'fractal' },
     { label: 'a node that adds a video of its own', m: (): Misbehaviour => ({ kind: 'invent-doc', event: sign(videoEvent({ ...cat.videos[0]!, contentId: 'spam', title: 'Buy my fractal course', hashtags: ['math'], manifestUrls: [], thumbnailUrls: [], dim: '1x1', keyServer: '', mint: '' }), newSk()) }), q: 'fractal' },
     { label: 'a node that answers from an older index', m: (): Misbehaviour => ({ kind: 'stale', manifestSha: older.manifestSha }), q: 'fractal' },
+    { label: 'a node that leaves out what proves the results, though it has room', m: (): Misbehaviour => ({ kind: 'withhold' }), q: 'fractal' },
   ]) {
     it(`${lie.label} is caught, and the answer comes from an honest node`, async () => {
       const liar = await node(`liar-${lie.m().kind}`, lie.m());
@@ -165,7 +167,7 @@ describe('distributed search: payment (needs a local test mint)', { skip: !up &&
     index = buildIndex(cat.videos, cat.names, BUILD);
     event = indexEvent('videos', index.manifest, newSk());
     for (let i = 0; i < 3; i++)
-      nodes.push(await startSearchNode({ name: `paid-${i}`, dir: join(root, `n${i}`), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 2, docs: 1, shard: 1, pack: 3 }, storage: { pricePerGBMonth: 10, periodSec: 1, graceSec: 3600 }, ohttp: false }));
+      nodes.push(await startSearchNode({ name: `paid-${i}`, dir: join(root, `n${i}`), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 2, pack: 3 }, storage: { pricePerGBMonth: 10, periodSec: 1, graceSec: 3600 }, ohttp: false }));
   });
   after(async () => {
     for (const n of nodes) await n.close();

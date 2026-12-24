@@ -10,7 +10,12 @@
  *   2. reports the index: entries, shards and their sizes (and padded),
  *      packs, the manifest, the largest entries, the build time;
  *   3. runs the 'bucket' intersection check offline: from the shards a
- *      search fetched, how many words could it have been?
+ *      search fetched, how many words could it have been? (The mode is no
+ *      longer offered; this measurement is why, kept as the record.)
+ *      And, offline, each query's one 'query' answer at several answer
+ *      sizes: how much of the top 20 it proves, the node's time to fill it,
+ *      and the size class the answer had before (whole entries, padded to a
+ *      power of two);
  *   4. starts a search node and an OHTTP relay, each in its own process (so
  *      their CPU is their own), places the index on the node, and searches
  *      through the relay in each mode at each latency: time per search,
@@ -18,10 +23,17 @@
  *   5. for comparison, today's on-device search (LocalIndex) over the same
  *      events: what it must download, and its time per search.
  *
+ * With --update 0.01, the catalogue has 1% more videos, newer than the rest:
+ * version 1 indexes the others, version 2 appends those (one new segment),
+ * and the network run also updates a 'full' copy from version 1 to 2 with
+ * the packs it holds: what the update fetches, against the whole index.
+ *
  * Usage: tsx scripts/bench-dsearch.ts [--sizes 10000,100000,1000000] [--latency 0,50]
- *          [--queries 20] [--modes query,bucket,full] [--stats-only] [--no-full-above 2000000]
+ *          [--queries 20] [--modes query,full] [--stats-only] [--no-full-above 2000000]
  *          [--doc-only] (also: which words fit the document shards alone; slow at 1M)
  *          [--free] (nodes charge nothing: their CPU without the payments)
+ *          [--update 0.01] (also version 2 with 1% newer videos appended)
+ *          [--answers 65536,131072,262144,524288] ('query' answer sizes to measure offline)
  * Needs the test mint on :3338 (or PPK_MINT). Node needs a big heap at 1M:
  *   NODE_OPTIONS=--max-old-space-size=16384
  */
@@ -35,9 +47,12 @@ import { performance } from 'node:perf_hooks';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import {
-  IndexBuilder, decodeEntry, entryTerm, indexEvent, parseQuery, shardOf, splitRecords,
-  type BuiltIndex, type Manifest,
+  IndexBuilder, IndexView, candidates, compareKeys, decodeDoc, decodeHeader, decodePiece, docsNeeded, findEntry, indexEvent, parseQuery, pathOf, recordKey, shardEntries, shardOf, slotEntry,
+  splitRecords, treeLevels,
+  type BuiltIndex, type DocRecord, type Entry, type Header, type Manifest, type Piece, type RecordKey,
 } from '../src/tube/dsearch/index.ts';
+import { evaluate, fillAnswer, knowledge, type AnswerSource, type LookupAnswer, type TermKnowledge } from '../src/tube/dsearch/answer.ts';
+import type { VideoInfo } from '../src/tube/nostr.ts';
 import { synthCatalogue, rng } from './lib/dsearch-synth.ts';
 import { bucketCandidates, docShardSignature } from '../src/tube/dsearch/inference.ts';
 
@@ -68,25 +83,46 @@ interface Stored {
   queries: string[];
   /** Raw event bytes (what on-device search must download: every listing). */
   eventBytes: number;
+  /** With --update: version 2, the newest `m` videos appended. */
+  next?: { m: number; buildMs: number; manifestSha: string; eventJson: string; eventBytes: number };
 }
 
-async function buildOrLoad(n: number): Promise<{ index: BuiltIndex; meta: Stored; dir: string }> {
-  const dir = join(OUT, String(n));
+/** An index from its manifest and its packs (stored by sha256). */
+async function loadIndex(dir: string, file: string, sha: string): Promise<BuiltIndex> {
+  const manifest = JSON.parse(await readFile(join(dir, file), 'utf8')) as Manifest;
+  const packs: Uint8Array[] = [];
+  for (const p of manifest.packs) packs.push(new Uint8Array(await readFile(join(dir, 'packs', `${p[0]}.bin`))));
+  const slice = (r: Manifest['segments'][number]['termShards'][number]) => packs[r[4]]!.subarray(r[5], r[5] + r[3]);
+  return { manifest, manifestSha: sha, segments: manifest.segments.map((g) => ({ termShards: g.termShards.map(slice), docShards: g.docShards.map(slice) })), packs };
+}
+async function saveIndex(dir: string, file: string, index: BuiltIndex) {
+  await mkdir(join(dir, 'packs'), { recursive: true });
+  await writeFile(join(dir, file), JSON.stringify(index.manifest));
+  for (let i = 0; i < index.packs.length; i++) {
+    const f = join(dir, 'packs', `${index.manifest.packs[i]![0]}.bin`);
+    if (!existsSync(f)) await writeFile(f, index.packs[i]!);
+  }
+}
+
+async function buildOrLoad(n: number, update = 0): Promise<{ index: BuiltIndex; next?: BuiltIndex; meta: Stored; dir: string }> {
+  const m = Math.round(n * update);
+  const dir = join(OUT, m ? `${n}-u${m}` : String(n));
   const metaFile = join(dir, 'meta.json');
   if (existsSync(metaFile)) {
     const meta = JSON.parse(await readFile(metaFile, 'utf8')) as Stored;
-    const manifest = JSON.parse(await readFile(join(dir, 'manifest.json'), 'utf8')) as Manifest;
-    const packs: Uint8Array[] = [];
-    for (let i = 0; i < manifest.packs.length; i++) packs.push(new Uint8Array(await readFile(join(dir, `pack-${i}.bin`))));
-    const slice = (r: Manifest['termShards'][number]) => packs[r[4]]!.subarray(r[5], r[5] + r[3]);
-    return { index: { manifest, manifestSha: meta.manifestSha, termShards: manifest.termShards.map(slice), docShards: manifest.docShards.map(slice), packs }, meta, dir };
+    const index = await loadIndex(dir, 'manifest.json', meta.manifestSha);
+    const next = meta.next ? await loadIndex(dir, 'manifest-2.json', meta.next.manifestSha) : undefined;
+    return { index, next, meta, dir };
   }
   await mkdir(dir, { recursive: true });
-  const syn = synthCatalogue(n);
+  // n + m videos, newest first: the newest m arrive in version 2, the other n are version 1.
+  const syn = synthCatalogue(n + m);
+  const fresh: VideoInfo[] = [];
+  for (let i = 0; i < m; i++) fresh.push(syn.video(i));
   const b = new IndexBuilder({ packBytes: PACK_BYTES, createdAt: 1_790_000_000 });
   const t0 = performance.now();
   let eventBytes = 0;
-  for (let i = 0; i < n; i++) {
+  for (let i = m; i < n + m; i++) {
     const v = syn.video(i);
     eventBytes += JSON.stringify(v.event).length;
     b.add(v, syn.names.get(v.pubkey) ?? '');
@@ -106,53 +142,84 @@ async function buildOrLoad(n: number): Promise<{ index: BuiltIndex; meta: Stored
   const publisherSk = bytesToHex(generateSecretKey());
   const ev = indexEvent('videos', index.manifest, publisherSk, 1_790_000_100);
   const meta: Stored = { n, buildMs, manifestSha: index.manifestSha, eventJson: JSON.stringify(ev), publisherSk, queries, eventBytes };
-  await writeFile(join(dir, 'manifest.json'), JSON.stringify(index.manifest));
-  for (let i = 0; i < index.packs.length; i++) await writeFile(join(dir, `pack-${i}.bin`), index.packs[i]!);
+  await saveIndex(dir, 'manifest.json', index);
+  let next: BuiltIndex | undefined;
+  if (m) {
+    const t1 = performance.now();
+    const u = new IndexBuilder({ packBytes: PACK_BYTES, createdAt: 1_790_001_000, previous: index });
+    for (const v of fresh) u.add(v, syn.names.get(v.pubkey) ?? '');
+    next = u.finish();
+    const ev2 = indexEvent('videos', next.manifest, publisherSk, 1_790_001_100);
+    meta.next = { m, buildMs: performance.now() - t1, manifestSha: next.manifestSha, eventJson: JSON.stringify(ev2), eventBytes: fresh.reduce((t, v) => t + JSON.stringify(v.event).length, 0) };
+    await saveIndex(dir, 'manifest-2.json', next);
+  }
   await writeFile(metaFile, JSON.stringify(meta));
-  return { index, meta, dir };
+  return { index, next, meta, dir };
 }
 
 // ------------------------------------------------------------------ the index itself
 
 function indexStats(index: BuiltIndex, meta: Stored) {
   const m = index.manifest;
-  const tsz = m.termShards.map((r) => r[3]);
-  const dsz = m.docShards.map((r) => r[3]);
+  const tsz = m.segments.flatMap((g) => g.termShards.map((r) => r[3]));
+  const dsz = m.segments.flatMap((g) => g.docShards.map((r) => r[3]));
   const total = m.packs.reduce((t, p) => t + p[1], 0);
-  // The largest entries (they decide the padded term-shard size).
-  const big: { term: string; bytes: number; docs: number }[] = [];
-  for (const f of index.termShards)
-    for (const rec of splitRecords(f))
-      if (big.length < 5 || rec.length > big.at(-1)!.bytes) {
-        big.push({ term: entryTerm(rec), bytes: rec.length, docs: decodeEntry(rec).docs.length });
+  // The largest entries (a header and its pieces together), and how many records are pieces.
+  const big: { term: string; bytes: number; docs: number; pieces: number }[] = [];
+  let pieces = 0;
+  let records = 0;
+  for (const f of index.segments.flatMap((g) => g.termShards)) {
+    let cur: { term: string; bytes: number; docs: number; pieces: number } | undefined;
+    const done = () => {
+      if (cur && (big.length < 5 || cur.bytes > big.at(-1)!.bytes)) {
+        big.push(cur);
         big.sort((a, b) => b.bytes - a.bytes);
         big.length = Math.min(big.length, 5);
       }
+    };
+    for (const rec of splitRecords(f)) {
+      records++;
+      const k = recordKey(rec);
+      if (k.part === 0) {
+        done();
+        const h = decodeHeader(rec);
+        cur = { term: k.term, bytes: rec.length, docs: h.count, pieces: h.pieces?.length ?? 0 };
+      } else {
+        pieces++;
+        cur!.bytes += rec.length;
+      }
+    }
+    done();
+  }
   return {
     docs: m.docs,
     terms: m.terms,
-    termShards: m.termShards.length,
+    segments: m.segments.length,
+    termShards: tsz.length,
     termShardBytes: { p50: med(tsz), p90: pct(tsz, 90), p99: pct(tsz, 99), max: Math.max(...tsz) },
-    docShards: m.docShards.length,
+    docShards: dsz.length,
     docShardBytes: { p50: med(dsz), max: Math.max(...dsz) },
-    pad: m.pad,
+    pad: { term: Math.max(...tsz), doc: Math.max(...dsz) },
     termBytes: tsz.reduce((a, b) => a + b, 0),
     docBytes: dsz.reduce((a, b) => a + b, 0),
-    /** What every term shard costs to fetch in 'bucket' mode: padded to the largest. */
-    termShardsPadded: m.pad.term * m.termShards.length,
+    /** What every term shard cost to fetch in the dropped 'bucket' mode: padded to the largest. */
+    termShardsPadded: Math.max(...tsz) * tsz.length,
     packs: m.packs.length,
     indexBytes: total,
     manifestBytes: JSON.stringify(m).length,
     eventBytes: meta.eventBytes,
+    records,
+    pieces,
+    piece: m.piece,
     largest: big,
     buildS: meta.buildMs / 1000,
   };
 }
 
-// ------------------------------------------------------------------ the 'bucket' intersection check (offline)
+// ------------------------------------------------------------------ the 'bucket' intersection check (offline; the mode is dropped)
 
 /**
- * What a node serving 'bucket' mode can work out (src/tube/dsearch/inference.ts):
+ * What a node serving the dropped 'bucket' mode could work out (src/tube/dsearch/inference.ts):
  * it sees which term shard and which document shards a one-word search
  * fetched. `consistent`: the words of that term shard that would have made
  * the client fetch exactly those document shards (1: the node has the word).
@@ -161,14 +228,14 @@ function indexStats(index: BuiltIndex, meta: Stored) {
  */
 function intersection(index: BuiltIndex, queries: string[], docOnly: boolean) {
   const m = index.manifest;
-  const S = m.termShards.length;
-  const recsOf = (s: number) => splitRecords(index.termShards[s]!);
+  const S = m.segments[0]!.termShards.length;
+  const recsOf = (s: number) => splitRecords(index.segments[0]!.termShards[s]!);
   let bySig: Map<string, number> | undefined;
   if (docOnly) {
     bySig = new Map();
     for (let s = 0; s < S; s++)
-      for (const r of recsOf(s)) {
-        const sig = docShardSignature(m, entryTerm(r), decodeEntry(r));
+      for (const [t, e] of shardEntries(recsOf(s))) {
+        const sig = docShardSignature(m, t, e);
         bySig.set(sig, (bySig.get(sig) ?? 0) + 1);
       }
   }
@@ -178,13 +245,152 @@ function intersection(index: BuiltIndex, queries: string[], docOnly: boolean) {
     if (q.lookups.length !== 1) continue;
     const w = q.lookups[0]!;
     const all = recsOf(shardOf(w, S));
-    const own = all.find((r) => entryTerm(r) === w);
+    const own = findEntry(all, w);
     if (!own) continue;
-    const sig = docShardSignature(m, w, decodeEntry(own));
+    const sig = docShardSignature(m, w, own);
     const words = bucketCandidates(m, all, sig ? sig.split(',').map(Number) : []);
-    out.push({ query, candidates: all.length, consistent: words.length, ...(bySig && { docOnly: bySig.get(sig) ?? 0 }) });
+    out.push({ query, candidates: shardEntries(all).size, consistent: words.length, ...(bySig && { docOnly: bySig.get(sig) ?? 0 }) });
   }
   return out;
+}
+
+// ------------------------------------------------------------------ 'query' answers of one size (offline)
+
+/** An answer source over a built index, as a node holding every pack serves it (src/tube/dsearch/node.ts). */
+function offlineSource(index: BuiltIndex, view: IndexView): AnswerSource {
+  const cache = new Map<string, { recs: Uint8Array[]; levels: Uint8Array[][]; keys?: RecordKey[] }>();
+  const shard = (k: number, kind: 't' | 'd', n: number) => {
+    const key = `${k}${kind}${n}`;
+    let c = cache.get(key);
+    if (!c) {
+      const recs = splitRecords((kind === 't' ? index.segments[k]!.termShards : index.segments[k]!.docShards)[n]!);
+      c = { recs, levels: treeLevels(recs), keys: kind === 't' ? recs.map(recordKey) : undefined };
+      cache.set(key, c);
+    }
+    return c;
+  };
+  const b64 = (b: Uint8Array) => Buffer.from(b).toString('base64');
+  const proof = (c: { recs: Uint8Array[]; levels: Uint8Array[][] }, i: number) => ({ index: i, rec: b64(c.recs[i]!), path: pathOf(c.levels, i) });
+  const at = new Map<string, number>();
+  return {
+    header: async (t, k) => {
+      const n = shardOf(t, view.m.segments[k]!.termShards.length);
+      const c = shard(k, 't', n);
+      const keys = c.keys!;
+      let lo = 0;
+      let hi = keys.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (compareKeys(keys[mid]!, { term: t, part: 0 }) < 0) lo = mid + 1;
+        else hi = mid;
+      }
+      if (lo < keys.length && keys[lo]!.term === t) {
+        at.set(`${k} ${t}`, lo);
+        return { answer: { term: t, seg: k, shard: n, found: proof(c, lo) }, header: decodeHeader(c.recs[lo]!) };
+      }
+      return { answer: { term: t, seg: k, shard: n, before: lo > 0 ? proof(c, lo - 1) : undefined, after: lo < keys.length ? proof(c, lo) : undefined }, header: null };
+    },
+    piece: async (t, k, part) => {
+      const c = shard(k, 't', shardOf(t, view.m.segments[k]!.termShards.length));
+      const i = at.get(`${k} ${t}`)! + part;
+      return { answer: { term: t, seg: k, proof: proof(c, i) }, piece: decodePiece(c.recs[i]!) };
+    },
+    doc: async (slot) => {
+      const l = view.locate(slot);
+      if (!l) return undefined;
+      const c = shard(l.k, 'd', Math.floor(l.pos / view.m.docsPerShard));
+      const i = l.pos % view.m.docsPerShard;
+      return { answer: { no: slot, proof: proof(c, i) }, doc: decodeDoc(c.recs[i]!) };
+    },
+  };
+}
+
+/** What a client proves from an answer (as src/tube/dsearch/client.ts does, less the proofs, which the tests check). */
+function proves(view: IndexView, q: ReturnType<typeof parseQuery>, out: LookupAnswer, limit: number) {
+  const m = view.m;
+  const rec = (s: string) => new Uint8Array(Buffer.from(s, 'base64'));
+  const headers = new Map<string, (Header | null)[]>(q.lookups.map((t) => [t, m.segments.map(() => null)]));
+  for (const a of out.terms) if (a.found) headers.get(a.term)![a.seg] = decodeHeader(rec(a.found.rec));
+  const got = new Map<string, Map<number, Piece>[]>(q.lookups.map((t) => [t, m.segments.map(() => new Map())]));
+  for (const p of out.pieces) {
+    const piece = decodePiece(rec(p.proof.rec));
+    got.get(p.term)![p.seg]!.set(piece.part, piece);
+  }
+  const docs = new Map<number, DocRecord>(out.docs.map((d) => [d.no, decodeDoc(rec(d.proof.rec))]));
+  const know = new Map<string, TermKnowledge[]>(q.lookups.map((t) => [t, m.segments.map((_, k) => knowledge(view, k, headers.get(t)![k]!, got.get(t)![k]!))]));
+  const loose = q.phrase !== q.terms.map((x) => x.t).join(' ');
+  return evaluate(q.terms, know, docs, view, m.minPrefix, limit, { phrase: q.phrase, check: true, loose });
+}
+
+/**
+ * Each query's one answer at each answer size: how much of the top 20 it
+ * proves, and the node's time to fill it; and, for comparison, the size
+ * class the answer before had (whole entries and the top documents, padded
+ * to a power of two of at least 16 KiB), computed from the same index.
+ */
+async function answers(index: BuiltIndex, queries: string[], sizes: number[], limit = 20) {
+  const rows: { query: string; before: number; at: { answer: number; proven: number; complete: boolean; shown: number; pieces: number; docs: number; ms: number; over?: boolean }[] }[] = [];
+  const views = sizes.map((answer) => new IndexView({ ...index.manifest, answer }));
+  // One source for every answer, its shards cached as a node's are (the views differ only in answer size).
+  const src = offlineSource(index, views[0]!);
+  for (const query of queries) {
+    const q = parseQuery(query);
+    if (!q.terms.length) continue;
+    // Before: every word's whole entry (header and pieces, as one record then) with its proof, and the documents ranking needed.
+    const v0 = views[0]!;
+    const src0 = src;
+    let before = JSON.stringify({ terms: [], docs: [] }).length;
+    const entries = new Map<string, Entry | null>();
+    for (const t of q.lookups) {
+      const parts: { k: number; entry: Entry | null }[] = [];
+      for (let k = 0; k < index.manifest.segments.length; k++) {
+        const h = await src0.header(t, k);
+        let bytes = JSON.stringify(h.answer).length;
+        let entry: Entry | null = null;
+        if (h.header) {
+          const ps: Piece[] = [];
+          for (let j = 1; j <= (h.header.pieces?.length ?? 0); j++) {
+            const p = await src0.piece(t, k, j);
+            ps.push(p.piece);
+            bytes += Math.ceil((Buffer.from(p.answer.proof.rec, 'base64').length - 4) / 3) * 4;
+          }
+          entry = h.header.inline ? { term: t, docs: h.header.inline.docs, bits: h.header.inline.bits } : { term: t, docs: ps.flatMap((p) => p.docs), bits: ps.flatMap((p) => p.bits) };
+        }
+        before += bytes + 1;
+        parts.push({ k, entry });
+      }
+      entries.set(t, slotEntry(t, v0, parts));
+    }
+    for (const no of docsNeeded(candidates(q.terms, entries), limit, q.terms.length > 1)) before += JSON.stringify((await src0.doc(no))!.answer).length + 1;
+    const row = { query, before: Math.max(16384, 2 ** Math.ceil(Math.log2(before))), at: [] as (typeof rows)[number]['at'] };
+    for (const view of views) {
+      const t0 = performance.now();
+      const { out } = await fillAnswer(view, q.terms.map((x) => ({ t: x.t, tagOnly: x.tagOnly })), limit, src, { loose: q.phrase !== q.terms.map((x) => x.t).join(' ') });
+      const ms = performance.now() - t0;
+      if (out.over) {
+        row.at.push({ answer: view.m.answer, proven: 0, complete: false, shown: 0, pieces: 0, docs: 0, ms, over: true });
+        continue;
+      }
+      const ev = proves(view, q, out, limit);
+      row.at.push({ answer: view.m.answer, proven: ev.proven, complete: ev.complete, shown: Math.min(limit, ev.results.length), pieces: out.pieces.length, docs: out.docs.length, ms });
+    }
+    rows.push(row);
+  }
+  const summary = sizes.map((answer, i) => {
+    const at = rows.map((r) => r.at[i]!);
+    return {
+      answer,
+      queries: at.length,
+      complete: at.filter((x) => x.complete).length,
+      over: at.filter((x) => x.over).length,
+      /** Of the results shown, the share proven to be the top ones. */
+      provenShare: at.reduce((t, x) => t + x.proven, 0) / Math.max(1, at.reduce((t, x) => t + x.shown, 0)),
+      fillMs: { p50: med(at.map((x) => x.ms)), p90: pct(at.map((x) => x.ms), 90), max: Math.max(...at.map((x) => x.ms)) },
+      pieces: { p50: med(at.map((x) => x.pieces)), max: Math.max(...at.map((x) => x.pieces)) },
+    };
+  });
+  const before = rows.map((r) => r.before);
+  return { before: { p50: med(before), p90: pct(before, 90), max: Math.max(...before), classes: [...new Set(before)].sort((a, b) => a - b) }, summary, rows };
 }
 
 // ------------------------------------------------------------------ processes: the node and the relay
@@ -257,28 +463,44 @@ if (process.argv[2] === '--child') {
       sizes: { type: 'string', default: '10000,100000,1000000' },
       latency: { type: 'string', default: '0,50' },
       queries: { type: 'string', default: '20' },
-      modes: { type: 'string', default: 'query,bucket,full' },
+      modes: { type: 'string', default: 'query,full' },
       'stats-only': { type: 'boolean', default: false },
       'doc-only': { type: 'boolean', default: false },
       free: { type: 'boolean', default: false },
       'no-full-above': { type: 'string', default: '2000000' },
       hop: { type: 'string', default: '0' },
+      update: { type: 'string', default: '0' },
+      answers: { type: 'string', default: '65536,131072,262144,524288' },
     },
   });
   const report: Record<string, unknown> = {};
   for (const n of a.sizes!.split(',').map(Number)) {
     console.error(`== ${n} videos`);
-    const { index, meta, dir } = await buildOrLoad(n);
+    const { index, next, meta, dir } = await buildOrLoad(n, Number(a.update));
     const stats = indexStats(index, meta);
     console.log(JSON.stringify({ n, index: stats }));
+    if (next) {
+      // The update: which packs version 2 adds, against the whole index.
+      const had = new Set(index.manifest.packs.map((p) => p[0]));
+      const added = next.manifest.packs.filter((p) => !had.has(p[0]));
+      const update = {
+        videos: meta.next!.m, buildS: meta.next!.buildMs / 1000, segments: next.manifest.segments.length,
+        kept: next.manifest.packs.length - added.length, packsAdded: added.length, bytesAdded: added.reduce((t, p) => t + p[1], 0),
+        indexBytes: next.manifest.packs.reduce((t, p) => t + p[1], 0), manifestBytes: JSON.stringify(next.manifest).length,
+      };
+      console.log(JSON.stringify({ n, update }));
+      report[`${n}-update`] = update;
+    }
     const inter = intersection(index, meta.queries, a['doc-only']!);
     const uniq = inter.filter((x) => x.consistent === 1).length;
     const docOnly = inter.filter((x) => x.docOnly !== undefined);
     console.log(JSON.stringify({ n, intersection: { oneWordQueries: inter.length, identified: uniq, medianCandidates: med(inter.map((x) => x.candidates)), medianConsistent: med(inter.map((x) => x.consistent)), ...(docOnly.length && { docOnlyIdentified: docOnly.filter((x) => x.docOnly === 1).length, docOnlyMedian: med(docOnly.map((x) => x.docOnly!)), docOnlyWithin5: docOnly.filter((x) => x.docOnly! <= 5).length }) } }));
-    report[n] = { index: stats, intersection: inter };
+    const ans = await answers(index, meta.queries, a.answers!.split(',').map(Number));
+    console.log(JSON.stringify({ n, answers: { before: ans.before, summary: ans.summary } }));
+    report[n] = { index: stats, intersection: inter, answers: ans };
     if (a['stats-only']) continue;
     const { runNetwork } = await import('./bench-dsearch-net.ts');
-    report[`${n}-net`] = await runNetwork({ n, index, meta, dir, latencies: a.latency!.split(',').map(Number), queries: Number(a.queries), modes: a.modes!.split(',') as never, full: n <= Number(a['no-full-above']), hop: Number(a.hop), mint: MINT, startChild, free: a.free! });
+    report[`${n}-net`] = await runNetwork({ n, index, next, meta, dir, latencies: a.latency!.split(',').map(Number), queries: Number(a.queries), modes: a.modes!.split(',') as never, full: n <= Number(a['no-full-above']), hop: Number(a.hop), mint: MINT, startChild, free: a.free! });
   }
   await mkdir(OUT, { recursive: true });
   await writeFile(join(OUT, `report-${Date.now()}.json`), JSON.stringify(report, null, 1));
