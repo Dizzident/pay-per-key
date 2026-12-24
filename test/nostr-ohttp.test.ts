@@ -20,13 +20,42 @@ import { OhttpClient } from '../src/lib/ohttp.ts';
 import { KIND, PPK_TAG, RelayPool, commentEvent, sign, pubkeyOf, type NostrEvent, type VideoInfo } from '../src/tube/nostr.ts';
 import { startRelay } from '../src/tube/relay.ts';
 import { nostrPadding, nostrServe, startNostrGateway } from '../src/tube/nostr-gateway.ts';
-import { NOSTR_ANSWER_BYTES, NOSTR_REQUEST_BYTES, ObliviousRelayPool, postTooLarge, relayHttpUrl } from '../src/tube/nostr-ohttp.ts';
+import { NOSTR_ANSWER_BYTES, NOSTR_POLL_ANSWER_BYTES, NOSTR_REQUEST_BYTES, NOTHING, ObliviousRelayPool, PAGE_AUTHORS, packFilters, pageAuthors, postTooLarge, relayHttpUrl, unpackFilter, type PoolSent } from '../src/tube/nostr-ohttp.ts';
 import { relayPow } from '../src/web/tube/pow-client.ts';
 import { setupNetworkPrivacy, type OhttpConfig } from '../src/web/network-privacy.ts';
 import { relayPools } from '../src/web/tube/nostr-reads.ts';
 
 const VIEWER_IP = '127.0.0.5';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/**
+ * Waits until `ok()` holds, or `bound` ms. The bound is generous: these tests
+ * check what was sent, not how fast a loaded machine sends it.
+ */
+async function until(ok: () => boolean, bound = 20_000): Promise<boolean> {
+  const end = performance.now() + bound;
+  while (!ok()) {
+    if (performance.now() > end) return false;
+    await sleep(10);
+  }
+  return true;
+}
+type Poll = Extract<PoolSent, { kind: 'poll' }>;
+const pollsOf = (sent: PoolSent[]) => sent.filter((x): x is Poll => x.kind === 'poll');
+/**
+ * The page's poll as its schedule has it (not as a loaded machine's clock
+ * measures the gaps): each poll in a slot of its anchor, planned slot ×
+ * interval from it, the slots rising, and none sent before its planned time.
+ */
+function onSchedule(polls: Poll[], interval: number) {
+  assert.ok(polls.length > 0, 'the page polled');
+  for (const [i, p] of polls.entries()) {
+    assert.ok(Number.isInteger(p.slot) && p.slot >= 1, `poll ${i}: slot ${p.slot}`);
+    assert.equal(p.planned, p.slot * interval, `poll ${i} planned at slot × interval from its anchor`);
+    assert.ok(p.sentAt >= p.anchoredAt + p.planned, `poll ${i} sent ${(p.anchoredAt + p.planned - p.sentAt).toFixed(1)} ms before its time`);
+    const prev = polls[i - 1];
+    if (prev && prev.anchoredAt === p.anchoredAt) assert.ok(p.slot > prev.slot, `poll ${i}: slot ${p.slot} after ${prev.slot}`);
+  }
+}
 
 /** A fetch that connects from VIEWER_IP: the viewer's side of every HTTP hop it makes. */
 const viewerFetch: typeof fetch = async (input, init) => {
@@ -70,9 +99,13 @@ describe('Nostr reads and the viewer\'s address', () => {
   let relay: Awaited<ReturnType<typeof startOhttpRelay>>;
   /** Every connection the Nostr relay accepted, by the address it came from; every message, with its connection. */
   const connections: string[] = [];
-  const messages: { msg: unknown[]; from?: string }[] = [];
+  /** Addresses of the Nostr relay's connections still open. */
+  const open: string[] = [];
+  const messages: { msg: unknown[]; from?: string; t: number }[] = [];
+  /** What the app's pool said it sent (its onSent), in this test. */
+  const sent: PoolSent[] = [];
   /** What the gateway received: the outer request's address, and the inner request. */
-  const atGateway: { from?: string; url: string; body: string }[] = [];
+  const atGateway: { from?: string; url: string; body: string; t: number }[] = [];
   /** What the OHTTP relay handled. */
   const atRelay: { from?: string; gateway: string; request: Uint8Array; response: Uint8Array }[] = [];
   const realWebSocket = globalThis.WebSocket;
@@ -81,11 +114,19 @@ describe('Nostr reads and the viewer\'s address', () => {
   let config: OhttpConfig;
 
   before(async () => {
-    nostr = await startRelay({ name: 'R', inspect: (msg, c) => messages.push({ msg, from: c.remoteAddress }) });
-    nostr.server.on('connection', (s) => connections.push(s.remoteAddress ?? ''));
+    nostr = await startRelay({ name: 'R', inspect: (msg, c) => messages.push({ msg, from: c.remoteAddress, t: performance.now() }) });
+    nostr.server.on('connection', (s) => {
+      const from = s.remoteAddress ?? '';
+      connections.push(from);
+      open.push(from);
+      s.on('close', () => open.splice(open.indexOf(from), 1));
+    });
     gw = await startNostrGateway({
       relays: [nostr.url],
-      inspect: (outer, inner) => void inner.clone().text().then((body) => atGateway.push({ from: outer.remoteAddress, url: inner.url, body })),
+      inspect: (outer, inner) => {
+        const t = performance.now(); // (on receipt)
+        void inner.clone().text().then((body) => atGateway.push({ from: outer.remoteAddress, url: inner.url, body, t }));
+      },
     });
     relay = await startOhttpRelay({ inspect: (e) => atRelay.push({ from: e.remoteAddress, gateway: e.gateway, request: e.request, response: e.response }) });
     config = { relay: relay.url, gateways: { [new URL(relayHttpUrl(nostr.url)).origin]: gw.gateway }, keys: { [gw.gateway]: await gw.pins() } };
@@ -106,12 +147,13 @@ describe('Nostr reads and the viewer\'s address', () => {
     messages.length = 0;
     atGateway.length = 0;
     atRelay.length = 0;
+    sent.length = 0;
   };
   /** The app's pool, set up as app.ts sets it up (the viewer's fetch, from VIEWER_IP). */
   async function asTheApp<T>(fn: (pool: RelayPool, np: ReturnType<typeof setupNetworkPrivacy>) => Promise<T>, c: OhttpConfig = config, pollMs?: number, hold?: [number, number]): Promise<T> {
     globalThis.fetch = viewerFetch;
     const np = setupNetworkPrivacy(c, [], [], [nostr.url]);
-    const pool = relayPools(np, { pollMs, hold })([nostr.url]);
+    const pool = relayPools(np, { pollMs, hold, onSent: (x) => sent.push(x) })([nostr.url]);
     try {
       return await fn(pool, np);
     } finally {
@@ -129,7 +171,7 @@ describe('Nostr reads and the viewer\'s address', () => {
     assert.equal(comments.events.length, 1, 'the comments came through');
     const offers: NostrEvent[] = [];
     const stop = pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [manifestOf('a')] }], (ev) => offers.push(ev));
-    for (let i = 0; i < 100 && !offers.length; i++) await sleep(20);
+    await until(() => offers.length > 0);
     stop();
     assert.equal(offers.length, 1, 'the seed offer came through');
   }
@@ -141,7 +183,8 @@ describe('Nostr reads and the viewer\'s address', () => {
       await browse(pool);
     } finally {
       pool.close();
-      await sleep(50); // (its last CLOSE arrives before the next test)
+      // (Its connection gone, and so its last CLOSE, before the next test.)
+      assert.ok(await until(() => !open.includes(VIEWER_IP)), 'the viewer\'s connection closed');
     }
     assert.ok(connections.includes(VIEWER_IP), `the relay saw ${VIEWER_IP} (so the test is real): ${connections.join(', ')}`);
     assert.equal(new Set(messages.map((m) => m.from)).size, 1, 'one connection carried every read');
@@ -162,32 +205,54 @@ describe('Nostr reads and the viewer\'s address', () => {
       }
   });
 
-  it('one size each way (review-dec F3, F8): every request to the gateway (a read, NIP-11, a post) is one size, and every answer, whatever it holds; a request of another size is refused', async () => {
+  it('one size each way (review-dec F3, F8; review-dec2): every request to the gateway (a read, NIP-11, a poll, a post) is one size; every answer to a read one size whatever it holds, and to a poll (or NIP-11) the poll size; a request of another size is refused', async () => {
     reset();
-    const quiet = await asTheApp(
+    const POLL = 300;
+    const ev = sign({ kind: KIND.comment, content: 'x'.repeat(1500), tags: [['A', addr('held')]] }, bytesToHex(generateSecretKey()));
+    const got = await asTheApp(
       async (pool) => {
+        pool.newPage(); // as app.ts routes: the page's poll starts, and the relays' NIP-11 documents are read with its first requests
         await pool.query([{ kinds: [KIND.seedOffer], '#d': [manifestOf('a')] }]);
         await pool.query([{ kinds: [KIND.comment], '#A': [addr('b')], limit: 200 }]);
         await pool.query([{ kinds: [KIND.comment], '#A': [addr('nothing here')], limit: 200 }]);
         await pool.query([{ kinds: [KIND.keyRelease], authors: [creator], '#d': ['0'.repeat(32)] }]);
-        await relayPow(nostr.url);
+        const pow = await relayPow(nostr.url); // the first post's proof-of-work ask (pow-client.ts)
         // (Held past the end of this file: it never reaches the relay.)
-        return pool.publish(sign({ kind: KIND.comment, content: 'x'.repeat(1500), tags: [['A', addr('held')]] }, bytesToHex(generateSecretKey())));
+        const res = await pool.publish(ev);
+        return { pow, res };
       },
       config,
-      undefined,
+      POLL,
       [600_000, 600_000],
     );
-    assert.ok([...quiet.values()][0]!.ok, 'the post was taken');
+    assert.ok([...got.res.values()][0]!.ok, 'the post was taken');
+    assert.deepEqual(got.pow, { '*': 0 });
+    // Every request the OHTTP relay passed to the gateway is one the page sent (a poll still on its way as the page
+    // closed is counted once it arrives): the proof-of-work ask, answered from the page's own NIP-11 read, added none.
+    await until(() => atRelay.filter((r) => r.gateway === gw.gateway).length >= sent.length && atGateway.length >= sent.length);
     const toGw = atRelay.filter((r) => r.gateway === gw.gateway);
-    assert.equal(toGw.length, 6);
+    assert.equal(toGw.length, sent.length, `the OHTTP relay passed ${toGw.length} requests to the gateway, the page sent ${sent.length}: the proof-of-work ask had no request of its own (review-dec2 finding 3)`);
     assert.deepEqual([...new Set(toGw.map((r) => r.request.length))], [NOSTR_REQUEST_BYTES + 55], 'one request size (its Binary HTTP padded, and the OHTTP header, key share and tag)');
-    assert.deepEqual([...new Set(toGw.map((r) => r.response.length))], [NOSTR_ANSWER_BYTES + 32], 'one answer size (and the nonce and tag)');
+    assert.deepEqual([...new Set(toGw.map((r) => r.response.length))].sort(), [NOSTR_POLL_ANSWER_BYTES + 32, NOSTR_ANSWER_BYTES + 32].sort(), 'two answer sizes (and the nonce and tag)');
+    const reads = atGateway.filter((g) => g.body.includes('"req"') && !g.body.includes('"poll":true')).length;
+    const polls = atGateway.filter((g) => g.body.includes('"poll":true')).length;
+    const info = atGateway.filter((g) => g.body === '').length;
+    assert.equal(reads, 4);
+    assert.equal(info, 1, 'NIP-11 read once, with the page');
+    assert.ok(polls >= 1);
+    assert.equal(toGw.filter((r) => r.response.length === NOSTR_ANSWER_BYTES + 32).length, reads, 'every read the read size');
+    assert.equal(toGw.filter((r) => r.response.length === NOSTR_POLL_ANSWER_BYTES + 32).length, polls + info, 'every poll, and the NIP-11 document, the poll size');
+    assert.ok(atGateway.find((g) => g.body.includes(ev.id))?.body.includes('"poll":true'), 'the post rode on a poll');
     // A client whose pins lack the size (it would pad as for any server): refused, not served at a size of its own.
     const bare = new OhttpClient({ relay: relay.url, gateways: { [new URL(relayHttpUrl(nostr.url)).origin]: gw.gateway }, keys: { [gw.gateway]: (await gw.pins()).map((k) => ({ config: k.config, expires: k.expires })) }, check: 'off' });
     const res = await bare.fetch(relayHttpUrl(nostr.url), { method: 'POST', body: JSON.stringify({ req: [{ kinds: [1] }] }) });
     assert.equal(res.status, 400, 'a request of another size is refused');
     assert.match(await res.text(), /padded to 8192 bytes/);
+    // The same client told the size beforehand (as nostr-reads.ts tells it, for a key that comes without one) is served.
+    bare.requestSize(gw.gateway, NOSTR_REQUEST_BYTES);
+    const ok = await bare.fetch(relayHttpUrl(nostr.url), { method: 'POST', body: JSON.stringify({ req: [{ kinds: [1] }] }) });
+    assert.equal(ok.status, 200);
+    await ok.arrayBuffer();
   });
 
   it('the one request size fits a full comment: 2000 characters of any script (6000 bytes of UTF-8), mined, goes through; one that cannot fit is caught before mining', async () => {
@@ -203,16 +268,23 @@ describe('Nostr reads and the viewer\'s address', () => {
     assert.deepEqual([...new Set(atRelay.filter((r) => r.gateway === gw.gateway).map((r) => r.request.length))], [NOSTR_REQUEST_BYTES + 55]);
   });
 
-  it('an answer holds the newest events that fit and says `more`; older ones come with `until`, by `pages` (a listing) or on request; a filter too large for one request is split, each the one size', async () => {
+  it('an answer holds the newest events that fit and says `more`; older ones come by `pages` (a listing) or on request, each page from after the last (past any number of events of one second); a filter too large for one request is packed, then split, each the one size', async () => {
     const pub = new RelayPool([nostr.url]);
     for (let i = 0; i < 120; i++) await pub.publish(sign({ kind: KIND.comment, created_at: 1_700_000_000 + i, content: `${i} `.padEnd(500, 'x'), tags: [['A', addr('many')]] }, bytesToHex(generateSecretKey())));
+    // 150 of one second (a signer chooses its events' times): more than an answer holds.
+    for (let i = 0; i < 150; i++) await pub.publish(sign({ kind: KIND.comment, created_at: 1_700_000_500, content: `${i} `.padEnd(500, 'x'), tags: [['A', addr('tie')]] }, bytesToHex(generateSecretKey())));
     pub.close();
     reset();
     const got = await asTheApp(async (pool) => ({
       one: await pool.query([{ kinds: [KIND.comment], '#A': [addr('many')], limit: 200 }]),
       all: await pool.query([{ kinds: [KIND.comment], '#A': [addr('many')], limit: 200 }], undefined, { pages: 4 }),
       split: await pool.query([{ kinds: [KIND.profile], authors: [creator, ...Array.from({ length: 300 }, () => pubkeyOf(bytesToHex(generateSecretKey())))] }]),
+      tie: await pool.query([{ kinds: [KIND.comment], '#A': [addr('tie')], limit: 500 }], undefined, { pages: 4 }),
+      badCursor: await (await fetch(relayHttpUrl(nostr.url), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ req: [{ kinds: [1] }], after: [1, 'x'] }) })).json(),
     }));
+    assert.equal(got.tie.events.length, 150, 'every one of them: each page starts after the last event of the one before, not at its second');
+    assert.ok(!got.tie.more);
+    assert.match(String((got.badCursor as { error?: string }).error), /after is \[created_at, id\]/);
     assert.ok(got.one.more, 'more');
     assert.ok(got.one.events.length > 50 && got.one.events.length < 120, `${got.one.events.length} of 120 in one answer`);
     assert.equal(Math.min(...got.one.events.map((e) => e.created_at)), 1_700_000_000 + 120 - got.one.events.length, 'the newest');
@@ -220,12 +292,15 @@ describe('Nostr reads and the viewer\'s address', () => {
     assert.ok(!got.all.more);
     assert.equal(got.split.errors.size, 0, [...got.split.errors.values()].join('; '));
     const toGw = atRelay.filter((r) => r.gateway === gw.gateway);
-    assert.ok(toGw.length >= 1 + 2 + 3, `${toGw.length} requests`);
+    // 301 authors: 20 KiB written out (3 requests); packed, 2. 150 of one second: 3 pages (about 68 of these a page). The bad cursor: 1.
+    assert.equal(toGw.length, 1 + 2 + 2 + 3 + 1, `${toGw.length} requests`);
+    assert.equal(atGateway.filter((g) => g.body.includes('"after":[1700000500,')).length, 2, 'the later pages of one second, each from after the last');
+    assert.equal(atGateway.filter((g) => g.body.includes('"hex32"')).length, 2, 'the two halves packed');
     assert.deepEqual([...new Set(toGw.map((r) => r.request.length))], [NOSTR_REQUEST_BYTES + 55]);
     assert.deepEqual([...new Set(toGw.map((r) => r.response.length))], [NOSTR_ANSWER_BYTES + 32]);
   });
 
-  it('Required (the default): a relay with no pinned gateway key is not contacted at all; Preferred reaches it over WebSocket and says so', async () => {
+  it('Required (the default): a relay with no pinned gateway key is not contacted at all; Preferred reaches one with no gateway at all over WebSocket, and says so (one with a gateway: review-dec2-nostr.test.ts)', async () => {
     reset();
     const unpinned = { relay: relay.url };
     const res = await asTheApp((pool) => pool.query([{ kinds: [KIND.video], '#t': [PPK_TAG] }]), unpinned);
@@ -271,12 +346,14 @@ describe('Nostr reads and the viewer\'s address', () => {
     );
     try {
       const client = new OhttpClient({ relay: relay.url, gateways: { [new URL(relayHttpUrl(nostr.url)).origin]: evil.gateway }, keys: { [evil.gateway]: await evil.pins() }, check: 'off' });
-      const pool = new ObliviousRelayPool([nostr.url], { fetch: (u, i) => client.fetch(u, i) });
+      const mine: PoolSent[] = [];
+      const pool = new ObliviousRelayPool([nostr.url], { fetch: (u, i) => client.fetch(u, i), pollMs: 100, onSent: (x) => mine.push(x) });
       const got = await pool.query([{ kinds: [KIND.seedOffer], '#d': [manifestOf('a')] }]);
       assert.deepEqual(got.events, [], 'nothing it made up or changed got through');
       const seen: NostrEvent[] = [];
       const stop = pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [manifestOf('a')] }], (ev) => seen.push(ev));
-      await sleep(300);
+      // Three polls sent: the first two answered (a poll waits for the last).
+      assert.ok(await until(() => pollsOf(mine).length >= 3), 'the page polled');
       stop();
       assert.deepEqual(seen, [], 'nor through a subscription');
       pool.close();
@@ -304,14 +381,12 @@ describe('Nostr reads and the viewer\'s address', () => {
     reset();
     const comment = sign({ kind: KIND.comment, content: 'posted obliviously', tags: [['A', addr('a')], ['K', String(KIND.video)]] }, bytesToHex(generateSecretKey()));
     const stored = () => nostr.events().some((e) => e.id === comment.id);
-    const { results, pow, early, waited } = await asTheApp(
+    const { results, pow } = await asTheApp(
       async (pool) => {
         const results = await pool.publish(comment);
-        const early = stored();
-        const t = performance.now();
         const pow = await relayPow(nostr.url);
-        for (let i = 0; i < 200 && !stored(); i++) await sleep(10);
-        return { results, pow, early, waited: performance.now() - t };
+        await until(stored);
+        return { results, pow };
       },
       config,
       undefined,
@@ -321,9 +396,12 @@ describe('Nostr reads and the viewer\'s address', () => {
     assert.equal(r.length, 1);
     assert.ok(r[0]!.ok);
     assert.match(r[0]!.message, /^held \d+ s, then sent to the relay$/);
-    assert.ok(!early, 'not on the relay when the gateway answered');
     assert.ok(stored(), 'on the relay once the hold was up');
-    assert.ok(waited > 300, `held (${waited.toFixed(0)} ms after the answer)`);
+    // Held: from the gateway's receipt to the relay's, at least the shortest hold (a loaded machine only adds; a
+    // little slack for a timer set from a stale clock).
+    const took = atGateway.find((g) => g.body.includes(comment.id))!.t;
+    const reached = messages.find((m) => m.msg[0] === 'EVENT' && (m.msg[1] as NostrEvent).id === comment.id)!.t;
+    assert.ok(reached - took >= 450, `held ${(reached - took).toFixed(0)} ms at the gateway (at least 500)`);
     assert.deepEqual(pow, { '*': 0 }, 'NIP-11 read through the gateway');
     assert.ok(!connections.includes(VIEWER_IP), 'the relay never saw the viewer');
     assert.ok(atGateway.some((g) => g.body.includes(comment.id)), 'the comment went through the gateway');
@@ -336,54 +414,148 @@ describe('Nostr reads and the viewer\'s address', () => {
     const got = await asTheApp(
       async (pool) => {
         const stop = pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [manifestOf('c')] }], () => undefined);
-        await sleep(POLL * 1.5);
-        const before = atGateway.length;
+        await until(() => pollsOf(sent).length >= 1);
         const result = await pool.publish(ev);
-        const after = atGateway.length;
         stop();
-        await sleep(50);
-        return { before, after, result };
+        return { result };
       },
       config,
       POLL,
       [100, 200],
     );
-    assert.equal(got.after - got.before, 1, 'one request: the poll');
-    const carried = atGateway.find((g) => g.body.includes(ev.id))!;
-    assert.ok(carried.body.includes(manifestOf('c')), 'the poll carried it');
     assert.ok([...got.result.values()][0]!.ok);
-    for (let i = 0; i < 100 && !nostr.events().some((e) => e.id === ev.id); i++) await sleep(10);
-    assert.ok(nostr.events().some((e) => e.id === ev.id), 'and it reached the relay');
+    const carriers = sent.filter((x) => x.body.includes(ev.id));
+    assert.equal(carriers.length, 1, 'sent once');
+    assert.equal(carriers[0]!.kind, 'poll', 'on a poll');
+    assert.ok(carriers[0]!.body.includes(manifestOf('c')), 'the poll asking for the subscription');
+    assert.ok(!sent.some((x) => x.kind === 'alone'), 'no request of its own');
+    // And the gateway got nothing else: every request it saw is one the page sent.
+    await until(() => atGateway.length >= sent.length);
+    assert.deepEqual(atGateway.map((g) => g.body).sort(), sent.map((x) => x.body).sort());
+    assert.ok(await until(() => nostr.events().some((e) => e.id === ev.id)), 'and it reached the relay');
   });
 
-  it('a subscription polls at a fixed interval from its start, the same for every viewer, and stops when stopped', async () => {
+  it('a subscription: a first round now (a full read), then the page\'s poll asks for it on a schedule fixed from its start (slot × interval), the same for every viewer; once stopped, the poll goes on asking nothing', async () => {
     reset();
-    const late = sign({ kind: KIND.seedOffer, content: '', tags: [['d', manifestOf('c')], ['url', 'http://late.example']] }, bytesToHex(generateSecretKey()));
+    const c = manifestOf('c');
+    const late = sign({ kind: KIND.seedOffer, content: '', tags: [['d', c], ['url', 'http://late.example']] }, bytesToHex(generateSecretKey()));
     const POLL = 250;
-    const times = await asTheApp(
+    const polled = () => pollsOf(sent).length;
+    const { seenIds, afterStop } = await asTheApp(
       async (pool) => {
         const seen: NostrEvent[] = [];
-        const stop = pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [manifestOf('c')] }], (ev) => seen.push(ev));
-        await sleep(POLL * 1.5);
+        const stop = pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [c] }], (ev) => seen.push(ev));
+        // Two polls (counted, not timed) with nothing new: nothing passed on.
+        assert.ok(await until(() => polled() >= 2), 'the page polls');
         assert.equal(seen.length, 0);
         const pub = new RelayPool([nostr.url]);
         await pub.publish(late);
         pub.close();
-        for (let i = 0; i < 40 && !seen.length; i++) await sleep(25);
-        assert.deepEqual(seen.map((e) => e.id), [late.id], 'a new event is seen at the next poll');
-        await sleep(POLL * 2.2);
-        assert.equal(seen.length, 1, 'and passed on once');
+        assert.ok(await until(() => seen.length > 0), 'a new event is seen at a next poll');
+        const k = polled();
+        assert.ok(await until(() => polled() >= k + 2));
+        const seenIds = seen.map((e) => e.id);
         stop();
-        await sleep(50); // (a poll already on its way when stopped still arrives)
-        const n = atGateway.length;
-        await sleep(POLL * 2);
-        assert.equal(atGateway.length, n, 'no poll after stop');
-        return atGateway.map((g) => g.body).filter((b) => b.includes(manifestOf('c')));
+        const s0 = sent.length;
+        assert.ok(await until(() => pollsOf(sent.slice(s0)).length >= 2), 'the page polls on');
+        return { seenIds, afterStop: sent.slice(s0) };
       },
       config,
       POLL,
     );
-    assert.ok(times.length >= 4, `polled ${times.length} times`);
-    assert.equal(new Set(times).size, 1, 'every poll the same request (no "since", nothing of this viewer\'s)');
+    assert.deepEqual(seenIds, [late.id], 'passed on once, over two more polls');
+    onSchedule(pollsOf(sent), POLL);
+    const mine = sent.filter((x) => x.body.includes(c));
+    assert.equal(mine[0]!.kind, 'read', 'the first round is a read');
+    assert.ok(!mine[0]!.body.includes('"poll"'));
+    const polls = mine.slice(1);
+    assert.ok(polls.length >= 4 && polls.every((x) => x.kind === 'poll'), `then polls: ${polls.map((x) => x.kind).join(', ')}`);
+    assert.equal(new Set(polls.map((x) => x.body)).size, 1, 'every poll the same request (no "since", nothing of this viewer\'s)');
+    assert.ok(polls[0]!.body.includes('"poll":true'));
+    // A poll is put together as it is sent: none after stop asks for the subscription.
+    assert.ok(afterStop.length >= 2 && afterStop.every((x) => x.kind === 'poll' && x.body === JSON.stringify({ req: [NOTHING], poll: true })), `then the page's poll, asking nothing: ${afterStop.map((x) => x.body).join(' ')}`);
+    // And the gateway got exactly these (a poll still on its way as the page closed, once it arrives).
+    await until(() => atGateway.length >= sent.length);
+    assert.deepEqual(atGateway.map((g) => g.body).sort(), sent.map((x) => x.body).sort(), 'the gateway got what the page sent, and nothing else');
+  });
+
+  it('the page\'s poll asks one relay at a time, in turn, every interval; a post to two relays rides on the poll of each; a post still waiting when the page closes is not sent alone', async () => {
+    const seen: { url: string; body: string; t: number }[] = [];
+    const second = await startRelay({ name: 'R2' });
+    const both = await startNostrGateway({ relays: [nostr.url, second.url], inspect: (_o, inner) => void inner.clone().text().then((body) => seen.push({ url: inner.url, body, t: performance.now() })) });
+    const c: OhttpConfig = { relay: relay.url, gateways: { [new URL(relayHttpUrl(nostr.url)).origin]: both.gateway, [new URL(relayHttpUrl(second.url)).origin]: both.gateway }, keys: { [both.gateway]: await both.pins() } };
+    const POLL = 200;
+    const mine: PoolSent[] = [];
+    const ev = sign({ kind: KIND.comment, content: 'to both', tags: [['A', addr('rr')]] }, bytesToHex(generateSecretKey()));
+    const late = sign({ kind: KIND.comment, content: 'too late', tags: [['A', addr('rr')]] }, bytesToHex(generateSecretKey()));
+    const lastMoment = sign({ kind: KIND.comment, content: 'as the page closes', tags: [['A', addr('rr')]] }, bytesToHex(generateSecretKey()));
+    try {
+      globalThis.fetch = viewerFetch;
+      const np = setupNetworkPrivacy(c, [], [], [nostr.url, second.url]);
+      const pool = relayPools(np, { pollMs: POLL, hold: [100, 200], onSent: (x) => mine.push(x) })([nostr.url, second.url]);
+      let unsent: Map<string, { ok: boolean; message: string }>;
+      let unraced: Map<string, { ok: boolean; message: string }>;
+      try {
+        pool.newPage();
+        await until(() => pollsOf(mine).length >= 2);
+        const res = await pool.publish(ev);
+        assert.ok([...res.values()].every((r) => r.ok), JSON.stringify([...res]));
+        const pending = pool.publish(late);
+        await sleep(20);
+        // And one posted as the page closes (its relay's route still being looked up).
+        const racing = pool.publish(lastMoment);
+        pool.close();
+        unsent = await pending;
+        unraced = await racing;
+      } finally {
+        np.uninstall();
+        globalThis.fetch = realFetch;
+      }
+      // The schedule as the pool keeps it, one poll a slot of the page's start (not the gaps a loaded machine's
+      // clock measures), each to the next relay in turn.
+      const polls = pollsOf(mine);
+      assert.ok(polls.length >= 4, `${polls.length} polls`);
+      onSchedule(polls, POLL);
+      const key = (u: string) => new URL(relayHttpUrl(u)).port;
+      for (let i = 1; i < polls.length; i++) assert.notEqual(key(polls[i]!.url), key(polls[i - 1]!.url), 'the relays in turn');
+      assert.equal(key(polls[0]!.url), key(nostr.url), 'from the first relay, at each page');
+      // The gateway got exactly the polls the pool sent (once those on their way as the page closed arrive).
+      await until(() => seen.filter((x) => x.body.includes('"poll":true')).length >= polls.length);
+      assert.deepEqual(seen.filter((x) => x.body.includes('"poll":true')).map((x) => x.body).sort(), polls.map((x) => x.body).sort());
+      const carriers = mine.filter((x) => x.body.includes(ev.id));
+      assert.deepEqual(carriers.map((x) => key(x.url)).sort(), [key(nostr.url), key(second.url)].sort(), 'the post went to each relay once');
+      assert.ok(carriers.every((x) => x.kind === 'poll'), 'each time on a poll');
+      assert.ok([...unsent!.values()].every((r) => !r.ok && /not sent/.test(r.message)), JSON.stringify([...unsent!]));
+      assert.ok(!mine.some((x) => x.body.includes(late.id)) && !seen.some((x) => x.body.includes(late.id)), 'the post still waiting was not sent alone as the page closed');
+      assert.ok([...unraced!.values()].every((r) => !r.ok && /not sent/.test(r.message)), `posted as the page closed: ${JSON.stringify([...unraced!])}`);
+      assert.ok(!mine.some((x) => x.body.includes(lastMoment.id)) && !seen.some((x) => x.body.includes(lastMoment.id)), 'nor the one posted as it closed');
+    } finally {
+      await both.close();
+      await second.close();
+    }
+  });
+
+  it('packed lists: a page\'s authors, however many commented, fit one request; the gateway unpacks them and refuses a malformed one', async () => {
+    const many = Array.from({ length: 400 }, () => pubkeyOf(bytesToHex(generateSecretKey())));
+    const page = pageAuthors([...many, ...many.slice(0, 50)]);
+    assert.equal(page.length, PAGE_AUTHORS);
+    assert.deepEqual(page, [...many.slice(0, PAGE_AUTHORS)].sort(), 'the first ones, in the page\'s order, sorted');
+    const f = { kinds: [KIND.profile], authors: page, '#e': [creator], '#t': ['x'] };
+    const [packed] = packFilters([f]);
+    assert.deepEqual(unpackFilter(packed as Record<string, unknown>), f, 'the gateway reads it back');
+    assert.equal((packed as Record<string, unknown>)['#e'], f['#e'], 'a list of one is left as it is');
+    assert.ok(JSON.stringify({ req: [packed] }).length < 8192 - 200, 'fits one request');
+    assert.equal(unpackFilter({ authors: { hex32: 'abc' } }), undefined, 'not whole 32-byte values');
+    assert.equal(unpackFilter({ authors: { hex32: 'a+b/' } }), undefined, 'not base64url');
+    reset();
+    const got = await asTheApp(async (pool) => {
+      const res = await pool.query([{ kinds: [KIND.profile, KIND.blossomServers], authors: [creator, ...page.slice(1)] }]);
+      const bad = await (await fetch(relayHttpUrl(nostr.url), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ req: [{ authors: { hex32: 'abc' } }] }) })).json();
+      return { res, bad };
+    });
+    assert.equal(got.res.errors.size, 0, [...got.res.errors.values()].join('; '));
+    assert.equal(atGateway.filter((g) => g.body.includes('"kinds"')).length, 1, 'one request');
+    assert.ok(atGateway.find((g) => g.body.includes('"kinds"'))!.body.includes('"hex32"'), 'packed');
+    assert.match(String((got.bad as { error?: string }).error), /packed list is malformed/);
   });
 });

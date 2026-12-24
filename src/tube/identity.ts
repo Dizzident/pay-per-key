@@ -228,12 +228,14 @@ export interface PinStore {
 export class IdentityBook {
   readonly chains = new Map<string, KeyChain>();
   private readonly byKey = new Map<string, string>();
-  private readonly resolvedAt = new Map<string, number>();
 
   constructor(
     private readonly pins?: PinStore,
-    /** How long a resolved chain is trusted before it is fetched again (ms). */
-    private readonly ttlMs = 60_000,
+    /**
+     * (Ignored, kept for callers.) Chains used to be trusted this long before
+     * being fetched again; now every resolve asks, as below.
+     */
+    _ttlMs?: number,
   ) {}
 
   /**
@@ -244,11 +246,11 @@ export class IdentityBook {
    * from its root, which is what counts.
    */
   async resolve(q: Querier, pubkeys: string[]): Promise<void> {
-    const now = Date.now();
-    // All of them, if any is due: what the relay is asked then depends on the page alone, not on what this
-    // device resolved lately, which would let a relay (or its OHTTP gateway) tie the page to earlier ones.
+    // Every time, all of them: whether (and what) the relay is asked depends on the page alone, not on what
+    // this device resolved lately, which would let a relay (or its OHTTP gateway) tie the page to earlier
+    // ones (review-dec2 finding 15).
     const todo = [...new Set(pubkeys)].filter((p) => HEX64.test(p)).sort();
-    if (!todo.some((p) => now - (this.resolvedAt.get(p) ?? 0) > this.ttlMs)) return;
+    if (!todo.length) return;
     const events = new Map<string, NostrEvent>();
     const fetch = async (filters: Filter[]) => {
       const evs = (await q.query(filters).catch(() => ({ events: [] as NostrEvent[] }))).events;
@@ -291,11 +293,7 @@ export class IdentityBook {
       // The chain that actually reaches this key; else the key is its own identity.
       const chain = chains.find((c) => c.keys.some((k) => k.pubkey === p)) ?? resolveChain(p, all, pins);
       this.chains.set(chain.identity, chain);
-      for (const k of chain.keys) {
-        this.byKey.set(k.pubkey, chain.identity);
-        this.resolvedAt.set(k.pubkey, now);
-      }
-      this.resolvedAt.set(p, now);
+      for (const k of chain.keys) this.byKey.set(k.pubkey, chain.identity);
       // Trust on first use: remember migration keys seen uncontested.
       if (!chain.contested) for (const [k, m] of Object.entries(chain.pinned)) if (!this.pins?.get(`pin:${k}`)) this.pins?.set(`pin:${k}`, m);
     }

@@ -4,9 +4,10 @@
  * an EVENT) inside an OHTTP request, runs it against the relay over a
  * WebSocket of its own, collects events until the relay's end of stored
  * events (at most NOSTR_EOSE_MS), and returns them in one answer of the one
- * answer size (NOSTR_ANSWER_BYTES: what does not fit is left out, newest
- * kept, and the answer says `more`). Requests are all one size too
- * (NOSTR_REQUEST_BYTES, pinned with its keys; any other is refused). The
+ * answer size (NOSTR_ANSWER_BYTES; a poll's, NOSTR_POLL_ANSWER_BYTES: what
+ * does not fit is left out, newest kept, and the answer says `more`).
+ * Requests are all one size (NOSTR_REQUEST_BYTES, pinned with its keys; any
+ * other is refused). Packed lists of ids and keys are unpacked. The
  * relay sees the gateway's address and a fresh connection per request with
  * no headers of the viewer's; the gateway sees the filters and the OHTTP
  * relay's address, never the viewer's.
@@ -37,7 +38,7 @@ import { randomBytes } from 'node:crypto';
 import { WebSocket } from 'ws';
 import { listenGateway, ohttpGateway, type GatewayOptions, type StandaloneGateway } from '../lib/ohttp-gateway.ts';
 import { directFetch } from '../lib/ohttp.ts';
-import { ANSWER_ROOM, MAX_FILTERS, MAX_HOLD_MS, NOSTR_ANSWER_BYTES, NOSTR_EOSE_MS, NOSTR_MEDIA, NOSTR_REQUEST_BYTES, checkedEvent, relayHttpUrl, relayKey, relayWsUrl } from './nostr-ohttp.ts';
+import { ANSWER_ROOM, MAX_FILTERS, MAX_HOLD_MS, NOSTR_ANSWER_BYTES, NOSTR_EOSE_MS, NOSTR_MEDIA, NOSTR_POLL_ANSWER_BYTES, NOSTR_REQUEST_BYTES, POLL_ROOM, checkedEvent, relayHttpUrl, relayKey, relayWsUrl, unpackFilter } from './nostr-ohttp.ts';
 
 export interface NostrGatewayOptions {
   /** The relays it serves (ws:// or wss:// URLs, as viewers name them): inner requests naming any other are refused (403). */
@@ -58,23 +59,34 @@ export interface NostrGatewayOptions {
 
 /** Every answer NOSTR_ANSWER_BYTES (nostrServe keeps its answers within ANSWER_ROOM; above, powers of two, never reached). */
 export const nostrPadding = (n: number) => (n <= NOSTR_ANSWER_BYTES ? NOSTR_ANSWER_BYTES : 2 ** Math.ceil(Math.log2(n)));
+/** A poll's answer (and a NIP-11 document that fits): NOSTR_POLL_ANSWER_BYTES (kept within POLL_ROOM). */
+export const nostrPollPadding = (n: number) => (n <= NOSTR_POLL_ANSWER_BYTES ? NOSTR_POLL_ANSWER_BYTES : nostrPadding(n));
 
 const size = (x: unknown) => Buffer.byteLength(JSON.stringify(x));
 type Ev = { id?: unknown; created_at?: unknown };
 
-/**
- * The events that fit one answer beside the rest of it, newest first, and
- * whether some were left out. It stops at the first that does not fit, so
- * what is left out is older than all that is kept (the next page: until).
- */
-function fitAnswer(events: unknown[], rest: Record<string, unknown>): { events: unknown[]; more: boolean } {
+/** The order answers keep: newest first, then by id (as code points); a page's last event is the next page's cursor (`after`). */
+const order = (a: unknown, b: unknown) => {
   const t = (e: unknown) => (typeof (e as Ev).created_at === 'number' ? ((e as Ev).created_at as number) : 0);
-  const sorted = [...events].sort((a, b) => t(b) - t(a) || String((a as Ev).id).localeCompare(String((b as Ev).id)));
+  const i = (e: unknown) => String((e as Ev).id);
+  return t(b) - t(a) || (i(a) < i(b) ? -1 : i(a) > i(b) ? 1 : 0);
+};
+
+/**
+ * The events that fit one answer beside the rest of it, in `order`, after
+ * the cursor if one is given (what an earlier page already brought), and
+ * whether some were left out. It stops at the first that does not fit, so
+ * what is left out comes after all that is kept: the next page asks from the
+ * last kept, exactly, even past many events of one second.
+ */
+function fitAnswer(events: unknown[], rest: Record<string, unknown>, room = ANSWER_ROOM, after?: [number, string]): { events: unknown[]; more: boolean } {
+  let sorted = [...events].sort(order);
+  if (after) sorted = sorted.filter((e) => order({ created_at: after[0], id: after[1] }, e) < 0);
   let used = size({ ...rest, events: [], more: true });
   const kept: unknown[] = [];
   for (const ev of sorted) {
     const n = size(ev) + 1;
-    if (used + n > ANSWER_ROOM) return { events: kept, more: true };
+    if (used + n > room) return { events: kept, more: true };
     used += n;
     kept.push(ev);
   }
@@ -159,12 +171,18 @@ function runEvent(ws: string, ev: { id: string }, o: Limits): Promise<{ ok: bool
   });
 }
 
-/** The handler behind the gateway: inner requests to the relays it serves, run over WebSocket; `stop` drops the posts it holds. */
-export function nostrServe(o: NostrGatewayOptions): ((inner: Request) => Promise<Response | undefined>) & { stop: () => void; held: () => number } {
+/**
+ * The handler behind the gateway: inner requests to the relays it serves, run
+ * over WebSocket; `stop` drops the posts it holds; `small` says which of its
+ * answers are padded as a poll's (nostrPollPadding).
+ */
+export function nostrServe(o: NostrGatewayOptions): ((inner: Request) => Promise<Response | undefined>) & { stop: () => void; held: () => number; small: (r: Response) => boolean } {
   const local = new Map(Object.entries(o.connectTo ?? {}).map(([k, v]) => [relayKey(k), v]));
   const served = new Map(o.relays.map((r) => [relayKey(r), relayWsUrl(relayHttpUrl(local.get(relayKey(r)) ?? r))]));
   const lim = { eoseMs: o.eoseMs ?? NOSTR_EOSE_MS, maxEvents: o.maxEvents ?? 5000, maxBytes: o.maxBytes ?? 8 * 1024 * 1024 };
   const held = new Set<ReturnType<typeof setTimeout>>();
+  const smalls = new WeakSet<Response>();
+  const small = (r: Response) => (smalls.add(r), r);
   /** A post: checked here, then held as long as asked (or sent now, and the relay's OK awaited, if no hold). */
   const take = async (ws: string, x: unknown, hold: unknown): Promise<{ ok: boolean; message: string }> => {
     const ev = checkedEvent(x);
@@ -190,26 +208,37 @@ export function nostrServe(o: NostrGatewayOptions): ((inner: Request) => Promise
       const r = await directFetch(relayHttpUrl(ws), { headers: { Accept: 'application/nostr+json' }, redirect: 'error', signal: AbortSignal.timeout(lim.eoseMs) });
       const doc = await r.arrayBuffer();
       if (doc.byteLength > ANSWER_ROOM) return json(502, { error: 'the relay\'s NIP-11 document is larger than one answer' });
-      return new Response(inner.method === 'HEAD' ? null : doc, { status: r.status, headers: { 'Content-Type': 'application/nostr+json' } });
+      const res = new Response(inner.method === 'HEAD' ? null : doc, { status: r.status, headers: { 'Content-Type': 'application/nostr+json' } });
+      // (In a poll's size if it fits: the same for everyone, as it depends on the relay alone.)
+      return doc.byteLength <= POLL_ROOM ? small(res) : res;
     }
     if (inner.method !== 'POST') return json(405, { error: 'GET (NIP-11) or POST' });
-    let body: { req?: unknown; event?: unknown; hold?: unknown };
+    let body: { req?: unknown; event?: unknown; hold?: unknown; poll?: unknown; after?: unknown };
     try {
       body = (await inner.json()) as typeof body;
     } catch {
       return json(400, { error: 'not JSON' });
     }
     if (!body || typeof body !== 'object') return json(400, { error: 'not a JSON object' });
-    if (body.req !== undefined && (!Array.isArray(body.req) || !body.req.length || body.req.length > MAX_FILTERS || !body.req.every(isFilter))) return json(400, { error: `1 to ${MAX_FILTERS} filters` });
-    const posted = body.event !== undefined ? take(ws, body.event, body.hold) : undefined;
-    if (Array.isArray(body.req)) {
-      const [got, post] = await Promise.all([runReq(ws, body.req, lim), posted]);
-      const rest = { eose: got.eose, ...(got.error ? { error: got.error } : {}), ...(post ?? {}) };
-      const fit = fitAnswer(got.events, rest);
-      return json(200, { ...rest, events: fit.events, more: fit.more });
+    const poll = body.poll === true;
+    const answer = (status: number, x: unknown) => (poll ? small(json(status, x)) : json(status, x));
+    let req: Record<string, unknown>[] | undefined;
+    if (body.req !== undefined) {
+      if (!Array.isArray(body.req) || !body.req.length || body.req.length > MAX_FILTERS || !body.req.every(isFilter)) return answer(400, { error: `1 to ${MAX_FILTERS} filters` });
+      req = body.req.map((f) => unpackFilter(f as Record<string, unknown>)).filter((f): f is Record<string, unknown> => !!f);
+      if (req.length !== body.req.length) return answer(400, { error: 'a packed list is malformed (base64url of 32-byte values)' });
     }
-    if (posted) return json(200, await posted);
-    return json(400, { error: 'expected {"req": [filters]}, {"event": event, "hold": ms}, or both' });
+    const after = body.after;
+    if (after !== undefined && !(Array.isArray(after) && after.length === 2 && Number.isSafeInteger(after[0]) && typeof after[1] === 'string' && /^[0-9a-f]{64}$/.test(after[1]))) return answer(400, { error: 'after is [created_at, id]' });
+    const posted = body.event !== undefined ? take(ws, body.event, body.hold) : undefined;
+    if (req) {
+      const [got, post] = await Promise.all([runReq(ws, req, lim), posted]);
+      const rest = { eose: got.eose, ...(got.error ? { error: got.error } : {}), ...(post ?? {}) };
+      const fit = fitAnswer(got.events, rest, poll ? POLL_ROOM : ANSWER_ROOM, after as [number, string] | undefined);
+      return answer(200, { ...rest, events: fit.events, more: fit.more });
+    }
+    if (posted) return answer(200, await posted);
+    return answer(400, { error: 'expected {"req": [filters]}, {"event": event, "hold": ms}, or both' });
   };
   return Object.assign(handler, {
     stop: () => {
@@ -217,13 +246,14 @@ export function nostrServe(o: NostrGatewayOptions): ((inner: Request) => Promise
       held.clear();
     },
     held: () => held.size,
+    small: (r: Response) => smalls.has(r),
   });
 }
 
 /** The gateway as a request handler (ohttpGateway), for a server that has one already; `stop` drops the posts it holds. */
 export async function nostrGateway(o: GatewayOptions & NostrGatewayOptions) {
   const serve = nostrServe(o);
-  const gw = await ohttpGateway({ ...o, serve, padding: o.padding ?? nostrPadding, requestSize: o.requestSize ?? NOSTR_REQUEST_BYTES });
+  const gw = await ohttpGateway({ ...o, serve, padding: o.padding ?? nostrPadding, paddingOf: (r) => (serve.small(r) ? nostrPollPadding : undefined), requestSize: o.requestSize ?? NOSTR_REQUEST_BYTES });
   return Object.assign(gw, { stop: serve.stop, held: serve.held });
 }
 

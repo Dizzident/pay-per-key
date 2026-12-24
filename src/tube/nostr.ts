@@ -316,6 +316,9 @@ export class RelayPool {
     };
   }
 
+  /** A new page begins (the app routes): nothing here; through OHTTP the page's poll starts again (nostr-ohttp.ts). */
+  newPage(): void {}
+
   close() {
     for (const p of this.sockets.values()) p.then((ws) => ws.close()).catch(() => {});
     this.sockets.clear();

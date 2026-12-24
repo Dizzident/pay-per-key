@@ -99,6 +99,16 @@ export interface PinnedKey {
 
 /** A request size a pin may set: 1 KiB to 64 KiB. */
 const validRequestSize = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 1024 && (n as number) <= 65536;
+/** Padding to one request size: every request exactly that size; a bigger one is not sent (it would stand out). */
+const exactly = (size: number | undefined) =>
+  size
+    ? {
+        padding: (n: number) => {
+          if (n > size) throw new RangeError(`a ${n}-byte request does not fit this gateway's one request size (${size} bytes): not sent`);
+          return size;
+        },
+      }
+    : {};
 
 /** Tag name in signed Nostr records: ["ohttp", <origin>, <key config, base64url>, <expires, unix seconds>]. */
 export const PIN_TAG = 'ohttp';
@@ -296,16 +306,31 @@ export class OhttpClient {
   private readonly claims = new Map<string, Map<string, PinnedKey[]>>();
   private focused?: string;
   /** Keys the relay handed out for unpinned gateways ('prefer' mode only). */
-  private readonly fetched = new Map<string, Promise<{ client?: OHTTPClient; expires: number }>>();
+  private readonly fetched = new Map<string, Promise<{ configs?: Config[]; clients: Map<number, OHTTPClient>; expires: number }>>();
   /** Consistency checks, by gateway and pinned keys. */
   private readonly checks = new Map<string, Check>();
   private readonly clients = new Map<string, OHTTPClient>();
   private readonly failed = new Map<string, string>();
+  /** Request sizes known for gateways whose keys may come without one (a Nostr gateway's: a constant). */
+  private readonly sizes = new Map<string, number>();
+  /** Nostr relays' NIP-11 documents, as this page last read them (see fetch). */
+  private readonly infoDocs = new Map<string, Promise<{ status: number; headers: [string, string][]; body: ArrayBuffer }>>();
 
   constructor(private readonly opts: OhttpOptions) {
     this.relay = opts.relay.replace(/\/$/, '');
     this.f = opts.fetch ?? directFetch;
     for (const [gateway, keys] of Object.entries(opts.keys ?? {})) this.pin(gateway, keys, 'site');
+  }
+
+  /**
+   * Every request to this gateway is padded to exactly `bytes` of Binary
+   * HTTP, whatever key it is sent with: for a gateway whose size is known
+   * beforehand (a Nostr gateway's, NOSTR_REQUEST_BYTES), so a key that came
+   * without its size (the relay's, in Preferred mode, or an older pin) is
+   * used padded to it rather than not at all. A pin's own size wins.
+   */
+  requestSize(gateway: string, bytes: number) {
+    if (validRequestSize(bytes)) this.sizes.set(gateway, bytes);
   }
 
   /** The gateway that serves this origin (configured, else the origin's own). */
@@ -377,15 +402,8 @@ export class OhttpClient {
     const id = `${config} ${size ?? ''}`;
     let c = this.clients.get(id);
     if (!c) {
-      // A pinned request size: every request exactly that size; a bigger one is not sent (it would stand out).
-      const padding = size
-        ? (n: number) => {
-            if (n > size) throw new RangeError(`a ${n}-byte request does not fit this gateway's one request size (${size} bytes): not sent`);
-            return size;
-          }
-        : undefined;
       try {
-        c = new OHTTPClient(OHTTP_SUITE, KeyConfig.select(OHTTP_SUITE, [KeyConfig.parse(b64urlDecode(config))]), { maxMessageSize: OHTTP_MAX_MESSAGE, ...(padding ? { padding } : {}) });
+        c = new OHTTPClient(OHTTP_SUITE, KeyConfig.select(OHTTP_SUITE, [KeyConfig.parse(b64urlDecode(config))]), { maxMessageSize: OHTTP_MAX_MESSAGE, ...exactly(size) });
       } catch {
         return undefined; // not a configuration this client can use
       }
@@ -394,18 +412,22 @@ export class OhttpClient {
     return c;
   }
 
-  /** A key the relay hands out (unauthenticated), cached. */
+  /** A key the relay hands out (unauthenticated), cached; padded to the gateway's known request size, if any. */
   private async relayKey(gateway: string, refresh = false): Promise<OHTTPClient | undefined> {
     const cached = this.fetched.get(gateway);
-    if (cached && !refresh) {
-      const got = await cached;
-      if (got.expires > Date.now()) return got.client;
+    let got = cached && !refresh ? await cached : undefined;
+    if (!got || got.expires <= Date.now()) {
+      const p = this.relayKeys(gateway)
+        .then((configs) => ({ configs, clients: new Map<number, OHTTPClient>(), expires: Date.now() + (this.opts.keysTtlMs ?? 3_600_000) }))
+        .catch(() => ({ configs: undefined, clients: new Map<number, OHTTPClient>(), expires: Date.now() + 30_000 })); // none: asked again in 30 s (the gateway may come up)
+      this.fetched.set(gateway, p);
+      got = await p;
     }
-    const p = this.relayKeys(gateway)
-      .then((configs) => ({ client: new OHTTPClient(OHTTP_SUITE, KeyConfig.select(OHTTP_SUITE, configs), { maxMessageSize: OHTTP_MAX_MESSAGE }), expires: Date.now() + (this.opts.keysTtlMs ?? 3_600_000) }))
-      .catch(() => ({ client: undefined, expires: Date.now() + 30_000 })); // none: asked again in 30 s (the gateway may come up)
-    this.fetched.set(gateway, p);
-    return (await p).client;
+    if (!got.configs) return undefined;
+    const size = this.sizes.get(gateway) ?? 0;
+    let c = got.clients.get(size);
+    if (!c) got.clients.set(size, (c = new OHTTPClient(OHTTP_SUITE, KeyConfig.select(OHTTP_SUITE, got.configs), { maxMessageSize: OHTTP_MAX_MESSAGE, ...exactly(size || undefined) })));
+    return c;
   }
 
   /** The gateway's key configurations as the relay's shared cache has them. */
@@ -471,7 +493,7 @@ export class OhttpClient {
       if (check === 'first' && (await c.result) === 'failed') return { reason: this.failed.get(gateway)! };
       if (c.done === 'ok') keys = [...keys.filter((k) => c.served.has(k.config)), ...keys.filter((k) => !c.served.has(k.config))];
     }
-    const clients = keys.map((k) => this.clientOf(k.config, k.requestSize)).filter((c): c is OHTTPClient => !!c);
+    const clients = keys.map((k) => this.clientOf(k.config, k.requestSize ?? this.sizes.get(gateway))).filter((c): c is OHTTPClient => !!c);
     if (clients.length) return { clients, pinned: true };
     if (this.opts.unpinned === 'relay') {
       const c = await this.relayKey(gateway);
@@ -522,8 +544,38 @@ export class OhttpClient {
    * URL, the caller's own headers (never cookies or forwarding headers) and
    * body; the outer one carries no credentials or referrer, and keepalive if
    * the caller asked for it.
+   *
+   * A Nostr relay's NIP-11 document (GET,
+   * Accept: application/nostr+json) is kept as the page last read it: a read
+   * with `cache: 'reload'` (the Nostr pool's, with each page's first
+   * requests) asks the gateway and keeps the answer; any other is answered
+   * from it if there is one. So a post's proof-of-work ask adds no request
+   * of its own, off the page's poll (review-dec2 finding 3).
    */
   async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+    const req = new Request(input, init);
+    if (req.method !== 'GET' || !(req.headers.get('accept') ?? '').includes('application/nostr+json')) return this.send(input, init);
+    let doc = req.cache === 'reload' || req.cache === 'no-cache' || req.cache === 'no-store' ? undefined : this.infoDocs.get(req.url);
+    if (!doc) {
+      doc = this.send(input, init).then(async (r) => ({ status: r.status, headers: [...r.headers], body: await r.arrayBuffer() }));
+      if (req.cache !== 'no-store') {
+        const kept = doc;
+        this.infoDocs.set(req.url, kept);
+        kept.catch(() => this.infoDocs.get(req.url) === kept && this.infoDocs.delete(req.url));
+      }
+    }
+    // (The caller's own signal still applies when it waits on a read already under way.)
+    const signal = req.signal;
+    const d = await new Promise<Awaited<typeof doc>>((resolve, reject) => {
+      if (signal.aborted) return reject(signal.reason);
+      const stop = () => reject(signal.reason);
+      signal.addEventListener('abort', stop, { once: true });
+      doc.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
+    });
+    return new Response([101, 204, 205, 304].includes(d.status) ? null : d.body.slice(0), { status: d.status, headers: d.headers });
+  }
+
+  private async send(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const req = new Request(input, init);
     const origin = new URL(req.url).origin;
     const gateway = this.gatewayFor(origin);

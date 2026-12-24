@@ -4,43 +4,55 @@
  * relay and a gateway beside the Nostr relay, which runs them over WebSocket
  * (src/tube/nostr-gateway.ts). The Nostr relay sees the gateway's address,
  * never the viewer's; the OHTTP relay sees the viewer's address, and sizes
- * and times that are the same for every request, never the filters.
+ * and times that are the same for every device doing the same thing, never
+ * the filters.
  *
  * Inner requests (Binary HTTP inside OHTTP) name the Nostr relay by its URL
  * with an http(s) scheme (ws://relay:7001 is http://relay:7001/):
  *
  *   POST {"req": [filter, …]}            → {"events": [event, …], "eose": bool, "more": bool, "error"?: string}
+ *   POST {"req": […], "poll": true}      → the same, in the smaller answer of a poll
+ *   POST {"req": […], "after": [t, id]}  → the same, from after that event (the next page)
  *   POST {"event": event, "hold": ms}    → {"ok": bool, "message": string}
- *   POST {"req": […], "event": …, "hold": ms} → both (a post riding on a poll)
+ *   POST {"req": […], "event": …, "hold": ms} → both (a post riding on a read or a poll)
  *   GET, Accept: application/nostr+json  → the relay's NIP-11 document
+ *
+ * A filter's list of 32-byte hex values (ids, authors, #e, #p) may come
+ * packed, {"hex32": base64url of the values}, where it would not fit one
+ * request written out; the gateway unpacks it (packFilters).
  *
  * One size each way (review-dec findings 3 and 8): every request is padded to
  * NOSTR_REQUEST_BYTES (the gateway's pinned request size; it refuses any
- * other) and every answer to NOSTR_ANSWER_BYTES, so a post looks like a read
- * and a video with 40 comments like one with none.
+ * other); every answer to a read to NOSTR_ANSWER_BYTES, every answer to a
+ * poll to NOSTR_POLL_ANSWER_BYTES, so a post looks like a read and a video
+ * with 40 comments like one with none.
  *
  * Posts are held (finding 4): the gateway sends a post to the relay a random
  * time after it came, chosen here (holdRange: one to eight poll intervals),
  * so the moment a note appears on the relay does not point at the request
- * that brought it. And a post goes with the next poll of a subscription when
- * there is one, so posting adds no request of its own.
+ * that brought it. And a post never has a request of its own: it goes with
+ * the next request to its relay's gateway, a read or the page's poll.
+ *
+ * The page's poll (review-dec2 finding 2): from a page's start until the next
+ * page, the pool asks one of its relays every NOSTR_POLL_MS, in turn
+ * (round-robin), whatever the page: a subscription's filters if one is open,
+ * else nothing (an id no event has). So every page polls the same way, with
+ * or without a comment box, and a post rides on it.
  *
  * The gateway is not trusted: every event is checked here (its id, its
  * signature, and that it matches a filter asked), so it can withhold events,
  * as any relay can, but cannot forge or inject them.
- *
- * Live subscriptions become polling: the same filters sent again every
- * NOSTR_POLL_MS, from the moment of subscribing, the same for every viewer.
  */
 import { verifyEvent } from 'nostr-tools/pure';
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { RelayPool, matchFilter, newestVersions, type Filter, type NostrEvent, type QueryResult } from './nostr.ts';
 
 /**
- * How often a subscription asks again (a seed-offer subscription while a
- * video's page is open). The same for everyone, from the moment it starts:
- * no per-viewer jitter or phase that would tell one viewer's polls apart.
- * 15 s: a seeder that starts selling a busy video is seen within 15 s (it
- * takes longer to copy the video), at about 4.3 KiB/s of padded answers.
+ * How often the page's poll asks (a seed-offer subscription while a video's
+ * page is open; nothing, on other pages). The same for everyone, from the
+ * moment the page starts: no per-viewer jitter or phase that would tell one
+ * viewer's polls apart. 15 s: a seeder that starts selling a busy video is
+ * seen within 15 s per relay asked in turn (it takes longer to copy the video).
  */
 export const NOSTR_POLL_MS = 15_000;
 /** How long the gateway waits for the relay's end of stored events (as RelayPool.query does by default). */
@@ -51,19 +63,35 @@ export const NOSTR_EOSE_MS = 4000;
  * tell a post from a read by its size. It fits a full comment: up to 2000
  * characters (the comment form's limit) in any script, at most 6000 bytes of
  * UTF-8, with the event's tags and signature (postTooLarge checks before
- * mining). Bigger filters are split over several requests (fitRequests).
+ * mining). Bigger filters are packed, then split over several requests
+ * (fitRequests).
  */
 export const NOSTR_REQUEST_BYTES = 8192;
 /**
- * Every answer from a Nostr gateway is exactly this many bytes of Binary HTTP
- * (65568 encapsulated), however many events matched: events that do not fit
- * are left out (newest kept) and the answer says `more`; the next page
- * (`until`) is asked for only where the viewer asks, or where the answer is the
- * same for everyone (the home listing).
+ * Every answer to a read is exactly this many bytes of Binary HTTP (65568
+ * encapsulated), however many events matched: events that do not fit are
+ * left out (newest kept) and the answer says `more`; the next page (from
+ * after the last event: `until` and `after`) is asked for only where the
+ * viewer asks, or where the answer is the same for everyone (a listing, a
+ * subscription's first round).
  */
 export const NOSTR_ANSWER_BYTES = 65536;
 /** Room for an answer's JSON: the rest is Binary HTTP framing, the status and the content type. */
 export const ANSWER_ROOM = NOSTR_ANSWER_BYTES - 256;
+/**
+ * Every answer to a poll is exactly this many bytes of Binary HTTP (8224
+ * encapsulated): the newest events that fit. Polls are most of what reading
+ * costs (one every NOSTR_POLL_MS for as long as a page is open); a
+ * subscription's first round is a full read, paged, so its polls need bring
+ * only what is new. A relay's NIP-11 document comes in this size too when it
+ * fits (the same for everyone: it depends on the relay alone).
+ */
+export const NOSTR_POLL_ANSWER_BYTES = 8192;
+export const POLL_ROOM = NOSTR_POLL_ANSWER_BYTES - 256;
+/** Most pages of a subscription's first round (as a listing: what it brings is the same for everyone on the page). */
+export const SUBSCRIBE_PAGES = 8;
+/** What the page's poll asks when no subscription is open: an id no event has. */
+export const NOTHING: Filter = { ids: ['0'.repeat(64)], limit: 1 };
 /** The longest a gateway holds a post. */
 export const MAX_HOLD_MS = 10 * 60_000;
 /**
@@ -107,24 +135,77 @@ export function requestRoom(url: string): number {
 
 /**
  * Why this event would not fit one request to these relays once signed and
- * mined (the largest id, signature, time and nonce tag it could get), or
- * undefined if it fits. For the comment form, before mining.
+ * mined (the largest id, signature, time and nonce tag it could get), beside
+ * a poll that asks nothing else (what a post rides on when the page's own
+ * filters leave it no room), or undefined if it fits. For the comment form,
+ * before mining.
  */
 export function postTooLarge(t: { kind: number; tags: string[][]; content: string }, relays: string[]): string | undefined {
   const worst = { id: '0'.repeat(64), pubkey: '0'.repeat(64), created_at: 9_999_999_999, kind: t.kind, tags: [...t.tags, ['nonce', '9'.repeat(20), '255']], content: t.content, sig: '0'.repeat(128) };
-  const n = bytes(JSON.stringify({ event: worst, hold: MAX_HOLD_MS }));
+  const n = bytes(JSON.stringify({ req: [NOTHING], poll: true, event: worst, hold: MAX_HOLD_MS }));
   const room = Math.min(...relays.map(requestRoom));
   return n > room ? `too long by ${n - room} bytes: every request to a relay is one size (${NOSTR_REQUEST_BYTES} bytes), so nobody can tell a post from a read` : undefined;
 }
 
+/** Filter lists of 32-byte values written in hex, which a request may carry packed. */
+const PACKABLE = ['ids', 'authors', '#e', '#p'];
+const HEX32 = /^[0-9a-f]{64}$/;
+const b64url = (b: Uint8Array) => btoa(Array.from(b, (c) => String.fromCharCode(c)).join('')).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const unb64url = (s: string) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+
 /**
- * Filters spread over as few requests as fit one request size each: by
- * filter first, then a filter's longest list (authors, ids, a tag) in halves.
- * How many requests depends on the filters alone (the page asked for), not on
- * anything this device remembers.
+ * The filters with their lists of 32-byte hex values (ids, authors, #e, #p)
+ * packed: {"hex32": base64url of the values}, 43 characters a value where
+ * written out each takes 67. One request then holds about 180 authors in
+ * place of 118: the authors of a page's comments, however busy (review-dec2
+ * finding 16). Only the gateway reads them (unpackFilter); used only where
+ * the filters would not fit one request written out.
+ */
+export function packFilters(filters: Filter[]): Filter[] {
+  return filters.map((f) => {
+    const out: Record<string, unknown> = { ...f };
+    for (const k of PACKABLE) {
+      const v = out[k];
+      if (Array.isArray(v) && v.length > 1 && v.every((x) => typeof x === 'string' && HEX32.test(x))) out[k] = { hex32: b64url(hexToBytes(v.join(''))) };
+    }
+    return out as Filter;
+  });
+}
+
+/** A filter as packFilters left it, written out again; undefined if a packed list is malformed. */
+export function unpackFilter(f: Record<string, unknown>): Record<string, unknown> | undefined {
+  const out = { ...f };
+  for (const k of PACKABLE) {
+    const v = out[k];
+    if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+    const s = (v as { hex32?: unknown }).hex32;
+    if (typeof s !== 'string' || !/^[A-Za-z0-9_-]+$/.test(s)) return undefined;
+    let b: Uint8Array;
+    try {
+      b = unb64url(s);
+    } catch {
+      return undefined;
+    }
+    if (!b.length || b.length % 32) return undefined;
+    out[k] = Array.from({ length: b.length / 32 }, (_, i) => bytesToHex(b.subarray(i * 32, i * 32 + 32)));
+  }
+  return out;
+}
+
+/**
+ * Filters spread over as few requests as fit one request size each: written
+ * out if they fit, else packed (packFilters), else by filter, then a filter's
+ * longest list (authors, ids, a tag) in halves. How many requests depends on
+ * the filters alone (the page asked for), not on anything this device
+ * remembers. The groups are as sent (packed where that was needed).
  */
 export function fitRequests(filters: Filter[], room: number): Filter[][] {
-  if (filters.length <= MAX_FILTERS && bytes(JSON.stringify({ req: filters })) <= room) return [filters];
+  const fits = (g: Filter[]) => bytes(JSON.stringify({ req: g })) <= room;
+  if (filters.length <= MAX_FILTERS) {
+    if (fits(filters)) return [filters];
+    const packed = packFilters(filters);
+    if (fits(packed)) return [packed];
+  }
   if (filters.length > 1) {
     const mid = Math.ceil(filters.length / 2);
     return [...fitRequests(filters.slice(0, mid), room), ...fitRequests(filters.slice(mid), room)];
@@ -138,6 +219,15 @@ export function fitRequests(filters: Filter[], room: number): Filter[][] {
   const mid = Math.ceil(list.length / 2);
   return [...fitRequests([{ ...f, [key]: list.slice(0, mid) } as Filter], room), ...fitRequests([{ ...f, [key]: list.slice(mid) } as Filter], room)];
 }
+
+/**
+ * The authors a page looks up (profiles): each once, in the page's order,
+ * at most PAGE_AUTHORS (what one request holds, packed), sorted. So a page's
+ * lookup is one request however many people commented on it (review-dec2
+ * finding 16); past that, the first ones (the newest comments') are asked for.
+ */
+export const PAGE_AUTHORS = 176;
+export const pageAuthors = (pubkeys: string[]) => [...new Set(pubkeys)].slice(0, PAGE_AUTHORS).sort();
 
 /** A well-formed event whose id and signature check, as a fresh object with the NIP-01 fields only; else undefined. */
 export function checkedEvent(x: unknown): NostrEvent | undefined {
@@ -155,11 +245,12 @@ export function checkedEvent(x: unknown): NostrEvent | undefined {
 }
 
 /**
- * How a relay is reached: through the OHTTP relay; over WebSocket (it then
- * sees the address: only where the viewer chose OHTTP "Preferred" and the
- * relay has no gateway); or not at all, and why.
+ * How a relay is reached: through the OHTTP relay (`reason`: how its key
+ * came, if not pinned); over WebSocket (it then sees the address: only where
+ * the viewer chose OHTTP "Preferred" and the relay has no gateway); or not
+ * at all, and why.
  */
-export type RelayRoute = { via: 'ohttp' } | { via: 'websocket'; reason: string } | { via: 'none'; reason: string };
+export type RelayRoute = { via: 'ohttp'; reason?: string } | { via: 'websocket'; reason: string } | { via: 'none'; reason: string };
 
 export interface ObliviousOptions {
   /** Sends one request through the OHTTP relay, encrypted to the gateway that serves the relay's URL (OhttpClient.fetch). */
@@ -172,32 +263,106 @@ export interface ObliviousOptions {
   pollMs?: number;
   /** TESTS: how long the gateway holds a post, [shortest, longest] ms (default holdRange(pollMs)). */
   hold?: [number, number];
+  /** TESTS: told of each request as it is sent (what it is, and for a poll its place in the page's schedule). */
+  onSent?: (sent: PoolSent) => void;
 }
 
-/** A post waiting for the next poll of its relay. */
+/**
+ * A request the pool sent, as onSent tells it. A poll's `slot` is its place
+ * in the schedule of its anchor (the page's start, or its last read or
+ * subscription: `anchoredAt`, performance.now()), and `planned` its planned
+ * time from the anchor, slot × pollMs; `sentAt` is when it went. `body` is
+ * the request's JSON (empty for a NIP-11 read).
+ */
+export type PoolSent = { url: string; body: string; sentAt: number } & (
+  | { kind: 'poll'; slot: number; planned: number; anchoredAt: number }
+  | { kind: 'read' }
+  | { kind: 'info' }
+  | { kind: 'alone' }
+);
+
+/** A poll's place in its anchor's schedule. */
+type Slot = { slot: number; planned: number; anchoredAt: number };
+
+/** A post waiting for the next request to its relay's gateway. */
 type Post = { ev: NostrEvent; hold: number; done: (r: { ok: boolean; message: string }) => void };
 
 type Answer = Record<string, unknown>;
+/**
+ * Where the next page starts: of the answers that left events out, the
+ * newest last event (in the gateway's order: newest first, then by id), so no
+ * request's page skips any. Undefined if none left any out.
+ */
+function cursorOf(answers: PromiseSettledResult<Answer>[]): [number, string] | undefined {
+  let best: [number, string] | undefined;
+  for (const a of answers) {
+    if (a.status !== 'fulfilled' || a.value.more !== true || !Array.isArray(a.value.events)) continue;
+    const last = a.value.events[a.value.events.length - 1] as { created_at?: unknown; id?: unknown } | undefined;
+    if (!last || !Number.isSafeInteger(last.created_at) || typeof last.id !== 'string' || !/^[0-9a-f]{64}$/.test(last.id)) continue;
+    const c: [number, string] = [last.created_at as number, last.id];
+    if (!best || c[0] > best[0] || (c[0] === best[0] && c[1] < best[1])) best = c;
+  }
+  return best;
+}
+
+/** A post's answer when its page closed before the next request to its relay: it is not sent. */
+const NOT_SENT = 'not sent: the page closed before its next request to this relay';
+
+/** A timer that does not keep Node running (a page's poll ends with its page). */
+const unref = <T>(t: T): T => ((t as { unref?: () => void }).unref?.(), t);
+
+/** How many checked events a pool keeps, so as not to check them again. */
+const VERIFIED_KEPT = 5000;
+/** What a poll's mark (,"poll":true) takes of a request. */
+const POLL_MARK = 12;
 const postResult = (out: Answer) => ({ ok: out.ok === true, message: String(out.message ?? '').slice(0, 300) });
+
+/** An open subscription: its filters, and what it has passed on. */
+type Sub = { filters: Filter[]; deliver: (ev: NostrEvent, relay: string) => void; live: Map<string, () => void> };
 
 /**
  * A RelayPool whose relays are reached through OHTTP gateways: the same
  * query, subscribe and publish, with no WebSocket from the viewer to any
- * relay reached that way. Subscriptions poll; posts are held at the gateway
- * and go with the next poll when one is running.
+ * relay reached that way.
+ *
+ * The page's poll: from the page's start (newPage, or the first read) the
+ * pool asks one relay every pollMs, the relays in turn, until the next page
+ * or close: the open subscriptions' filters, or NOTHING. Its rhythm starts
+ * again with each read and each subscription (moments the page's requests
+ * show anyway), so nothing of an earlier page's carries on. Posts are held
+ * at the gateway, and go with the next request to their relay's gateway (a
+ * poll, or a read they fit beside): never in one of their own.
  */
 export class ObliviousRelayPool extends RelayPool {
   /** Relays reached over WebSocket (route 'websocket'), one plain pool each. */
   private readonly viaSocket = new Map<string, RelayPool>();
-  private readonly polls = new Set<() => void>();
-  /** Posts waiting to go with the next poll, by relay. */
+  private readonly subs = new Set<Sub>();
+  /** Posts waiting for the next request to their relay's gateway, by relay. */
   private readonly riding = new Map<string, Post[]>();
+  /** Events checked here, by id (the oldest dropped past VERIFIED_KEPT). */
+  private readonly verified = new Map<string, NostrEvent>();
+  private timer?: ReturnType<typeof setTimeout>;
+  /** Anchors asked for: only the latest sets the rhythm. */
+  private anchors = 0;
+  /** The rhythm's anchor (performance.now()) and the slot of the poll planned next. */
+  private start = 0;
+  private slot = 0;
+  private ticking = false;
+  /** The relay the next poll asks (round-robin, from the first at each page). */
+  private turn = 0;
+  /** Whether this page has read the relays' NIP-11 documents. */
+  private infoRead = false;
+  private closed = false;
 
   constructor(
     urls: string[],
     private readonly o: ObliviousOptions,
   ) {
     super(urls);
+  }
+
+  private get pollMs() {
+    return this.o.pollMs ?? NOSTR_POLL_MS;
   }
 
   private async routeOf(url: string): Promise<RelayRoute> {
@@ -218,15 +383,16 @@ export class ObliviousRelayPool extends RelayPool {
 
   /** A post's hold: uniform in the range, from the platform's CSPRNG (nobody can guess it from the time it appears). */
   private holdMs(): number {
-    const [lo, hi] = this.o.hold ?? holdRange(this.o.pollMs ?? NOSTR_POLL_MS);
+    const [lo, hi] = this.o.hold ?? holdRange(this.pollMs);
     const r = crypto.getRandomValues(new Uint32Array(1))[0]! / 2 ** 32;
     return Math.max(0, Math.min(MAX_HOLD_MS, Math.round(lo + r * (hi - lo))));
   }
 
   /** One request through the gateway: the JSON answer. Refused here if it would not fit the one request size. */
-  private async exchange(url: string, body: Answer, timeoutMs = NOSTR_EOSE_MS + 6000): Promise<Answer> {
+  private async exchange(url: string, body: Answer, sent: { kind: 'read' | 'alone' } | ({ kind: 'poll' } & Slot), timeoutMs = NOSTR_EOSE_MS + 6000): Promise<Answer> {
     const text = JSON.stringify(body);
     if (bytes(text) > requestRoom(url)) throw new Error(`larger than one request (${NOSTR_REQUEST_BYTES} bytes): not sent`);
+    this.o.onSent?.({ ...sent, url, body: text, sentAt: performance.now() });
     const res = await this.o.fetch(relayHttpUrl(url), {
       method: 'POST',
       headers: { 'Content-Type': NOSTR_MEDIA },
@@ -244,39 +410,80 @@ export class ObliviousRelayPool extends RelayPool {
   }
 
   /**
-   * One relay's stored events for these filters, through its gateway, in as
-   * few requests as fit (all at once); only events that check and match are
-   * kept. A post rides on the first request if it fits there, else goes in
-   * one of its own at the same moment. Throws if no request was answered.
+   * An event as checked here (checkedEvent): one already checked is taken
+   * from this pool's own copy, by id, whatever the gateway sent with that id
+   * (so a poll's events, mostly the same each time, are not checked again).
    */
-  private async ask(url: string, filters: Filter[], post?: Post): Promise<{ events: NostrEvent[]; more: boolean; error?: string }> {
-    let groups: Filter[][];
-    try {
-      groups = fitRequests(filters, requestRoom(url));
-    } catch (e) {
-      post?.done({ ok: false, message: (e as Error).message });
-      throw e;
+  private checked(x: unknown): NostrEvent | undefined {
+    const id = x && typeof x === 'object' ? (x as { id?: unknown }).id : undefined;
+    const known = typeof id === 'string' ? this.verified.get(id) : undefined;
+    if (known) return known;
+    const ev = checkedEvent(x);
+    if (ev) {
+      if (this.verified.size >= VERIFIED_KEPT) this.verified.delete(this.verified.keys().next().value!);
+      this.verified.set(ev.id, ev);
     }
-    const carried = post ? { event: post.ev, hold: post.hold } : undefined;
-    const rides = !!carried && bytes(JSON.stringify({ req: groups[0], ...carried })) <= requestRoom(url);
-    const bodies: Answer[] = groups.map((g, i) => ({ req: g, ...(rides && i === 0 ? carried : {}) }));
-    if (carried && !rides) bodies.push(carried);
-    const answers = await Promise.allSettled(bodies.map((b) => this.exchange(url, b)));
+    return ev;
+  }
+
+  /** The requests these filters take (fitRequests), with room for a poll's mark. */
+  private groups(url: string, filters: Filter[], poll: boolean): Filter[][] {
+    return fitRequests(filters, requestRoom(url) - (poll ? POLL_MARK : 0));
+  }
+
+  /** Does this post fit beside the first of these requests? */
+  private fits(url: string, group: Filter[], poll: boolean, p: Post): boolean {
+    return bytes(JSON.stringify({ req: group, ...(poll ? { poll } : {}), event: p.ev, hold: p.hold })) <= requestRoom(url);
+  }
+
+  /**
+   * One relay's stored events for these filters, through its gateway, in as
+   * few requests as fit (all at once): the answers as they came. With
+   * `carry`, the first post waiting for this relay goes in the first request
+   * if it fits there (else it waits for the next). `poll`: the smaller answer.
+   * `after`: from after that event (the next page). `slot`: a poll, in that
+   * place of the page's schedule.
+   */
+  private async request(url: string, filters: Filter[], o: { slot?: Slot; carry?: boolean; after?: [number, string] } = {}): Promise<PromiseSettledResult<Answer>[]> {
+    const poll = !!o.slot;
+    const mark = poll ? { poll } : o.after ? { after: o.after } : {};
+    const groups = fitRequests(filters, requestRoom(url) - (bytes(JSON.stringify({ req: [], ...mark })) - bytes(JSON.stringify({ req: [] }))));
+    const waiting = o.carry ? this.riding.get(url)?.[0] : undefined;
+    const post = waiting && this.fits(url, groups[0]!, poll, waiting) ? this.riding.get(url)!.shift() : undefined;
+    const bodies: Answer[] = groups.map((g, i) => ({ req: g, ...mark, ...(post && i === 0 ? { event: post.ev, hold: post.hold } : {}) }));
+    const answers = await Promise.allSettled(bodies.map((b) => this.exchange(url, b, o.slot ? { kind: 'poll', ...o.slot } : { kind: 'read' })));
     if (post) {
-      const a = answers[rides ? 0 : bodies.length - 1]!;
+      const a = answers[0]!;
       post.done(a.status === 'fulfilled' ? postResult(a.value) : { ok: false, message: (a.reason as Error).message });
     }
+    return answers;
+  }
+
+  /**
+   * The events in these answers that check and match a filter asked, `more`
+   * and the first error. Throws if none was answered. Checking yields now and
+   * then (a page's 100-odd signatures take a while on a phone), so the page,
+   * and a next page's request, go on meanwhile.
+   */
+  private async read(url: string, answers: PromiseSettledResult<Answer>[], filters: Filter[]): Promise<{ events: NostrEvent[]; more: boolean; error?: string }> {
     const events = new Map<string, NostrEvent>();
     const errors: string[] = [];
     let more = false;
     let answered = 0;
-    answers.forEach((a, i) => {
-      if (!('req' in bodies[i]!)) return;
-      if (a.status === 'rejected') return void errors.push((a.reason as Error).message);
-      if (!Array.isArray(a.value.events)) return void errors.push('the gateway answered something else');
+    for (const a of answers) {
+      if (a.status === 'rejected') {
+        errors.push((a.reason as Error).message);
+        continue;
+      }
+      if (!Array.isArray(a.value.events)) {
+        errors.push('the gateway answered something else');
+        continue;
+      }
       answered++;
+      let n = 0;
       for (const x of a.value.events) {
-        const ev = checkedEvent(x);
+        if (++n % 16 === 0) await new Promise((r) => setTimeout(r, 0));
+        const ev = this.checked(x);
         // (NIP-50 search is applied after merging, as RelayPool does: relays that ignore it return everything.)
         if (!ev || events.has(ev.id) || !filters.some((f) => matchFilter({ ...f, search: undefined }, ev))) continue;
         events.set(ev.id, ev);
@@ -285,21 +492,178 @@ export class ObliviousRelayPool extends RelayPool {
       if (a.value.more === true) more = true;
       const error = typeof a.value.error === 'string' ? a.value.error.slice(0, 300) : a.value.eose === true ? undefined : 'timed out';
       if (error) errors.push(error);
-    });
+    }
     if (!answered) throw new Error(errors[0] ?? 'no answer');
     // (The gateway answered, but could not reach the relay: as unreachable as a WebSocket that failed.)
     this.status.set(url, errors.length && !events.size ? 'failed' : 'via OHTTP');
     return { events: [...events.values()], more, error: errors[0] };
   }
 
+  /** request, then read: only events that check and match are kept. */
+  private async ask(url: string, filters: Filter[], o: { slot?: Slot; carry?: boolean } = {}): Promise<{ events: NostrEvent[]; more: boolean; error?: string }> {
+    return await this.read(url, await this.request(url, filters, o), filters);
+  }
+
+  /**
+   * One relay read a page at a time, at most `max` pages: the events, and
+   * whether some were left out; `onPage` has each page's new events as they
+   * come. Each next page starts exactly after the last event of the one
+   * before (until its second, and `after` it in the gateway's order), so
+   * paging gets past any number of events of one second (whose times their
+   * signers choose). It is asked for as soon as an answer comes, while its
+   * events are checked (a gateway that lies about them can only withhold, as
+   * it can anyway). The first page carries a waiting post if it fits.
+   */
+  private async paged(url: string, filters: Filter[], max: number, onPage?: (events: NostrEvent[]) => void): Promise<{ events: NostrEvent[]; more: boolean; error?: string }> {
+    const byId = new Map<string, NostrEvent>();
+    let error: string | undefined;
+    let next: Promise<PromiseSettledResult<Answer>[]> | undefined = this.request(url, filters, { carry: true });
+    for (let page = 1; next; page++) {
+      const answers: PromiseSettledResult<Answer>[] = await next;
+      next = undefined;
+      const after = page < max ? cursorOf(answers) : undefined;
+      if (after) {
+        next = this.request(
+          url,
+          filters.map((f) => ({ ...f, until: after[0] })),
+          { after },
+        );
+        next.catch(() => undefined); // (read below may throw first)
+      }
+      const got = await this.read(url, answers, filters);
+      const fresh = got.events.filter((e) => !byId.has(e.id));
+      for (const e of fresh) byId.set(e.id, e);
+      onPage?.(fresh);
+      error = got.error ?? error;
+      if (!got.more) return { events: [...byId.values()], more: false, error };
+      if (!next) return { events: [...byId.values()], more: true, error };
+    }
+    return { events: [...byId.values()], more: true, error };
+  }
+
+  /**
+   * (Re)start the page's poll: one every pollMs from when the relays' routes
+   * are settled (a gateway key's first check, once a session), which is when
+   * the requests that start it go out. Until then, the rhythm before goes on.
+   */
+  private anchor() {
+    if (this.closed) return;
+    const at = ++this.anchors;
+    void Promise.all(this.urls.map((u) => this.routeOf(u).catch(() => undefined))).then(() => {
+      if (this.closed || at !== this.anchors) return;
+      clearTimeout(this.timer);
+      this.start = performance.now();
+      this.slot = 0;
+      this.plan();
+    });
+  }
+
+  /**
+   * The next poll, at a time fixed from the anchor: start + slot × pollMs,
+   * the first such time not yet past. (A timer that fires late does not move
+   * the rest, as setInterval's would; one too late for its slot, on a busy
+   * device, skips to the next rather than catching up in a burst. Nor does
+   * one go early: a timer set from a stale clock waits out the rest.)
+   */
+  private plan() {
+    const start = this.start;
+    this.slot = Math.max(this.slot + 1, Math.floor((performance.now() - start) / this.pollMs) + 1);
+    const slot = this.slot;
+    const planned = slot * this.pollMs;
+    const fire = () => {
+      if (this.closed) return;
+      const left = start + planned - performance.now();
+      if (left > 0) return void (this.timer = unref(setTimeout(fire, Math.ceil(left))));
+      this.plan();
+      void this.tick({ slot, planned, anchoredAt: start });
+    };
+    this.timer = unref(setTimeout(fire, Math.max(0, Math.ceil(start + planned - performance.now()))));
+  }
+
+  /**
+   * The relays' NIP-11 documents (their proof-of-work asks), once a page,
+   * with its first requests, through the gateways: the page's fetch keeps
+   * them (OhttpClient), so a post's ask (pow-client.ts relayPow) is answered
+   * without a request of its own, off the poll's rhythm (review-dec2 finding 3).
+   */
+  private readInfo() {
+    if (this.infoRead || this.closed) return;
+    this.infoRead = true;
+    for (const url of this.urls)
+      void this.routeOf(url)
+        .then((r) => {
+          if (r.via !== 'ohttp' || this.closed) return;
+          this.o.onSent?.({ kind: 'info', url, body: '', sentAt: performance.now() });
+          return this.o.fetch(relayHttpUrl(url), { headers: { Accept: 'application/nostr+json' }, cache: 'reload', credentials: 'omit', signal: AbortSignal.timeout(NOSTR_EOSE_MS + 6000) }).then((res) => res.arrayBuffer());
+        })
+        .catch(() => undefined);
+  }
+
+  /**
+   * A new page: the poll's rhythm and turn start again, and the relays'
+   * NIP-11 documents are read with the page's first requests. (The app calls
+   * it as it routes; a page that reads nothing polls all the same.)
+   */
+  override newPage() {
+    if (this.closed) return;
+    this.turn = 0;
+    this.infoRead = false;
+    this.anchor();
+    this.readInfo();
+  }
+
+  /** The next relay reached through OHTTP, in turn. */
+  private async nextRelay(): Promise<string | undefined> {
+    const n = this.urls.length;
+    for (let i = 0; i < n; i++) {
+      const at = (this.turn + i) % n;
+      const url = this.urls[at]!;
+      if ((await this.routeOf(url)).via !== 'ohttp') continue;
+      this.turn = (at + 1) % n;
+      return url;
+    }
+    return undefined;
+  }
+
+  /**
+   * One poll: one relay (in turn), the open subscriptions' filters or
+   * NOTHING, in the smaller answer, with the first post waiting for that
+   * relay. If the page's filters leave the post no room, this poll asks
+   * NOTHING beside it (postTooLarge makes sure that fits). Skipped if the last
+   * is still unanswered.
+   */
+  private async tick(slot: Slot) {
+    if (this.ticking || this.closed) return;
+    this.ticking = true;
+    try {
+      const url = await this.nextRelay();
+      if (!url || this.closed) return;
+      const subs = [...this.subs];
+      const all = [...new Map(subs.flatMap((s) => s.filters).map((f) => [JSON.stringify(f), f])).values()];
+      let filters = all.length ? all : [NOTHING];
+      const waiting = this.riding.get(url)?.[0];
+      if (waiting && !this.fits(url, this.groups(url, filters, true)[0]!, true, waiting)) filters = [NOTHING];
+      const got = await this.ask(url, filters, { slot, carry: true }).catch(() => {
+        this.status.set(url, 'failed');
+        return undefined;
+      });
+      for (const ev of got?.events ?? []) for (const s of subs) s.deliver(ev, url);
+    } catch {
+      /* (a filter too large for one request: nothing sent) */
+    } finally {
+      this.ticking = false;
+    }
+  }
+
   /**
    * As RelayPool.query. An answer holds what fits one answer size (newest
    * first): `more` says some relay left events out. `pages` asks again for
-   * older ones (until) that many times at most: only for reads whose answer is
+   * older ones (from after the last) that many times at most: only for reads whose answer is
    * the same for everyone (a listing), as how many pages a read takes shows
-   * how many events matched.
+   * how many events matched. The page's poll starts again from here.
    */
   override async query(filters: Filter[], timeoutMs = 4000, opts: { pages?: number } = {}): Promise<QueryResult> {
+    this.anchor();
     const byId = new Map<string, NostrEvent>();
     const seenOn = new Map<string, string[]>();
     const errors = new Map<string, string>();
@@ -321,19 +685,10 @@ export class ObliviousRelayPool extends RelayPool {
           return;
         }
         try {
-          let asked = filters;
-          for (let page = 1; ; page++) {
-            const got = await this.ask(url, asked);
-            for (const ev of got.events) add(ev, url);
-            if (got.error) errors.set(url, got.error);
-            if (!got.more) break;
-            if (page >= (opts.pages ?? 1) || !got.events.length) {
-              more = true;
-              break;
-            }
-            const until = Math.min(...got.events.map((e) => e.created_at));
-            asked = filters.map((f) => ({ ...f, until }));
-          }
+          const got = await this.paged(url, filters, opts.pages ?? 1);
+          for (const ev of got.events) add(ev, url);
+          if (got.error) errors.set(url, got.error);
+          if (got.more) more = true;
         } catch (e) {
           this.status.set(url, 'failed');
           errors.set(url, (e as Error).message);
@@ -347,8 +702,10 @@ export class ObliviousRelayPool extends RelayPool {
   /**
    * As RelayPool.publish, but held: the gateway sends the event to the relay
    * a random time later (holdRange), and answers at once ("held …"); a refusal
-   * by the relay after that is not seen here. With a subscription polling,
-   * the post goes with its next poll (no request of its own); else alone, now.
+   * by the relay after that is not seen here. It goes with the next request
+   * to the relay's gateway (the page's poll, or a read it fits beside): no
+   * request of its own. Only before this pool has read anything (no page's
+   * poll yet) does it go alone, now.
    */
   override async publish(ev: NostrEvent, timeoutMs = 4000): Promise<Map<string, { ok: boolean; message: string }>> {
     const out = new Map<string, { ok: boolean; message: string }>();
@@ -358,7 +715,9 @@ export class ObliviousRelayPool extends RelayPool {
         if (r.via === 'none') return void out.set(url, { ok: false, message: r.reason });
         if (r.via === 'websocket') return void out.set(url, (await this.socketPool(url).publish(ev, timeoutMs)).get(url) ?? { ok: false, message: 'no answer' });
         const hold = this.holdMs();
-        if (this.polls.size) {
+        // (The page closed while its relay's route was looked up: alone, it would name its poster.)
+        if (this.closed) return void out.set(url, { ok: false, message: NOT_SENT });
+        if (this.anchors) {
           out.set(url, await new Promise((done) => this.riding.set(url, [...(this.riding.get(url) ?? []), { ev, hold, done }])));
           return;
         }
@@ -370,7 +729,7 @@ export class ObliviousRelayPool extends RelayPool {
 
   private async postAlone(url: string, p: Post, timeoutMs = 4000): Promise<{ ok: boolean; message: string }> {
     try {
-      const got = postResult(await this.exchange(url, { event: p.ev, hold: p.hold }, timeoutMs + 6000));
+      const got = postResult(await this.exchange(url, { event: p.ev, hold: p.hold }, { kind: 'alone' }, timeoutMs + 6000));
       this.status.set(url, 'via OHTTP');
       p.done(got);
       return got;
@@ -381,68 +740,53 @@ export class ObliviousRelayPool extends RelayPool {
     }
   }
 
-  /** Posts still waiting when the last poll stops go alone, now (with the page's going, not on their own). */
-  private flushRiding() {
-    for (const [url, posts] of this.riding) for (const p of posts) void this.postAlone(url, p);
-    this.riding.clear();
-  }
-
   /**
-   * Polling in place of a live subscription: the same filters now, then every
-   * NOSTR_POLL_MS until stopped; each event is passed on once. (Relays reached
-   * over WebSocket get a live subscription.) A poll still unanswered when the
-   * next is due is not doubled: that one is skipped. A post waiting for this
-   * relay goes with the poll.
+   * Polling in place of a live subscription: a first round now (every relay,
+   * a full answer, paged as a listing), then the page's poll asks for these
+   * filters too, its rhythm started again from now; each event is passed on
+   * once. (Relays reached over WebSocket get a live subscription.) Stopping it
+   * leaves the page's poll asking for the rest, or NOTHING.
    */
   override subscribe(filters: Filter[], onEvent: (ev: NostrEvent, relay: string) => void): () => void {
     const seen = new Set<string>();
-    const live = new Map<string, () => void>();
-    let stopped = false;
-    let busy = false;
-    const poll = async () => {
-      if (stopped || busy) return;
-      busy = true;
-      try {
-        await Promise.all(
-          this.urls.map(async (url) => {
-            const r = await this.routeOf(url);
-            if (stopped || r.via === 'none') return;
-            if (r.via === 'websocket') {
-              if (!live.has(url)) live.set(url, this.socketPool(url).subscribe(filters, (ev, relay) => (seen.has(ev.id) ? undefined : (seen.add(ev.id), onEvent(ev, relay)))));
-              return;
-            }
-            const got = await this.ask(url, filters, this.riding.get(url)?.shift()).catch(() => {
-              this.status.set(url, 'failed');
-              return undefined;
-            });
-            if (stopped) return;
-            for (const ev of got?.events ?? []) {
-              if (seen.has(ev.id)) continue;
-              seen.add(ev.id);
-              onEvent(ev, url);
-            }
-          }),
-        );
-      } finally {
-        busy = false;
-      }
+    const sub: Sub = {
+      filters,
+      live: new Map(),
+      deliver: (ev, relay) => {
+        if (!this.subs.has(sub) || seen.has(ev.id) || !filters.some((f) => matchFilter(f, ev))) return;
+        seen.add(ev.id);
+        onEvent(ev, relay);
+      },
     };
-    void poll();
-    const timer = setInterval(() => void poll(), this.o.pollMs ?? NOSTR_POLL_MS);
-    const stop = () => {
-      if (stopped) return;
-      stopped = true;
-      clearInterval(timer);
-      for (const f of live.values()) f();
-      this.polls.delete(stop);
-      if (!this.polls.size) this.flushRiding();
+    if (this.closed) return () => undefined;
+    this.subs.add(sub);
+    this.anchor();
+    this.readInfo();
+    void Promise.all(
+      this.urls.map(async (url) => {
+        const r = await this.routeOf(url);
+        if (!this.subs.has(sub) || r.via === 'none') return;
+        if (r.via === 'websocket') return void sub.live.set(url, this.socketPool(url).subscribe(filters, sub.deliver));
+        await this.paged(url, filters, SUBSCRIBE_PAGES, (events) => {
+          for (const ev of events) sub.deliver(ev, url);
+        }).catch(() => this.status.set(url, 'failed'));
+      }),
+    );
+    return () => {
+      if (!this.subs.delete(sub)) return;
+      for (const f of sub.live.values()) f();
     };
-    this.polls.add(stop);
-    return stop;
   }
 
+  /** Stops the page's poll; posts still waiting are not sent (alone, they would name their poster). */
   override close() {
-    for (const stop of [...this.polls]) stop();
+    this.closed = true;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    for (const s of this.subs) for (const f of s.live.values()) f();
+    this.subs.clear();
+    for (const posts of this.riding.values()) for (const p of posts) p.done({ ok: false, message: NOT_SENT });
+    this.riding.clear();
     for (const p of this.viaSocket.values()) p.close();
     this.viaSocket.clear();
   }
