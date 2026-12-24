@@ -51,7 +51,7 @@ import {
   splitRecords, treeLevels,
   type BuiltIndex, type DocRecord, type Entry, type Header, type Manifest, type Piece, type RecordKey,
 } from '../src/tube/dsearch/index.ts';
-import { evaluate, fillAnswer, knowledge, type AnswerSource, type LookupAnswer, type TermKnowledge } from '../src/tube/dsearch/answer.ts';
+import { evaluate, fillAnswer, knowledge, replayAnswer, type AnswerSource, type LookupAnswer, type Received, type TermKnowledge } from '../src/tube/dsearch/answer.ts';
 import type { VideoInfo } from '../src/tube/nostr.ts';
 import { synthCatalogue, rng } from './lib/dsearch-synth.ts';
 import { bucketCandidates, docShardSignature } from '../src/tube/dsearch/inference.ts';
@@ -328,8 +328,32 @@ function proves(view: IndexView, q: ReturnType<typeof parseQuery>, out: LookupAn
  * class the answer before had (whole entries and the top documents, padded
  * to a power of two of at least 16 KiB), computed from the same index.
  */
+/** A source that keeps what the fill took: what a client would receive, for timing its replay. */
+function recording(src: AnswerSource) {
+  const got: Received = { headers: new Map(), pieces: new Map(), docs: new Map() };
+  const rec: AnswerSource = {
+    header: async (t, k) => {
+      const h = await src.header(t, k);
+      if (!got.headers.has(t)) got.headers.set(t, []);
+      got.headers.get(t)![k] = h;
+      return h;
+    },
+    piece: async (t, k, part) => {
+      const p = await src.piece(t, k, part);
+      got.pieces.set(`${k} ${t} ${part}`, p);
+      return p;
+    },
+    doc: async (slot) => {
+      const d = await src.doc(slot);
+      if (d) got.docs.set(slot, d);
+      return d;
+    },
+  };
+  return { rec, got };
+}
+
 async function answers(index: BuiltIndex, queries: string[], sizes: number[], limit = 20) {
-  const rows: { query: string; before: number; at: { answer: number; proven: number; complete: boolean; shown: number; pieces: number; docs: number; ms: number; over?: boolean }[] }[] = [];
+  const rows: { query: string; before: number; at: { answer: number; proven: number; complete: boolean; shown: number; pieces: number; docs: number; ms: number; replayMs: number; unused?: number; over?: boolean }[] }[] = [];
   const views = sizes.map((answer) => new IndexView({ ...index.manifest, answer }));
   // One source for every answer, its shards cached as a node's are (the views differ only in answer size).
   const src = offlineSource(index, views[0]!);
@@ -364,15 +388,25 @@ async function answers(index: BuiltIndex, queries: string[], sizes: number[], li
     for (const no of docsNeeded(candidates(q.terms, entries), limit, q.terms.length > 1)) before += JSON.stringify((await src0.doc(no))!.answer).length + 1;
     const row = { query, before: Math.max(16384, 2 ** Math.ceil(Math.log2(before))), at: [] as (typeof rows)[number]['at'] };
     for (const view of views) {
+      const words = q.terms.map((x) => ({ t: x.t, tagOnly: x.tagOnly }));
+      const loose = q.phrase !== q.terms.map((x) => x.t).join(' ');
+      const { rec, got } = recording(src);
       const t0 = performance.now();
-      const { out } = await fillAnswer(view, q.terms.map((x) => ({ t: x.t, tagOnly: x.tagOnly })), limit, src, { loose: q.phrase !== q.terms.map((x) => x.t).join(' ') });
+      const { out } = await fillAnswer(view, words, limit, rec, { loose });
       const ms = performance.now() - t0;
       if (out.over) {
-        row.at.push({ answer: view.m.answer, proven: 0, complete: false, shown: 0, pieces: 0, docs: 0, ms, over: true });
+        row.at.push({ answer: view.m.answer, proven: 0, complete: false, shown: 0, pieces: 0, docs: 0, ms, replayMs: 0, over: true });
         continue;
       }
+      // The client's check of the whole answer: the same fill, over what was sent (its proofs not counted).
+      const t1 = performance.now();
+      const replay = await replayAnswer(view, words, limit, got, { loose });
+      const replayMs = performance.now() - t1;
+      if (!('json' in replay) || replay.json !== JSON.stringify(out)) throw new Error(`"${query}": the replay does not give the answer`);
       const ev = proves(view, q, out, limit);
-      row.at.push({ answer: view.m.answer, proven: ev.proven, complete: ev.complete, shown: Math.min(limit, ev.results.length), pieces: out.pieces.length, docs: out.docs.length, ms });
+      // Not complete: the answer was full, up to what the next item might take.
+      const unused = ev.complete ? undefined : (view.m.answer - Buffer.byteLength(JSON.stringify(out))) / view.m.answer;
+      row.at.push({ answer: view.m.answer, proven: ev.proven, complete: ev.complete, shown: Math.min(limit, ev.results.length), pieces: out.pieces.length, docs: out.docs.length, ms, replayMs, unused });
     }
     rows.push(row);
   }
@@ -386,6 +420,9 @@ async function answers(index: BuiltIndex, queries: string[], sizes: number[], li
       /** Of the results shown, the share proven to be the top ones. */
       provenShare: at.reduce((t, x) => t + x.proven, 0) / Math.max(1, at.reduce((t, x) => t + x.shown, 0)),
       fillMs: { p50: med(at.map((x) => x.ms)), p90: pct(at.map((x) => x.ms), 90), max: Math.max(...at.map((x) => x.ms)) },
+      replayMs: { p50: med(at.map((x) => x.replayMs)), p90: pct(at.map((x) => x.replayMs), 90), max: Math.max(...at.map((x) => x.replayMs)) },
+      /** Of answers not complete, the share left unused at the end (what stopping at an item's largest possible size costs). */
+      unused: ((u) => ({ n: u.length, p50: u.length ? med(u) : 0, max: u.length ? Math.max(...u) : 0 }))(at.flatMap((x) => (x.unused === undefined ? [] : [x.unused]))),
       pieces: { p50: med(at.map((x) => x.pieces)), max: Math.max(...at.map((x) => x.pieces)) },
     };
   });

@@ -36,9 +36,9 @@
  *   hosts are paid to keep (src/tube/storage.ts: a Merkle root over 4 KiB
  *   chunks).
  * - The **manifest** lists every segment (its slots, and every shard's
- *   hash, root, size and place), every pack, which copies are dead (edited
- *   or removed since), the piece size and the one size of every 'query'
- *   answer. Its sha256 is what the publisher signs, in a
+ *   hash, root, size, place and largest record), every pack, which copies
+ *   are dead (edited or removed since), the piece size and the one size of
+ *   every 'query' answer. Its sha256 is what the publisher signs, in a
  *   Nostr event (kind 30069, below). Everything else is checked against it.
  */
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -52,7 +52,7 @@ import { merkleRoot } from '../../lib/merkle.ts';
 export const KIND_INDEX = 30069;
 /** pay-per-key (non-standard), replaceable per node: "I serve these indexes, at these prices", with its OHTTP gateway keys. */
 export const KIND_SEARCH_NODE = 10069;
-export const TOKENIZER = 'ppk-tokens-1';
+export const TOKENIZER = 'ppk-tokens-2';
 /**
  * Packs are at most this large by default: half of one OHTTP message (16 MiB,
  * src/lib/ohttp.ts), so a full copy can be fetched through the relay, pack by
@@ -174,6 +174,14 @@ export const DEFAULT_PIECE_BYTES = 4096;
  * docs/DISTRIBUTED_SEARCH.md measures what each size proves.
  */
 export const DEFAULT_ANSWER_BYTES = 256 * 1024;
+/**
+ * The longest word (in UTF-16 units) indexed whole, and the longest prefix: a
+ * longer word is indexed by its prefixes up to this length only. A 'query'
+ * looks up no longer word (src/tube/dsearch/node.ts refuses one). Without
+ * it, one creator's very long word would add a key of every length up to
+ * its own, and one over a piece long could not be stored at all.
+ */
+export const MAX_TERM = 100;
 
 /**
  * Every record of a term shard has a key, (term, part): part 0 is the term's
@@ -352,6 +360,8 @@ export function termRecords(term: string, postings: Uint8Array, count: number, p
       g.push(p.bits[x]!);
       prev = d;
     });
+    // (Only a term longer than MAX_TERM, or pieces smaller than about 500 bytes, could break this.)
+    if (g.length > pieceBytes) throw new Error(`a piece of "${term}" is ${g.length} bytes, more than a piece (${pieceBytes}): build with larger pieces`);
     out.push(g.done());
   });
   return out;
@@ -491,8 +501,13 @@ export function fieldsOf(v: Pick<VideoInfo, 'title' | 'hashtags' | 'summary'>, n
 
 // ------------------------------------------------------------------ the manifest and the signed commitment
 
-/** A shard: [sha256 of its file, Merkle root of its records, records, bytes, pack, offset in the pack]. */
-export type ShardRef = [sha: string, root: string, count: number, size: number, pack: number, offset: number];
+/**
+ * A shard: [sha256 of its file, Merkle root of its records, records, bytes,
+ * pack, offset in the pack, its largest record]. From the largest, a 'query'
+ * answer is filled knowing, before fetching a record, whether it fits
+ * (src/tube/dsearch/answer.ts), and the client checks the same.
+ */
+export type ShardRef = [sha: string, root: string, count: number, size: number, pack: number, offset: number, largest: number];
 
 /**
  * A segment: the documents one version of the index added (or several
@@ -530,8 +545,6 @@ export interface Manifest {
   piece: number;
   /** Every 'query' answer for this index is exactly this many bytes, whatever was asked. */
   answer: number;
-  /** The largest document record (an upper bound): what a node that leaves out a document must lack room for. */
-  maxDoc: number;
   /** Oldest first. */
   segments: Segment[];
   /** Copies no longer live: [segment, slot], replaced in a newer segment, or removed. */
@@ -729,8 +742,6 @@ export interface BuiltIndex {
 /** One segment being built: documents added in slot order, relative to its lowest slot. */
 class SegmentBuilder {
   private readonly postings = new Map<string, { g: Growable; last: number; n: number }>();
-  /** The largest document record. */
-  maxDoc = 0;
   private readonly docRecords: Uint8Array[] = [];
   readonly docShardFiles: Uint8Array[] = [];
   readonly ids: string[] = [];
@@ -755,8 +766,9 @@ class SegmentBuilder {
     const or = (s: string, b: number) => mine.set(s, (mine.get(s) ?? 0) | b);
     for (let f = 0; f < 4; f++) {
       for (const w of fields[f]!) {
-        or(w, (1 << f) | (w.length >= 2 ? 1 << (f + PREFIX) : 0));
-        for (let k = Math.max(2, this.minPrefix); k < w.length; k++) {
+        // A word longer than MAX_TERM: its prefixes up to that length only.
+        if (w.length <= MAX_TERM) or(w, (1 << f) | (w.length >= 2 ? 1 << (f + PREFIX) : 0));
+        for (let k = Math.max(2, this.minPrefix); k < Math.min(w.length, MAX_TERM + 1); k++) {
           const s = w.slice(0, k);
           if (/[\ud800-\udbff]$/.test(s)) continue; // never ends inside a character
           or(s, 1 << (f + PREFIX));
@@ -771,9 +783,7 @@ class SegmentBuilder {
       p.last = rel;
       p.n++;
     }
-    const rec = encodeDoc({ e: v.event, n: name });
-    if (rec.length > this.maxDoc) this.maxDoc = rec.length;
-    this.docRecords.push(rec);
+    this.docRecords.push(encodeDoc({ e: v.event, n: name }));
     if (this.docRecords.length === this.docsPerShard) this.flushDocs();
   }
 
@@ -798,18 +808,19 @@ class SegmentBuilder {
     const byShard: { term: string; recs: Uint8Array[] }[][] = Array.from({ length: S }, () => []);
     for (const e of entries) byShard[shardOf(e.term, S)]!.push(e);
     const termShards: Uint8Array[] = [];
-    const termMeta: [string, number][] = [];
+    const termMeta: ShardMeta[] = [];
+    const largest = (recs: Uint8Array[]) => recs.reduce((x, r) => Math.max(x, r.length), 0);
     for (const list of byShard) {
       // Sorted by key: by term, a term's header then its pieces.
       list.sort((a, b) => (a.term < b.term ? -1 : a.term > b.term ? 1 : 0));
       const recs = list.flatMap((e) => e.recs);
       termShards.push(joinRecords(recs));
-      termMeta.push([treeRoot(treeLevels(recs)), recs.length]);
+      termMeta.push([treeRoot(treeLevels(recs)), recs.length, largest(recs)]);
     }
     const docShards = this.docShardFiles;
-    const docMeta: [string, number][] = docShards.map((f) => {
+    const docMeta: ShardMeta[] = docShards.map((f) => {
       const recs = splitRecords(f);
-      return [treeRoot(treeLevels(recs)), recs.length];
+      return [treeRoot(treeLevels(recs)), recs.length, largest(recs)];
     });
     const runs: [number, number][] = [];
     for (const r of this.rels) {
@@ -817,7 +828,7 @@ class SegmentBuilder {
       if (last && last[0] + last[1] === lo + r) last[1]++;
       else runs.push([lo + r, 1]);
     }
-    return { lo, runs, docs: this.ids.length, terms: entries.length, termShards, termMeta, docShards, docMeta, ids: this.ids, maxDoc: this.maxDoc };
+    return { lo, runs, docs: this.ids.length, terms: entries.length, termShards, termMeta, docShards, docMeta, ids: this.ids };
   }
 }
 
@@ -828,13 +839,13 @@ interface SegmentData {
   docs: number;
   terms: number;
   termShards: Uint8Array[];
-  /** [Merkle root, records] per shard. */
-  termMeta: [string, number][];
+  termMeta: ShardMeta[];
   docShards: Uint8Array[];
-  docMeta: [string, number][];
+  docMeta: ShardMeta[];
   ids: string[];
-  maxDoc: number;
 }
+/** A shard's Merkle root, its records, and its largest record. */
+type ShardMeta = [root: string, count: number, largest: number];
 
 /** A segment of the version before, kept as it is: its manifest entry, its shards, its packs. */
 interface KeptSegment {
@@ -986,7 +997,7 @@ export class IndexBuilder {
           packs.push(x.bytes);
           packEntries.push(x.entry);
         }
-        const re = (r: ShardRef): ShardRef => [r[0], r[1], r[2], r[3], renum.get(r[4])!, r[5]];
+        const re = (r: ShardRef): ShardRef => [r[0], r[1], r[2], r[3], renum.get(r[4])!, r[5], r[6]];
         segments.push({ ...p.seg, termShards: p.seg.termShards.map(re), docShards: p.seg.docShards.map(re) });
         files.push(p.files);
         ids.push(p.files.ids ?? p.files.docShards.flatMap((f) => splitRecords(f).map((r) => decodeDoc(r).e.id)));
@@ -1010,8 +1021,9 @@ export class IndexBuilder {
         curSize += f.length;
         return at;
       };
-      const termShards: ShardRef[] = p.termShards.map((f, i) => [sha256Hex(f), p.termMeta[i]![0], p.termMeta[i]![1], f.length, ...place(f)]);
-      const docShards: ShardRef[] = p.docShards.map((f, i) => [sha256Hex(f), p.docMeta[i]![0], p.docMeta[i]![1], f.length, ...place(f)]);
+      const ref = (f: Uint8Array, x: ShardMeta): ShardRef => [sha256Hex(f), x[0], x[1], f.length, ...place(f), x[2]];
+      const termShards: ShardRef[] = p.termShards.map((f, i) => ref(f, p.termMeta[i]!));
+      const docShards: ShardRef[] = p.docShards.map((f, i) => ref(f, p.docMeta[i]!));
       flush();
       segments.push({ lo: p.lo, runs: p.runs, docs: p.docs, terms: p.terms, termShards, docShards, sources: sha256Hex(enc.encode([...p.ids].sort().join(','))) });
       files.push({ termShards: p.termShards, docShards: p.docShards, ids: p.ids });
@@ -1031,8 +1043,6 @@ export class IndexBuilder {
       docsPerShard: this.docsPerShard,
       piece: this.pieceBytes,
       answer: this.o.answerBytes ?? this.o.previous?.manifest.answer ?? DEFAULT_ANSWER_BYTES,
-      // A bound (kept across versions; a merge does not lower it).
-      maxDoc: segs.reduce((x, p) => Math.max(x, 'files' in p ? 0 : p.maxDoc), this.o.previous?.manifest.maxDoc ?? 0),
       segments,
       dead: dead.sort((a, b) => a[0] - b[0] || a[1] - b[1]),
       packs: packEntries,

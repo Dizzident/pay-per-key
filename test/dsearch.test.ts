@@ -128,12 +128,14 @@ describe('distributed search: integrity (needs a local test mint)', { skip: !up 
     });
   }
 
-  it('a node that reorders results changes nothing (the client ranks)', async () => {
+  it('a node that reorders its answer is caught: there is one right answer, in one order (the client ranks anyway)', async () => {
     const shuffler = await node('reorder', { kind: 'reorder' });
-    const honest = nodes.find((n) => n.url !== shuffler.url && !offers.get(n)!.name.startsWith('liar'))!;
-    const a = await client('query', [shuffler]).search('fractal');
+    const honest = await node('honest-for-reorder');
     const b = await client('query', [honest]).search('fractal');
+    assert.ok(b.hits.length >= 2, 'an answer with several documents');
+    const a = await client('query', [shuffler, honest]).search('fractal');
     assert.deepEqual(a.hits.map((h) => h.v.address), b.hits.map((h) => h.v.address));
+    assert.deepEqual(a.caught.map((x) => x.node), [shuffler.url], JSON.stringify(a.caught));
   });
 
   it("a publisher whose index disagrees with the signed events is refused", async () => {

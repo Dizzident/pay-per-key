@@ -44,10 +44,10 @@ import { pinTags } from '../../lib/ohttp.ts';
 import { pubkeyOf, sign, type NostrEvent, type RelayPool } from '../nostr.ts';
 import { startStorage } from '../storage.ts';
 import {
-  IndexView, KIND_SEARCH_NODE, compareKeys, decodeHeader, decodePiece, manifestBytes, parseIndexEvent, pathOf, recordKey, sha256Hex, shardOf, splitRecords, treeLevels,
+  IndexView, KIND_SEARCH_NODE, MAX_TERM, compareKeys, decodeHeader, decodePiece, manifestBytes, parseIndexEvent, pathOf, recordKey, sha256Hex, shardOf, splitRecords, treeLevels,
   type DocRecord, type Manifest, type QueryTerm, type RecordKey, type ShardRef, decodeDoc,
 } from './index.ts';
-import { fillAnswer, type AnswerSource, type RecordProof, type TermAnswer } from './answer.ts';
+import { MAX_RESULTS, MAX_WORDS, fillAnswer, type AnswerSource, type RecordProof, type TermAnswer } from './answer.ts';
 
 /** A proof that record `index` of a shard is `rec` (base64). */
 export type { DocAnswer, LookupAnswer, PieceAnswer, RecordProof, TermAnswer } from './answer.ts';
@@ -97,9 +97,11 @@ export interface SearchNodeOptions {
   misbehave?: Misbehaviour;
   /**
    * Every 'query' answer leaves no sooner than this many milliseconds after
-   * its request arrived (default DEFAULT_ANSWER_MS): the relay, which knows
-   * the searcher's address, sees when the answer leaves, and a node takes
-   * longer to fill an answer for very common words.
+   * it was paid for (default DEFAULT_ANSWER_MS): the relay, which knows the
+   * searcher's address, sees when the answer leaves, and a node takes longer
+   * to fill an answer for very common words. From the payment, not the
+   * request's arrival, so a slow mint does not use the time up. A refused
+   * request (no payment taken) is held as long from its arrival.
    */
   answerMs?: number;
   /** TEST ONLY: everything the node's handler received (path, headers, body), to check what it learns. */
@@ -374,22 +376,38 @@ export async function startSearchNode(o: SearchNodeOptions) {
     if (o.misbehave?.kind === 'stale' && served.has(o.misbehave.manifestSha)) s = served.get(o.misbehave.manifestSha)!;
 
     if (what === 'lookup' && req.method === 'POST') {
+      // Whatever is answered (an answer, a refusal, an error) is the index's one answer size, and
+      // leaves no sooner than answerMs after the payment (a refusal: after it arrived).
+      const hold = async (from: number) => {
+        // (Again until it is so: a timer can fire up to a millisecond early.)
+        for (let wait: number; (wait = (o.answerMs ?? DEFAULT_ANSWER_MS) - (performance.now() - from)) > 0; ) await new Promise((r) => setTimeout(r, Math.ceil(wait)));
+      };
+      const size = s.manifest.answer;
       const arrived = performance.now();
       let body: { terms: string[]; words?: [string, boolean][]; limit?: number; loose?: boolean };
       try {
         body = JSON.parse(await readBody(req, 64 << 10)) as typeof body;
-        if (!Array.isArray(body.terms) || body.terms.length > 32 || body.terms.some((t) => typeof t !== 'string' || t.length > 100)) throw new Error();
-        if (body.words !== undefined && (!Array.isArray(body.words) || body.words.length > 32 || body.words.some((w) => !Array.isArray(w) || typeof w[0] !== 'string' || !body.terms.includes(w[0]) || typeof w[1] !== 'boolean'))) throw new Error();
+        if (!Array.isArray(body.terms) || body.terms.length > MAX_WORDS || body.terms.some((t) => typeof t !== 'string' || t.length > MAX_TERM)) throw new Error();
+        if (body.words !== undefined && (!Array.isArray(body.words) || body.words.length > MAX_WORDS || body.words.some((w) => !Array.isArray(w) || typeof w[0] !== 'string' || !body.terms.includes(w[0]) || typeof w[1] !== 'boolean'))) throw new Error();
+        if (body.limit !== undefined && !Number.isSafeInteger(body.limit)) throw new Error();
       } catch {
-        return send(400, 'expected {"terms": [up to 32 words], "words"?: [[word, tag only], …], "limit"?}');
+        await hold(arrived);
+        return send(400, pad(`expected {"terms": [up to ${MAX_WORDS} words of up to ${MAX_TERM} letters], "words"?: [[word, tag only], …], "limit"?}`, size));
       }
       const paid = await takePayment(req, o.prices.lookup);
       if (paid) return send(...paid);
+      // From here: the mint has been and gone, so how long it took does not use the hold up.
+      const at = performance.now();
       stats.lookups++;
       const words = body.words?.length ? body.words.map(([t, tagOnly]) => ({ t, tagOnly })) : body.terms.map((t) => ({ t, tagOnly: false }));
-      const answer = await answerQuery(s, words, Math.min(100, Math.max(1, body.limit ?? 20)), body.loose === true);
-      const wait = (o.answerMs ?? DEFAULT_ANSWER_MS) - (performance.now() - arrived);
-      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+      let answer: string;
+      try {
+        answer = await answerQuery(s, words, Math.min(MAX_RESULTS, Math.max(1, body.limit ?? 20)), body.loose === true);
+      } catch (e) {
+        await hold(at);
+        return send(500, pad((e as Error).message.slice(0, 200), size));
+      }
+      await hold(at);
       return send(200, answer, json);
     }
     if (m[3] && req.method === 'GET') {
@@ -540,9 +558,9 @@ export async function startSearchNode(o: SearchNodeOptions) {
 }
 
 /**
- * The time every 'query' answer takes, at least (SearchNodeOptions.answerMs):
- * above what nearly every answer takes to fill and pay for, measured by
- * scripts/bench-dsearch.ts (docs/DISTRIBUTED_SEARCH.md).
+ * The time every 'query' answer takes after it is paid for, at least
+ * (SearchNodeOptions.answerMs): above what nearly every answer takes to
+ * fill, measured by scripts/bench-dsearch.ts (docs/DISTRIBUTED_SEARCH.md).
  */
 export const DEFAULT_ANSWER_MS = 250;
 
