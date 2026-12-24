@@ -26,12 +26,12 @@
  */
 import { verifyEvent } from 'nostr-tools/pure';
 import { parseVideo, type NostrEvent } from '../nostr.ts';
-import type { ViewerWallet } from '../../lib/viewer-wallet.ts';
+import type { TakeBack } from '../../lib/viewer-wallet.ts';
 import {
-  IndexView, IntegrityError, KIND_SEARCH_NODE, MAX_TERM, candidates, decodeDoc, decodeHeader, decodePiece, docBits, docsNeeded, entryTerm, fieldsOf, findEntry, manifestBytes, parseQuery, pieceFits, rank, recordKey, sha256Hex, shardOf, slotEntry, splitRecords, verifyRecord,
+  IndexView, IntegrityError, KIND_SEARCH_NODE, MANIFEST_V, MAX_TERM, TOKENIZER, candidates, decodeDoc, decodeHeader, decodePiece, docBits, docsNeeded, entryTerm, fieldsOf, findEntry, manifestBytes, parseQuery, pieceFits, rank, recordKey, sha256Hex, shardOf, slotEntry, splitRecords, verifyRecord,
   type DocRecord, type Entry, type Header, type IndexCommitment, type Manifest, type Piece, type QueryTerm, type RankedHit, type ShardRef,
 } from './index.ts';
-import { MAX_RESULTS, MAX_WORDS, canonical, evaluate, knowledge, replayAnswer, replayOver, type Received, type TermKnowledge } from './answer.ts';
+import { LOOKUP_BYTES, MAX_RESULTS, MAX_WORDS, canonical, evaluate, knowledge, replayAnswer, replayOver, type Received, type TermKnowledge } from './answer.ts';
 import type { DocAnswer, LookupAnswer, RecordProof, TermAnswer } from './node.ts';
 import type { Router } from './routes.ts';
 
@@ -108,12 +108,30 @@ export function fullOffer(m: Manifest, store?: PackStore): { label: string; byte
   };
 }
 
+/**
+ * What the client pays with: ViewerWallet, or anything that pays the same way. `takeBack` tells why
+ * a token could not be taken back (without it, `refund`'s false is taken as "spent"); `mintUrl` and
+ * `unit`, where its tokens can be spent (without them, every node is taken to take them).
+ */
+export interface SearchWallet {
+  pay(amount: number): Promise<{ token: string; cost: number; refund: () => Promise<boolean>; takeBack?: () => Promise<TakeBack> }>;
+  readonly mintUrl?: string;
+  readonly unit?: string;
+}
+
+/** A node that turned a paid request away (refused it, or did not answer) is asked after the others for this long, doubling each time, to at most 64 times as long (32 minutes). */
+export const TURNED_AWAY_MS = 30_000;
+/** A token whose take-back the mint could not settle is tried again after these delays (then left: with a stored wallet, to "Take it back"). */
+export const TAKE_BACK_AGAIN_MS = [2_000, 10_000, 30_000, 60_000, 120_000];
+
+const sameMint = (a: string, b: string) => a.trim().replace(/\/+$/, '') === b.trim().replace(/\/+$/, '');
+
 export interface ClientOptions {
   /** The index to search: the newest commitment from a publisher the viewer (or site) trusts. */
   commitment: IndexCommitment;
   nodes: NodeOffer[];
-  /** Pays each request with a fresh token. */
-  wallet: Pick<ViewerWallet, 'pay'>;
+  /** Pays each request with a fresh token (a ViewerWallet). */
+  wallet: SearchWallet;
   mode: Mode;
   /** The fetch to reach nodes with: in the app, OHTTP through a relay. */
   fetch?: typeof fetch;
@@ -155,16 +173,7 @@ const b64 = (b: Uint8Array) => {
   return btoa(s);
 };
 const utf8 = new TextEncoder();
-/**
- * Every lookup's body, in bytes: room for the longest the client sends (MAX_WORDS words of MAX_TERM
- * letters, as terms and again as words, each letter at most 3 bytes in UTF-8: a pair of UTF-16 units
- * is 4), rounded up to a KiB. 20 KiB, against 256 KiB for the answer.
- */
-export const LOOKUP_BYTES = (() => {
-  const w = '\uffff'.repeat(MAX_TERM);
-  const most = utf8.encode(JSON.stringify({ terms: Array<string>(MAX_WORDS).fill(w), words: Array<[string, boolean]>(MAX_WORDS).fill([w, false]), limit: MAX_RESULTS, loose: true })).length;
-  return Math.ceil(most / 1024) * 1024;
-})();
+export { LOOKUP_BYTES };
 
 /** A node's answer checked: a record of a shard, proven against the shard's root in the signed manifest. */
 function provenRecord(ref: ShardRef, p: RecordProof | undefined): Uint8Array | undefined {
@@ -187,7 +196,10 @@ export class DSearchClient {
   manifest?: Manifest;
   private view?: IndexView;
   readonly flagged = new Map<string, string>();
-  readonly stats = { requests: 0, paid: 0, bytesUp: 0, bytesDown: 0 };
+  /** `aside`: tokens refused by a node whose take-back the mint could not settle yet, being tried again. */
+  readonly stats = { requests: 0, paid: 0, bytesUp: 0, bytesDown: 0, takenBack: 0, aside: 0 };
+  /** Nodes that turned a paid request away: asked after the others until `until` (per session, doubling). */
+  private readonly turnedAway = new Map<string, { until: number; times: number }>();
   private readonly f: typeof fetch;
   private holdings = new Map<string, Set<string>>();
   /** Shards held: the whole index, after a sync ('full'). */
@@ -204,9 +216,23 @@ export class DSearchClient {
   private get x() {
     return this.o.commitment.manifestSha;
   }
+  /**
+   * The nodes to ask, in order: those serving the index, not caught, and taking tokens of the
+   * wallet's mint and unit (another's would be refused, after the node had read the words); a node
+   * that turned a paid request away recently, after the others.
+   */
   private nodes() {
-    const ns = this.o.nodes.filter((n) => n.serves.includes(this.x) && !this.flagged.has(n.url));
-    return this.o.router ? this.o.router.order(ns) : ns;
+    const w = this.o.wallet;
+    const ns = this.o.nodes.filter((n) => n.serves.includes(this.x) && !this.flagged.has(n.url) && (w.mintUrl === undefined || sameMint(n.mint, w.mintUrl)) && (w.unit === undefined || n.unit === w.unit));
+    const ordered = this.o.router ? this.o.router.order(ns) : ns;
+    const now = Date.now();
+    const away = (n: NodeOffer) => (this.turnedAway.get(n.url)?.until ?? 0) > now;
+    return [...ordered.filter((n) => !away(n)), ...ordered.filter(away)];
+  }
+  private turnAway(node: string) {
+    const t = this.turnedAway.get(node) ?? { until: 0, times: 0 };
+    t.until = Date.now() + TURNED_AWAY_MS * 2 ** Math.min(t.times++, 6);
+    this.turnedAway.set(node, t);
   }
   /** How this search reaches node `n`: through the relay the router chose for it, or the one fetch given. */
   private via(n: NodeOffer): typeof fetch {
@@ -220,17 +246,20 @@ export class DSearchClient {
   }
 
   /**
-   * A paid request. Refused (not 2xx): the token is taken back; if it cannot be (the node redeemed
-   * it), the node is caught, or every search would pay it again.
+   * A paid request. Refused (not 2xx), or not answered: the node is asked after the others for a
+   * while (turnAway), and the token taken back. If the mint says another spent it (the node
+   * redeemed it) and the node refused, the node is caught, or every search would pay it again. If
+   * the mint cannot settle the take-back now (out of reach, or it cannot tell), the token is set
+   * aside and tried again (takeBackLater): not the node's doing.
    */
   private async request(node: NodeOffer, path: string, price: number, caught: { node: string; why: string }[], init: RequestInit = {}): Promise<Response> {
     const headers = new Headers(init.headers);
-    let refund: (() => Promise<boolean>) | undefined;
+    let takeBack: (() => Promise<TakeBack>) | undefined;
     let tokenLength = 0;
     if (price > 0) {
       const p = await this.o.wallet.pay(price);
       headers.set('X-Cashu', p.token);
-      refund = p.refund;
+      takeBack = p.takeBack ?? (() => p.refund().then((ok): TakeBack => (ok ? { back: p.cost } : { spent: true }), (e: Error): TakeBack => ({ unsure: e.message })));
       tokenLength = p.token.length;
       this.stats.paid += price;
     }
@@ -247,15 +276,66 @@ export class DSearchClient {
     }
     this.stats.requests++;
     this.stats.bytesUp += up;
-    const res = await this.via(node)(`${node.url}${path}`, { ...init, body, headers });
-    if (!res.ok && refund && (await refund().catch(() => false)) === false)
-      this.flag(node.url, `took the payment and refused the request (HTTP ${res.status}): the token could not be taken back`, caught);
+    let res: Response;
+    try {
+      res = await this.via(node)(`${node.url}${path}`, { ...init, body, headers });
+    } catch (e) {
+      // No answer: whether the node had the token cannot be told (the relay or the network may have lost its answer), so it is never caught for it.
+      this.turnAway(node.url);
+      if (takeBack) await this.settle(takeBack, undefined);
+      throw e;
+    }
+    if (!res.ok) {
+      this.turnAway(node.url);
+      if (takeBack && (await this.settle(takeBack, res.status)) === 'spent')
+        this.flag(node.url, `took the payment and refused the request (HTTP ${res.status}): the mint says the token is spent`, caught);
+    }
     return res;
   }
 
-  /** The manifest, from any node (free, the same for everyone), checked against the signed hash. */
+  /** A token turned away, taken back: 'spent' if the mint says another spent it; set aside and tried again if the mint could not settle it. */
+  private async settle(takeBack: () => Promise<TakeBack>, status: number | undefined): Promise<'back' | 'spent' | 'aside'> {
+    const r = await takeBack().catch((e: Error): TakeBack => ({ unsure: e.message }));
+    if ('back' in r) {
+      this.stats.takenBack++;
+      return 'back';
+    }
+    if ('spent' in r) return 'spent';
+    this.o.log?.(`a token${status ? ` refused (HTTP ${status})` : ''} could not be taken back now (${r.unsure}): set aside, tried again`);
+    this.takeBackLater(takeBack);
+    return 'aside';
+  }
+
+  /**
+   * A token whose take-back the mint could not settle: tried again a few times, apart from any
+   * search. Never then held against the node: a later "spent" may be the first take-back's own,
+   * carried out with its answer lost (a stored wallet then has it under "Take it back").
+   */
+  private takeBackLater(takeBack: () => Promise<TakeBack>) {
+    this.stats.aside++;
+    const attempt = (k: number) => {
+      const timer = setTimeout(() => {
+        void takeBack()
+          .catch((e: Error): TakeBack => ({ unsure: e.message }))
+          .then((r) => {
+            if ('unsure' in r && k + 1 < TAKE_BACK_AGAIN_MS.length) return attempt(k + 1);
+            this.stats.aside--;
+            if ('back' in r) this.stats.takenBack++;
+          });
+      }, TAKE_BACK_AGAIN_MS[k]);
+      (timer as { unref?: () => void }).unref?.();
+    };
+    attempt(0);
+  }
+
+  /**
+   * The manifest, from any node (free, the same for everyone), checked against the signed hash. Of
+   * another form or tokenizer (built by another version of this code), it is not read: its words
+   * would not be found, and the publisher blamed for it.
+   */
   async load(): Promise<Manifest> {
     if (this.manifest) return this.manifest;
+    let other: string | undefined;
     for (const n of this.nodes()) {
       try {
         const res = await this.via(n)(`${n.url}/dsearch/${this.x}/manifest`);
@@ -267,7 +347,11 @@ export class DSearchClient {
           continue;
         }
         const m = JSON.parse(new TextDecoder().decode(bytes)) as Manifest;
-        if (m.v !== 2 || sha256Hex(manifestBytes(m)) !== this.x) throw new Error('manifest does not round-trip');
+        if (m.v !== MANIFEST_V || m.tokenizer !== TOKENIZER) {
+          other = `the index was built by another version (manifest v${String(m.v)}, tokenizer ${String(m.tokenizer)}; this one reads v${MANIFEST_V}, ${TOKENIZER})`;
+          break;
+        }
+        if (sha256Hex(manifestBytes(m)) !== this.x) throw new Error('manifest does not round-trip');
         this.view = new IndexView(m);
         this.manifest = m;
         return m;
@@ -275,7 +359,7 @@ export class DSearchClient {
         /* next node */
       }
     }
-    throw new Error('no node served the index manifest');
+    throw new Error(other ?? 'no node served the index manifest');
   }
 
   /** Which packs a node holds (its info page: free, the same for everyone). */

@@ -23,7 +23,7 @@ import {
   type BuildOptions, type BuiltIndex, type Manifest,
 } from '../src/tube/dsearch/index.ts';
 import { fillAnswer, headerBound, type AnswerSource, type LookupAnswer, type RecordProof, type TermAnswer } from '../src/tube/dsearch/answer.ts';
-import { DSearchClient, parseNodeOffer, type NodeOffer } from '../src/tube/dsearch/client.ts';
+import { DSearchClient, LOOKUP_BYTES, parseNodeOffer, type NodeOffer } from '../src/tube/dsearch/client.ts';
 import { startSearchNode } from '../src/tube/dsearch/node.ts';
 import { IndexFunder } from '../src/tube/dsearch/funder.ts';
 import type { ChannelPayer } from '../src/lib/channel-payer.ts';
@@ -291,6 +291,9 @@ describe('review-dec2 search: a lookup whose payment the node refuses (needs a l
     // `if (paid) return send(...paid)` sends takePayment's refusals (402, 400: another mint, too
     // little, malformed, refused by the mint) at once and unpadded. The client pays any node with its
     // wallet's mint whatever the node's offer names (DSearchClient does not compare them).
+    // (Since review-dec3 7: of a lookup as a client sends it, LOOKUP_BYTES long and with a token. A
+    // request without a token, which no client sends, is refused at once, small:
+    // test/review-dec3-search.test.ts.)
     const root = await mkdtemp(join(tmpdir(), 'ppk-revdec2-pay-'));
     const cat = catalogue(60, 4);
     const built = buildIndex(cat.videos, cat.names, { termShardBytes: 4096, docsPerShard: 16, packBytes: 64 * 1024, createdAt: 1_760_300_000 } as BuildOptions);
@@ -306,9 +309,9 @@ describe('review-dec2 search: a lookup whose payment the node refuses (needs a l
       const other = getEncodedToken({ mint: 'http://other-mint.invalid', unit: 'sat', proofs: [{ id: '00ad268c4d1f5826', amount: 4 as unknown as Proof['amount'], secret: 'a'.repeat(64), C: `02${'11'.repeat(32)}` }] });
       const body = JSON.stringify({ terms: ['fractal'], words: [['fractal', false]], limit: 20 });
       const out: string[] = [];
-      for (const [label, headers] of [['token at another mint', { 'X-Cashu': other }], ['no token', {}]] as const) {
+      for (const [label, headers] of [['token at another mint', { 'X-Cashu': other }], ['token not decodable', { 'X-Cashu': 'cashuBnot-a-token' }]] as const) {
         const t0 = performance.now();
-        const res = await fetch(`${offer.url}/dsearch/${built.manifestSha}/lookup`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: body + ' '.repeat(2048 - body.length) });
+        const res = await fetch(`${offer.url}/dsearch/${built.manifestSha}/lookup`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: body + ' '.repeat(LOOKUP_BYTES - body.length) });
         const bytes = (await res.arrayBuffer()).byteLength;
         out.push(`${label}: ${res.status}, ${bytes} bytes after ${Math.round(performance.now() - t0)} ms`);
         if (!(bytes === built.manifest.answer && performance.now() - t0 >= 250)) continue;

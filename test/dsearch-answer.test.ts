@@ -195,7 +195,7 @@ describe("distributed search: one answer size for 'query' (needs a local test mi
     assert.ok(partial >= 1, `and very common words do not fit (${partial} partial)`);
   });
 
-  it("a search a node would refuse is not sent; a refusal is the one size, and leaves no sooner than an answer would", async () => {
+  it("a search a node would refuse is not sent; sent anyway (no client does), it is refused at once and small", async () => {
     const offer = await node('refuses');
     const c = client([offer]);
     await c.load();
@@ -207,8 +207,10 @@ describe("distributed search: one answer size for 'query' (needs a local test mi
       assert.equal(c.stats.requests, requests, `${q.slice(0, 30)}…: nothing sent`);
     }
     assert.equal(c.stats.paid, paid, 'nothing paid');
-    // Sent anyway (by another client): refused, at the answer's size and time.
-    const slow = await startSearchNode({ name: 'refuses-slowly', dir: join(root, 'refuses-slowly'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 1, pack: 1 }, storage: { pricePerGBMonth: 10, periodSec: 3600 }, ohttp: false, answerMs: 150 });
+    // Sent anyway (by another program): refused at once, small. No client sends it, so its padding
+    // would protect no one, and would give 256 KiB for a few bytes (review-dec3 7; before, 8241209
+    // padded and held it).
+    const slow = await startSearchNode({ name: 'refuses-slowly', dir: join(root, 'refuses-slowly'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, prices: { lookup: 1, pack: 1 }, storage: { pricePerGBMonth: 10, periodSec: 3600 }, ohttp: false, answerMs: 2000 });
     nodes.push(slow);
     await new IndexFunder({ payer: await ChannelPayer.load(wallet), index, event }).place(slow.url);
     for (const terms of [Array.from({ length: 33 }, (_, i) => `w${i}`), ['y'.repeat(MAX_TERM + 1)]]) {
@@ -217,7 +219,7 @@ describe("distributed search: one answer size for 'query' (needs a local test mi
       const body = new Uint8Array(await res.arrayBuffer());
       const ms = performance.now() - t0;
       assert.equal(res.status, 400);
-      assert.ok(body.length === ANSWER && ms >= 150, `a refusal of ${body.length} bytes after ${ms.toFixed(0)} ms (an answer: ${ANSWER} bytes, no sooner than 150 ms)`);
+      assert.ok(body.length < 1024 && ms < 2000, `a refusal of ${body.length} bytes after ${ms.toFixed(0)} ms (an answer: ${ANSWER} bytes, no sooner than 2000 ms)`);
     }
   });
 
