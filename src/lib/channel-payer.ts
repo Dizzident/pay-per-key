@@ -457,6 +457,22 @@ export class ChannelPayer {
     return fetch(url, { ...init, signal: AbortSignal.timeout(this.opts.timeoutMs ?? KEY_SERVER_TIMEOUT_MS) });
   }
 
+  /**
+   * Ask a receiver to close a channel, the way a give-away goes (web/give-away.ts; audit S5): two copies at once,
+   * each its own request (through OHTTP, its own encapsulation), with keepalive, no credentials and no referrer.
+   * So the relay sees both ends of a viewing alike (it can no longer tell a finished viewing from one cut short),
+   * and the close still reaches the receiver if the page goes now. The receiver closes once: the second copy finds
+   * the close running or done, and gets the same answer. The first good answer is used; none (in time): undefined.
+   */
+  private closeRequest(url: string, body: CloseRequest): Promise<CloseReply | undefined> {
+    const json = JSON.stringify(body);
+    const send = () =>
+      this.ksFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: json, keepalive: true, credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' }).then((r) =>
+        r.ok ? (r.json() as Promise<CloseReply>) : (void r.body?.cancel(), Promise.reject(new Error(`close refused: ${r.status}`))),
+      );
+    return Promise.any([send(), send()]).catch(() => undefined);
+  }
+
   /** The NUT-XX sender for a stored channel; it reads and writes the stored object itself. */
   private sender(s: Stored): SpilmanSender {
     let sd = this.senders.get(s.channel_id);
@@ -1073,13 +1089,8 @@ export class ChannelPayer {
             sig: signCloseRequest(s.channel_id, s.sender_secret_key),
             ...((used < s.balance || s.balance === 0) && { final: sender.signBalance(used) }),
           };
-          const reply = await this.ksFetch(`${s.keyServer}/channel/${s.channel_id}/close`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-          })
-            .then((r) => (r.ok ? (r.json() as Promise<CloseReply>) : undefined))
-            .catch(() => undefined); // no answer (or none in time, FS6): ask the mint (2.)
+          // Twice, as a give-away goes (audit S5). No answer (or none in time, FS6): ask the mint (2.)
+          const reply = await this.closeRequest(`${s.keyServer}/channel/${s.channel_id}/close`, body);
           // Believed only for a balance we signed (above it, the receiver claims money we never gave), and, when it
           // leaves us no outputs to check, only once the mint shows the funding spent: a reply of "closed at the
           // whole capacity" with nothing in it would otherwise have us forget a channel whose change is still

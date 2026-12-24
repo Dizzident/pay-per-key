@@ -466,11 +466,6 @@ export class OhttpClient {
   }
 
   /**
-   * fetch(), through the relay. The inner request carries only the method,
-   * URL, the caller's own headers (never cookies or forwarding headers) and
-   * body; the outer one carries no credentials or referrer.
-   */
-  /**
    * Encapsulate a request now, to send later through the relay in one
    * synchronous call: for a page that is going (pagehide), where nothing
    * async can run. Sent with keepalive and no credentials or referrer; its
@@ -501,6 +496,12 @@ export class OhttpClient {
     };
   }
 
+  /**
+   * fetch(), through the relay. The inner request carries only the method,
+   * URL, the caller's own headers (never cookies or forwarding headers) and
+   * body; the outer one carries no credentials or referrer, and keepalive if
+   * the caller asked for it.
+   */
   async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const req = new Request(input, init);
     const origin = new URL(req.url).origin;
@@ -516,7 +517,17 @@ export class OhttpClient {
       const client = clients[0]!;
       const { init: outer, context } = await client.encapsulateRequest(inner());
       const sent = (outer.body as ArrayBuffer).byteLength;
-      const res = await this.f(`${this.relay}/relay?gateway=${encodeURIComponent(gateway)}`, { ...outer, signal: init?.signal ?? (input instanceof Request ? input.signal : undefined), cache: 'no-store' });
+      // As prepare() sends (no credentials, no referrer), so the relay cannot tell the two apart; with keepalive if
+      // the caller asked for it (a close sent as a give-away is: ChannelPayer, audit S5), so it outlives the page.
+      const keepalive = init?.keepalive ?? (input instanceof Request ? input.keepalive : false);
+      const res = await this.f(`${this.relay}/relay?gateway=${encodeURIComponent(gateway)}`, {
+        ...outer,
+        signal: init?.signal ?? (input instanceof Request ? input.signal : undefined),
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+        cache: 'no-store',
+        ...(keepalive && { keepalive: true }),
+      });
       this.stats.viaRelay++;
       this.stats.bytesUp += sent;
       if (keys.pinned) this.stats.pinned++;

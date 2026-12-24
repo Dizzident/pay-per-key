@@ -64,7 +64,7 @@ describe('a key server that never answers a close (audit FS6; needs the test min
       globalThis.fetch = native;
     }
     const took = Date.now() - t0;
-    assert.equal(asked, 1);
+    assert.equal(asked, 2, 'the close, sent twice as a give-away is (audit S5), unanswered both times');
     assert.ok(took < 6000, `the settle ended ${took} ms later`);
     assert.equal(r.closed, 0, 'not closed: the key server never answered, and the mint has no close');
     assert.equal((await liveViewings())?.size, 0, 'the viewing’s lock is let go');

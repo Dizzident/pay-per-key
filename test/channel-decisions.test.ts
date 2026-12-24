@@ -34,6 +34,8 @@ import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { ChannelPayer } from '../src/lib/channel-payer.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
 import { pubkeyOf, sign } from '../src/tube/nostr.ts';
+import { startOhttpRelay } from '../src/lib/ohttp-relay.ts';
+import { GATEWAY_PATH, fetchGatewayPins, installOhttp } from '../src/lib/ohttp.ts';
 import { memoryStore } from './linkability-model.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
@@ -55,9 +57,9 @@ describe('channel decisions (needs the test mint)', { skip: !mintUp && `no mint 
   });
 
   type Ks = Awaited<ReturnType<typeof startKeyServer>>;
-  /** A key server, commission visible at once (epochs off). */
-  async function keyServer(channels: Record<string, unknown> = {}): Promise<Ks> {
-    const ks = await startKeyServer({ outDir: root, mintUrl: MINT, stateFile: ':memory:', ohttp: false, referralEpochSec: 0, channels: { privkey: newSecpKey().sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000, ...channels } });
+  /** A key server, commission visible at once (epochs off); `ohttp`: with its OHTTP gateway. */
+  async function keyServer(channels: Record<string, unknown> = {}, o: { ohttp?: boolean } = {}): Promise<Ks> {
+    const ks = await startKeyServer({ outDir: root, mintUrl: MINT, stateFile: ':memory:', ohttp: !!o.ohttp, referralEpochSec: 0, channels: { privkey: newSecpKey().sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000, ...channels } });
     servers.push(ks);
     return ks;
   }
@@ -219,6 +221,97 @@ describe('channel decisions (needs the test mint)', { skip: !mintUp && `no mint 
       const [url, init] = g.payer.giveAwayRequest(g.id);
       assert.equal(((await (await fetch(url, init)).json()) as { balance: number }).balance, 40);
       assert.equal((await owed(ks, site)) - before, 3000, '10% of the 30 sat given beyond the key sold');
+    });
+  });
+
+  // ---------------------------------------------------------------- S5
+
+  describe("S5: a finished viewing's close goes as a give-away does", () => {
+    /** A payer with one 16-sat channel (scope 'v') on `ks`, 2 keys of `v` bought on it (through the page's fetch). */
+    async function twoKeys(ks: Ks, v: PackageResult) {
+      const payer = await payerWith(40);
+      for (let i = 0; i < 2; i++) {
+        const url = `${ks.url}/content/${v.contentId}/key/${i}`;
+        const p = await payer.pay(ks.url, 1, { capacity: 16, lifetime: 3600, scope: 'v' }, new URL(url).pathname);
+        assert.equal((await fetch(url, { headers: { 'X-PPK-Channel': p.header } })).status, 200);
+      }
+      return { payer, id: payer.list()[0]!.channelId };
+    }
+
+    it('through the OHTTP relay: two POSTs, each its own encapsulation, with keepalive, no credentials and no referrer, the size of a give-away’s', async () => {
+      const ks = await keyServer({}, { ohttp: true });
+      const v = await video(ks);
+      const relay = await startOhttpRelay({});
+      const sent: { url: string; init?: RequestInit }[] = [];
+      const native = globalThis.fetch;
+      const spy: typeof fetch = (input, init) => (sent.push({ url: input instanceof Request ? input.url : String(input), init }), native(input, init));
+      const gateway = `${ks.url}${GATEWAY_PATH}`;
+      const inst = installOhttp({ relay: relay.url, keys: { [gateway]: await fetchGatewayPins(gateway) }, check: 'off', mode: 'require', direct: [MINT], fetch: spy });
+      try {
+        const { payer, id } = await twoKeys(ks, v);
+        // What a give-away of this channel would send, for comparison (prepared, never sent).
+        const giveAway = await inst.prepare(...payer.giveAwayRequest(id));
+        const closes = ks.stats.channelsClosed;
+        const before = payer.wallet.balance;
+        sent.length = 0;
+        const r = await payer.settle(undefined, { scope: 'v' });
+        const posts = sent.filter((s) => s.url.startsWith(`${relay.url}/relay?`));
+        assert.equal(posts.length, 2, `the close went ${posts.length} time(s) through the relay (a give-away goes twice)`);
+        for (const p of posts) {
+          assert.equal(p.init?.keepalive, true, 'keepalive: it reaches the key server if the page goes now');
+          assert.equal(p.init?.credentials, 'omit');
+          assert.equal(p.init?.referrerPolicy, 'no-referrer');
+        }
+        const bodies = posts.map((p) => Buffer.from(p.init!.body as ArrayBuffer));
+        assert.ok(!bodies[0]!.equals(bodies[1]!), 'two encapsulations (no gateway takes the second for a replay)');
+        assert.deepEqual(bodies.map((b) => b.length), [giveAway!.size, giveAway!.size], 'the same size as a give-away’s copies');
+        // The settle still uses the answer: the change is swept back, and the key server closed once.
+        assert.equal(r.closed, 1);
+        assert.ok(payer.wallet.balance - before >= 12, `the change (14 sat, less fees) came back: +${payer.wallet.balance - before}`);
+        await new Promise((res) => setTimeout(res, 300)); // the second copy, too
+        assert.equal(ks.stats.channelsClosed - closes, 1, 'one close');
+        assert.equal(payer.list().length, 0, 'the channel is forgotten');
+      } finally {
+        inst.uninstall();
+        await relay.close();
+      }
+    });
+
+    it('both copies get the same answer (the second finds the channel closing or closed), with an offer to settle below the signed balance too', async () => {
+      const ks = await keyServer();
+      const v = await video(ks);
+      for (const ahead of [1, 8]) {
+        const payer = await payerWith(40);
+        const url = `${ks.url}/content/${v.contentId}/key/0`;
+        const p = await payer.pay(ks.url, 1, { capacity: 16, lifetime: 3600, scope: 'v', ahead }, new URL(url).pathname);
+        assert.equal((await fetch(url, { headers: { 'X-PPK-Channel': p.header } })).status, 200);
+        const answers: string[] = [];
+        const bodies: string[] = [];
+        const native = globalThis.fetch;
+        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const u = input instanceof Request ? input.url : String(input);
+          const res = await native(input, init);
+          if (u.startsWith(ks.url) && u.endsWith('/close')) {
+            bodies.push(String(init?.body));
+            answers.push(await res.clone().text());
+          }
+          return res;
+        }) as typeof fetch;
+        let r;
+        const before = payer.wallet.balance;
+        try {
+          r = await payer.settle(undefined, { scope: 'v' });
+          await new Promise((res) => setTimeout(res, 300));
+        } finally {
+          globalThis.fetch = native;
+        }
+        assert.equal(answers.length, 2, `ahead ${ahead}: two copies`);
+        assert.equal(bodies[0], bodies[1], `ahead ${ahead}: the same request`);
+        assert.equal(answers[0], answers[1], `ahead ${ahead}: the same answer`);
+        assert.equal((JSON.parse(answers[0]!) as { balance: number }).balance, 1, `ahead ${ahead}: closed at the 1 sat used`);
+        assert.equal(r.closed, 1);
+        assert.ok(payer.wallet.balance - before >= 12, `ahead ${ahead}: the change came back (+${payer.wallet.balance - before})`);
+      }
     });
   });
 });
