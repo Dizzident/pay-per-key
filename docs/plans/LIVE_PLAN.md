@@ -95,3 +95,7 @@ Live is an opt-in mode, and what it links is labelled. Where live needs a looser
   - A bug in the fix was caught by the budget test: the stop reason starts with "segment N:", so the page's check missed it.
 - 2026-12-23, review round 2: six problems in the round-1 fixes, all fixed. The worst was a false stall stop: a viewer who pressed play late was stopped on a healthy stream. The others: Ctrl-C under npm and closed terminals; a hung mirror; a stale page's render; locked mode now goes to per segment, not channel; the window cache bounded by size. The round-2 tests failed before and pass now; see docs/REVIEW-LIVE-2026-12-23.md.
 - 2026-12-23, review round 3: no money or privacy regression. Two low findings are fixed: Ctrl-C followed by a hangup, and the stall rule with hung requests or failed checks in channel mode. One, the parse cost of evicted long windows, is listed as "windows in chunks".
+- 2026-12-23, at the merge: the live smoke on a fresh demo found two gaps, both fixed.
+  - A viewing stopped by its budget left its channel open until the page changed: a stopped stream viewing now settles at once.
+  - "Keep watching" rejoined two segments behind and paid for one segment again: the next viewing now keeps the keys already bought.
+  - The smoke now keeps watching after every budget stop until the end, and checks that no segment is paid for twice: 20 of 20 pass. The other 9 smokes pass too.

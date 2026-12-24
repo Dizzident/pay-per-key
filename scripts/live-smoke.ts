@@ -57,7 +57,7 @@ await page.evaluate((b) => (localStorage.clear(), localStorage.setItem('tube:mod
 await page.reload();
 await page.click('#topup');
 await page.waitForFunction(() => Number(document.querySelector('#balance')?.textContent) >= 100, null, { timeout: 30_000 });
-const start = Number(await page.locator('#balance').innerText());
+const start = parseInt(await page.locator('#balance').innerText(), 10);
 
 // Join mid-stream, as most viewers do: once a few segments are out.
 await waitFor(/^segment 5 out/m, 60_000);
@@ -99,40 +99,63 @@ const behind = await page.evaluate(() => {
 });
 expect(Number.isFinite(behind), `buffered ${behind.toFixed(1)} s ahead of what plays`);
 
-// The budget is spent mid-stream: buying stops, and the viewer may choose to go on (a new viewing, from the newest segment).
+// The budget is spent mid-stream: buying stops, the viewing settles at once, and the viewer may choose to go on
+// (a new viewing, from the newest segments, with the keys bought so far). Kept on after every stop, to the end.
+/** The balance shown (leading number: "81 (+8 in channels)" while a channel is open). */
+const balance = async () => parseInt(await page.locator('#balance').innerText(), 10);
+/** Segment index -> how it was had, for the cells of the viewing on the page. */
+const strip = () =>
+  page.$$eval('.strip .cell', (cs) => cs.map((c) => ({ i: Number(c.getAttribute('title')?.match(/segment (\d+)/)?.[1]), state: c.className.replace('cell ', ''), carried: /bought before you kept watching/.test(c.getAttribute('title') ?? '') })));
+const bought = new Set<number>();
+const note = async () => (await strip()).filter((c) => c.state === 'verified').forEach((c) => bought.add(c.i));
 await page.waitForSelector('button.keep-watching', { timeout: 60_000 }).catch(() => undefined);
 const keys1 = await verified();
 expect((await page.locator('button.keep-watching').count()) === 1 && keys1 === BUDGET, `the budget stops the viewing at ${BUDGET} keys (${keys1}), and offers to keep watching: ${await page.locator('.status').innerText()}`);
-await page.click('button.keep-watching');
-await page.waitForSelector('video[data-ready]', { timeout: 60_000 });
-await page.evaluate(() => {
-  const v = document.querySelector('video')!;
-  v.muted = true;
-  return v.play();
-});
-await page.waitForFunction(() => document.querySelectorAll('.strip .cell.verified').length >= 1, null, { timeout: 30_000 });
-const joined2 = Number((await page.locator('.strip .cell').first().getAttribute('title'))?.match(/segment (\d+)/)?.[1]);
-expect(joined2 >= joined + BUDGET, `kept watching from the newest segments (segment ${joined2}), not where the budget stopped (${joined + BUDGET})`);
+await page.waitForFunction(() => /change back in your wallet/.test(document.querySelector('.panel ol.log')?.textContent ?? ''), null, { timeout: 30_000 }).catch(() => undefined);
+expect((await channelsIn(page)) === 0, 'stopped by its budget, the viewing settled at once (its channel closed, nothing left to a closed tab)');
+let viewings = 1;
+let paidTwice: number[] = [];
+let finished = false;
+while (!finished && viewings < 6) {
+  await note();
+  const before = new Set(bought);
+  await page.click('button.keep-watching');
+  viewings++;
+  await page.waitForSelector('video[data-ready]', { timeout: 60_000 });
+  await page.evaluate(() => {
+    const v = document.querySelector('video')!;
+    v.muted = true;
+    return v.play();
+  });
+  // Until this viewing is stopped by its budget again, or plays to the end.
+  await page
+    .waitForFunction(() => /^Finished/.test(document.querySelector('.status')?.textContent ?? '') || !!document.querySelector('button.keep-watching'), null, { timeout: 120_000 })
+    .catch(() => undefined);
+  finished = /^Finished/.test(await page.locator('.status').innerText());
+  if (!finished && !(await page.locator('button.keep-watching').count())) break; // (stopped otherwise: reported below)
+  // A segment had in an earlier viewing is not bought again: its key came along.
+  paidTwice = paidTwice.concat((await strip()).filter((c) => c.state === 'verified' && before.has(c.i) && !c.carried).map((c) => c.i));
+}
+await note();
+expect(viewings >= 2 && paidTwice.length === 0, `kept watching ${viewings - 1} time(s); no segment paid for twice${paidTwice.length ? ` (paid again: ${paidTwice.join(', ')})` : ''}`);
 
 // The stream ends: the player reaches the end, the viewing settles, the change comes back.
 await cliDone;
 expect(/^ended /m.test(out), `the stream ended: ${out.match(/^ended .* after (\d+) segments/m)?.[1]} segments`);
-await page.waitForFunction(() => /the stream ended after/.test(document.querySelector('.panel ol.log')?.textContent ?? ''), null, { timeout: 30_000 }).catch(() => undefined);
 expect(/the stream ended after/.test(await logText(page)), 'the page learned of the end (signed end record)');
-await page.waitForFunction(() => /^Finished/.test(document.querySelector('.status')?.textContent ?? ''), null, { timeout: 90_000 }).catch(() => undefined);
 const status = await page.locator('.status').innerText();
-expect(/^Finished/.test(status), `played to the end: ${status}`);
+expect(finished, `played to the end: ${status}`);
 await page.waitForFunction(() => /change back in your wallet/.test(document.querySelector('.panel ol.log')?.textContent ?? ''), null, { timeout: 30_000 }).catch(() => undefined);
-const cells = await page.$$eval('.strip .cell', (cs) => cs.map((c) => c.className.replace('cell ', '')));
-expect(cells.length > 0 && cells.every((c) => c === 'verified'), `every segment from where the viewer joined was bought and verified (${cells.map((c) => c[0]).join('')})`);
-expect((await channelsIn(page)) === 0, 'the channel closed and was forgotten');
-const end = Number(await page.locator('#balance').innerText());
-// Each channel holds 16 keys; each costs about 4 sat of mint fees (open, close, sweeps).
-const channels2 = ((await logText(page)).match(/opened a payment channel/g) ?? []).length;
-expect(channels2 === Math.ceil(cells.length / 16), `${channels2} channel(s) for the ${cells.length} keys after keeping on, 16 to a channel`);
-const keys = keys1 + cells.length;
-const channels = 1 + channels2;
-expect(start - end >= keys && start - end <= keys + 4 * channels, `paid ${start - end} sat for ${keys} keys at 1 sat (${keys1} + ${cells.length}), plus fees for ${channels} channels: the change came back`);
+// The player starts two segments behind the newest: the first cells of the tail it joined at are never needed.
+const last = await strip();
+const from = last.findIndex((c) => c.state === 'verified');
+expect(from >= 0 && last.slice(from).every((c) => c.state === 'verified') && last.at(-1)!.i === Number(out.match(/^ended .* after (\d+) segments/m)?.[1]) - 1, `every segment from where the last viewing began playing to the end was had and verified (${last.map((c) => (c.carried ? 'c' : c.state[0])).join('')})`);
+expect((await channelsIn(page)) === 0, 'the channels closed and were forgotten');
+const end = await balance();
+// Each channel holds 16 keys; each costs about 4 sat of mint fees (open, close, sweeps). At least one per viewing.
+const keys = bought.size;
+const channels = Math.max(viewings, Math.ceil(keys / 16));
+expect(start - end >= keys && start - end <= keys + 4 * (channels + 1), `paid ${start - end} sat for ${keys} keys at 1 sat over ${viewings} viewings, plus fees for about ${channels} channels: the change came back`);
 
 // The announcement says it ended: it is no longer listed as live.
 await page.goto(APP);
@@ -144,7 +167,7 @@ const address = out.match(/^live 30311:([0-9a-f]{64}):([0-9a-f]{32})/m)!;
 await page.goto(`${APP}#/live/${address[1]}/${address[2]}`);
 await page.waitForFunction(() => /this stream has ended/.test(document.body.textContent ?? ''), null, { timeout: 30_000 }).catch(() => undefined);
 await page.waitForTimeout(2000);
-expect(/this stream has ended/.test((await page.textContent('body')) ?? '') && Number(await page.locator('#balance').innerText()) === end, 'opened by its link once ended: the page says so, and nothing is bought');
+expect(/this stream has ended/.test((await page.textContent('body')) ?? '') && (await balance()) === end, 'opened by its link once ended: the page says so, and nothing is bought');
 
 console.log(errors.length ? `\npage errors:\n  ${errors.join('\n  ')}` : '\nno page errors');
 await browser.close();

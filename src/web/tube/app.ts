@@ -674,6 +674,8 @@ async function fetchLive(v: VideoInfo, log: (s: string, cls?: string) => void): 
 
 /** Bumped at each navigation: a watch page still loading when the viewer moved on stops at its next step (review P1). */
 let navigation = 0;
+/** "Keep watching" a stream: the keys already bought, for the next viewing of it (a segment is never paid twice). */
+let carried: { address: string; keys: Map<number, ArrayBuffer> } | undefined;
 
 async function watch(pk: string, d: string, live = false) {
   const nav = navigation;
@@ -923,12 +925,18 @@ async function watch(pk: string, d: string, live = false) {
       status.textContent = `Stopped: ${e.reason}`;
       status.classList.add('bad');
       hls.stopLoad();
+      // A stream bought nothing more from here: its channel settles now, its change back, not left to a closed tab.
+      if (stream) void settleOnce?.();
       // A stream has no end to bound the budget: the viewer chooses to go on (review C1). A new viewing,
-      // from the newest segment: this one's channel settles first. (The key server can tell it follows on.)
+      // from the newest segment, with the keys bought so far. (The key server can tell it follows on.)
       if (stream && !stream.ended && /\bbudget of \d+ \S+ reached/.test(e.reason))
         status.append(
           ' ',
-          h('button', { class: 'keep-watching', onclick: () => void route() }, `Keep watching: another ${settings.budget} ${m.unit}`),
+          h(
+            'button',
+            { class: 'keep-watching', onclick: () => ((carried = { address: v.address, keys: new Map(session?.keys) }), void route()) },
+            `Keep watching: another ${settings.budget} ${m.unit}`,
+          ),
         );
     }
     refreshLedger();
@@ -1002,6 +1010,15 @@ async function watch(pk: string, d: string, live = false) {
       : undefined,
   });
   const s = session;
+  // Kept watching after the budget: the keys bought before are this viewing's too (it rejoins a little behind
+  // where the last one stopped). Only on this device: the key server is not asked again.
+  if (stream && carried?.address === v.address)
+    for (const [i, k] of carried.keys) {
+      s.keys.set(i, k);
+      const c = cells.get(i);
+      if (c) (c.className = 'cell verified'), (c.title = `segment ${i}: verified (bought before you kept watching)`);
+    }
+  carried = undefined;
   // The setting as stored now: another tab may have turned it off since this page loaded.
   giveAway = new GiveAway(s, privacy.prepare, { keep: checkOn });
   // pagehide: the tab closes or the page is left. freeze (Chromium): a hidden page is about to be
