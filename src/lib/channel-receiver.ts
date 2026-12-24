@@ -29,6 +29,17 @@ import { InFlight } from './in-flight.ts';
 const RETRY_MS = 120_000;
 /** First-payment checks of channels opened within this window go to the mint in one request. */
 const FIRST_CHECK_GATHER_MS = 10;
+/**
+ * Every answer to a close request is padded to this many bytes (or a multiple of it): a finished viewing's answer
+ * carries the payer's change signatures and a give-away's none, and through OHTTP the relay sees each answer's size
+ * (review 2026-12-23, item 7; audit S5). 8 KiB holds about 34 signatures: change of up to 2^34 in one
+ * power-of-two keyset. Spaces are appended: JSON allows them after the value.
+ */
+const CLOSE_ANSWER_BYTES = 8192;
+const padCloseAnswer = (body: string) => {
+  const n = Buffer.byteLength(body);
+  return body + ' '.repeat(Math.max(1, Math.ceil(n / CLOSE_ANSWER_BYTES)) * CLOSE_ANSWER_BYTES - n);
+};
 /** A sweep is done at least this long before its proofs' keyset expires (NUT-02 final_expiry), whatever its delay. */
 const SWEEP_BEFORE_KEYSET_EXPIRY_SEC = 86_400;
 
@@ -95,7 +106,8 @@ export interface ChannelReceiverOptions {
    * outputs carry no locktime and no refund path (P2PK to our blinded key,
    * no tags), so waiting puts nothing at risk; each sweep is still done a day
    * before its keyset expires. Pending sweeps are kept in `db` and survive a
-   * restart: one found overdue then gets a fresh delay, in `[min, 2 min]`.
+   * restart: one found overdue then gets a fresh delay of its own, over the
+   * whole `[min, max]` (not bunched just after the restart).
    * Closes made to raise cash (`closeIdle`) or to close everything
    * (`closeAll`) sweep at once. Default `[0, 0]`: at once.
    */
@@ -206,6 +218,11 @@ interface Usage {
   towerBalance?: number;
   /** Our outputs of the close, not swept yet, and when they will be (ms; see sweepDelaySec). */
   pending?: { proofs: Proof[]; due: number };
+  /**
+   * The payer asked for the close (a signed close request: its give-away or its settle). Kept, so a close we make
+   * later (the first failed: the mint was down, say) is still the payer's, for onClosed (review item 9, audit S6).
+   */
+  payerAsked?: boolean;
 }
 
 /** One row per channel in the StateDb: the NUT-XX record and our usage of it, written together. */
@@ -220,6 +237,7 @@ interface Row {
   coded?: boolean;
   /** Usage.pending, its proofs serialized. */
   pending?: { proofs: ReturnType<typeof serializeProofs>; due: number };
+  payerAsked?: boolean;
 }
 
 /**
@@ -250,7 +268,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     if (!table) return;
     const now = Date.now();
     for (const [item, at] of u.bought) if (now - at >= RETRY_MS) u.bought.delete(item);
-    const row: Row = { record: rec, consumed: u.consumed, sales: u.sales, lastPaid: u.lastPaid, bought: [...u.bought], closed: u.closed, towerBalance: u.towerBalance, coded: u.coded, ...(u.pending && { pending: { proofs: serializeProofs(u.pending.proofs), due: u.pending.due } }) };
+    const row: Row = { record: rec, consumed: u.consumed, sales: u.sales, lastPaid: u.lastPaid, bought: [...u.bought], closed: u.closed, towerBalance: u.towerBalance, coded: u.coded, ...(u.payerAsked && { payerAsked: true }), ...(u.pending && { pending: { proofs: serializeProofs(u.pending.proofs), due: u.pending.due } }) };
     // Kept a day past expiry (until then the channel must not be reopened),
     // and for as long as a close's proofs are not in our wallet yet.
     const unswept = (rec.status === 'closed' || rec.status === 'closing') && !rec.swept;
@@ -261,7 +279,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     o.db!.prune();
     for (const [id, r] of table.all()) {
       restored[id] = r.record;
-      usage.set(id, { consumed: r.consumed, bought: new Map(r.bought), sales: r.sales, lastPaid: r.lastPaid, closed: r.closed ?? undefined, towerBalance: r.towerBalance, coded: r.coded ?? true, ...(r.pending && { pending: { proofs: deserializeProofs(r.pending.proofs), due: r.pending.due } }) });
+      usage.set(id, { consumed: r.consumed, bought: new Map(r.bought), sales: r.sales, lastPaid: r.lastPaid, closed: r.closed ?? undefined, towerBalance: r.towerBalance, coded: r.coded ?? true, ...(r.payerAsked && { payerAsked: true }), ...(r.pending && { pending: { proofs: deserializeProofs(r.pending.proofs), due: r.pending.due } }) });
       if (!keysets.some((k) => k.id === r.record.params.keyset_id)) {
         try {
           keysets.push(keysetInfoFromWallet(o.wallet, r.record.params.keyset_id));
@@ -394,6 +412,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     const u = usage.get(id);
     if (!rec || !u || u.closed) return u?.closed;
     if (rec.status === 'blocked') throw new Error('channel blocked: it cannot be closed');
+    byPayer ||= !!u.payerAsked; // the payer asked earlier, and that close failed (review item 9)
     // The payer may settle for less than it signed (credit it prepaid but did
     // not use), never for less than the items it actually bought.
     let cooperative: PaymentUpdate | undefined;
@@ -520,7 +539,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
   // Restored: each pending sweep at its time; one found overdue (the service was down) gets a fresh delay of its own.
   for (const [id, u] of usage)
     if (u.pending) {
-      if (u.pending.due <= Date.now()) u.pending.due = Date.now() + sweepDelay(u.pending.proofs, [sweepMin, 2 * sweepMin]);
+      if (u.pending.due <= Date.now()) u.pending.due = Date.now() + sweepDelay(u.pending.proofs);
       scheduleSweep(id);
     }
   {
@@ -628,11 +647,14 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
   const towerAcct = tower && towerAccount(tower.accountSk);
   const towerSkipped = new Set<string>();
   /**
-   * Channels the tower would watch for a fee we had no float to pay, with that fee: tried again at each later round,
-   * without asking the tower again until the fee can be paid. A service whose income is channels has float only
-   * once their closes are swept, which is later (sweepDelaySec): a refusal is not for good.
+   * Channels the tower would watch for a fee we had no float to pay: tried again at each later round. A service
+   * whose income is channels has float only once their closes are swept, which is later (sweepDelaySec): a refusal
+   * is not for good. Each round asks the tower first, without a token, and pays the fee it quotes then (it may have
+   * changed); the record goes only once the tower has taken the channel (review item 12).
    */
-  const towerUnpaid = new Map<string, number>();
+  const towerUnpaid = new Set<string>();
+  /** A token made for a fee whose upload then failed (the tower went down between the two requests): used next time, for the same fee. */
+  const towerTokens = new Map<string, { fee: number; token: string }>();
   async function uploadToTower() {
     if (!tower) return;
     const now = Math.floor(Date.now() / 1000);
@@ -640,7 +662,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     for (const rec of Object.values(rcv.state.channels)) {
       const id = rec.channel_id;
       const u = usage.get(id);
-      if (rec.status !== 'open' || !u || u.closed) towerUnpaid.delete(id);
+      if (rec.status !== 'open' || !u || u.closed) (towerUnpaid.delete(id), towerTokens.delete(id));
       if (rec.status !== 'open' || !rec.signature || !u || u.closed || towerSkipped.has(id)) continue;
       if ((u.towerBalance ?? 0) >= rec.balance) continue;
       const closeBy = rec.params.expiry_timestamp - leadSec;
@@ -660,29 +682,26 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
         const body = JSON.stringify(signTowerUpload(tower.accountSk, id, { balance, closeBy, swap }));
         const post = (headers: Record<string, string> = {}) =>
           fetch(`${tower.url.replace(/\/$/, '')}/tower/${towerAcct}/${id}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body, signal: AbortSignal.timeout(10_000) });
-        let res: Response;
-        const owed = towerUnpaid.get(id);
-        if (owed !== undefined) {
-          const token = await tower.payFee?.(owed).catch(() => undefined);
-          if (!token) continue; // still no float
-          towerUnpaid.delete(id);
-          res = await post({ 'X-Cashu': token });
-        } else res = await post();
+        let res = await post();
         if (res.status === 402) {
           const { fee } = (await res.json()) as { fee: number };
-          const token = await tower.payFee?.(fee).catch(() => undefined);
+          const kept = towerTokens.get(id);
+          const token = kept?.fee === fee ? kept.token : await tower.payFee?.(fee).catch(() => undefined);
           if (!token) {
             if (!towerUnpaid.has(id)) o.log(`watchtower: no float to pay its ${fee} ${o.unit} fee; channel ${id.slice(0, 8)} is not watched until there is`);
-            towerUnpaid.set(id, fee);
+            towerUnpaid.add(id);
             continue;
           }
+          towerTokens.set(id, { fee, token });
           res = await post({ 'X-Cashu': token });
+          towerTokens.delete(id); // answered: taken, or refused (then the tower kept or returned it; not ours to reuse)
         }
         if (!res.ok) {
           o.log(`error: watchtower refused channel ${id.slice(0, 8)}: ${res.status} ${(await res.text()).slice(0, 200)}`);
           if (res.status === 409) towerSkipped.add(id);
           continue;
         }
+        towerUnpaid.delete(id);
         u.towerBalance = balance;
         persist(id);
       } catch (e) {
@@ -728,7 +747,10 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     const id = m[1]!;
     const rec = record(id);
     const u = usage.get(id);
-    if (!rec || !u) return await send(404, JSON.stringify({ error: 'unknown channel' }), json), true;
+    const isClose = !!m[2] && req.method === 'POST';
+    /** A close request's answer, whatever it says, padded to one size (CLOSE_ANSWER_BYTES). */
+    const answerClose = (status: number, body: unknown) => send(status, padCloseAnswer(JSON.stringify(body)), json);
+    if (!rec || !u) return await (isClose ? answerClose(404, { error: 'unknown channel' }) : send(404, JSON.stringify({ error: 'unknown channel' }), json)), true;
     if (!m[2] && req.method === 'GET') {
       const status: ChannelStatus = { balance: rec.balance, consumed: u.consumed, capacity: rec.params.capacity, expiry: rec.params.expiry_timestamp, closed: u.closed ?? null };
       return await send(200, JSON.stringify(status), json), true;
@@ -742,7 +764,11 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
         /* fall through */
       }
       if (typeof body.sig !== 'string' || !verifyCloseRequest(id, body.sig, rec.params.sender_pubkey))
-        return await send(401, JSON.stringify({ error: 'close must be signed by the payer' }), json), true;
+        return await answerClose(401, { error: 'close must be signed by the payer' }), true;
+      if (!u.payerAsked && !u.closed) {
+        u.payerAsked = true;
+        persist(id);
+      }
       // A final balance above the latest one: the payer gives us the rest of the channel
       // (a viewing cut short, docs/CHANNELS.md "Leftover channels"). Taken as a payment, then closed at it.
       const f = body.final;
@@ -753,14 +779,14 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
           o.log(`channel ${id.slice(0, 8)}: the payer gave the rest (${f.balance} ${o.unit} in all, ${u.consumed} used)`);
         } catch (e) {
           o.stats.rejected++;
-          return await send(400, JSON.stringify({ error: errorText(e) }), json), true;
+          return await answerClose(400, { error: errorText(e) }), true;
         }
       }
       try {
         const closed = await closeChannel(id, 'asked by the payer', body.final, undefined, true);
-        return await send(200, JSON.stringify(closed), json), true;
+        return await answerClose(200, closed), true;
       } catch (e) {
-        return await send(503, JSON.stringify({ error: `cannot close yet: ${(e as Error).message}` }), json), true;
+        return await answerClose(503, { error: `cannot close yet: ${(e as Error).message}` }), true;
       }
     }
     return false;
@@ -917,9 +943,18 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     pay,
     closeExpiring,
     closeIdle,
-    /** Close every open channel now, and sweep at once (e.g. when shutting down a service for good). */
+    /**
+     * Close every open channel now, and sweep at once: these closes, and those whose sweep was waiting (e.g. when
+     * shutting down a service for good). Still one sweep at a time, each in its own swap.
+     */
     closeAll: async () => {
       for (const r of unclosed()) await closeChannel(r.channel_id, 'closing everything', undefined, undefined, false, true).catch(() => undefined);
+      for (const [id, u] of [...usage]) {
+        if (!u.pending) continue;
+        clearTimeout(sweepTimers.get(id));
+        sweepTimers.delete(id);
+        await sweepPending(id).catch(() => 0);
+      }
     },
     /** Closed channels whose outputs wait to be swept (sweepDelaySec): when, and how much. */
     pendingSweeps: () =>

@@ -9,7 +9,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ViewerWallet, type ProofStore } from '../src/lib/viewer-wallet.ts';
-import { ChannelPayer } from '../src/lib/channel-payer.ts';
+import { ChannelPayer, type ChannelPayerOptions } from '../src/lib/channel-payer.ts';
 import { startKeyServer } from '../src/lib/keyserver.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
 import { generateCreatorKeys } from '../src/lib/crypto.ts';
@@ -17,6 +17,8 @@ import { startSeeder } from '../src/lib/seeder.ts';
 import { startLive } from '../src/lib/live-packager.ts';
 import { liveManifest, liveSegment, verifyLiveEntry, verifyLiveStart, type LiveWindow } from '../src/lib/live.ts';
 import { KeySession } from '../src/web/session.ts';
+/** Change swept at the close: these tests check the wallet right after a settle (the default sweeps later: review 2026-12-23, item 6). */
+const SWEEP_NOW: ChannelPayerOptions = { changeDelaySec: [0, 0] };
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
 const mintUp = await fetch(`${MINT}/v1/info`).then((r) => r.ok, () => false);
@@ -64,7 +66,7 @@ describe('watching a live stream (needs the test mint)', { skip: !mintUp && `no 
     const wallet = await ViewerWallet.open(MINT);
     await wallet.topUp(60);
     const before = wallet.balance;
-    const payer = await ChannelPayer.load(wallet, entriesLike());
+    const payer = await ChannelPayer.load(wallet, entriesLike(), SWEEP_NOW);
     const s = new KeySession(m, `${files.url}/content/${live.streamId}/start.json`, wallet, { live: true, budget: 20, mode: 'channel', channels: payer, onEvent: () => undefined });
 
     // Play along: buy every key known, take new entries (each checked) as they come, until the end.

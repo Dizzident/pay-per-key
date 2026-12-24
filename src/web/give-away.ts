@@ -238,8 +238,10 @@ export function sharedChecks(key = 'ppk-check-later'): CheckCoordination {
 }
 
 /**
- * Run the opt-in checks of channels given away (ChannelPayer.checkGiven), one
- * at a time while the page is open: each alone, at its own random moment
+ * Run the opt-in checks of channels given away (ChannelPayer.checkGiven), and
+ * the sweeps of change waiting since a close (ChannelPayer.sweepChange, not
+ * opt-in: the viewer's money; review 2026-12-23, item 6), one at a time while
+ * the page is open: each alone, at its own random moment
  * (minutes after the page loads, and at least 10 minutes after the last
  * check), never while a viewing is busy (`busy`: in the app, from its first
  * payment until 10 minutes after its last payment or settle, playing or
@@ -256,16 +258,19 @@ export function sharedChecks(key = 'ppk-check-later'): CheckCoordination {
  * less than 10 minutes after the last one ended, whatever the number of tabs.
  *
  * `enabled` (the viewer's setting, read fresh each time): while it is off,
- * nothing is checked (and nothing is sent), and `off` runs at each tick: the
- * app forgets there any record kept for a check that a tab closing at the
- * moment the setting went off wrote all the same (audit RS2).
+ * nothing is checked (and nothing is sent for a check), and `off` runs at
+ * each tick: the app forgets there any record kept for a check that a tab
+ * closing at the moment the setting went off wrote all the same (audit RS2).
+ * Change is swept whatever the setting, kept apart from checks and from
+ * other sweeps in the same way (`swept`: what came back).
  *
  * Without Web Locks (checksPossible), and no other `shared`, nothing is
- * scheduled at all: no check runs (audit RS1).
+ * scheduled at all: no check runs (audit RS1), and the app's payers sweep
+ * their change at the close (they keep none for later).
  */
 export function scheduleChecks(
   payers: () => ChannelPayer[],
-  o: { busy: () => boolean | Promise<boolean>; enabled?: () => boolean; off?: () => void; done?: (returned: number) => void; shared?: CheckCoordination },
+  o: { busy: () => boolean | Promise<boolean>; enabled?: () => boolean; off?: () => void; done?: (returned: number) => void; swept?: (returned: number) => void; shared?: CheckCoordination },
 ): () => void {
   if (!o.shared && !checksPossible()) return () => {};
   const shared = o.shared ?? sharedChecks();
@@ -273,8 +278,9 @@ export function scheduleChecks(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   const next = (ms: number) => void (stopped || (timer = setTimeout(() => void tick(), ms)));
-  /** One check, holding the lock: how long to wait before the next try (0: the usual wait). */
-  const checkOne = async (due: { p: ChannelPayer; id: string }[]): Promise<number> => {
+  type Due = { p: ChannelPayer; id: string; sweep?: boolean };
+  /** One check (or sweep), holding the lock: how long to wait before the next try (0: the usual wait). */
+  const checkOne = async (due: Due[]): Promise<number> => {
     const now = Date.now();
     const st = shared.read();
     const since = now - st.last;
@@ -286,32 +292,33 @@ export function scheduleChecks(
     if (since < CHECK_GAP) return CHECK_GAP - since; // a check (in this tab or another) ended a moment ago
     const inFlight = st.inFlight.filter((f) => now - f.at < IN_FLIGHT_STALE);
     const free = due.filter((d) => !inFlight.some((f) => f.id === d.id));
-    if (!free.length || stopped || !on() || (await Promise.resolve(o.busy()).catch(() => true))) return 0;
-    const pick = free[crypto.getRandomValues(new Uint32Array(1))[0]! % free.length]!;
+    const allowed = free.filter((d) => d.sweep || on());
+    if (!allowed.length || stopped || (await Promise.resolve(o.busy()).catch(() => true))) return 0;
+    const pick = allowed[crypto.getRandomValues(new Uint32Array(1))[0]! % allowed.length]!;
     shared.write({ last: now, inFlight: [...inFlight, { id: pick.id, at: now }] });
     let r: { returned: number; done: boolean } | undefined;
     try {
       // The payer asks `busy` again in its queue, right before the mint: a settle or a payment queued ahead of the
       // check would otherwise run just before it (audit S4). Busy then: not checked (done false), tried again later.
-      r = await pick.p.checkGiven(pick.id, { busy: o.busy }).catch(() => undefined);
+      r = await (pick.sweep ? pick.p.sweepChange(pick.id, { busy: o.busy }) : pick.p.checkGiven(pick.id, { busy: o.busy })).catch(() => undefined);
     } finally {
-      if (!on()) shared.clear();
+      // (A check's record is forgotten once the setting is off, RS2; the time of the last check or sweep is kept until it no
+      // longer decides anything (forgetChecks): a sweep, which runs whatever the setting, must not come close to it.)
+      if (!on() && !pick.sweep) forgetChecks(shared, Date.now());
       else {
         const after = shared.read();
         shared.write({ last: Math.max(after.last, Date.now()), inFlight: after.inFlight.filter((f) => f.id !== pick.id) });
       }
     }
-    if (r?.done) o.done?.(r.returned);
+    if (r?.done) (pick.sweep ? o.swept : o.done)?.(r.returned);
     return 0;
   };
   const tick = async () => {
     if (stopped) return;
-    if (!on()) {
-      o.off?.();
-      return next(minutes(20, 60));
-    }
+    const checking = on();
+    if (!checking) o.off?.();
     if (await Promise.resolve(o.busy()).catch(() => true)) return next(minutes(5, 20));
-    const due = payers().flatMap((p) => p.givenDue().map((id) => ({ p, id })));
+    const due: Due[] = payers().flatMap((p) => [...(p.changeDue?.() ?? []).map((id) => ({ p, id, sweep: true })), ...(checking ? p.givenDue().map((id) => ({ p, id })) : [])]);
     if (!due.length) return next(minutes(20, 60));
     const wait = await shared.tryLock(() => checkOne(due)).catch(() => 0);
     // undefined: another tab is checking now.
@@ -325,15 +332,28 @@ export function scheduleChecks(
 }
 
 /**
+ * What the tabs share about the checks, forgotten: which channels are being
+ * checked, and the time of the last check or sweep once it no longer decides
+ * anything (10 minutes after it). Until then it is kept: change is swept
+ * whatever the setting, and a sweep must not come within 10 minutes of a
+ * check or another sweep (review 2026-12-23, item 6).
+ */
+function forgetChecks(shared: CheckCoordination, now = Date.now()) {
+  const { last } = shared.read();
+  if (last > now || now - last >= CHECK_GAP) shared.clear();
+  else shared.write({ last, inFlight: [] });
+}
+
+/**
  * The viewer turned "Check later" off: forget every channel kept for a check
  * (ChannelPayer.forgetGiven: in these payers, and every such record in their
- * stores, whichever tab kept it) and what the tabs share about the checks.
- * Nothing about those channels is kept or sent any more; a check already
- * under way finishes. Returns how many records were forgotten.
+ * stores, whichever tab kept it) and what the tabs share about the checks
+ * (forgetChecks). Nothing about those channels is kept or sent any more; a
+ * check already under way finishes. Returns how many records were forgotten.
  */
 export async function checkLaterOff(payers: ChannelPayer[], shared: CheckCoordination = sharedChecks()): Promise<number> {
   let n = 0;
   for (const p of payers) n += await p.forgetGiven();
-  shared.clear();
+  forgetChecks(shared);
   return n;
 }

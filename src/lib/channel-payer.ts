@@ -1,4 +1,4 @@
-import type { Proof } from '@cashu/cashu-ts';
+import { deserializeProofs, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import {
   AmountRules,
   SpilmanSender,
@@ -43,8 +43,14 @@ interface Stored extends SenderState {
    * closed-remote: the receiver closed it; our change is still to be collected.
    * given: given away at pagehide and kept for the viewer's opt-in check
    * (`checkGiven`, from `checkAfter`); never paid from, settled or left over.
+   * change: closed, and our change (`change`) waits to be swept into the
+   * wallet at its own moment (`sweepAfter`; ChannelPayerOptions.changeDelaySec).
    */
-  state: 'open' | 'closed-remote' | 'closed' | 'given';
+  state: 'open' | 'closed-remote' | 'closed' | 'given' | 'change';
+  /** Our outputs of the close (state 'change'), as the receiver's close notice gave them: swept later without asking the mint about them first. */
+  change?: ReturnType<typeof serializeProofs>;
+  /** When `change` is swept (unix seconds), not before. */
+  sweepAfter?: number;
   /** A given channel's check: not before this (unix seconds), after the channel's lifetime. */
   checkAfter?: number;
   /**
@@ -122,7 +128,32 @@ export interface ChannelPayerOptions {
    * page's life (audit FS6).
    */
   timeoutMs?: number;
+  /**
+   * When the change of a closed channel is swept into the wallet (seconds after the close, uniform in
+   * [min, max], from crypto.getRandomValues; default [600, 43_200], as the key server sweeps its part: a sweep's
+   * moment then says nothing of whose it is). The mint sees the close's outputs, and the sweep's inputs are some
+   * of them: a sweep right after the close shows the mint how the close splits, so the balance, which the key
+   * server's later sweep is there to hide (review 2026-12-23, item 6). [0, 0]: at the close, as until then.
+   * Each is done at least a day before its proofs' keyset expires (NUT-02 final_expiry). Our commitment outputs
+   * are P2PK to our own blinded keys, with no locktime and no refund path: waiting puts nothing at risk but that
+   * expiry. Only change the receiver's close notice gave is kept for later; change fetched from the mint (NUT-09)
+   * has shown the mint the split already, and is swept at once.
+   */
+  changeDelaySec?: [number, number];
+  /**
+   * Who sweeps change that is due: this payer, on a timer, each at its moment (`timer`, default), or the
+   * caller (`caller`: `changeDue`, `sweepChange`), as the app's scheduler does, which keeps each sweep alone and
+   * away from viewings (web/give-away.ts, scheduleChecks).
+   */
+  sweepsBy?: 'timer' | 'caller';
 }
+
+/** ChannelPayerOptions.changeDelaySec's default. */
+const CHANGE_DELAY_SEC: [number, number] = [600, 43_200];
+/** Change is swept at least this long before its keyset expires (NUT-02 final_expiry), whatever its delay. */
+const SWEEP_BEFORE_KEYSET_EXPIRY = 86_400;
+/** A sweep that failed is tried again no sooner than this (seconds). */
+const SWEEP_RETRY_MIN = 60;
 
 /** ChannelPayerOptions.timeoutMs's default. */
 const KEY_SERVER_TIMEOUT_MS = 30_000;
@@ -209,6 +240,8 @@ export class ChannelPayer {
   /** Channels this payer keeps until its wallet has stored their money (unstored), with their locks' release. */
   private readonly awaiting = new Map<string, (() => void) | undefined>();
   private readonly writes = { last: Promise.resolve() as Promise<unknown> };
+  /** Timers of change sweeps this payer runs itself (sweepsBy 'timer'), by channel. */
+  private readonly sweepTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   private constructor(
     readonly wallet: ViewerWallet,
@@ -238,6 +271,7 @@ export class ChannelPayer {
       const p = new ChannelPayer(wallet, current.filter((c) => !settled(c)), store, opts);
       for (const c of current.filter(settled)) p.forgotten.add(c.channel_id);
       if (current.some(settled)) await p.save().catch(() => undefined);
+      await p.armSweeps();
       return p;
     }
     // Channels kept in the single entry (before entries): each into its own entry, once (moveOnce, audit FS1): a tab
@@ -257,7 +291,9 @@ export class ChannelPayer {
         /* unreadable: left as it is */
       }
     }
-    return new ChannelPayer(wallet, channels, store, opts);
+    const p = new ChannelPayer(wallet, channels, store, opts);
+    await p.armSweeps();
+    return p;
   }
 
   private queue: Promise<unknown> = Promise.resolve();
@@ -499,6 +535,7 @@ export class ChannelPayer {
       mode: s.params.commitment_mode ?? ('ordinary' as const),
       scope: s.scope,
       checkAfter: s.checkAfter,
+      ...(s.state === 'change' && { change: s.change ? sum(deserializeProofs(s.change)) : 0, sweepAfter: s.sweepAfter }),
     }));
   }
 
@@ -750,7 +787,8 @@ export class ChannelPayer {
 
   /**
    * Ask each receiver (or just one) to close now, at what we actually used,
-   * and sweep our change back into the wallet. If the receiver already
+   * and sweep our change back into the wallet: later, at its own moment, by
+   * default (`later`; ChannelPayerOptions.changeDelaySec). If the receiver already
    * closed, or is gone, recover our outputs from the mint (NUT-09) instead.
    * Expired channels nobody closed are refunded.
    *
@@ -758,16 +796,20 @@ export class ChannelPayer {
    * channels, nothing else). `includeScoped: false`: leave every scoped
    * channel alone (see settleOnLoad). Without either ("Close all"), the
    * channels of viewings live now, in this tab or another, are left alone
-   * (their Web Locks are held: lib/viewing-lock.ts), and change a page could
-   * not store before it went is fetched from the mint again (`unstored`).
+   * (their Web Locks are held: lib/viewing-lock.ts), change a page could
+   * not store before it went is fetched from the mint again (`unstored`),
+   * and these closes' change is swept at once: the viewer asked for the
+   * money back now, and closing them together links them anyway. Change
+   * waiting since earlier closes is left to its own moment: sweeping it
+   * here would link those viewings to this one, and to each other.
    */
-  settle(keyServer?: string, opts: { dueWithin?: number; scope?: string; includeScoped?: boolean } = {}): Promise<{ closed: number; returned: number; peers: string[] }> {
+  settle(keyServer?: string, opts: { dueWithin?: number; scope?: string; includeScoped?: boolean } = {}): Promise<{ closed: number; returned: number; peers: string[]; later: number }> {
     // The end of that viewing: from this call on, nothing more is bought for it (queued ahead of this, it runs first).
     if (opts.scope !== undefined && opts.dueWithin === undefined) this.ended.add(opts.scope);
     return this.serial(async () => {
       const all = keyServer === undefined && opts.scope === undefined && opts.includeScoped !== false && opts.dueWithin === undefined;
       const fetched = all ? await this.recoverUnstored(true) : 0;
-      const r = await this.settleNow(keyServer, opts);
+      const r = await this.settleNow(keyServer, { ...opts, ...(all && { now: true }) });
       return { ...r, returned: r.returned + fetched };
     });
   }
@@ -782,7 +824,7 @@ export class ChannelPayer {
    * itself before it expires (and is paid then); the viewer's unspent part
    * waits, in the channel list, until the viewer takes it back (settle()).
    */
-  settleOnLoad(): Promise<{ closed: number; returned: number }> {
+  settleOnLoad(): Promise<{ closed: number; returned: number; later: number }> {
     return this.serial(async () => {
       await this.recoverUnstored(false);
       await this.refreshNow({ includeScoped: false });
@@ -998,6 +1040,142 @@ export class ChannelPayer {
     });
   }
 
+  /** The latest a change sweep may wait (ms; 0: none waits). */
+  private changeDelayMax() {
+    return Math.max(0, (this.opts.changeDelaySec ?? CHANGE_DELAY_SEC)[1]) * 1000;
+  }
+
+  /** A fresh random delay for sweeping `proofs` (ms): uniform over changeDelaySec, capped a day before their keyset expires. */
+  private changeDelay(proofs: Proof[]): number {
+    const [min, max] = (this.opts.changeDelaySec ?? CHANGE_DELAY_SEC).map((x) => Math.max(0, x) * 1000) as [number, number];
+    const r = crypto.getRandomValues(new Uint32Array(2));
+    let ms = min + ((r[0]! * 2 ** 32 + r[1]!) / 2 ** 64) * Math.max(0, max - min);
+    for (const id of new Set(proofs.map((p) => p.id))) {
+      let expiry: number | undefined;
+      try {
+        expiry = this.wallet.wallet.getKeyset(id).expiry;
+      } catch {
+        // A keyset the wallet does not know: no cap from it.
+      }
+      if (expiry) ms = Math.min(ms, Math.max(0, (expiry - SWEEP_BEFORE_KEYSET_EXPIRY) * 1000 - Date.now()));
+    }
+    return Math.round(ms);
+  }
+
+  /**
+   * At load: change waiting to be swept is put on this payer's timers (sweepsBy 'timer'). One found overdue (the
+   * process was down at its moment) gets a fresh delay of its own over the whole window, so a restart does not
+   * sweep them together.
+   */
+  private async armSweeps() {
+    if (this.opts.sweepsBy === 'caller') return;
+    let moved = false;
+    for (const c of this.channels.filter((x) => x.state === 'change')) {
+      if ((c.sweepAfter ?? 0) * 1000 <= Date.now() && c.change) {
+        c.sweepAfter = Math.floor((Date.now() + this.changeDelay(deserializeProofs(c.change))) / 1000);
+        moved = true;
+      }
+      this.armSweep(c);
+    }
+    if (moved) await this.save().catch(() => undefined);
+  }
+
+  /** Sweep `s`'s change at its moment, on this payer's timer (sweepsBy 'timer'); a failed sweep is tried again later. */
+  private armSweep(s: Stored, atMs = (s.sweepAfter ?? 0) * 1000) {
+    if (this.opts.sweepsBy === 'caller') return;
+    const id = s.channel_id;
+    clearTimeout(this.sweepTimers.get(id));
+    const t = setTimeout(() => {
+      this.sweepTimers.delete(id);
+      void this.sweepChange(id).then(
+        (r) => {
+          if (r.done) return;
+          const c = this.channels.find((x) => x.channel_id === id && x.state === 'change');
+          if (c?.change) this.armSweep(c, Date.now() + Math.max(SWEEP_RETRY_MIN * 1000, this.changeDelay(deserializeProofs(c.change))));
+        },
+        () => undefined,
+      );
+    }, Math.max(0, atMs - Date.now()));
+    (t as { unref?: () => void }).unref?.();
+    this.sweepTimers.set(id, t);
+  }
+
+  /**
+   * Closed channels whose change is due to be swept, as stored now (not one another tab has swept since). For the
+   * caller that runs the sweeps (sweepsBy 'caller'), each alone, at its own moment.
+   */
+  changeDue(now = Math.floor(Date.now() / 1000)): string[] {
+    return this.current().filter((c) => c.state === 'change' && (c.sweepAfter ?? 0) <= now).map((c) => c.channel_id);
+  }
+
+  /**
+   * Is change waiting to be swept anywhere in the store, whichever tab kept it (one this payer does not know of
+   * too)? For the app's idea of busy (web/viewing-activity.ts): it keeps the time of the last payment for the
+   * other tabs only while something scheduled needs it.
+   */
+  changeStored(): boolean {
+    const e = this.store?.entries;
+    if (!e) return this.channels.some((c) => c.state === 'change');
+    for (const [, data] of e.all()) {
+      try {
+        const c = JSON.parse(data) as unknown;
+        if (isCurrent(c) && c.state === 'change') return true;
+      } catch {
+        /* not a channel */
+      }
+    }
+    return false;
+  }
+
+  /** Change waiting at the mint to be swept into the wallet, as stored now. */
+  get changePending(): number {
+    return this.current()
+      .filter((c) => c.state === 'change' && c.change)
+      .reduce((t, c) => t + sum(deserializeProofs(c.change!)), 0);
+  }
+
+  /**
+   * Sweep the change of one closed channel into the wallet (its own swap, the only request), then forget the
+   * channel (or keep it until the wallet has stored the money: retire). `busy` is asked first, inside this payer's
+   * queue, as for checkGiven: a sweep next to a viewing would show the mint the two together. `done: false`: not
+   * swept (busy, or the mint did not answer): try again later. A sweep whose answer was lost is found again (its
+   * outputs were kept: SpilmanSender.sweep); change another tab or process holding these keys has swept since is
+   * found spent, and the channel forgotten.
+   */
+  sweepChange(channelId: string, opts: { busy?: () => boolean | Promise<boolean> } = {}): Promise<{ returned: number; done: boolean }> {
+    return this.serial(async () => {
+      const s = this.channels.find((c) => c.channel_id === channelId && c.state === 'change');
+      if (!s || !s.change) return { returned: 0, done: true };
+      if (opts.busy && (await Promise.resolve(opts.busy()).catch(() => true))) return { returned: 0, done: false };
+      return this.sweepOne(s);
+    });
+  }
+
+  /** sweepChange's work, in this payer's queue. */
+  private async sweepOne(s: Stored): Promise<{ returned: number; done: boolean }> {
+    if (!s.change) return { returned: 0, done: true };
+    clearTimeout(this.sweepTimers.get(s.channel_id));
+    this.sweepTimers.delete(s.channel_id);
+    const w = this.wallet;
+    const held = () => w.balance + (w.unsavedBalance ?? 0);
+    const proofs = deserializeProofs(s.change);
+    const sender = this.sender(s);
+    const before = held();
+    try {
+      await w.add(await sender.sweep(w.wallet, proofs));
+    } catch {
+      // Spent already, and not by our sweep (its outputs unsigned): another tab or process with these keys swept it.
+      const states = await w.wallet.checkProofsStates(proofs).catch(() => undefined);
+      const spent = !!states?.length && states.every((x) => x.state === 'SPENT');
+      if (!spent) return { returned: 0, done: false };
+      const ours = await sender.sweptProofs(w.wallet).catch(() => null);
+      if (ours === null) return { returned: 0, done: false };
+      if (ours?.length) await w.adopt(ours);
+    }
+    await this.retire(s);
+    return { returned: Math.max(0, held() - before), done: true };
+  }
+
   /**
    * Forget a channel given away: its keys, its funding, everything. It is
    * never paid from, settled, recovered or counted as left over again, and
@@ -1010,6 +1188,8 @@ export class ChannelPayer {
     this.channels.splice(i, 1);
     this.senders.delete(channelId);
     this.forgotten.add(channelId);
+    clearTimeout(this.sweepTimers.get(channelId));
+    this.sweepTimers.delete(channelId);
     void this.save().catch(() => undefined);
   }
 
@@ -1025,9 +1205,13 @@ export class ChannelPayer {
       .reduce((t, s) => t + s.params.capacity - this.used(s), 0);
   }
 
-  /** `only`: one given channel (checkGiven): the mint alone is asked, never the receiver. */
-  private async settleNow(keyServer?: string, opts: { dueWithin?: number; except?: string; scope?: string; includeScoped?: boolean; only?: string; collect?: string; openOnly?: boolean } = {}): Promise<{ closed: number; returned: number; peers: string[] }> {
+  /**
+   * `only`: one given channel (checkGiven): the mint alone is asked, never the receiver. `later`: change kept to be
+   * swept at its own moment (changeDelaySec), not in `returned`.
+   */
+  private async settleNow(keyServer?: string, opts: { dueWithin?: number; except?: string; scope?: string; includeScoped?: boolean; only?: string; collect?: string; openOnly?: boolean; now?: boolean } = {}): Promise<{ closed: number; returned: number; peers: string[]; later: number }> {
     let closed = 0;
+    let later = 0;
     const peers: string[] = []; // whose channels were closed, for the viewer's log
     let returned = 0;
     const now = Math.floor(Date.now() / 1000);
@@ -1137,7 +1321,21 @@ export class ChannelPayer {
           else {
             // (Not after a notice that left us nothing: asking the mint would only cost requests.)
             if (!proofs.length && !noticed) proofs = (await sender.recover(w.wallet).then((r) => (r.status === 'closed' ? r.proofs : []))) ?? [];
-            if (proofs.length && sum(proofs) - w.wallet.getFeesForProofs(proofs).toNumber() > 0) returned += await fresh(await sender.sweep(w.wallet, proofs));
+            const worth = proofs.length > 0 && sum(proofs) - w.wallet.getFeesForProofs(proofs).toNumber() > 0;
+            // From the receiver's notice, the mint has not been shown which outputs are ours: swept later, at its own
+            // moment, so it does not show the mint the split right after the close (review 2026-12-23, item 6).
+            if (worth && noticed && opts.only === undefined && !opts.now && this.changeDelayMax() > 0) {
+              s.state = 'change';
+              s.change = serializeProofs(proofs);
+              s.sweepAfter = Math.floor((Date.now() + this.changeDelay(proofs)) / 1000);
+              await this.save();
+              this.armSweep(s);
+              later += sum(proofs);
+              closed++;
+              peers.push(s.keyServer);
+              continue;
+            }
+            if (worth) returned += await fresh(await sender.sweep(w.wallet, proofs));
           }
         }
         closed++;
@@ -1147,6 +1345,6 @@ export class ChannelPayer {
         // The mint or the receiver failed mid-way: the channel is still ours; try again later.
       }
     }
-    return { closed, returned, peers };
+    return { closed, returned, peers, later };
   }
 }

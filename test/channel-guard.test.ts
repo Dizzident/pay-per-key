@@ -13,10 +13,12 @@ import { packageContent, type PackageResult } from '../src/lib/packager.ts';
 import { startKeyServer } from '../src/lib/keyserver.ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
-import { ChannelPayer } from '../src/lib/channel-payer.ts';
+import { ChannelPayer, type ChannelPayerOptions } from '../src/lib/channel-payer.ts';
 import { encodePaymentHeader, type ChannelOffer } from '../src/lib/channel-wire.ts';
 import { SpilmanSender, keysetInfoFromWallet } from '../src/lib/spilman/index.ts';
 import { startWatchtower, towerAccount } from '../src/tube/watchtower.ts';
+/** Change swept at the close: these tests check the wallet right after a settle (the default sweeps later: review 2026-12-23, item 6). */
+const SWEEP_NOW: ChannelPayerOptions = { changeDelaySec: [0, 0] };
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
 const up = await fetch(`${MINT}/v1/keysets`).then((r) => r.ok, () => false);
@@ -93,7 +95,7 @@ describe('channels under attack and failure (needs a local test mint)', { skip: 
     const ks = await startKeyServer({ outDir: out, mintUrl: MINT, stateFile: ':memory:', log: log('ks'), channels: { privkey: creator.sk, minLifetime: 1, checkMs: 3_600_000, closeAbove: 2 } });
     t.after(() => ks.close());
     ksUrl = ks.url;
-    const payer = await ChannelPayer.load(wallet);
+    const payer = await ChannelPayer.load(wallet, undefined, SWEEP_NOW);
     const want = { capacity: 8, lifetime: 3600 };
     for (let i = 0; i < 2; i++) assert.equal((await payer.buy(ks.url, keyUrl(i), 1, want)).res.status, 200);
     for (const deadline = Date.now() + 10_000; ks.stats.channelsClosed < 1; await new Promise((r) => setTimeout(r, 100))) assert.ok(Date.now() < deadline, 'closed at 2');
@@ -132,7 +134,7 @@ describe('channels under attack and failure (needs a local test mint)', { skip: 
     assert.ok(purse0 >= 2);
 
     // Two keys over a short channel (30 s); the tower is to close it 22 s before expiry.
-    const payer = await ChannelPayer.load(wallet);
+    const payer = await ChannelPayer.load(wallet, undefined, SWEEP_NOW);
     const want = { capacity: 4, lifetime: 30, margin: 1 };
     for (let i = 0; i < 2; i++) assert.equal((await payer.buy(ks.url, keyUrl(i), 1, want)).res.status, 200);
     await ks.uploadToTower();

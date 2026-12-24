@@ -759,7 +759,9 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       if (chId) {
         const was = channelReferral.get(chId);
         const next = !was ? { referrer: allowed ? referrer : '', percent } : was.percent > 0 && allowed && was.referrer === referrer ? { referrer, percent: Math.min(was.percent, percent) } : { referrer: was.referrer, percent: 0 };
-        if (!was || next.percent !== was.percent) channelReferral.put(chId, next, Math.floor(Date.now() / 1000) + 7 * 86_400);
+        // Kept for the channel's whole life and a day (its first key comes after its setup, and it lives at most
+        // maxLifetime, plus the receiver's 300 s of slack): it must outlive the close (review, 2026-12-23).
+        if (!was || next.percent !== was.percent) channelReferral.put(chId, next, Math.floor(Date.now() / 1000) + 86_400 + 300 + (opts.channels?.maxLifetime ?? 7 * 86_400));
       }
 
       let keyBytes = Buffer.from(key, 'hex');

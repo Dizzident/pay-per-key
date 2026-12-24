@@ -163,10 +163,12 @@ const checkable = checksPossible();
 /** The setting as stored now (another tab may have changed it), and only where checks can run. */
 const checkOn = () => checkable && store.get<boolean>('checkGiven', false);
 /**
- * Viewings in progress, in this tab and others, and the time of the last payment or settle: the opt-in check runs
- * only when none is in progress and none paid or settled in the last 10 minutes, playing or paused (audit S4).
+ * Viewings in progress, in this tab and others of this site, and the time of the last payment or settle: the opt-in
+ * check runs only when none is in progress and none paid or settled in the last 10 minutes, playing or paused (audit
+ * S4). The time is written to this device only while the check is on or change waits to be swept (the same
+ * scheduler sweeps it), and removed once its 10 minutes are over.
  */
-const activity = new ViewingActivity();
+const activity = new ViewingActivity(undefined, { enabled: () => checkOn() || !!tubeMints?.changeWaiting });
 /**
  * The opt-in check, turned on or off. Off: every channel kept for a check is
  * forgotten (in every tab's storage), and nothing more is checked or sent.
@@ -179,6 +181,7 @@ function setCheckGiven(on: boolean) {
   if (!on) forgetKept();
 }
 function forgetKept() {
+  activity.forgetStored(); // the time of the last payment, kept for the check (viewing-activity.ts)
   const all = () => (tubeMints ? [...tubeMints.payers.values()] : []);
   void checkLaterOff(all()).catch(() => undefined);
   setTimeout(() => void (checkOn() || checkLaterOff(all()).catch(() => undefined)), 3000);
@@ -385,10 +388,11 @@ function refreshBalance() {
 }
 /** Close every channel of a viewing (key server and seeders) and take the change back; logs what came back. */
 async function settleViewing(s: KeySession, say?: (msg: string) => void) {
-  const r = await s.settleChannels().catch(() => ({ closed: 0, returned: 0, peers: [] as string[] }));
+  const r = await s.settleChannels().catch(() => ({ closed: 0, returned: 0, later: 0, peers: [] as string[] }));
   if (r.closed) {
     const to = r.peers.map((u) => `the channel to ${u === s.manifest.keyServer ? 'the key server' : mirrorName(u)}`);
-    say?.(`closed ${to.length ? to.join(' and ') : `${r.closed} payment channel${r.closed === 1 ? '' : 's'}`}: ${r.returned} sat change back in your wallet`);
+    const back = [r.returned || !r.later ? `${r.returned} sat change back in your wallet` : '', r.later ? `${r.later} sat change comes back later, at a moment of its own` : ''].filter(Boolean).join('; ');
+    say?.(`closed ${to.length ? to.join(' and ') : `${r.closed} payment channel${r.closed === 1 ? '' : 's'}`}: ${back}`);
   }
   refreshBalance();
 }
@@ -1046,7 +1050,9 @@ async function watch(pk: string, d: string, live = false) {
   giveAway = new GiveAway(s, privacy.prepare, { keep: checkOn });
   // pagehide: the tab closes or the page is left. freeze (Chromium): a hidden page is about to be
   // frozen, and may then be discarded with no pagehide. Not visibilitychange: a tab switch is not leaving.
-  const leave = () => void giveAway?.fire();
+  // Its channels closed at the mint now (the key server closes a give-away at once): a check in another tab waits
+  // 10 minutes from here, as after a settle (review item 10). A synchronous localStorage write, done first.
+  const leave = () => (activity.settledOutside(), void giveAway?.fire());
   const stay = () => (removeEventListener('pagehide', leave), document.removeEventListener('freeze', leave));
   addEventListener('pagehide', leave);
   document.addEventListener('freeze', leave);
@@ -1462,7 +1468,7 @@ function network() {
     mode(
       'channel',
       'Payment channel',
-      `(a new channel for each video, of ${CHANNEL_SEGMENTS} keys: one swap to open each, a signature per key and no mint call, closed when you leave the video, change back. Closing the tab mid-video gives what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, to the creator (and what is left in a paid seeder's channel to that seeder): taking it back later would tell the creator and the mint that the viewer of that video is back. A tab closed in the moment a video's channels are being closed (once its last key is bought, as it ends, or as you leave it here) loses their change. Far fewer mint operations, but it links what per-segment tokens do not: the key server sees one video's keys as one payer, and your pace; the mint sees each channel's funding and close, the close when you leave; each paid seeder sees your purchases from it as one payer; the relay sees a finished video's close and a closed tab's give-away alike (two copies each), but what follows can still tell them apart: your change swept back at the mint a moment later, or nothing more. See GAPS V2)`,
+      `(a new channel for each video, of ${CHANNEL_SEGMENTS} keys: one swap to open each, a signature per key and no mint call, closed when you leave the video, change back. Closing the tab mid-video gives what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, to the creator (and what is left in a paid seeder's channel to that seeder): taking it back later would tell the creator and the mint that the viewer of that video is back. A tab closed in the moment a video's channels are being closed (once its last key is bought, as it ends, or as you leave it here) loses their change. Far fewer mint operations, but it links what per-segment tokens do not: the key server sees one video's keys as one payer, and your pace; the mint sees each channel's funding and close, the close when you leave; each paid seeder sees your purchases from it as one payer; the relay sees a finished video's close and a closed tab's give-away alike (two copies each, answers of one size). A finished video's change comes back later, at a moment of its own (10 minutes to 12 hours after, while a page of this site is open and no video is busy), alone: swept at once, it would show the mint how many keys you bought. See GAPS V2)`,
     ),
     ...(channels?.list().length
       ? [
@@ -1479,7 +1485,7 @@ function network() {
             ),
           ),
           // Not the channels of a video playing now, in this tab or another (its viewing's Web Lock is held: lib/viewing-lock.ts).
-          h('button', { class: 'secondary', title: 'Channels of videos playing now, in this tab or another, are left alone until those videos end.', onclick: async () => (await channels?.settle().finally(() => activity.settledOutside()), refreshBalance(), network()) }, 'Close all and take the change back'),
+          h('button', { class: 'secondary', title: 'Channels of videos playing now, in this tab or another, are left alone until those videos end. Change still waiting from videos already closed comes back at its own moment.', onclick: async () => (await channels?.settle().finally(() => activity.settledOutside()), refreshBalance(), network()) }, 'Close all and take the change back'),
           channels.leftOver
             ? h(
                 'p',
@@ -1497,7 +1503,7 @@ function network() {
       h(
         'span',
         { class: 'muted small' },
-        `(off by default. When you close a tab mid-video, what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, goes to the creator; if that message is lost on the way, the change stays at the mint and is lost to you. With this on, this device keeps a record of each video you left that way until its check, which comes at a random moment over an hour after you left, alone (not while you watch a video, playing or paused, in any tab, nor in the 10 minutes after one paid or settled), and asks the mint about that channel: if change was left, it comes back. Each check tells the mint, and the creator if the two compare notes, that the viewer of that video is back at that moment. It does not link two videos to each other. Turning this off forgets at once, on this device, every video kept for a check, and nothing more is checked or sent about them; a check already under way finishes. ${checkable ? 'It needs' : 'Not available on this page: it needs'} Web Locks, which browsers give only to secure pages (https or localhost), to keep the checks of two tabs apart; where a page has none, no check runs at all and nothing is kept for one, since two tabs checking at the same moment would link their videos.)`,
+        `(off by default. When you close a tab mid-video, what is left in its channel, up to ${CHANNEL_SEGMENTS} keys' worth, goes to the creator; if that message is lost on the way, the change stays at the mint and is lost to you. With this on, this device keeps a record of each video you left that way until its check, which comes at a random moment over an hour after you left, alone (not while you watch a video, playing or paused, in any tab of this site in this browser, nor in the 10 minutes after one paid, settled or was closed), and asks the mint about that channel: if change was left, it comes back. Each check tells the mint, and the creator if the two compare notes, that the viewer of that video is back at that moment. It does not link two videos to each other. Turning this off forgets at once, on this device, every video kept for a check, and nothing more is checked or sent about them; a check already under way finishes. ${checkable ? 'It needs' : 'Not available on this page: it needs'} Web Locks, which browsers give only to secure pages (https or localhost), to keep the checks of two tabs apart; where a page has none, no check runs at all and nothing is kept for one, since two tabs checking at the same moment would link their videos.)`,
       ),
     ),
     h(
@@ -1807,11 +1813,11 @@ await openWallet();
 // checks apart through a Web Lock and localStorage (sharedChecks).
 const allPayers = () => (tubeMints ? [...tubeMints.payers.values()] : []);
 // Off: any record kept for a check is forgotten (at load, and at each of the scheduler's ticks).
-if (!checkOn()) void checkLaterOff(allPayers()).catch(() => undefined);
+if (!checkOn()) void (activity.forgetStored(), checkLaterOff(allPayers()).catch(() => undefined));
 // Without Web Locks, nothing is scheduled at all (scheduleChecks; audit RS1).
 scheduleChecks(allPayers, {
   enabled: checkOn,
-  off: () => void checkLaterOff(allPayers()).catch(() => undefined),
+  off: () => void (activity.forgetStored(), checkLaterOff(allPayers()).catch(() => undefined)),
   // A video playing (a replay too), or a viewing in progress in any tab, playing or paused, or one that paid or
   // settled in the last 10 minutes (audit S4). Asked again by the payer right before each check asks the mint.
   busy: async () => {
@@ -1819,6 +1825,8 @@ scheduleChecks(allPayers, {
     return (!!v && !v.paused && !v.ended) || (await activity.busy());
   },
   done: (returned) => void (returned > 0 && (refreshBalance(), alertBar(`A give-away from a closed tab never reached its creator: ${returned} sat of change came back.`))),
+  // Change of a closed channel swept back, alone, at its own moment (review 2026-12-23, item 6).
+  swept: () => refreshBalance(),
 });
 // Turned off in another tab: forget here too what this tab still holds in memory.
 addEventListener('storage', (e) => {

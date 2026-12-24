@@ -510,19 +510,29 @@ const sorted = (xs: number[]) => [...xs].sort((a, b) => a - b);
  * "pay <its value>"); each channel's close ("close <funding> -> <the
  * commitment outputs>"), whose outputs, sorted by amount as NUT-XX orders
  * them, constrain the balance; and the key server's sweep of its own
- * commitment outputs right after ("sweep <their value>"), which shows its
- * part, so the balance. The list is sorted: the order of the requests is
- * timing, counted separately. The viewer's own swaps are not here: their
- * amounts depend on its wallet (see `amountShape`).
+ * commitment outputs ("sweep <their value>"), which shows its part, so the
+ * balance. And one of the viewer's own swaps: the sweep of its change, the
+ * other commitment outputs ("change <their value>"), which shows the
+ * balance as well, since the close shows the sum of the two parts (review
+ * 2026-12-23, item 6: left out until then, which made the key server's
+ * later sweep look like it hid the balance while the viewer's sweep, 100 ms
+ * after the close, still showed it). The list is sorted: the order of the
+ * requests is timing, counted separately. The viewer's other swaps are not
+ * here: their amounts depend on its wallet (see `amountShape`).
  */
 export function viewingAmounts(evs: Ev[], tag: string): string[] {
   const owner = owners(evs);
   const ch = channelIds(evs);
   const out: string[] = [];
-  for (const e of moneyMoves(evs).filter((x) => x.by === 'service')) {
+  for (const e of moneyMoves(evs)) {
     const c = e.coins!;
-    if (!c.in.some((x) => owner.get(x.id) === tag)) continue;
     const sum = c.in.reduce((t, x) => t + x.d, 0);
+    if (e.by === 'viewer') {
+      // Its change: a swap of commitment outputs only, of a channel of this viewing.
+      if (e.tag === tag && c.in.length && c.in.every((x) => ch.has(x.id)) && !c.out.some((x) => ch.has(x.id))) out.push(`change ${sum}`);
+      continue;
+    }
+    if (e.by !== 'service' || !c.in.some((x) => owner.get(x.id) === tag)) continue;
     if (c.out.some((x) => ch.has(x.id))) out.push(`close ${sum} -> ${sorted(c.out.map((x) => x.d)).join(',')}`);
     else if (c.in.every((x) => ch.has(x.id))) out.push(`sweep ${sum}`);
     else out.push(`pay ${sum}`);
@@ -637,12 +647,18 @@ export type Ending = 'end' | 'left' | 'given';
  * full channel's close it sweeps at once when it closes it to raise cash
  * (`closeIdle`); that sweep shows nothing its close does not (the whole
  * capacity is the key server's), so the model counts it the same.
+ * `changeLater`: the viewer sweeps its change (its part of the close) at a
+ * later moment of its own too, alone (review 2026-12-23, item 6). Without
+ * it the viewer's sweep follows the close at once and shows the balance as
+ * the key server's would (the close shows the sum of both parts): the key
+ * server sweeping later then hides nothing of a close that leaves change.
  */
 export interface Sizing {
   segments: number;
   fixed: boolean;
   roundUp?: 'pow2' | 'full';
   sweepLater?: boolean;
+  changeLater?: boolean;
 }
 
 /** The value of a token paying `price` with its redemption fee (cashu-ts `send` with `includeFees`). */
@@ -653,12 +669,18 @@ export function tokenTotal(price: number, rules: AmountRules): number {
   return price + fee;
 }
 
-/** What the mint sees of a channel's close at `balance` (its funding, the inputs' sum, and the commitment outputs), and of the key server's sweep of its part. */
-export function closeAmounts(capacity: number, balance: number, rules: AmountRules, sweepLater = false): string[] {
+/**
+ * What the mint sees of a channel's close at `balance` (its funding, the inputs' sum, and the commitment outputs),
+ * of the key server's sweep of its part, and of the viewer's sweep of its change (when there is change worth more
+ * than the fee to sweep it, as ChannelPayer does), each unless done later (`Sizing`).
+ */
+export function closeAmounts(capacity: number, balance: number, rules: AmountRules, sweepLater = false, changeLater = false): string[] {
   const F = rules.minimumFundingAmount(capacity);
   const receiver = rules.inverseValue(balance);
-  const outs = [...rules.select(receiver), ...rules.select(rules.valueAfterFees(F) - receiver)];
-  return [`close ${F} -> ${sorted(outs).join(',')}`, ...(sweepLater ? [] : [`sweep ${receiver}`])];
+  const sender = rules.valueAfterFees(F) - receiver;
+  const outs = [...rules.select(receiver), ...rules.select(sender)];
+  const change = sender > 0 && sender - rules.feeForInputs(rules.select(sender).length) > 0;
+  return [`close ${F} -> ${sorted(outs).join(',')}`, ...(sweepLater ? [] : [`sweep ${receiver}`]), ...(changeLater || !change ? [] : [`change ${sender}`])];
 }
 
 /** The balance a channel is closed at: what was bought, unless paid up (`roundUp`). */
@@ -700,7 +722,7 @@ export function viewingObservation(mode: 'online' | 'channel', v: Video, keys: n
   const close = (c: number, b: number) => {
     const k = `${c}/${b}`;
     let s = cache.get(k);
-    if (s === undefined) cache.set(k, (s = closeAmounts(c, b, rules, sizing.sweepLater)));
+    if (s === undefined) cache.set(k, (s = closeAmounts(c, b, rules, sizing.sweepLater, sizing.changeLater)));
     return s;
   };
   const S = sizing.segments;

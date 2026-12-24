@@ -370,7 +370,7 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           await watch(me, 'A', videos[0]!, { scope: 'creator', keys: 2 });
           await watch(me, 'B', videos[1]!, { scope: 'creator', keys: 2, settle: true });
           assert.equal(me.store.ever.size, 1, 'one channel for both');
-          assert.deepEqual(me.payer().list(), [], 'closed at the end of B, then forgotten (audit Q1)');
+          assert.deepEqual(me.payer().list().map((c) => c.state), ['change'], 'closed at the end of B, kept only for its change’s later sweep (review 2026-12-23, item 6), then forgotten (audit Q1)');
         });
         assert.deepEqual(r.ks, ['A-B']);
         assert.deepEqual(r['ks+mint'], ['A-B']);
@@ -379,13 +379,17 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
 
       it('a channel per viewing, settled at its end: links nothing more than online, for every observer', async () => {
         const { r, events: evs } = await scenario('channel per viewing', async (me) => {
-          // A: the viewer leaves after 1 of 4 keys (in the app): there is change to sweep back (and spend in B).
+          // A: the viewer leaves after 1 of 4 keys (in the app): there is change to sweep back (and spend in B). It is
+          // swept later, at a moment of its own (review 2026-12-23, item 6): here before B, as A's, so B can spend it.
           await watch(me, 'A', videos[0]!, { keys: 1, settle: true });
+          const [changeA] = me.payer().list().filter((c) => c.state === 'change');
+          assert.ok(changeA, "A's change waits to be swept");
+          await me.run('A', async () => assert.equal((await me.payer().sweepChange(changeA.channelId)).done, true));
           await ks.uploadToTower();
           await watch(me, 'B', videos[1]!, { settle: true });
-          // Closed and forgotten (audit Q1): every channel the device ever stored.
+          // Closed and forgotten (audit Q1): every channel the device ever stored. B's change waits for its sweep.
           assert.deepEqual([...me.store.ever.values()].map((c) => c.params.commitment_mode ?? 'ordinary'), rerandomized ? ['rerandomized', 'rerandomized'] : ['ordinary', 'ordinary']);
-          assert.deepEqual(me.payer().list(), []);
+          assert.deepEqual(me.payer().list().map((c) => c.state), ['change']);
           // Past the idle time: a closed channel is still never handed over.
           await sleep(TOWER_IDLE_SEC * 1000 + 100);
           await ks.uploadToTower();
@@ -404,7 +408,8 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           const s = await watchLive(me, 'L', { settle: true });
           assert.ok(s.keys.size >= 2, `keys bought while it was made: ${s.keys.size}`);
           await watch(me, 'B', videos[1]!, { settle: true });
-          assert.deepEqual(me.payer().list(), []);
+          // (Closed; change kept only for its later sweep: review 2026-12-23, item 6.)
+          assert.deepEqual(me.payer().list().filter((c) => c.state !== 'change'), []);
         });
         assert.deepEqual(r, none);
         // Polling the window is a request per half segment to the key server: nothing of the viewer's in it.
@@ -566,6 +571,26 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         assert.deepEqual(r.mint, ['A-checkA']);
         assert.deepEqual(r['ks+mint'], ['A-checkA']);
         assert.equal(me.payer().list().length, 0);
+      });
+
+      it("the viewer's change, swept later (review 2026-12-23, item 6): each viewing is linked to the moment of its own sweep for the key server and mint together, as a check is; never to another", async () => {
+        const { r, me } = await scenario('change swept later, each alone', async (me) => {
+          await watch(me, 'A', videos[0]!, { settle: true });
+          await watch(me, 'B', videos[1]!, { settle: true });
+          const waiting = me.payer().list().filter((c) => c.state === 'change');
+          assert.equal(waiting.length, 2, 'both viewings left change, waiting to be swept');
+          // Each alone, at its own moment (the app's scheduler: web/give-away.ts).
+          for (const [tag, c] of [['sweepA', waiting[0]!], ['sweepB', waiting[1]!]] as const)
+            await me.run(tag, async () => assert.equal((await me.payer().sweepChange(c.channelId)).done, true));
+        });
+        console.log(`  change swept later: ${JSON.stringify(r)}`);
+        assert.equal(me.payer().list().length, 0, 'swept and forgotten');
+        assert.deepEqual(r.ks, []);
+        assert.deepEqual(r.tower, []);
+        // The key server knows the viewer's commitment outputs (both parties derive them), so with the mint it knows
+        // whose change each sweep is: the moment of a viewing's sweep is linked to that viewing, as a check is. Never
+        // to the other viewing, nor to anything else: each sweep is its own swap, at its own moment.
+        for (const v of ['mint', 'ks+mint'] as const) assert.ok((r[v] ?? []).every((l) => l === 'A-sweepA' || l === 'B-sweepB'), `${v}: ${JSON.stringify(r[v])}`);
       });
 
       it('opt-in "check later" does not set a viewer apart while it watches: the key server and the mint receive the same from a viewer with it on and one with it off', async () => {
@@ -786,9 +811,10 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
       /**
        * How the app sizes channels: CHANNEL_SEGMENTS keys each, whatever is left of the video ("fixed"; until
        * 2026-12-22, the rest of the video). The key server sweeps its part of each close later, at its own moment
-       * (since 2026-12-23; its default delay, 10 minutes to 12 hours, outlasts these scenarios: none is swept here).
+       * (since 2026-12-23; its default delay, 10 minutes to 12 hours, outlasts these scenarios: none is swept here),
+       * and so does the viewer its change (review 2026-12-23, item 6; the payer's default, the same window).
        */
-      const appSizing = (): Sizing => ({ segments: CHANNEL_SEGMENTS, fixed: channelCapacity(1) === CHANNEL_SEGMENTS, sweepLater: true });
+      const appSizing = (): Sizing => ({ segments: CHANNEL_SEGMENTS, fixed: channelCapacity(1) === CHANNEL_SEGMENTS, sweepLater: true, changeLater: true });
       const videoOf = (v: PackageResult) => ({ segments: v.signed.manifest.segments.length, price: v.signed.manifest.segments[0]!.price });
       /**
        * The tab closes: every channel of the viewing with something left is given away (twice), and both copies are
@@ -879,8 +905,12 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           return `      ${name.padEnd(34)} per request: p10 ${String(u.p10).padStart(4)}, median ${String(u.median).padStart(4)}, ≤10 videos ${String(u.few).padStart(4)}%   grouped: p10 ${String(g.p10).padStart(4)}, median ${String(g.median).padStart(4)}, ≤10 videos ${String(g.few).padStart(4)}%   keys paid unbought ${extra.toFixed(2)}`;
         };
         let cmp: Awaited<ReturnType<typeof compare>>;
-        /** As the key server swept until 2026-12-23: at the close (request by request; endings with a close below capacity). */
-        type SweptAtOnce = Record<'end' | 'left', { channel: ReturnType<typeof anonymitySets>; unitWorse: number }>;
+        /**
+         * As both parties swept until 2026-12-23: at the close (request by request; endings with a close below
+         * capacity). `ksOnly`: as e7fe3d5 built it, the key server later and the viewer at once (review 2026-12-23,
+         * item 6: the model then counted only the key server's sweep, and measured 1,004 for it).
+         */
+        type SweptAtOnce = Record<'end' | 'left', { channel: ReturnType<typeof anonymitySets>; unitWorse: number; ksOnly: ReturnType<typeof anonymitySets> }>;
         let atOnce: SweptAtOnce | undefined;
         const sweptAtOnce = async () => {
           if (atOnce) return atOnce;
@@ -889,10 +919,12 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
           const cat = catalogue();
           const out = {} as SweptAtOnce;
           for (const end of ['end', 'left'] as const) {
-            const channel = anonymitySets(cat, 'channel', end, rules, { ...appSizing(), sweepLater: false });
+            const channel = anonymitySets(cat, 'channel', end, rules, { ...appSizing(), sweepLater: false, changeLater: false });
+            await breathe();
+            const ksOnly = anonymitySets(cat, 'channel', end, rules, { ...appSizing(), sweepLater: true, changeLater: false });
             await breathe();
             const online = cmp[end].online;
-            out[end] = { channel, unitWorse: shareOf(online, (i) => channel.perUnit[i]! < online.perUnit[i]!) };
+            out[end] = { channel, unitWorse: shareOf(online, (i) => channel.perUnit[i]! < online.perUnit[i]!), ksOnly };
           }
           return (atOnce = out);
         };
@@ -911,13 +943,14 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
               lines.push(row(`channel, fixed, paid up (${roundUp}), ${end}`, anonymitySets(cat, 'channel', end, rules, { segments: CHANNEL_SEGMENTS, fixed: true, roundUp })));
               await breathe();
             }
-          // What sweeping at the close (as the key server did until 2026-12-23) gave: the sweep, right after the close,
-          // shows the key server's part exactly. The rows above are swept later (built).
+          // What sweeping at the close (as both parties did until 2026-12-23) gave: each sweep, right after the close,
+          // shows the split exactly. And the key server alone sweeping later, as e7fe3d5 built it: the viewer's sweep
+          // still shows the split. The rows above are both swept later (built).
           const once = await sweptAtOnce();
-          for (const end of ['end', 'left'] as const) lines.push(row(`channel, fixed, swept at once (before), ${end}`, once[end].channel), `      swept at once: narrower than online for ${once[end].unitWorse}% of viewings request by request`);
+          for (const end of ['end', 'left'] as const) lines.push(row(`channel, fixed, swept at once (before), ${end}`, once[end].channel), `      swept at once: narrower than online for ${once[end].unitWorse}% of viewings request by request`, row(`channel, fixed, key server later only, ${end}`, once[end].ksOnly));
           console.log(`    anonymity sets (videos of 10,000 the mint cannot tell apart):\n${lines.join('\n')}`);
           assert.deepEqual(Object.fromEntries(Object.entries(cmp).map(([e, c]) => [e, c.groupedWorse])), { end: 0, left: 0, given: 0 }, 'grouped by viewing: no viewing narrower than online');
-          // The key server's later sweep (built 2026-12-23): request by request, no viewing narrower than when it swept
+          // Both parties' later sweeps (built 2026-12-23): request by request, no viewing narrower than when they swept
           // at once, and the narrowest less narrow (what is left: the "open" todo below).
           for (const end of ['end', 'left'] as const) {
             assert.ok(cmp[end].channel.perUnit.every((n, i) => n >= once[end].channel.perUnit[i]!), `${end}: a viewing narrower swept later than at once`);
@@ -995,13 +1028,14 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
         });
 
         it(
-          "amounts (a), open: request by request, a channel that ends below its capacity shows the mint something of how many keys it sold (its close; no longer the key server's sweep)",
-          { todo: 'inherent to closing at the balance: hidden only by paying up to the capacity, or by a mint that hides amounts. Since 2026-12-23 the key server sweeps later, so only the close shows it, split into outputs with the change' },
+          "amounts (a), open: request by request, a channel that ends below its capacity shows the mint something of how many keys it sold (its close; no longer either party's sweep)",
+          { todo: 'inherent to closing at the balance: hidden only by paying up to the capacity, or by a mint that hides amounts. Since 2026-12-23 the key server sweeps its part later and the viewer its change, so only the close shows it, split into outputs' },
           async () => {
             cmp ??= await compare(appSizing());
             const once = await sweptAtOnce();
-            // The improvement (built 2026-12-23: the key server sweeps its part later, at its own moment): the mint
-            // can no longer tie the sweep, which shows the key server's part exactly, to the close by timing.
+            // The improvement (built 2026-12-23: the key server sweeps its part later, at its own moment, and the viewer
+            // its change, review item 6): the mint can no longer tie either sweep, which shows the split exactly, to
+            // the close by timing. With the key server's alone (e7fe3d5), the viewer's sweep showed it all the same.
             const sets = (end: 'end' | 'left') => ({ later: summarise(cmp[end].channel.perUnit, cmp[end].channel.weights), now: summarise(once[end].channel.perUnit, once[end].channel.weights) });
             for (const end of ['end', 'left'] as const) {
               const { later, now } = sets(end);
@@ -1010,10 +1044,13 @@ function suite(MINT: string, kind: 'plain' | 'rerandomized' | 'two keysets') {
               assert.ok(later.p10 > now.p10, `${end}: the narrowest viewings less narrow (p10 ${later.p10} against ${now.p10})`);
               assert.ok(cmp[end].unitWorse <= once[end].unitWorse, `${end}: no more viewings narrower than online`);
             }
-            // Watched to the end: the median set three times larger (measured 1,004 against 317), every viewing still
-            // narrower than online. Left in the app: the median is unchanged (2,378), fewer viewings narrower than
-            // online (measured 84.9% against 87.8%).
+            // Watched to the end: the median set over four times larger (measured 1,004 against 230; 305 with the key
+            // server's sweep alone later), every viewing still narrower than online. Left in the app: the median is
+            // unchanged (2,378), fewer viewings narrower than online (measured 84.9% against 91%; 88.1%).
             assert.ok(sets('end').later.median >= 3 * sets('end').now.median, `end: median ${sets('end').later.median} against ${sets('end').now.median}`);
+            const ksOnly = summarise(once.end.ksOnly.perUnit, once.end.ksOnly.weights).median;
+            console.log(`    end, request by request, the key server's sweep alone later (e7fe3d5): median ${ksOnly}`);
+            assert.ok(sets('end').later.median >= 3 * ksOnly, `end: the viewer's later sweep is what makes the gain (median ${sets('end').later.median} against ${ksOnly} with the key server's alone)`);
             assert.ok(cmp.left.unitWorse < once.left.unitWorse, `left: ${cmp.left.unitWorse}% against ${once.left.unitWorse}%`);
             // What is left open: the close itself still narrows some viewings below online.
             assert.deepEqual({ end: cmp.end.unitWorse, left: cmp.left.unitWorse }, { end: 0, left: 0 });
