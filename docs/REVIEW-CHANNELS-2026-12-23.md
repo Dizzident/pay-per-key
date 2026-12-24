@@ -297,6 +297,7 @@ CHANNELS.md:273 says: "for a per-viewing channel closed while the viewer is ther
 - **S4** (when a viewing counts as busy): I agree that a paused video should count as busy. Note that R7 makes a viewing look busy after it ended, because its lock is taken again by a late seeder purchase. Fixing R7 matters for S4's answer to hold.
 - **S5** (sending normal closes twice): I agree, and would go further. If the end-of-viewing close is sent the same way as a give-away (two keepalive copies), it also survives the tab closing, which is most of R5.
 - **S6** (closeIdle and signed-ahead credit): I agree, but the proposed answer (skip channels holding unused credit) is too narrow. I would have `closeIdle` close only **full** channels. A non-full channel closed under a paused viewer strands its change (R6) and opens R1's window. The commission on it can wait for the viewer's own close, minutes later.
+  **Decided and built (2026-12-23):** full channels only, and commission on what a close keeps only for the payer's own close (AUDIT S6).
 
 ---
 

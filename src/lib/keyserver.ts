@@ -64,7 +64,7 @@ export interface KeyServerOptions {
     maxCapacity?: number;
     /** Close a channel this long before its expiry (after that the viewer could take it all back). */
     closeMarginSec?: number;
-    /** A channel with no payment for this long may be closed early to raise cash for a commission payout. */
+    /** A full channel (every key of it sold) with no payment for this long may be closed early to raise cash for a commission payout (audit S6: only full ones). */
     idleSec?: number;
     checkMs?: number;
     /** See ChannelReceiverOptions: detecting a payer who blocks the close (ordinary channels). */
@@ -295,7 +295,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
      * only while every paid key on the channel allows it (audit S2): the
      * lowest percent seen; 0 (no share) once a key names another site or
      * none, or comes from a video whose terms exclude this site. Kept until
-     * the close.
+     * the close, and used only by a close the payer asked for (audit S6).
      */
     const channelReferral = db.table<{ referrer: string; percent: number }>('channel-referral');
     /** Auth events already accepted (by id), kept until they are too old to be accepted anyway: each is good for one claim. */
@@ -420,7 +420,9 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
                 if (!ref) return;
                 channelReferral.delete(id);
                 const surplus = c.balance - c.consumed;
-                if (surplus <= 0 || !(ref.percent > 0) || !ref.referrer) return;
+                // Only what the payer itself gave (its give-away, or its own close at a balance it signed ahead):
+                // credit a close we chose kept (the expiry margin, say) earns the site nothing (audit S6).
+                if (surplus <= 0 || !c.byPayer || !(ref.percent > 0) || !ref.referrer) return;
                 const msat = Math.floor((surplus * 1000 * ref.percent) / 100);
                 creditReferrer(ref.referrer, msat);
                 log(`credited ${msat} msat (${ref.percent}%) to referring site ${ref.referrer.slice(0, 8)} on ${surplus} ${unit} closed beyond the keys sold`);
@@ -792,8 +794,8 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
         await flush();
         // Paid from the primary mint (the one sites are told about). Channel
         // income is only cash once a channel closes. If we are short, close idle
-        // channels (largest first) to raise it; otherwise the commission stays
-        // owed until the next close.
+        // full channels (largest first) to raise it; otherwise the commission
+        // stays owed until the next close (audit S6: never one with change in it).
         await receiver?.closeIdle(() => primary.balance > sats, (opts.channels?.idleSec ?? 20) * 1000);
         let owedMsat: number | undefined;
         try {

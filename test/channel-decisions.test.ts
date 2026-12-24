@@ -33,7 +33,7 @@ import { startSeeder } from '../src/lib/seeder.ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { ChannelPayer } from '../src/lib/channel-payer.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
-import { pubkeyOf } from '../src/tube/nostr.ts';
+import { pubkeyOf, sign } from '../src/tube/nostr.ts';
 import { memoryStore } from './linkability-model.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
@@ -141,6 +141,84 @@ describe('channel decisions (needs the test mint)', { skip: !mintUp && `no mint 
 
     it('the lowest percent seen: 10%, then a key capped at 5%: 5% of the rest', async () => {
       assert.equal(await surplusCredit(ks, site, [{ v: open, index: 0, headers: via(site, 10) }, { v: low, index: 0, headers: via(site, 10) }]), 100);
+    });
+  });
+
+  // ---------------------------------------------------------------- S6
+
+  describe("S6: closeIdle closes only full channels; only the payer's own close earns commission on what it keeps", () => {
+    /** A signed claim of `siteSk`'s commission (NIP-98 style), paid to a fresh key. */
+    const claim = async (ks: Ks, siteSk: string) => {
+      const url = `${ks.url}/referrals/claim`;
+      const auth = sign({ kind: 27235, content: '', tags: [['u', url], ['method', 'POST'], ['payout', newSecpKey().pk]] }, siteSk);
+      return (await (await fetch(url, { method: 'POST', headers: { Authorization: `Nostr ${Buffer.from(JSON.stringify(auth)).toString('base64')}` } })).json()) as { paid: number; owedMsat: number };
+    };
+    const status = (ks: Ks, id: string) => fetch(`${ks.url}/channel/${id}`).then((r) => r.json() as Promise<{ balance: number; consumed: number; closed: unknown }>);
+    /** Buy `keys` keys of `v` (10 sat each) on one 40-sat channel through `site` at 10%, signing `ahead` sat at a time. */
+    async function buy(ks: Ks, v: PackageResult, site: string, keys: number, ahead: number) {
+      const payer = await payerWith(120);
+      const want = { capacity: 40, lifetime: 3600, ahead, scope: 'v' };
+      for (let i = 0; i < keys; i++) {
+        const url = `${ks.url}/content/${v.contentId}/key/${i}`;
+        const p = await payer.pay(ks.url, 10, want, new URL(url).pathname);
+        assert.equal((await fetch(url, { headers: { 'X-PPK-Channel': p.header, 'X-PPK-Referrer': site, 'X-PPK-Commission': '10' } })).status, 200);
+      }
+      return { payer, id: payer.list()[0]!.channelId };
+    }
+    const video10 = async (ks: Ks) => {
+      const v = await packageContent({ generateSeconds: 16, segmentSeconds: 4, unit: 'sat', keyServer: ks.url, mints: [MINT], creator: generateCreatorKeys(), outDir: root, pricePerSegment: 10, title: 'decisions-s6' });
+      await writeFile(join(root, 'private', v.contentId, 'terms.json'), JSON.stringify({ commission: { max: 10 } }));
+      return v;
+    };
+
+    it('a claim does not close an idle channel holding credit signed ahead: the viewer settles it later at what it used, and gets the rest back', async () => {
+      // Channels idle for 0 s may be closed to raise cash (closeIdle); the purse is empty.
+      const ks = await keyServer({ idleSec: 0 });
+      const v = await video10(ks);
+      const siteSk = newSk();
+      const site = pubkeyOf(siteSk);
+      // The viewer prepays the whole channel (opt-in "signing ahead"): 40 sat signed, 1 key (10 sat) bought.
+      const { payer, id } = await buy(ks, v, site, 1, 40);
+      assert.equal(await owed(ks, site), 1000, '10% of the key sold');
+      const r = await claim(ks, siteSk);
+      const st = await status(ks, id);
+      assert.deepEqual({ paid: r.paid ?? 0, closed: st.closed !== null, owedMsat: await owed(ks, site) }, { paid: 0, closed: false, owedMsat: 1000 }, 'not closed to raise cash: the commission waits (on main: closed at the 40 signed, 3000 msat more for the site)');
+      const back = payer.wallet.balance;
+      const settled = await payer.settle();
+      assert.equal(settled.closed, 1);
+      assert.ok(payer.wallet.balance - back >= 25, `the 30 sat signed ahead and not used came back, less fees (+${payer.wallet.balance - back})`);
+      assert.equal(await owed(ks, site), 1000, 'nothing kept beyond the key, nothing more for the site');
+    });
+
+    it('control: a claim closes an idle full channel (every key of it sold) to raise cash, and pays out', async () => {
+      const ks = await keyServer({ idleSec: 0 });
+      const v = await video10(ks);
+      const siteSk = newSk();
+      const site = pubkeyOf(siteSk);
+      const { id } = await buy(ks, v, site, 4, 10);
+      assert.equal(await owed(ks, site), 4000);
+      const r = await claim(ks, siteSk);
+      assert.equal(r.paid, 4, 'paid from the 40 sat the full channel closed at');
+      assert.notEqual((await status(ks, id)).closed, null, 'closed');
+    });
+
+    it("a close the key server chose (here at the expiry margin) keeps credit signed ahead, but earns the site nothing on it; the payer's give-away still does", async () => {
+      // Every channel is within the close margin: closeExpiringChannels closes it, as it would before expiry.
+      const ks = await keyServer({ closeMarginSec: 7200 });
+      const v = await video10(ks);
+      const site = pubkeyOf(newSk());
+      const { id } = await buy(ks, v, site, 1, 40);
+      assert.equal(await owed(ks, site), 1000);
+      await ks.closeExpiringChannels();
+      const st = await status(ks, id);
+      assert.ok(st.closed !== null && st.balance === 40, 'precondition: closed by the key server at the 40 signed');
+      assert.equal(await owed(ks, site), 1000, 'no commission on the 30 sat kept beyond the key sold (on main: 3000 msat more)');
+      // The payer's give-away of the same kind of channel: the site's share of what it gives.
+      const g = await buy(ks, v, site, 1, 10);
+      const before = await owed(ks, site);
+      const [url, init] = g.payer.giveAwayRequest(g.id);
+      assert.equal(((await (await fetch(url, init)).json()) as { balance: number }).balance, 40);
+      assert.equal((await owed(ks, site)) - before, 3000, '10% of the 30 sat given beyond the key sold');
     });
   });
 });

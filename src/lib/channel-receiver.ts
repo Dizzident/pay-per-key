@@ -81,8 +81,13 @@ export interface ChannelReceiverOptions {
    * After a close: the balance it closed at, and the value of the items sold
    * on the channel. More than sold: credit signed ahead and kept, or the rest
    * of a channel the payer gave away (docs/CHANNELS.md, "Leftover channels").
+   * `byPayer`: the payer asked for this close (its signed close request: a
+   * give-away, or its settle), rather than this service choosing it (the
+   * expiry margin, `closeIdle`, `closeAbove`, a close found at the mint).
+   * Only the payer's own close gives what it keeps beyond the items sold
+   * (audit S6).
    */
-  onClosed?: (channelId: string, closed: { balance: number; consumed: number }) => void;
+  onClosed?: (channelId: string, closed: { balance: number; consumed: number; byPayer: boolean }) => void;
   /**
    * Where channels are kept. Every payment is written here before it is
    * accepted, so a restart loses neither money (the latest signed balance)
@@ -333,11 +338,14 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
   const closing = new Map<string, Promise<CloseReply | undefined>>();
   /** The balance a close in progress executes at (fixed as it begins): what it already pays for (review C4). */
   const closeAt = new Map<string, number>();
-  /** `checked`: the commitment was just checked at the mint (checkCommitments), so the close skips its own pre-check. */
-  function closeChannel(id: string, why: string, final?: PaymentUpdate, checked?: boolean) {
+  /**
+   * `checked`: the commitment was just checked at the mint (checkCommitments), so the close skips its own pre-check.
+   * `byPayer`: the payer's signed close request (see onClosed). A close already running is returned as it is.
+   */
+  function closeChannel(id: string, why: string, final?: PaymentUpdate, checked?: boolean, byPayer = false) {
     const running = closing.get(id);
     if (running) return running;
-    const p = doClose(id, why, final, checked).finally(() => (closing.delete(id), closeAt.delete(id)));
+    const p = doClose(id, why, final, checked, byPayer).finally(() => (closing.delete(id), closeAt.delete(id)));
     closing.set(id, p);
     return p;
   }
@@ -351,7 +359,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
   }
 
   /** Execute the latest commitment at the mint (one swap) and sweep our outputs (one more). */
-  async function doClose(id: string, why: string, final?: PaymentUpdate, checked?: boolean): Promise<CloseReply | undefined> {
+  async function doClose(id: string, why: string, final?: PaymentUpdate, checked?: boolean, byPayer = false): Promise<CloseReply | undefined> {
     const rec = record(id);
     const u = usage.get(id);
     if (!rec || !u || u.closed) return u?.closed;
@@ -398,7 +406,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     persist(id);
     o.stats.channelsClosed++;
     o.log(`closed channel ${id.slice(0, 8)} (${why}): ${out.reply.balance} ${o.unit} over ${u.sales} ${o.items ?? 'sales'}, +${net} ${o.unit} after fees, two mint swaps in all`);
-    o.onClosed?.(id, { balance: out.reply.balance, consumed: u.consumed });
+    o.onClosed?.(id, { balance: out.reply.balance, consumed: u.consumed, byPayer });
     return u.closed;
   }
 
@@ -617,7 +625,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
         }
       }
       try {
-        const closed = await closeChannel(id, 'asked by the payer', body.final);
+        const closed = await closeChannel(id, 'asked by the payer', body.final, undefined, true);
         return await send(200, JSON.stringify(closed), json), true;
       } catch (e) {
         return await send(503, JSON.stringify({ error: `cannot close yet: ${(e as Error).message}` }), json), true;
@@ -749,10 +757,19 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     return { retry: false };
   }
 
-  /** Close idle channels, largest first, until `enough()` (to raise cash, e.g. for a commission payout). */
+  /**
+   * Close idle channels, largest first, until `enough()` (to raise cash, e.g. for a commission payout). Only full
+   * ones: every item of their capacity sold, so the close takes nothing of the payer's and leaves it no change
+   * (audit S6, review R6). One holding credit signed ahead and not used, or simply not full, waits for its payer's
+   * close, a give-away, or the expiry margin: closing it under a paused viewer would keep that credit, or strand
+   * its change until the viewing's end.
+   */
   async function closeIdle(enough: () => boolean, idleMs: number) {
     const idle = unclosed()
-      .filter((r) => r.status === 'open' && r.balance > 0 && Date.now() - (usage.get(r.channel_id)?.lastPaid ?? 0) >= idleMs)
+      .filter((r) => {
+        const u = usage.get(r.channel_id);
+        return r.status === 'open' && r.balance > 0 && !!u && u.consumed >= r.params.capacity && Date.now() - u.lastPaid >= idleMs;
+      })
       .sort((a, b) => b.balance - a.balance);
     for (const r of idle) {
       if (enough()) break;

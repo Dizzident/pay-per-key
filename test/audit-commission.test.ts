@@ -126,25 +126,54 @@ describe('audit: commission (needs the test mint)', { skip: !mintUp && `no mint 
     assert.deepEqual(got, { paidInAnswers: 1, commissionPaidStat: 1, record: { owedMsat: 0, paid: 1 } }, 'owed 1 sat, paid once');
   });
 
-  it('F4: a claim does not erase commission credited while it runs (here: by the close it triggers itself)', async () => {
+  it('F4: a claim does not erase commission credited while it runs (here: by a key sold while the close it triggers waits on the mint)', async () => {
     const price = 10;
-    // Channels idle for 0 s may be closed to raise cash for a payout (closeIdle).
+    // Full channels idle for 0 s may be closed to raise cash for a payout (closeIdle).
+    // (Until audit S6's decision the test closed a prepaid channel, whose kept credit earned the site
+    // commission during the claim; closeIdle now closes only full channels, which keep nothing extra, and
+    // only the payer's own close earns that commission. A key bought during the claim credits it instead.)
     const { ks, keyUrl, owed } = await setup(price, { idleSec: 0 });
     const siteSk = newSk();
     const site = pubkeyOf(siteSk);
-    const { payer } = await viewer(80);
-    // A viewer who prepays the whole channel (opt-in "signing ahead"): 4 keys signed, 1 bought.
-    const p = await payer.pay(ks.url, price, { capacity: 4 * price, lifetime: 3600, ahead: 4 * price, scope: 'v' }, new URL(keyUrl(0)).pathname);
-    const res = await fetch(keyUrl(0), { headers: { 'X-PPK-Channel': p.header, 'X-PPK-Referrer': site, 'X-PPK-Commission': '10' } });
-    assert.equal(res.status, 200);
-    assert.equal((await owed(site)).owedMsat, 1000, '10% of the key sold');
-    // The site claims its 1 sat; the purse is empty, so the key server closes the idle channel
-    // (at the 40 sat signed): 30 sat beyond the key sold, 3000 msat more for the site.
-    const url = `${ks.url}/referrals/claim`;
-    const auth = sign({ kind: 27235, content: '', tags: [['u', url], ['method', 'POST'], ['payout', newSecpKey().pk]] }, siteSk);
-    const r = (await (await fetch(url, { method: 'POST', headers: { Authorization: `Nostr ${Buffer.from(JSON.stringify(auth)).toString('base64')}` } })).json()) as { paid: number };
-    assert.equal(r.paid, 1);
+    const { wallet, payer } = await viewer(120);
+    // A viewer buys every key of a 4-key channel through the site: full, 4000 msat owed, nothing in the purse.
+    for (let i = 0; i < 4; i++) {
+      const p = await payer.pay(ks.url, price, { capacity: 4 * price, lifetime: 3600, scope: 'v' }, new URL(keyUrl(i)).pathname);
+      assert.equal((await fetch(keyUrl(i), { headers: { 'X-PPK-Channel': p.header, 'X-PPK-Referrer': site, 'X-PPK-Commission': '10' } })).status, 200);
+    }
+    assert.equal((await owed(site)).owedMsat, 4000, '10% of the 4 keys sold');
+    // The site claims its 4 sat; the purse is empty, so the key server closes the idle full channel. Its close swap
+    // waits at the mint while the viewer buys one more key with a token through the site: 1000 msat credited during the claim.
+    const native = globalThis.fetch;
+    let hold: (() => void) | undefined;
+    let held!: () => void;
+    const holding = new Promise<void>((r) => (held = r));
+    let armed = true;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (armed && url.startsWith(MINT) && url.endsWith('/v1/swap')) {
+        armed = false;
+        await new Promise<void>((r) => ((hold = r), held()));
+      }
+      return native(input, init);
+    }) as typeof fetch;
+    let r: { paid: number };
+    try {
+      const url = `${ks.url}/referrals/claim`;
+      const auth = sign({ kind: 27235, content: '', tags: [['u', url], ['method', 'POST'], ['payout', newSecpKey().pk]] }, siteSk);
+      const claimed = fetch(url, { method: 'POST', headers: { Authorization: `Nostr ${Buffer.from(JSON.stringify(auth)).toString('base64')}` } }).then((x) => x.json() as Promise<{ paid: number }>);
+      await holding;
+      const { token } = await wallet.pay(price);
+      const res = await fetch(keyUrl(0), { headers: { 'X-Cashu': token, 'X-PPK-Referrer': site, 'X-PPK-Commission': '10' } });
+      assert.equal(res.headers.get('X-PPK-Commission-Credited'), '1000', 'credited while the claim runs');
+      hold!();
+      r = await claimed;
+    } finally {
+      globalThis.fetch = native;
+      hold?.();
+    }
+    assert.equal(r.paid, 4);
     const got = { creditedInAll: ks.stats.commissionCreditedMsat, record: await owed(site) };
-    assert.deepEqual(got, { creditedInAll: 4000, record: { owedMsat: 3000, paid: 1 } }, '4000 msat credited, 1000 paid: 3000 still owed');
+    assert.deepEqual(got, { creditedInAll: 5000, record: { owedMsat: 1000, paid: 4 } }, '5000 msat credited, 4000 paid: 1000 still owed');
   });
 });
