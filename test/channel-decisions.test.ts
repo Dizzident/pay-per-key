@@ -96,6 +96,29 @@ describe('S4: when a viewing counts as busy for the opt-in check', () => {
     }
   });
 
+  it('with Check later off (the default), the time of a payment is not written to the device; this tab still knows it, should the check be turned on (review item 17)', async () => {
+    const { ViewingActivity } = await activityModule();
+    mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    try {
+      const last = memoryLast();
+      let on = false;
+      const tab = new ViewingActivity(last, { enabled: () => on });
+      tab.active('v');
+      await tab.ended('v');
+      tab.settledOutside();
+      assert.equal(last.ms, 0, 'nothing written while off');
+      on = true;
+      assert.equal(await tab.busy(), true, 'turned on a moment later: this tab still counts its viewing');
+      tab.active('w');
+      assert.ok(last.ms > 0, 'on: written, for the other tabs');
+      on = false;
+      await tab.ended('w');
+      assert.equal(last.ms, 0, 'turned off: what was written is taken off');
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
   it('the scheduler hands its busy to the check, which asks again in the payer’s queue: a viewing busy by then is not checked next to', async () => {
     mock.timers.enable({ apis: ['setTimeout', 'Date'] });
     try {
@@ -234,6 +257,36 @@ describe('channel decisions (needs the test mint)', { skip: !mintUp && `no mint 
     it('the lowest percent seen: 10%, then a key capped at 5%: 5% of the rest', async () => {
       assert.equal(await surplusCredit(ks, site, [{ v: open, index: 0, headers: via(site, 10) }, { v: low, index: 0, headers: via(site, 10) }]), 100);
     });
+  });
+
+  it("S2: the channel's referral record lives as long as the channel (not 7 days from its first key, which a channel set up with the payer's clock a little ahead outlives)", async () => {
+    const file = join(root, 's2-ttl.db');
+    const ks = await startKeyServer({ outDir: root, mintUrl: MINT, stateFile: file, referralEpochSec: 0, channels: { privkey: newSecpKey().sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000 } });
+    servers.push(ks);
+    const v = await video(ks, { max: 10 });
+    const payer = await payerWith(20);
+    const url = `${ks.url}/content/${v.contentId}/key/0`;
+    // The payer's clock 280 s ahead (the receiver takes up to 300 s of skew): a 7-day channel, set up "now".
+    mock.timers.enable({ apis: ['Date'], now: Date.now() + 280_000 });
+    let p: Awaited<ReturnType<ChannelPayer['pay']>>;
+    try {
+      p = await payer.pay(ks.url, 1, { capacity: 4, lifetime: 7 * 86_400, scope: 'v' }, new URL(url).pathname);
+    } finally {
+      mock.timers.reset();
+    }
+    const site = pubkeyOf(newSk());
+    assert.equal((await fetch(url, { headers: { 'X-PPK-Channel': p.header, 'X-PPK-Referrer': site, 'X-PPK-Commission': '10' } })).status, 200);
+    await ks.flush();
+    const { expiry } = (await (await fetch(`${ks.url}/channel/${p.channelId}`)).json()) as { expiry: number };
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      const row = db.prepare("SELECT expires FROM state WHERE ns = 'channel-referral' AND k = ?").get(p.channelId) as { expires: number } | undefined;
+      assert.ok(row, 'precondition: the referral was recorded');
+      assert.ok(row.expires >= expiry, `the record is pruned ${expiry - row.expires} s before the channel expires: a close then (the key server's own, or one the payer asked for whose first try failed) credits the site nothing`);
+    } finally {
+      db.close();
+    }
   });
 
   // ---------------------------------------------------------------- S6
@@ -450,9 +503,9 @@ describe('channel decisions (needs the test mint)', { skip: !mintUp && `no mint 
       assert.deepEqual({ done: r.done, checksOfA: checksOfA.length }, { done: false, checksOfA: 0 }, 'not checked next to viewing B: the mint was asked nothing about A');
       assert.equal(payer.list().find((c) => c.channelId === a)?.state, 'given', 'still kept for its check');
       // Ten minutes after B settled, the check runs: it asks the mint, the give-away arrived, nothing to bring back.
-      last.ms -= 10 * MIN + 1;
+      // (Asked as at that moment: the tab also remembers the time itself, not only in `last`.)
       const before = mintCalls.length;
-      const later = await payer.checkGiven(a, { busy: () => activity.busy() });
+      const later = await payer.checkGiven(a, { busy: () => activity.busy(Date.now() + 10 * MIN + 1) });
       assert.deepEqual(later, { returned: 0, done: true });
       assert.equal(checksOfA.length, 1, 'checked once');
       assert.ok(mintCalls.length > before, 'the check asked the mint');
@@ -647,6 +700,27 @@ describe('channel decisions (needs the test mint)', { skip: !mintUp && `no mint 
         await until(() => again.swept.length === 1, 10_000, 'swept after the restart');
         assert.equal(again.swept[0]!.amount, amount);
         assert.deepEqual(again.rcv.pendingSweeps(), []);
+      } finally {
+        await again.close();
+      }
+    });
+
+    it('overdue sweeps found at a restart get the whole random spread, not bunched together just after it (review, plausible)', async () => {
+      const sk = newSecpKey().sk;
+      const file = join(root, 'sweep-spread.db');
+      const first = await seller(sk, file, [2, 2]);
+      try {
+        await (await buyItems(first.url, 3)).payer.settle(undefined, { scope: 'v' });
+        assert.equal(first.rcv.pendingSweeps().length, 1, 'precondition: pending');
+      } finally {
+        await first.close();
+      }
+      await sleep(2500); // now overdue
+      const t0 = Date.now();
+      const again = await seller(sk, file, [1, 100_000]);
+      try {
+        const due = again.rcv.pendingSweeps()[0]!.due;
+        assert.ok(due > t0 + 2000, `due ${due - t0} ms after the restart: every overdue sweep within [min, 2 min] of it, together`);
       } finally {
         await again.close();
       }
