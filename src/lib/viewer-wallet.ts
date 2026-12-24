@@ -1687,20 +1687,27 @@ export class ViewerWallet {
   }
 
   /**
-   * Split off exactly `amount` as a cashuB token. Returns the token and a
-   * `refund` function that reclaims it if the payee rejected it unspent.
+   * Split off exactly `amount` as a cashuB token. Returns the token, `cost`
+   * (what left the wallet for it: the token, which carries the payee's fee
+   * for redeeming it, and the fee of the swap that made it, if one did), and
+   * a `refund` function that reclaims it if the payee rejected it unspent.
    */
-  async pay(amount: number): Promise<{ token: string; refund: () => Promise<boolean> }> {
+  async pay(amount: number): Promise<{ token: string; cost: number; refund: () => Promise<boolean> }> {
+    let cost = 0;
     const send = await this.serial(async () => {
       if (amount > this.balance) throw new Error(`insufficient balance: have ${this.balance}, need ${amount}`);
       const exact = this.offlineExact(amount, true);
       if (exact) {
         this.proofs = exact.keep;
         await this.save();
+        cost = total(exact.send);
         return exact.send;
       }
       // Written down before the swap (audit Q2): with storage full it stops before the mint; after the swap, the token is never lost.
-      return (await this.swap(await this.wallet.prepareSwapToSend(amount, this.proofs, { includeFees: true }))).others;
+      const preview = await this.wallet.prepareSwapToSend(amount, this.proofs, { includeFees: true });
+      const r = await this.swap(preview);
+      cost = total(preview.inputs) - total(r.own);
+      return r.others;
     });
     // Without the DLEQ proofs (NUT-12): the payee redeems at the mint at once and
     // needs none, and their `r` (and e, s) would let it and the mint, together,
@@ -1709,6 +1716,7 @@ export class ViewerWallet {
     const token = getEncodedToken({ mint: this.mintUrl, unit: this.unit, proofs: send.map(({ dleq: _, ...p }) => p) });
     return {
       token,
+      cost,
       refund: async () => {
         try {
           await this.receive(token);

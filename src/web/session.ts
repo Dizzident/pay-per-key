@@ -8,7 +8,7 @@ import { levelCount, segmentAt, type Manifest, type SegmentEntry } from '../lib/
 import type { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { ChannelRefused, ShortOfFunds, ViewingEnded, type ChannelPayer } from '../lib/channel-payer.ts';
 import { holdViewing } from '../lib/viewing-lock.ts';
-import { buyKeyFromAgents, prepayAgent, releaseKeyPrice, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../lib/release.ts';
+import { agentClock, buyKeyFromAgents, prepayAgent, releaseKeyPrice, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../lib/release.ts';
 
 /** Verified encrypted bytes of one segment at one quality level. */
 type Cipher = { index: number; level: number; bytes: ArrayBuffer };
@@ -43,6 +43,8 @@ const SHORT_MIDWAY = 'not enough in the wallet for this viewing\'s next payment 
 
 /** Every source was busy (none refused or tampered): worth waiting and trying again. */
 class BusyError extends Error {}
+/** Seeders paid by token that may cost one viewing money for nothing before it pays none by token (see `badSeeders`). */
+const MAX_BAD_SEEDERS = 2;
 
 export type SegmentState = 'pending' | 'fetching' | 'paying' | 'verified' | 'failed';
 
@@ -149,6 +151,33 @@ export class KeySession {
   spent = 0;
   /** Paid to seeders for encrypted bytes (included in `spent`). */
   bandwidth = 0;
+  /**
+   * Mint fees for buying segments from seeders by token: the fee each token
+   * carries for its redemption, the swap that made it, and the swap that took
+   * back one a seeder turned away. Counted from what left the wallet, and
+   * included in `spent` (so in the budget), not in `bandwidth`.
+   */
+  seedFees = 0;
+  /**
+   * Seeders that cost this viewing money for nothing when paid by token: one
+   * kept a token and served nothing, served bytes that do not match the
+   * manifest, or took a token we could not take back. A seeder is anyone who
+   * posts an offer, and each attempt is a fresh token, so it is never paid
+   * again in this viewing: at most one price lost to each, as a channel's
+   * re-signed balance is lost once (review-dec 1). After MAX_BAD_SEEDERS of
+   * them, no more seeder tokens in this viewing (channel mode opens at most
+   * two seeder channels).
+   */
+  private badSeeders = new Set<string>();
+  /**
+   * Seeders whose 402 asked for a token and which then turned it away (503,
+   * 404, 400) without redeeming it: each take-back costs two swaps' fees. Not
+   * sent another token for that segment, and backed off for the viewing, 30 s
+   * doubling with each further one (review-dec 5).
+   */
+  private turnedAway = new Map<string, { segments: Set<number>; until: number; times: number }>();
+  /** One token purchase at a time per seeder: the next waits for the last one's outcome. */
+  private seederTurn = new Map<string, Promise<unknown>>();
   private lastSeeder?: string;
   /** Seeders we opened channels to for this video: at most 2, so money is not scattered over many channels. */
   private seederChannels = new Set<string>();
@@ -323,7 +352,7 @@ export class KeySession {
       if (byToken) {
         let got: Awaited<ReturnType<KeySession['segmentByToken']>>;
         try {
-          got = await this.segmentByToken(index, url, sd.price, seg.cipherSha256);
+          got = await this.segmentByToken(index, sd.url, url, sd.price, seg.cipherSha256);
         } catch (e) {
           if (e instanceof ViewingEnded) throw e;
           unpaid = (e as Error).message;
@@ -335,7 +364,13 @@ export class KeySession {
           this.ciphers.set(`${level}:${index}`, got);
           return got;
         }
+        if (got === 'skip') {
+          if (this.badSeeders.size >= MAX_BAD_SEEDERS) unpaid = `two seeders took money for nothing in this viewing: no more seeder tokens until the next`;
+          continue;
+        }
         if (this.lastSeeder === sd.url) this.lastSeeder = undefined;
+        // Busy only from a free check (503, or 404 while it copies): no money moved. A seeder that took or turned
+        // away a token is not "busy": waiting for it would only pay it again (review-dec 1).
         if (got === 'busy') busy = true;
         if (got === 'tampered') tampered = true;
         continue;
@@ -386,19 +421,41 @@ export class KeySession {
     throw new Error(tampered ? 'mirror served tampered data (nothing paid)' : unpaid ? `could not pay a seeder for segment ${index}: ${unpaid}` : `no mirror could serve segment ${index} (nothing paid)`);
   }
 
+  /** May this seeder be sent a token for this segment now (review-dec 1 and 5)? */
+  private mayPayByToken(seeder: string, index: number) {
+    if (this.badSeeders.has(seeder) || this.badSeeders.size >= MAX_BAD_SEEDERS) return false;
+    const t = this.turnedAway.get(seeder);
+    return !t || (!t.segments.has(index) && Date.now() >= t.until);
+  }
+
   /**
    * One segment from a paid seeder for a fresh ecash token (mode `online`,
-   * `seedTokens`), as a key is bought: first the free check, whose 402 says
-   * what to pay (a NUT-18 request: price, mint, unit) and whose 503 or 404
-   * says busy or not held yet, so no token is made in vain; then a token for
-   * the price and the mint's fee for taking it in (ViewerWallet.pay: fresh,
-   * no DLEQ), sent through the same fetch as everything else (OHTTP in the
-   * app). Never more than the seeder's signed offer, which is the same for
-   * every viewer. A refusal or no answer: the token is taken back (a swap); if
-   * the seeder kept it anyway, the price is lost, as with a key server that
-   * keeps a token. Returns the checked bytes, or why not.
+   * `seedTokens`), one purchase at a time per seeder, so a token goes to it
+   * only once the last one's outcome is known.
    */
-  private async segmentByToken(index: number, url: string, offer: number, cipherSha256: string): Promise<ArrayBuffer | 'busy' | 'tampered' | 'refused'> {
+  private segmentByToken(index: number, seeder: string, url: string, offer: number, cipherSha256: string): Promise<ArrayBuffer | 'busy' | 'tampered' | 'refused' | 'skip'> {
+    const run = (this.seederTurn.get(seeder) ?? Promise.resolve()).then((): Promise<ArrayBuffer | 'busy' | 'tampered' | 'refused' | 'skip'> | 'skip' =>
+      this.mayPayByToken(seeder, index) ? this.buyByToken(index, seeder, url, offer, cipherSha256) : 'skip',
+    );
+    this.seederTurn.set(seeder, run.catch(() => undefined));
+    return run;
+  }
+
+  /**
+   * As a key is bought: first the free check, whose 402 says what to pay (a
+   * NUT-18 request: price, mint, unit) and whose 503 or 404 says busy or not
+   * held yet, so no token is made in vain; then a token for the price and the
+   * mint's fee for taking it in (ViewerWallet.pay: fresh, no DLEQ), sent
+   * through the same fetch as everything else (OHTTP in the app). Never more
+   * than the seeder's signed offer, which is the same for every viewer.
+   * Refused: the token is taken back (a swap), and the seeder is sent no
+   * other token for this segment and backed off for the viewing. Taken
+   * anyway (it cannot be taken back), or paid for bytes that do not match:
+   * the price is lost, and the seeder is never paid again in this viewing.
+   * What left the wallet is counted in `spent`, fees included.
+   */
+  private async buyByToken(index: number, seeder: string, url: string, offer: number, cipherSha256: string): Promise<ArrayBuffer | 'busy' | 'tampered' | 'refused'> {
+    const unit = this.manifest.unit;
     const note = (ok: boolean, detail: string | undefined, more: { busy?: boolean; paid?: number } = {}) => this.opts.onEvent({ type: 'mirror', index, url, ok, detail, ...more, ...(more.paid && { how: 'token' as const }) });
     let probe: Response;
     try {
@@ -416,7 +473,7 @@ export class KeySession {
     try {
       const pr = decodePaymentRequest(probe.headers.get('X-Cashu') ?? '');
       price = pr.amount?.toNumber() ?? NaN;
-      if (pr.unit !== this.manifest.unit || (pr.mints && !pr.mints.includes(this.wallet.mintUrl))) {
+      if (pr.unit !== unit || (pr.mints && !pr.mints.includes(this.wallet.mintUrl))) {
         note(false, 'asks for a token at another mint or in another unit');
         return 'refused';
       }
@@ -425,11 +482,15 @@ export class KeySession {
       return 'refused';
     }
     if (!(price > 0) || price > offer) {
-      note(false, `asks ${price} ${this.manifest.unit}, more than its offer of ${offer}`);
+      note(false, `asks ${price} ${unit}, more than its offer of ${offer}`);
+      return 'refused';
+    }
+    if (this.spent + price > this.opts.budget) {
+      note(false, `budget of ${this.opts.budget} ${unit} reached`);
       return 'refused';
     }
     if (this.ending) throw new ViewingEnded();
-    const { token, refund } = await this.wallet.pay(price);
+    const { token, cost } = await this.wallet.pay(price);
     let res: Response | undefined;
     let error = '';
     try {
@@ -439,21 +500,35 @@ export class KeySession {
     }
     if (res?.status !== 200) {
       if (res) error = `${res.status} ${await res.text().catch(() => '')}`.trim();
-      if (await refund()) {
-        note(false, `${error}; token taken back`, { busy: res?.status === 503 });
-        return res?.status === 503 || res?.status === 404 ? 'busy' : 'refused';
+      const back = await this.wallet.receive(token).catch(() => undefined);
+      if (back !== undefined) {
+        // Turned away after its 402 asked for a token: two swaps' fees for nothing. Not again for this segment, and
+        // not for a while for any (a seeder that invites tokens and refuses them all costs one take-back per segment at most).
+        const fees = cost - back;
+        this.spent += fees;
+        this.seedFees += fees;
+        const t = this.turnedAway.get(seeder) ?? { segments: new Set<number>(), until: 0, times: 0 };
+        t.segments.add(index);
+        t.until = Date.now() + 30_000 * 2 ** Math.min(t.times++, 6);
+        this.turnedAway.set(seeder, t);
+        note(false, `${error}; token taken back (${fees} ${unit} in mint fees); not sending it another for this segment, nor any for ${Math.round((t.until - Date.now()) / 1000)} s`);
+        return 'refused';
       }
-      // Redeemed, but nothing served: paid for nothing.
-      this.spent += price;
+      // Redeemed, but nothing served: paid for nothing, once.
+      this.spent += cost;
       this.bandwidth += price;
-      note(false, `${error}; the seeder kept the token (lost ${price} ${this.manifest.unit})`, { paid: price });
+      this.seedFees += cost - price;
+      this.badSeeders.add(seeder);
+      note(false, `${error}; the seeder kept the token (lost ${price} ${unit}); not paying it again in this viewing`, { paid: price });
       return 'refused';
     }
-    this.spent += price;
+    this.spent += cost;
     this.bandwidth += price;
+    this.seedFees += cost - price;
     const bytes = await res.arrayBuffer();
     if ((await sha256Hex(bytes)) !== cipherSha256) {
-      note(false, `bytes do not match the manifest hash (lost ${price} ${this.manifest.unit})`, { paid: price });
+      this.badSeeders.add(seeder);
+      note(false, `bytes do not match the manifest hash (lost ${price} ${unit}); not paying it again in this viewing`, { paid: price });
       return 'tampered';
     }
     note(true, undefined, { paid: price });
@@ -753,7 +828,8 @@ export class KeySession {
             const remaining = this.left(index);
             const affordable = Math.floor((this.opts.budget - this.spent) / Math.max(1, price));
             const count = Math.max(1, Math.min(remaining, affordable, 20));
-            purses.set(agent.pubkey, (p = await prepayAgent(this.wallet, t, agent, count)));
+            // The refund locktime counts from the agent's clock, read just before (as locked proofs count from the key server's).
+            purses.set(agent.pubkey, (p = await prepayAgent(this.wallet, t, agent, count, 3600, await agentClock(agent))));
             this.opts.onEvent({ type: 'prepaid', count, amount: count * (t.sharePrice + agent.fee) });
           }
           return p;

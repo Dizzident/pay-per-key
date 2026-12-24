@@ -2,7 +2,7 @@ import { createServer, type Server } from 'node:http';
 import { mkdir, readFile, rm, writeFile, appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { PaymentRequest, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
+import { MintOperationError, PaymentRequest, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { startChannelReceiver, type ChannelStats } from '../lib/channel-receiver.ts';
 import { ChannelPayer } from '../lib/channel-payer.ts';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
@@ -271,8 +271,12 @@ export async function startSeeder(o: SeederOptions) {
    * served, so a token spent already (a replay, the same token sent twice at
    * once, a double spend) is refused by the mint. It goes in through the same
    * deterministic wallet as channel earnings: a crash between the mint's
-   * answer and saving loses nothing. Nothing of the token is kept: no list of
-   * tokens or proofs seen, no log line; only the counts in `stats`.
+   * answer and saving loses nothing, and an answer lost on the way (a
+   * timeout, a dropped connection, on a mint without NUT-19 retries) is
+   * checked by asking the mint for this swap's outputs (NUT-09 restore)
+   * before the token is refused: the viewer could no longer take it back.
+   * Nothing of the token is kept: no list of tokens or proofs seen, no log
+   * line; only the counts in `stats`.
    */
   async function takeToken(token: string): Promise<{ charge: number } | { error: string }> {
     const refuse = (error: string) => (stats.tokensRefused++, { error });
@@ -292,7 +296,18 @@ export async function startSeeder(o: SeederOptions) {
     if (charge === undefined) return refuse(`insufficient: ${price} ${unit} per segment after the mint's fee of ${fee} for taking the token in`);
     const run = collecting.then(async () => {
       stats.mintRedemptions++;
-      const got = await collector.receive(token);
+      let got: Proof[];
+      const at = dw.counters();
+      try {
+        got = await collector.receive(token);
+      } catch (e) {
+        // Refused by the mint (spent already, ...): nothing came in. Anything else: the swap may have gone through.
+        // Only this swap's outputs (from the counters before it): an older swap's would not be this token's payment.
+        if (e instanceof MintOperationError) throw e;
+        const found = await dw.recover(collector, new Set(), at).catch(() => [] as Proof[]);
+        if (!found.length) throw e;
+        got = found;
+      }
       await vw.add(got); // earnings become working capital
       dw.markSaved();
       return got;

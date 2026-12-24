@@ -100,10 +100,33 @@ export interface AgentPurse {
   refundAfter: number;
 }
 
-/** Lock `count` shares' worth for an agent: two swaps (creator part, fee), then no mint call per share. */
-export async function prepayAgent(wallet: LockingWallet, t: ReleaseTerms, agent: ReleaseAgentRef, count: number, lockSeconds = 3600): Promise<AgentPurse> {
+/**
+ * The agent's clock (Unix seconds), from the `Date` header of its info page
+ * (the same request from every viewer), or undefined if it cannot be read.
+ */
+export async function agentClock(agent: ReleaseAgentRef, f: typeof fetch = fetch): Promise<number | undefined> {
+  try {
+    const res = await f(`${agent.url}/release/info`);
+    void res.body?.cancel();
+    const t = Date.parse(res.headers.get('Date') ?? '') / 1000;
+    return Number.isFinite(t) ? t : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Lock `count` shares' worth for an agent: two swaps (creator part, fee),
+ * then no mint call per share. The refund locktime is `lockSeconds` from
+ * `serverNow` (the agent's clock: agentClock), as locked proofs count from
+ * the key server's; without it, this device's clock rounded up to the hour
+ * (lockUntil). A rounded value is shared by every prepay in that hour, so a
+ * device whose viewings fall in an hour no one else prepaid in was told
+ * apart by it (test/linkability-paths.test.ts, "hour boundary").
+ */
+export async function prepayAgent(wallet: LockingWallet, t: ReleaseTerms, agent: ReleaseAgentRef, count: number, lockSeconds = 3600, serverNow?: number): Promise<AgentPurse> {
   const refund = newSecpKey();
-  const refundAfter = lockUntil(lockSeconds);
+  const refundAfter = lockUntil(lockSeconds, serverNow);
   const each = denominations(t.sharePrice);
   const creatorPart = await wallet.lockOut(count * t.sharePrice, creatorPartLock(t, agent, refund.pk, refundAfter), Array.from({ length: count }, () => each).flat());
   const fee = agent.fee > 0

@@ -45,7 +45,8 @@ export interface ReleaseAgentOptions {
   log?: (msg: string) => void;
 }
 
-const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-Cashu, Content-Type', 'Access-Control-Expose-Headers': 'X-PPK-Release' };
+// Date: viewers lock their prepaid proofs until an hour from the agent's clock (lib/release.ts, agentClock).
+const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-Cashu, Content-Type', 'Access-Control-Expose-Headers': 'X-PPK-Release, Date' };
 
 const lockExpiry = (secret: string) => {
   try {

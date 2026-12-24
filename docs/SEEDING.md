@@ -181,6 +181,7 @@ The last row is the limit: an attacker who pays the work still gets copies made.
 - Its 402 carries a NUT-18 payment request in `X-Cashu` (price, its mint, its unit, single use), beside `X-PPK-Channels`, as the key server's 402 does.
 - A request with `X-Cashu` pays with a token. The seeder checks the mint and the unit, and that the token is worth the price after the mint's fee for taking it in (or the price before a change, within the same 2-minute grace period channel payers get).
 - It then redeems the token at the mint (a swap) before it serves. The mint refuses a token that is spent already, so a replay, the same token sent twice at once, and a double spend each get 400. The swap goes through the same deterministic wallet as channel earnings, so a crash between the mint's answer and saving loses nothing.
+- If the mint's answer to that swap is lost (a timeout, a dropped connection), the swap may still have gone through, and then the viewer can no longer take the token back. So before refusing, the seeder asks the mint for that swap's outputs (NUT-09 restore, only its own counter range). If they were signed, it has been paid and serves (since 2026-12-24). A mint with NUT-19 (the test mint has it) makes cashu-ts retry the swap and answer from its cache anyway; this covers a mint without it, or retries that run out.
 - Over capacity, it answers 503 before looking at the token. A segment it does not hold gets 404. Neither redeems the token, so the viewer can take it back.
 - **It keeps nothing of a token:** no list of tokens or proofs seen, no log line, only two counts (`tokenPayments`, `tokensRefused` in `/stats`). The test looks for each redeemed token's secrets, Ys and signatures in every file the seeder wrote, and finds none.
 
@@ -190,7 +191,10 @@ The last row is the limit: an attacker who pays the work still gets copies made.
 - In the app, the request goes through the OHTTP relay to the seeder's own gateway, whose key is pinned in its signed offer, as every request to a seeder does. A test buys a whole video that way.
 - It never pays more than the seeder's signed offer, which is the same for every viewer.
 - A refusal, or no answer: the token is taken back (a swap). If the seeder redeemed it and served nothing, the price is lost and counted, as with a key server that keeps a token.
-- **Order:** as in channel mode (free sources first, cheapest seeder first with ties in random order, stay with a seeder that served you), minus the channel rules: no free check before a channel, no limit of two seeders, no channel size.
+- **A bad seeder is paid once at most** (since 2026-12-24, [review fixes](#review-fixes-2026-12-24)). A seeder that kept a token and served nothing, served bytes that do not match, or took a token that could not be taken back is not paid again in that viewing. After two such seeders, the viewing pays no seeder by token at all: channel mode opens at most two seeder channels. Each token to a seeder waits for the outcome of the one before, so segments asked for at once cannot all pay a bad seeder.
+- **A seeder that turns a token away** (503, 404, 400 after its 402 asked for one) costs two swaps' fees for nothing. It gets no other token for that segment, and none for 30 s, doubling each time it does it again in the viewing.
+- **Fees count:** what left the wallet for a seeder segment (the price, the fee carried in the token, the swap that made it, and the fees of a take-back) is in `spent`, so in the budget. The ledger shows the fees on a line of their own. `bandwidth` is still the seeders' prices only.
+- **Order:** as in channel mode (free sources first, cheapest seeder first with ties in random order, stay with a seeder that served you), minus the channel rules: no free check before a channel, no channel size.
 - **Never a channel in `online`.** R4's test still passes, and a seeder that takes only channels (an older one) gets nothing: no channel and no token, and the segment waits.
 
 **The app** (`src/web/tube/app.ts`): a setting under Paid seeders, "In Per-segment mode too: pay a seeder a fresh ecash token for each segment", **off by default** (below says why). The Per-segment label, the seeder setting and the log ("bought for 1 sat with a fresh ecash token") say what is bought and how.
@@ -219,6 +223,7 @@ Over the catalogue of 10,000 videos, the model lets the mint tell the seeder's r
 - A token-paid seeder redeems each token a moment after the viewer's swap made it. So the mint learns that this viewing bought bytes from seeder S.
 - Seeders' offers are public (kind 30065, one per video). A seeder holds few videos, only those in demand (at most `maxVideos`, 20 by default; one or two in the demo). So the mint can narrow the video from "one of K's videos at that price" to "one of K's videos that S holds", often one.
 - Free mirrors show the mint nothing. (In channel mode the mint sees the seeder close its channel as the viewing ends; channel mode's label covers that: "the mint sees each channel's funding and close".)
+- The OHTTP relay sees which seeder too: each request names its gateway (`/relay?gateway=…`), and the relay knows the viewer's address. So for that address it can narrow the video the same way. It sees this in channel mode too, and for free mirrors (which hold everything, so that narrows little). The setting's label now says so (2026-12-24; before, it named only the mint).
 - Hiding the seeder from the mint (redeeming through the relay) is not enough on its own. A viewing whose tokens go to someone other than its key server has still bought bytes, so its video is one some seeder holds now.
 - This is not a link between activities, so the model does not count it. It is the same kind of thing as amounts (a): what the mint learns about which video. Privacy first, so the setting stays off by default, and its label says this.
 - While free mirrors are busy, having the setting on also sets a viewer apart from those who left it off (the anonymity set test's rule for opt-in settings).
@@ -238,6 +243,26 @@ Over the catalogue of 10,000 videos, the model lets the mint tell the seeder's r
 - **Advice for seeders:** price for what a segment is worth to a viewer once that is added, and prefer a mint with low or per-mille fees, where it is a fraction of a sat. On a whole-sat-fee mint, cheap segments sell mostly to channel buyers.
 - **On the seeder:** each sale waits for one mint swap, made one at a time with its channel collections, so a seeder sells tokens no faster than its mint answers (not measured here). Batching cannot help much: a token must be redeemed before the bytes go.
 
+### Review fixes (2026-12-24)
+
+An adversarial review of the merged branches (`test/review-dec-tseed.test.ts`, from `review-dec` aebcf2a) found three money problems. A seeder is anyone who posts an offer, so a viewer with the setting on can be sent to a bad one.
+
+| finding | before (measured) | after |
+|---|---|---|
+| 1 (high): a seeder that keeps a token and serves nothing is paid again on every retry. The take-back fails, nothing excluded it, and busy free mirrors kept the patience loop retrying; so do the player's own fragment retries. | 6 tokens for one segment in 8 s of patience (16 sat from the wallet); 17 tokens and 46 sat in the app's 45 s; 4 tokens for 4 player retries | 1 token in 8 s and in 45 s; 1 for 4 retries. Two seeders at most per viewing; 1 token for three segments asked for at once |
+| 5 (medium): a seeder whose 402 invites a token and whose paid answer is always 503 makes the viewer make and take back a token every patience round | 6 tokens made and taken back in 8 s: 9 sat of mint fees, uncounted by the budget | 1, its 2 sat of fees counted in `spent` |
+| 15 (low): `spent` left out the token's fees | session spent 6 while the wallet lost 16 | `spent` counts what left the wallet for seeders: 3 and 3 in the first case, 2 and 2 in the second |
+
+Two plausible issues:
+- **A lost swap answer at the seeder:** it answered 400 although the mint had taken the token in. Shown with a proxy that hides the mint's NUT-19 and drops the answer to the seeder's swap: `400 payment rejected: fetch failed (other side closed)`. It now restores that swap's outputs and serves.
+- **The relay sees which seeder:** true, and the label now says so (above).
+
+Fail first: the three review tests on `tseed` a4ac3b7 failed with the figures in the "before" column. The three new tests in `test/token-seeder.test.ts` (two segments at once to a bad seeder, three bad seeders, the lost swap answer) failed on a4ac3b7's sources: `keep: paid once, for nothing (6 tokens redeemed)`; `Missing expected rejection` (the third seeder was paid); `served: 400 payment rejected: fetch failed`.
+
+What it costs an honest seeder: a seeder that answers a paid request with 503 just after its free check said 402 (another viewer took its last slot that second) is not asked again for that segment by that viewer. The free check answers 503 when the second's capacity is used up, so this needs a race. Segments from one seeder are bought one at a time per viewing; a player fetches one segment at a time anyway.
+
+The linkability scenarios and amounts (a) are unchanged (rerun, plain and rerandomized): the fixes change when tokens are made, not what any token shows.
+
 ### Fail first
 
 `test/token-seeder.test.ts` on main (726c10f), before any change:
@@ -247,7 +272,7 @@ Over the catalogue of 10,000 videos, the model lets the mint tell the seeder's r
 
 ### Tests
 
-- **`test/token-seeder.test.ts`** (needs the test mint; 9 tests):
+- **`test/token-seeder.test.ts`** (needs the test mint; 12 tests):
   - the viewing above finishes, with no channel opened and none given away, and the seeder's counts agree;
   - the cost, against free mirrors;
   - the seeder refuses a wrong mint, a wrong unit, an underpayment (a 1-sat token for a 1-sat segment leaves nothing after the fee), a malformed token, the same token sent twice at once (one 200, one 400) and a replay; refused tokens stay unspent;
@@ -256,7 +281,10 @@ Over the catalogue of 10,000 videos, the model lets the mint tell the seeder's r
   - a seeder that takes only channels gets nothing;
   - a seeder that turns the paid request away gets nothing (the token comes back); one that keeps it and serves nothing costs its price, and the next seeder serves;
   - the purchase through the OHTTP relay and the seeder's gateway;
-  - end to end: busy mirrors, a wanted note, a seeder copies the video and offers it, and the viewer finishes on tokens.
+  - end to end: busy mirrors, a wanted note, a seeder copies the video and offers it, and the viewer finishes on tokens;
+  - a seeder that keeps tokens, or serves wrong bytes, is paid once per viewing, even for three segments asked for at once; three such seeders: two paid once each, the third and any after them not at all;
+  - a seeder whose swap answer is lost restores its outputs and serves.
+- **`test/review-dec-tseed.test.ts`** (the review's): a seeder that keeps a token is paid once while free mirrors are busy, and once over four player retries; one that turns every token away costs one take-back per segment.
 - **`test/linkability.test.ts`:** the scenarios and amounts above, plain and rerandomized.
 - **`test/review-channels.test.ts` R4:** unchanged, passes.
 - **`scripts/seed-smoke.ts --online`** (browser, against the demo; not run by this branch's author): the viewer is in Per-segment mode with the setting on. Free mirrors are busy for it, it finishes on segments bought with tokens, and no channel is opened or closed. The ledger matches the log, and the seeders' own counts of segments sold, and sold for tokens, agree.
@@ -266,7 +294,9 @@ Over the catalogue of 10,000 videos, the model lets the mint tell the seeder's r
 - **Demand can still be faked, at a price.** Wanted notes need proof of work and only sales keep a copy ([Fake demand](#fake-demand)), so a flood without work moves nothing. Someone who pays the work (cheap on a GPU) can still make each seeder copy a video once per strike period, and seeders still lose that copy's bandwidth (or the upstream price, if they bought it from another seeder). An attacker who also runs a seeder could sell those copies to honest seeders; the strike and the `maxUnproven` cap bound it, not prevent it.
   - **Not built:** relays rate-limiting ephemeral events; seeders checking for themselves that the free mirrors named in a note really answer busy.
 - **Seeders see which addresses fetch which ciphertext,** like any mirror. A seeder's channel links one viewer's purchases from it. Addresses are now hidden: viewers reach seeders through the Oblivious HTTP relay (TUBE.md, "Network privacy"), so a seeder sees purchases, not who makes them. The channel's linking is inherent; spreading over seeders limits it. A token links nothing, but it shows the mint which seeder a viewing bought from ([above](#what-it-links-testlinkabilitytestts)), so token-paid seeders are opt-in.
-- **A token whose answer is lost is lost.** A seeder that redeemed a token and whose answer never arrived has been paid. The viewer tries to take the token back, finds it spent, and loses the price, as with a key server in `online` mode. A channel payment repeated after a lost answer gets its segment again; a token has no such retry. A seeder could keep recent tokens in memory to serve an exact repeat, which links nothing new; not built.
+- **A token whose answer is lost is lost.** A seeder that redeemed a token and whose answer to the viewer never arrived has been paid. The viewer tries to take the token back, finds it spent, and loses the price, as with a key server in `online` mode. That seeder is then not paid again in the viewing, as if it had kept the token. A channel payment repeated after a lost answer gets its segment again; a token has no such retry. A seeder could keep recent tokens in memory to serve an exact repeat, which links nothing new; not built.
+- **Many bad seeders cost each viewing two prices.** Offers are free to post, so one party can post many. Each viewing pays at most two seeders that serve nothing (the price and fees of one segment each); then its segments wait for free mirrors. The budget bounds the rest, fees included.
+- **Key tokens' fees are still outside `spent`.** As before, `spent` counts a key at its price; the ledger's total, from the wallet, includes every fee.
 - **Bad tokens cost the seeder mint requests.** A replayed or double-spent token is refused by the mint, so each one costs the seeder a swap attempt, as at the key server.
 - **Long-tail videos still need a host.** Seeding follows demand, so a video nobody watches falls back to the creator's own mirror. A creator can pay a seeder to hold a video in advance: `seed()` exists, but there is no payment flow for it yet.
 - **Fees are per channel.** At these tiny volumes on a whole-sat-fee mint, opening and closing a seeder channel costs more than the bandwidth. Millisat mints and longer viewing fix most of that.

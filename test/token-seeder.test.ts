@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { PaymentRequest, decodePaymentRequest, getDecodedToken, getEncodedToken, type Proof } from '@cashu/cashu-ts';
-import { bytesToHex } from '../src/lib/iso.ts';
+import { bytesToHex, sha256Hex } from '../src/lib/iso.ts';
 import { generateCreatorKeys } from '../src/lib/crypto.ts';
 import { packageContent, type PackageResult } from '../src/lib/packager.ts';
 import { startKeyServer } from '../src/lib/keyserver.ts';
@@ -326,12 +326,18 @@ describe('token-paid seeders (needs the test mint)', { skip: !up && `no mint at 
         });
         await s.buyKey(0);
         const told = events.filter((e) => e.type === 'mirror' && e.url.startsWith(badUrl)).map((e) => (e.type === 'mirror' ? e.detail : '')).join('; ');
+        // `spent`: the key at its price, and everything the seeders cost, mint fees included (review-dec 15);
+        // what else left the wallet is the key's token (1 sat, the fee it carries, perhaps a swap).
+        assert.equal(s.spent, 1 + s.bandwidth + s.seedFees, 'spent: the key, and the seeders with their fees');
+        const keyCost = s.cost - s.bandwidth - s.seedFees;
+        assert.ok(keyCost >= 2 && keyCost <= 3, `the rest of what left the wallet is the key's token: ${keyCost} sat`);
+        assert.ok(s.seedFees >= 2, `mint fees for the seeders counted: ${s.seedFees} sat`);
         if (keep) {
-          assert.match(told, /kept the token \(lost 1 sat\)/);
-          assert.deepEqual({ bandwidth: s.bandwidth, spent: s.spent }, { bandwidth: 2, spent: 3 }, 'the kept token counts as paid (to the seeder that kept it), then the next seeder, then the key');
+          assert.match(told, /kept the token \(lost 1 sat\); not paying it again in this viewing/);
+          assert.equal(s.bandwidth, 2, 'the kept token counts as paid (to the seeder that kept it), then the next seeder');
         } else {
-          assert.match(told, /503 busy; token taken back/);
-          assert.deepEqual({ bandwidth: s.bandwidth, spent: s.spent }, { bandwidth: 1, spent: 2 }, 'nothing paid to the seeder that turned it away');
+          assert.match(told, /503 busy; token taken back \(\d sat in mint fees\); not sending it another for this segment/);
+          assert.equal(s.bandwidth, 1, 'nothing paid to the seeder that turned it away');
         }
       } finally {
         await new Promise<void>((r) => bad.close(() => r()));
@@ -380,6 +386,112 @@ describe('token-paid seeders (needs the test mint)', { skip: !up && `no mint at 
       await busy.close();
       pool.close();
       await relay.close();
+    }
+  });
+
+  /** A seeder whose 402 asks for a token like any other, and which then keeps it and answers 503, or takes it and serves wrong bytes. */
+  async function cheat(how: 'keep' | 'garbage') {
+    const thief = await ViewerWallet.open(MINT);
+    const seen = { paid: 0, redeemed: 0 };
+    const server = createServer((req, res) => {
+      const token = req.headers['x-cashu'];
+      if (typeof token !== 'string') return void res.writeHead(402, { 'X-Cashu': new PaymentRequest(undefined, undefined, 1, 'sat', [MINT], undefined, true).toEncodedCreqA() }).end('payment required');
+      seen.paid++;
+      void thief.receive(token).then(
+        () => (seen.redeemed++, how === 'keep' ? res.writeHead(503, { 'X-Reason': 'busy' }).end('busy') : res.writeHead(200).end(Buffer.alloc(1000, 7))),
+        () => res.writeHead(400).end('no'),
+      );
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, seen, close: () => new Promise<void>((r) => server.close(() => r())) };
+  }
+
+  it('a seeder is paid by token at most once per viewing for nothing: two segments asked for at once wait for the first outcome; one that served wrong bytes is not paid again', { timeout: 60_000 }, async () => {
+    const m = video.signed.manifest;
+    for (const how of ['keep', 'garbage'] as const) {
+      const bad = await cheat(how);
+      try {
+        const wallet = await ViewerWallet.open(MINT);
+        await wallet.topUp(30);
+        const s = new KeySession(m, manifestUrl, wallet, {
+          budget: 100, mode: 'online', seedTokens: true, patienceMs: 0, onEvent: () => undefined,
+          sources: (i) => [`http://127.0.0.1:1/${m.segments[i]!.cipherSha256}`], seeders: () => [{ url: bad.url, price: 1 }],
+        });
+        // As a player prefetching: three segments at once, then each again.
+        await Promise.allSettled([0, 1, 2].map((i) => s.fetchCipher(i)));
+        await Promise.allSettled([0, 1, 2].map((i) => s.fetchCipher(i)));
+        assert.equal(bad.seen.redeemed, 1, `${how}: paid once, for nothing (${bad.seen.redeemed} tokens redeemed)`);
+        assert.equal(s.bandwidth, 1);
+      } finally {
+        await bad.close();
+      }
+    }
+  });
+
+  it('at most two seeders may cost a viewing money for nothing (as channel mode opens at most two seeder channels): a third is not paid', { timeout: 60_000 }, async () => {
+    const m = video.signed.manifest;
+    const bad = [await cheat('keep'), await cheat('keep'), await cheat('keep')];
+    try {
+      const wallet = await ViewerWallet.open(MINT);
+      await wallet.topUp(30);
+      const sold = seeder.stats.tokenPayments;
+      const s = new KeySession(m, manifestUrl, wallet, {
+        budget: 100, mode: 'online', seedTokens: true, patienceMs: 0, onEvent: () => undefined,
+        sources: (i) => [`http://127.0.0.1:1/${m.segments[i]!.cipherSha256}`], seeders: () => [...bad.map((b) => ({ url: b.url, price: 1 })), { url: seeder.url, price: 1 }],
+      });
+      await assert.rejects(s.fetchCipher(0), /two seeders took money for nothing in this viewing/);
+      await assert.rejects(s.fetchCipher(1), /two seeders took money for nothing in this viewing/);
+      assert.deepEqual(bad.map((b) => b.seen.redeemed), [1, 1, 0], 'two paid once each, the third not at all');
+      assert.equal(seeder.stats.tokenPayments - sold, 0, 'nor any seeder after them, in this viewing');
+      assert.equal(s.bandwidth, 2);
+    } finally {
+      for (const b of bad) await b.close();
+    }
+  });
+
+  it("a seeder whose swap answer is lost on the way (a mint without NUT-19 retries) finds the mint took the token in, and serves: the viewer, who can no longer take it back, is not left paying for nothing", { timeout: 120_000 }, async () => {
+    // The mint, through a proxy that hides its NUT-19 (so cashu-ts does not retry) and can lose the answer to the next swap after the mint did it.
+    let loseNext = false;
+    const proxy = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', async () => {
+        const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : Buffer.concat(chunks);
+        const r = await fetch(`${MINT}${req.url}`, { method: req.method, headers: { 'Content-Type': 'application/json' }, body }).catch(() => undefined);
+        if (!r) return void res.writeHead(502).end();
+        let out = Buffer.from(await r.arrayBuffer());
+        if (req.url === '/v1/info') {
+          const info = JSON.parse(out.toString());
+          delete info.nuts['19'];
+          out = Buffer.from(JSON.stringify(info));
+        }
+        if (loseNext && req.url === '/v1/swap') {
+          loseNext = false;
+          return void req.socket.destroy();
+        }
+        res.writeHead(r.status, { 'Content-Type': 'application/json' }).end(out);
+      });
+    });
+    await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r));
+    const mint = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
+    const s3 = await startSeeder({ name: 'Lossy', dir: join(root, 'lossy'), nostrSk: bytesToHex(generateSecretKey()), channelSk: newSecpKey().sk, mintUrl: mint, price: 1, relays: new RelayPool([]), seedOnDemand: false, idleSec: 3600, checkMs: 3_600_000, ohttp: false });
+    try {
+      await s3.seed(blobs.manifestSha(video), [blobs.url]);
+      await until(() => s3.stats.fetched === 1);
+      const wallet = await ViewerWallet.open(mint);
+      await wallet.topUp(10);
+      const { token } = await wallet.pay(1);
+      loseNext = true;
+      const r = await pay(segUrl(0, s3.url), token);
+      const body = Buffer.from(await r.arrayBuffer());
+      assert.equal(loseNext, false, 'the answer to the seeder\'s swap was lost');
+      assert.equal(r.status, 200, `served: ${r.status} ${r.status === 200 ? '' : body.toString()}`);
+      assert.equal(sha256Hex(body), video.signed.manifest.segments[0]!.cipherSha256);
+      assert.equal(s3.stats.tokenPayments, 1);
+      assert.equal(s3.stats.earned, 1, 'and it holds what the mint gave for it');
+    } finally {
+      await s3.close();
+      await new Promise<void>((r) => proxy.close(() => r()));
     }
   });
 });
