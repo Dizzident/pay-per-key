@@ -27,6 +27,7 @@ import { asIdentity } from '../../tube/identity.ts';
 import { judgeVideo, type CommissionTerms, type SitePolicy } from '../../tube/site.ts';
 import { LocalState } from './local-state.ts';
 import { powFor, progressText, signWithWork } from './pow-client.ts';
+import { postTooLarge } from '../../tube/nostr-ohttp.ts';
 
 type Child = Node | string | number | null | undefined | false;
 type H = <K extends keyof HTMLElementTagNameMap>(tag: K, attrs?: Record<string, unknown>, ...children: (Child | Child[])[]) => HTMLElementTagNameMap[K];
@@ -235,9 +236,16 @@ export function discovery(ctx: DiscoverContext) {
       if (!title.value.trim() || !picked.size) return void (result.textContent = 'Give it a title and pick at least one video.');
       publish.disabled = true;
       const template = curationTemplate({ d: 'picks', title: title.value.trim(), description: desc.value.trim(), videos: [...picked] });
+      // Every post and read to a relay is one size (review-dec F3): a list too long for it is caught here, before mining (review-dec2).
+      const tooLarge = postTooLarge(template, ctx.enabledRelays());
+      if (tooLarge) {
+        publish.disabled = false;
+        return void (result.textContent = `This list is ${tooLarge}. Pick fewer videos, or shorten the description.`);
+      }
       const ev = await signWithWork(template, sk, await powFor(KIND.videoCuration, ctx.enabledRelays()), (p) => (result.textContent = progressText(p)));
+      result.textContent = 'Sending…';
       const res = await ctx.pool().publish(ev);
-      result.textContent = [...res].map(([u, r]) => `${ctx.relayName(u)}: ${r.ok ? 'saved' : `refused (${r.message})`}`).join(' · ');
+      result.textContent = [...res].map(([u, r]) => `${ctx.relayName(u)}: ${r.ok ? (r.message.startsWith('held') ? r.message : 'saved') : `refused (${r.message})`}`).join(' · ');
       publish.disabled = false;
       cands = undefined;
     };

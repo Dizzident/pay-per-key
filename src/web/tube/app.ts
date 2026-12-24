@@ -47,7 +47,7 @@ import { TubeMints, authorsFor, followCreators, forSiteRules, identities } from 
 import { discovery } from './discover-ui.ts';
 import { networkPrivacyPanel, setupNetworkPrivacy, type OhttpConfig } from '../network-privacy.ts';
 import { relayPools } from './nostr-reads.ts';
-import { NOSTR_POLL_MS, postTooLarge } from '../../tube/nostr-ohttp.ts';
+import { NOSTR_POLL_MS, pageAuthors, postTooLarge } from '../../tube/nostr-ohttp.ts';
 import { GiveAway, checkLaterOff, checksPossible, scheduleChecks } from '../give-away.ts';
 
 // ------------------------------------------------------------------ helpers
@@ -240,8 +240,6 @@ async function loadLive(extra: { authors?: string[] } = {}) {
   return out.sort((a, b) => b.v.publishedAt - a.v.publishedAt);
 }
 const profiles = new Map<string, Profile>();
-/** When each profile was last asked for (asked again after a minute, with everyone else on the page). */
-const profilesAt = new Map<string, number>();
 const serverLists = new Map<string, string[]>();
 /** Per mirror: segments served and refused this browsing session, and the last refusal. */
 const mirrorStats = new Map<string, { served: number; refused: number; last?: string }>();
@@ -271,11 +269,12 @@ async function loadVideos(extra: { authors?: string[]; search?: string; tag?: st
 }
 
 async function loadProfiles(pubkeys: string[]) {
-  // Everyone on the page, not only those not seen yet: what the relay is asked then depends on the page alone,
-  // not on what this browser remembers, which would let its gateway tie this page to earlier ones. Review-dec.
-  const all = [...new Set(pubkeys)].sort();
-  if (!all.length || all.every((p) => (profilesAt.get(p) ?? 0) > Date.now() - 60_000)) return;
-  for (const p of all) profilesAt.set(p, Date.now());
+  // Everyone on the page, every time, not only those not seen lately: whether and what the relay is asked
+  // depends on the page alone, not on what this browser remembers, which would let its gateway tie this page
+  // to earlier ones (review-dec, review-dec2 finding 15). At most what one request holds (pageAuthors), so the
+  // number of requests does not tell a busy page from a quiet one (finding 16).
+  const all = pageAuthors(pubkeys);
+  if (!all.length) return;
   noteProfiles((await pool.query([{ kinds: [KIND.profile, KIND.blossomServers], authors: all }])).events);
 }
 function noteProfiles(events: NostrEvent[]) {
@@ -1759,6 +1758,8 @@ async function route() {
   navigation++;
   cleanup?.();
   cleanup = undefined;
+  // Through OHTTP: the page's Nostr poll starts again with this page, whatever it is (nostr-ohttp.ts; review-dec2 2, 3).
+  pool.newPage();
   const parts = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
   for (const a of document.querySelectorAll('nav.side a[data-route]')) a.classList.toggle('active', (a as HTMLElement).dataset.route === (parts[0] || 'home'));
   window.scrollTo(0, 0);

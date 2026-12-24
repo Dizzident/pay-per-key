@@ -72,11 +72,18 @@ const relayProxy = await delayed(portOf(relay.url), RTT / 2);
 const filters = [{ kinds: [KIND.comment], '#A': [address], limit: 200 }];
 const rows: [string, string, string][] = [];
 
-async function measure(label: string, make: () => RelayPool) {
+/**
+ * `session` gives a pool maker for one run: pools from one maker share the
+ * run's connection or OHTTP client (warm). The write is timed on a pool that
+ * has read nothing, so through OHTTP it goes at once: its request's round
+ * trip. In the app a post goes with the page's next poll or read instead.
+ */
+async function measure(label: string, session: () => () => RelayPool) {
   const cold: number[] = [];
   const warm: number[] = [];
   const post: number[] = [];
   for (let i = 0; i < RUNS; i++) {
+    const make = session();
     const pool = make();
     let t = performance.now();
     const r = await pool.query(filters);
@@ -85,25 +92,30 @@ async function measure(label: string, make: () => RelayPool) {
     t = performance.now();
     await pool.query(filters);
     warm.push(performance.now() - t);
+    const poster = make();
     const ev: NostrEvent = sign({ kind: KIND.comment, content: `bench ${label} ${i}`, tags: [['A', address]] }, sk);
     t = performance.now();
-    const ok = [...(await pool.publish(ev)).values()][0];
+    const ok = [...(await poster.publish(ev)).values()][0];
     post.push(performance.now() - t);
     if (!ok?.ok) throw new Error(`${label}: publish refused (${ok?.message})`);
+    if (poster !== pool) poster.close();
     pool.close();
   }
   rows.push([label, `${ms(median(cold))} / ${ms(median(warm))}`, ms(median(post))]);
 }
 
-await measure('WebSocket (before)', () => new RelayPool([viewedRelay]));
+await measure('WebSocket (before)', () => {
+  const pool = new RelayPool([viewedRelay]);
+  return () => pool;
+});
 const relayUrl = `http://127.0.0.1:${relayProxy.port}`;
 await measure('OHTTP (now)', () => {
   const client = new OhttpClient({ relay: relayUrl, gateways: { [new URL(relayHttpUrl(viewedRelay)).origin]: gatewayUrl }, keys: { [gatewayUrl]: pins }, check: 'first' });
-  return new ObliviousRelayPool([viewedRelay], { fetch: (u, i) => client.fetch(u, i) });
+  return () => new ObliviousRelayPool([viewedRelay], { fetch: (u, i) => client.fetch(u, i) });
 });
 
 console.log(`\nNostr read (a video's comments) and write (a comment), viewer RTT ${RTT} ms, relay-to-gateway RTT ${HOP} ms, median of ${RUNS}:`);
-console.log('| path | read, cold / warm | write |\n|---|---|---|');
+console.log('| path | read, cold / warm | write (its request; through OHTTP it goes with the next poll or read) |\n|---|---|---|');
 for (const r of rows) console.log(`| ${r.join(' | ')} |`);
 for (const s of [gwProxy.server, relayProxy.server, nostrProxy.server]) s.close();
 await gw.close();

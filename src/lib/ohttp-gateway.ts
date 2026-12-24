@@ -61,6 +61,8 @@ export interface GatewayOptions {
    * floor (at most 12% more).
    */
   padding?: Padding;
+  /** An answer's own padding, where some answers are padded otherwise (a Nostr gateway's polls); else `padding`. */
+  paddingOf?: (answer: Response) => Padding | undefined;
   /**
    * Every request must be padded to exactly this many bytes of Binary HTTP
    * (any other size is refused, 400): for a gateway whose requests must all
@@ -224,7 +226,7 @@ export async function ohttpGateway(o: GatewayOptions & ({ route: (url: URL) => s
     stats.requests++;
     stats.bytesIn += body.length;
     const reply = async (r: Response) => {
-      const encoded = await encoder.encodeResponse(r, { maxMessageSize: OHTTP_MAX_MESSAGE, padding: o.padding ?? padmeWithFloor(1024) });
+      const encoded = await encoder.encodeResponse(r, { maxMessageSize: OHTTP_MAX_MESSAGE, padding: o.paddingOf?.(r) ?? o.padding ?? padmeWithFloor(1024) });
       const out = await inner.context.encryptResponse(encoded);
       stats.bytesOut += out.length;
       res.writeHead(200, { 'Content-Type': MediaType.RESPONSE, 'Content-Length': String(out.length), 'Cache-Control': 'no-store' });

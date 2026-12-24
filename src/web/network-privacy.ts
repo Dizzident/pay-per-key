@@ -111,7 +111,7 @@ export function networkPrivacyPanel(np: NetworkPrivacy): HTMLElement {
   box.append(
     el(
       'p',
-      `Requests to key servers, mirrors, seeders, the mint and the Nostr relays go through the relay at ${np.config.relay}, encrypted to each server's gateway. The relay sees your address and which server you talk to, but not what you ask for; the server sees what you ask for, but not your address. Each gateway's key comes from a record you can check (the creator's or seeder's signed note, or this site's settings), never from the relay. Payments are already unlinkable ecash. Nostr relays are asked again every 15 s for what would otherwise come live (seeders' offers), the same for everyone; your comments are posted the same way.`,
+      `Requests to key servers, mirrors, seeders, the mint and the Nostr relays go through the relay at ${np.config.relay}, encrypted to each server's gateway. The relay sees your address and which server you talk to, but not what you ask for; the server sees what you ask for, but not your address. Each gateway's key comes from a record you can check (the creator's or seeder's signed note, or this site's settings), never from the relay. Payments are already unlinkable ecash. Every page asks one Nostr relay every 15 s, the relays in turn, the same for everyone (on a video's page, for seeders' new offers); your comments and lists go with those requests and reach the relay a random 15 s to 2 min later.`,
       { class: 'small' },
     ),
   );
