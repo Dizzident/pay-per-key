@@ -17,7 +17,13 @@ export const MAX_POW = 24;
 
 const asks = new Map<string, Promise<Record<string, number>>>();
 
-/** What a relay asks, per kind, from its NIP-11 document (`limitation.min_pow_by_kind`, or `min_pow_difficulty` for every kind). */
+/**
+ * What a relay asks, per kind, from its NIP-11 document
+ * (`limitation.min_pow_by_kind`, or `min_pow_difficulty` for every kind).
+ * Through OHTTP the page's own read brings it (or the last read well, if the
+ * page's failed: OhttpClient), so asking adds no request; within 2 s, else
+ * nothing is known (powFor then has the site's configured work).
+ */
 export function relayPow(url: string): Promise<Record<string, number>> {
   let p = asks.get(url);
   if (!p) {
@@ -38,10 +44,16 @@ export function relayPow(url: string): Promise<Record<string, number>> {
   return p;
 }
 
-/** Bits to mine for `kind` so every one of these relays takes it: our own default, or more if a relay asks (up to MAX_POW). */
-export async function powFor(kind: number, relays: string[]): Promise<number> {
+/**
+ * Bits to mine for `kind` so every one of these relays takes it: our own
+ * default or the site's (`site`: what the site's relay asks, sitePow), or
+ * more if a relay asks (up to MAX_POW). Where a relay's ask is not known in
+ * time, the site's is what is mined: a relay that asks more then refuses it,
+ * and its gateway says so at once (the post is not sent; review-dec4 10).
+ */
+export async function powFor(kind: number, relays: string[], site = 0): Promise<number> {
   const all = await Promise.all(relays.map(relayPow));
-  return Math.min(MAX_POW, Math.max(POW[kind] ?? 0, ...all.map((a) => Number(a[kind] ?? a['*'] ?? 0) || 0)));
+  return Math.min(MAX_POW, Math.max(POW[kind] ?? 0, site, ...all.map((a) => Number(a[kind] ?? a['*'] ?? 0) || 0)));
 }
 
 export interface MineProgress {

@@ -33,7 +33,14 @@
  * that brought it. And a post never has a request of its own: it goes on
  * its relay's next poll slot, which then asks NOTHING beside it, so the
  * gateway never sees the poster's key beside what a page reads (review-dec3
- * finding 2), and the slot looks like any other.
+ * finding 2), and the slot looks like any other. Only on its own page's
+ * poll: if the viewer moves on first, it is not sent (review-dec4 finding 2;
+ * on the next page's slots, the gateway would line it up with that page's
+ * reads), and the app keeps it with its page.
+ *
+ * Every answer comes a fixed time after its request (the gateway's
+ * NOSTR_ANSWER_MS: review-dec4 finding 3), so how long a read took does not
+ * tell how much matched.
  *
  * The page's poll (review-dec2 finding 2): from a page's start until the next
  * page, the pool asks one of its relays every NOSTR_POLL_MS, in turn
@@ -59,7 +66,12 @@ import { RelayPool, matchFilter, newestVersions, type Filter, type NostrEvent, t
  * seen within 15 s per relay asked in turn (it takes longer to copy the video).
  */
 export const NOSTR_POLL_MS = 15_000;
-/** How long the gateway waits for the relay's end of stored events (as RelayPool.query does by default). */
+/**
+ * How long a gateway waits for the relay's OK to a held post, once its hold
+ * is up (as RelayPool.query waits by default); with 6 s more, how long the
+ * pool waits for any answer. (A read is answered at the gateway's fixed
+ * answer time, NOSTR_ANSWER_MS, with what the relay sent by then.)
+ */
 export const NOSTR_EOSE_MS = 4000;
 /**
  * Every request to a Nostr gateway, a read, a post or NIP-11, is exactly this
@@ -322,8 +334,18 @@ function cursorOf(answers: PromiseSettledResult<Answer>[]): [number, string] | u
   return best;
 }
 
-/** A post's answer when its page closed before the next request to its relay: it is not sent. */
+/**
+ * A post's answer when its page closed, or the viewer moved on to another,
+ * before its relay's next poll slot: it is not sent, and the app keeps it
+ * with its own page (review-dec4 finding 2). Every such answer starts "not
+ * sent:" (notSent).
+ */
 const NOT_SENT = 'not sent: the page closed before its next poll of this relay';
+const NOT_SENT_MOVED = 'not sent: you left the page before its next poll of this relay';
+/** Whether a post's answer says it never left this device (so its draft is kept). */
+export const notSent = (message: string) => message.startsWith('not sent:');
+/** How many times a page reads a relay's NIP-11 document again, on its poll slots, after its first read failed (review-dec4 finding 8). */
+export const INFO_RETRIES = 1;
 
 /** A timer that does not keep Node running (a page's poll ends with its page). */
 const unref = <T>(t: T): T => ((t as { unref?: () => void }).unref?.(), t);
@@ -365,13 +387,14 @@ const newestOf = (events: NostrEvent[], filters: Filter[]) => events.filter((e) 
  * again with each read and each subscription (moments the page's requests
  * show anyway), so nothing of an earlier page's carries on. Posts are held
  * at the gateway, and go on their relay's next poll slot, beside NOTHING:
- * never in a request of their own, never beside a read.
+ * never in a request of their own, never beside a read, never on another
+ * page's poll.
  */
 export class ObliviousRelayPool extends RelayPool {
   /** Relays reached over WebSocket (route 'websocket'), one plain pool each. */
   private readonly viaSocket = new Map<string, RelayPool>();
   private readonly subs = new Set<Sub>();
-  /** Posts waiting for their relay's next poll slot, by relay (kept from one page to the next). */
+  /** Posts waiting for their relay's next poll slot, by relay (never kept from one page to the next). */
   private readonly riding = new Map<string, Post[]>();
   /** Events checked here, by id (the oldest dropped past VERIFIED_KEPT). */
   private readonly verified = new Map<string, NostrEvent>();
@@ -386,10 +409,13 @@ export class ObliviousRelayPool extends RelayPool {
   private turn = 0;
   /** Whether this page has read the relays' NIP-11 documents. */
   private infoRead = false;
-  /** Relays whose NIP-11 read failed: their next poll slot reads it. */
+  /** Relays whose NIP-11 read failed: their next poll slot reads it, INFO_RETRIES times a page at most. */
   private readonly infoMissing = new Set<string>();
-  /** Relays whose last paging slot read what a first round left: their next looks for new events. */
+  private readonly infoRetried = new Map<string, number>();
+  /** Relays whose last paging slot read what a first round left: their next looks for new events (this page's). */
   private readonly deepTurn = new Set<string>();
+  /** Pages begun (newPage): a poll slot belongs to the page it was planned in. */
+  private page = 0;
   private closed = false;
 
   constructor(
@@ -594,15 +620,16 @@ export class ObliviousRelayPool extends RelayPool {
    */
   private plan() {
     const start = this.start;
+    const page = this.page;
     this.slot = Math.max(this.slot + 1, Math.floor((performance.now() - start) / this.pollMs) + 1);
     const slot = this.slot;
     const planned = slot * this.pollMs;
     const fire = () => {
-      if (this.closed) return;
+      if (this.closed || page !== this.page) return;
       const left = start + planned - performance.now();
       if (left > 0) return void (this.timer = unref(setTimeout(fire, Math.ceil(left))));
       this.plan();
-      void this.tick({ slot, planned, anchoredAt: start });
+      void this.tick({ slot, planned, anchoredAt: start }, page);
     };
     this.timer = unref(setTimeout(fire, Math.max(0, Math.ceil(start + planned - performance.now()))));
   }
@@ -625,29 +652,44 @@ export class ObliviousRelayPool extends RelayPool {
   /**
    * One relay's NIP-11 document, read through its gateway and kept by the
    * page's fetch. If the read fails, that relay's next poll slot reads it
-   * again (and OhttpClient has a post's ask wait for that read rather than
-   * ask on its own, off the poll's rhythm).
+   * again, once (INFO_RETRIES; a relay may serve none), and meanwhile a
+   * post's ask has the last one read (OhttpClient), or waits for that read
+   * rather than ask on its own, off the poll's rhythm.
    */
   private async info(url: string, slot?: Slot): Promise<void> {
     if (this.closed) return;
+    const page = this.page;
     this.o.onSent?.({ kind: 'info', ...slot, url, body: '', sentAt: performance.now() });
     try {
       const res = await this.o.fetch(relayHttpUrl(url), { headers: { Accept: 'application/nostr+json' }, cache: 'reload', credentials: 'omit', signal: AbortSignal.timeout(NOSTR_EOSE_MS + 6000) });
       await res.arrayBuffer();
       if (!res.ok) throw new Error(`the gateway answered ${res.status}`);
-      this.infoMissing.delete(url);
+      if (page === this.page) this.infoMissing.delete(url);
     } catch {
-      this.infoMissing.add(url);
+      if (page === this.page) this.infoMissing.add(url); // (an earlier page's read is that page's)
     }
   }
 
   /**
    * A new page: the poll's rhythm and turn start again, and the relays'
    * NIP-11 documents are read with the page's first requests. (The app calls
-   * it as it routes; a page that reads nothing polls all the same.)
+   * it as it routes; a page that reads nothing polls all the same.) Nothing
+   * of the page before carries on (review-dec4 findings 2 and 9): its poll
+   * stops now, its posts still waiting are not sent (on this page's poll
+   * slots, the gateway would see them beside this page's reads; the app
+   * keeps them with their own page), and what its slots were doing (reading
+   * on, reading NIP-11 again) is forgotten.
    */
   override newPage() {
     if (this.closed) return;
+    this.page++;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    for (const posts of this.riding.values()) for (const p of posts) p.done({ ok: false, message: NOT_SENT_MOVED });
+    this.riding.clear();
+    this.deepTurn.clear();
+    this.infoMissing.clear();
+    this.infoRetried.clear();
     this.turn = 0;
     this.infoRead = false;
     this.anchor();
@@ -672,24 +714,29 @@ export class ObliviousRelayPool extends RelayPool {
    * same size and on the same schedule whatever it asks. What it asks, first
    * that applies:
    * 1. a post waiting for this relay, beside NOTHING (review-dec3 finding 2);
-   * 2. the relay's NIP-11 document, if the page's read of it failed;
+   * 2. the relay's NIP-11 document, if the page's read of it failed
+   *    (INFO_RETRIES times a page at most: then the relay is polled without);
    * 3. every other slot, the next page of what a first round left;
    * 4. the next page of a scan from the newest, down to the newest second
    *    the last whole scan covered (review-dec3 finding 9);
    * 5. the open subscriptions' filters, or NOTHING: the newest, a scan's
    *    first page. If it leaves out events not older than that second, the
    *    scan goes on at step 4.
-   * Skipped if the last is still unanswered.
+   * Skipped if the last is still unanswered, or the page has changed since.
    */
-  private async tick(slot: Slot) {
+  private async tick(slot: Slot, page: number) {
     if (this.ticking || this.closed) return;
     this.ticking = true;
     try {
       const url = await this.nextRelay();
-      if (!url || this.closed) return;
+      if (!url || this.closed || page !== this.page) return;
       const post = this.riding.get(url)?.shift();
       if (post) return void (await this.request(url, [NOTHING], { slot, post }).then((a) => this.read(url, a, [NOTHING])).catch(() => this.status.set(url, 'failed')));
-      if (this.infoMissing.has(url)) return void (await this.info(url, slot));
+      const retried = this.infoRetried.get(url) ?? 0;
+      if (this.infoMissing.has(url) && retried < INFO_RETRIES) {
+        this.infoRetried.set(url, retried + 1);
+        return void (await this.info(url, slot));
+      }
       const subs = [...this.subs];
       const deep = this.deepTurn.delete(url) ? undefined : subs.find((s) => s.deep.has(url));
       if (deep) {
@@ -836,10 +883,13 @@ export class ObliviousRelayPool extends RelayPool {
   /**
    * As RelayPool.publish, but held: the gateway sends the event to the relay
    * a random time later (holdRange), and answers at once ("held …"); a refusal
-   * by the relay after that is not seen here. It goes on the relay's next
+   * by the relay after that is not seen here (the gateway refuses at once a
+   * post short of the relay's proof-of-work ask). It goes on the relay's next
    * poll slot, beside NOTHING (never beside a read: review-dec3 finding 2),
-   * waiting across a new page: no request of its own. Only before this pool
-   * has read anything (no page's poll yet) does it go alone, now.
+   * on this page's poll: if the page changes or closes first, it is not sent
+   * (notSent; review-dec4 finding 2), never with another page's requests nor
+   * in a request of its own. Only before this pool has read anything (no
+   * page's poll yet) does it go alone, now.
    */
   override async publish(ev: NostrEvent, timeoutMs = 4000): Promise<Map<string, { ok: boolean; message: string }>> {
     const out = new Map<string, { ok: boolean; message: string }>();

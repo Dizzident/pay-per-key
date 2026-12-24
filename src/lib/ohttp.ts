@@ -319,6 +319,8 @@ export class OhttpClient {
   private readonly infoDocs = new Map<string, Promise<InfoDoc>>();
   /** NIP-11 documents whose page's read (cache: 'reload') failed: reads waiting for the next. */
   private readonly infoAgain = new Map<string, ((next: Promise<InfoDoc>) => void)[]>();
+  /** The last NIP-11 document each relay's gateway answered well: what other reads have while a page's read fails. */
+  private readonly infoGood = new Map<string, InfoDoc>();
 
   constructor(private readonly opts: OhttpOptions) {
     this.relay = opts.relay.replace(/\/$/, '');
@@ -555,8 +557,10 @@ export class OhttpClient {
    * requests) asks the gateway and keeps the answer; any other is answered
    * from it if there is one. So a post's proof-of-work ask adds no request
    * of its own, off the page's poll (review-dec2 finding 3). If the page's
-   * last read of it failed, any other waits for the next (the pool's, on a
-   * poll slot), within the caller's signal, rather than ask on its own.
+   * last read of it failed, any other has the last one read well (an
+   * earlier page's: review-dec4 finding 10), or, if none was, waits for the
+   * next (the pool's, on a poll slot), within the caller's signal, rather
+   * than ask on its own.
    */
   async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const req = new Request(input, init);
@@ -565,6 +569,8 @@ export class OhttpClient {
     const reload = req.cache === 'reload' || req.cache === 'no-cache' || req.cache === 'no-store';
     let doc = reload ? undefined : this.infoDocs.get(url);
     const waiting = this.infoAgain.get(url);
+    const good = this.infoGood.get(url);
+    if (!reload && good) doc = doc ? doc.then((d) => (d.status >= 400 ? good : d), () => good) : Promise.resolve(good);
     if (!doc && !reload && waiting) doc = new Promise<InfoDoc>((resolve, reject) => waiting.push((next) => next.then(resolve, reject)));
     if (!doc) {
       doc = this.send(input, init).then(async (r) => ({ status: r.status, headers: [...r.headers], body: await r.arrayBuffer() }));
@@ -579,7 +585,7 @@ export class OhttpClient {
             if (this.infoDocs.get(url) === kept) this.infoDocs.delete(url);
             if (!this.infoAgain.has(url)) this.infoAgain.set(url, []);
           };
-          kept.then((d) => void (d.status >= 400 && failed()), failed);
+          kept.then((d) => void (d.status >= 400 ? failed() : this.infoGood.set(url, d)), failed);
         } else kept.catch(() => this.infoDocs.get(url) === kept && this.infoDocs.delete(url));
       }
     }

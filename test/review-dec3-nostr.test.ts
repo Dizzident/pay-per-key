@@ -20,7 +20,7 @@ import { OhttpClient } from '../src/lib/ohttp.ts';
 import { KIND, PPK_TAG, RelayPool, commentEvent, pubkeyOf, seedOfferEvent, sign, type NostrEvent, type VideoInfo } from '../src/tube/nostr.ts';
 import { startRelay } from '../src/tube/relay.ts';
 import { startNostrGateway } from '../src/tube/nostr-gateway.ts';
-import { relayHttpUrl, type PoolSent } from '../src/tube/nostr-ohttp.ts';
+import { notSent, relayHttpUrl, type PoolSent } from '../src/tube/nostr-ohttp.ts';
 import { relayPools } from '../src/web/tube/nostr-reads.ts';
 import type { NetworkPrivacy } from '../src/web/network-privacy.ts';
 
@@ -150,8 +150,9 @@ describe('review-dec3 nostrohttp: the round-2 fixes', () => {
   it("a post waiting for its relay's next request does not ride on the next page's reads: the gateway does not see the poster's lasting key beside another page's video", async () => {
     // A viewer comments on video a (its lasting key), then moves on to video b before its relay's next poll (with
     // three relays polled in turn, up to 45 s; here 1.5 s, well after page b's first reads). app.ts route() calls
-    // newPage(), not close(), so the post still waits, and before the fix went with page b's first read. (The fix
-    // sends it on a poll, so the poll must come: 1.5 s, not SLOW.)
+    // newPage(), not close(), so the post still waited, and before the fix went with page b's first read. (The fix
+    // sent it on a poll, so the poll must come: 1.5 s, not SLOW. Since review-dec4 finding 2, it is not sent at all
+    // once the page changes: on page b's polls the gateway lined it up with page b's reads. Its answer says so.)
     const viewerSk = bytesToHex(generateSecretKey());
     const me = device('127.0.0.23', { pollMs: 1500 });
     const post = mined('a', 'Great video!', viewerSk);
@@ -170,13 +171,18 @@ describe('review-dec3 nostrohttp: the round-2 fixes', () => {
       let res: Map<string, { ok: boolean; message: string }> | undefined;
       void answer.then((r) => (res = r));
       assert.ok(await until(() => res !== undefined), 'the post was answered');
-      assert.ok([...res!.values()][0]!.ok, `taken: ${[...res!.values()][0]!.message}`);
+      const a = [...res!.values()][0]!;
+      assert.ok(!a.ok && notSent(a.message), `not sent, and said so: ${JSON.stringify(a)}`);
+      // Two of page b's polls after it.
+      const n = atGateway.length;
+      assert.ok(await until(() => atGateway.slice(n).filter((b) => b.includes(manifestOf('b'))).length >= 2), "page b's polls came");
     } finally {
       for (const s of stops) s();
       me.pool.close();
     }
     const carrier = atGateway.filter((b) => b.includes(post.id));
-    assert.equal(carrier.length, 1, 'the post reached the gateway once');
+    assert.ok(carrier.length <= 1, 'the post reached the gateway at most once');
+    if (!carrier.length) return;
     const page = carrier[0]!;
     const named = [manifestOf('b'), addr('b')].filter((x) => page.includes(x));
     assert.deepEqual(
