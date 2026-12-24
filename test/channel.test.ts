@@ -9,9 +9,11 @@ import { packageContent, type PackageResult } from '../src/lib/packager.ts';
 import { startKeyServer } from '../src/lib/keyserver.ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
-import { ChannelPayer } from '../src/lib/channel-payer.ts';
+import { ChannelPayer, type ChannelPayerOptions } from '../src/lib/channel-payer.ts';
 import { encodePaymentHeader, requestCode, signCloseRequest, type ChannelOffer } from '../src/lib/channel-wire.ts';
 import { AmountRules, SpilmanChannel, SpilmanSender, keysetInfoFromWallet, keysetAmounts } from '../src/lib/spilman/index.ts';
+/** Change swept at the close: these tests check the wallet right after a settle (the default sweeps later: review 2026-12-23, item 6). */
+const SWEEP_NOW: ChannelPayerOptions = { changeDelaySec: [0, 0] };
 
 describe('channel arithmetic', () => {
   it('splits every balance so both sides are paid and the mint gets exactly its fee', () => {
@@ -99,7 +101,7 @@ for (const [MINT, unit, price] of [
       const offer = (await (await fetch(`${ks.url}/channel/info`)).json()) as ChannelOffer;
       assert.equal(offer.receiver_pubkey, creator.pk);
 
-      const payer = await ChannelPayer.load(wallet);
+      const payer = await ChannelPayer.load(wallet, undefined, SWEEP_NOW);
       const before = wallet.balance;
       const mintOps = ks.stats.mintRedemptions;
       const capacity = 3 * price;
@@ -203,7 +205,7 @@ for (const [MINT, unit, price] of [
     it('can prepay several keys with one signature, bound to each request, and settle for what it used', async (t) => {
       const own = await startKs();
       t.after(() => own.close());
-      const payer = await ChannelPayer.load(wallet);
+      const payer = await ChannelPayer.load(wallet, undefined, SWEEP_NOW);
       const want = { capacity: 8 * price, lifetime: 3600, ahead: 2 * price };
       for (let i = 0; i < 3; i++) assert.equal((await payer.buy(own.url, keyUrl(i, own.url), price, want)).res.status, 200);
       assert.equal(own.stats.channelPayments, 3);
@@ -227,7 +229,7 @@ for (const [MINT, unit, price] of [
 
     it('lets the viewer recover its change from the mint after the creator closes and disappears', async () => {
       const own = await startKs({ closeMarginSec: 10 ** 9 });
-      const payer = await ChannelPayer.load(wallet);
+      const payer = await ChannelPayer.load(wallet, undefined, SWEEP_NOW);
       for (let i = 0; i < 2; i++) assert.equal((await buy(i, (await payer.pay(own.url, price, { capacity: 8 * price, lifetime: 3600 })).header, own.url)).status, 200);
       await own.closeExpiringChannels(); // closes everything: the margin covers any expiry
       assert.equal(own.stats.channelsClosed, 1);
@@ -242,7 +244,7 @@ for (const [MINT, unit, price] of [
     it('carries on through a new channel if the creator closes one mid-use, and collects the old change', async (t) => {
       const own = await startKs({ closeMarginSec: 10 ** 9 });
       t.after(() => own.close());
-      const payer = await ChannelPayer.load(wallet);
+      const payer = await ChannelPayer.load(wallet, undefined, SWEEP_NOW);
       const want = { capacity: 8 * price, lifetime: 3600 };
       const a0 = wallet.balance;
       const first = await payer.buy(own.url, keyUrl(0, own.url), price, want);
@@ -272,7 +274,7 @@ for (const [MINT, unit, price] of [
 
     it('lets the viewer take everything back after expiry if the creator never closes', async () => {
       const lazy = await startKs({ closeMarginSec: 0 });
-      const payer = await ChannelPayer.load(wallet);
+      const payer = await ChannelPayer.load(wallet, undefined, SWEEP_NOW);
       const before = wallet.balance;
       assert.equal((await buy(0, (await payer.pay(lazy.url, price, { capacity: 2 * price, lifetime: 2 })).header, lazy.url)).status, 200);
       await lazy.close();

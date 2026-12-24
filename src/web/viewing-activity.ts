@@ -23,8 +23,10 @@
  * also run from the last moment one was seen (review 2026-12-23, item 10).
  *
  * The time is a trace of when this device last paid: it is written only
- * while the opt-in check is on (`enabled`; this tab still remembers it in
- * memory), and taken off the device once its 10 minutes are over (item 17).
+ * while something scheduled needs it (`enabled`: in the app, the opt-in
+ * check on, or change waiting to be swept, item 6; this tab still remembers
+ * it in memory), and taken off the device once its 10 minutes are over
+ * (item 17).
  * A full storage never stops a viewing: a write that fails is skipped, the
  * time then kept by this tab alone (item 16).
  */
@@ -88,7 +90,15 @@ export class ViewingActivity {
   constructor(
     private readonly last: LastActivity = sharedLastActivity(),
     private readonly opts: { enabled?: () => boolean } = {},
-  ) {}
+  ) {
+    // Left from an earlier visit, its 10 minutes over: it no longer decides anything.
+    try {
+      const t = last.read();
+      if (t && Date.now() - t >= QUIET_MS) last.write(0);
+    } catch {
+      /* as in stamp */
+    }
+  }
 
   private on() {
     try {
@@ -145,8 +155,9 @@ export class ViewingActivity {
     }
   }
 
-  /** "Check later" is off: the time kept on the device for the other tabs is removed (this tab still remembers it). */
+  /** "Check later" is off: the time kept on the device for the other tabs is removed, unless `enabled` still needs it (change waiting to be swept). This tab still remembers it. */
   forgetStored() {
+    if (this.on()) return;
     try {
       this.last.write(0);
     } catch {

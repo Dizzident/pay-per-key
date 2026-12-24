@@ -372,8 +372,8 @@ export class KeySession {
    * to the key server and to any seeder, including one whose offer has
    * since been dropped, and take the change back.
    */
-  async settleChannels(): Promise<{ closed: number; returned: number; peers: string[] }> {
-    const out = { closed: 0, returned: 0, peers: [] as string[] };
+  async settleChannels(): Promise<{ closed: number; returned: number; later: number; peers: string[] }> {
+    const out = { closed: 0, returned: 0, later: 0, peers: [] as string[] };
     // No purchase starts from here on. Each payer's settle of this viewing goes on its queue now, before anything a
     // next viewing asks for, so nothing of this viewing happens after the next has begun (review R8); the payer
     // refuses this viewing's purchases from this call on (one already on its queue runs first, and is closed with it).
@@ -385,6 +385,7 @@ export class KeySession {
         const r = await run;
         out.closed += r.closed;
         out.returned += r.returned;
+        out.later += r.later ?? 0;
         out.peers.push(...r.peers);
       }
     } finally {

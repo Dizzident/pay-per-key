@@ -49,7 +49,8 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
 const errors: string[] = [];
 page.on('pageerror', (e) => errors.push(e.message));
 page.on('console', (m) => m.type() === 'error' && !/status of (402|451)/.test(m.text()) && errors.push(m.text()));
-const channelsIn = (p: Page) => p.evaluate(() => Object.entries(localStorage).filter(([k]) => /^tube-channels:.*#[0-9a-f]+$/.test(k)).length);
+// (Not a closed channel kept only for its change's later sweep: review 2026-12-23, item 6.)
+const channelsIn = (p: Page) => p.evaluate(() => Object.entries(localStorage).filter(([k, v]) => /^tube-channels:.*#[0-9a-f]+$/.test(k) && (JSON.parse(v) as { state: string }).state !== 'change').length);
 const logText = (p: Page) => p.evaluate(() => document.querySelector('.panel ol.log')?.textContent ?? '');
 
 await page.goto(APP);
@@ -102,7 +103,11 @@ expect(Number.isFinite(behind), `buffered ${behind.toFixed(1)} s ahead of what p
 // The budget is spent mid-stream: buying stops, the viewing settles at once, and the viewer may choose to go on
 // (a new viewing, from the newest segments, with the keys bought so far). Kept on after every stop, to the end.
 /** The balance shown (leading number: "81 (+8 in channels)" while a channel is open). */
-const balance = async () => parseInt(await page.locator('#balance').innerText(), 10);
+/** The wallet, and change on its way back (swept later, alone: review 2026-12-23, item 6). */
+const balance = async () => {
+  const t = await page.locator('#balance').innerText();
+  return parseInt(t, 10) + Number(/\(\+(\d+) change on its way back\)/.exec(t)?.[1] ?? 0);
+};
 /** Segment index -> how it was had, for the cells of the viewing on the page. */
 const strip = () =>
   page.$$eval('.strip .cell', (cs) => cs.map((c) => ({ i: Number(c.getAttribute('title')?.match(/segment (\d+)/)?.[1]), state: c.className.replace('cell ', ''), carried: /bought before you kept watching/.test(c.getAttribute('title') ?? '') })));
@@ -111,7 +116,7 @@ const note = async () => (await strip()).filter((c) => c.state === 'verified').f
 await page.waitForSelector('button.keep-watching', { timeout: 60_000 }).catch(() => undefined);
 const keys1 = await verified();
 expect((await page.locator('button.keep-watching').count()) === 1 && keys1 === BUDGET, `the budget stops the viewing at ${BUDGET} keys (${keys1}), and offers to keep watching: ${await page.locator('.status').innerText()}`);
-await page.waitForFunction(() => /change back in your wallet/.test(document.querySelector('.panel ol.log')?.textContent ?? ''), null, { timeout: 30_000 }).catch(() => undefined);
+await page.waitForFunction(() => /change (back in your wallet|comes back later)/.test(document.querySelector('.panel ol.log')?.textContent ?? ''), null, { timeout: 30_000 }).catch(() => undefined);
 expect((await channelsIn(page)) === 0, 'stopped by its budget, the viewing settled at once (its channel closed, nothing left to a closed tab)');
 let viewings = 1;
 let paidTwice: number[] = [];
@@ -145,7 +150,7 @@ expect(/^ended /m.test(out), `the stream ended: ${out.match(/^ended .* after (\d
 expect(/the stream ended after/.test(await logText(page)), 'the page learned of the end (signed end record)');
 const status = await page.locator('.status').innerText();
 expect(finished, `played to the end: ${status}`);
-await page.waitForFunction(() => /change back in your wallet/.test(document.querySelector('.panel ol.log')?.textContent ?? ''), null, { timeout: 30_000 }).catch(() => undefined);
+await page.waitForFunction(() => /change (back in your wallet|comes back later)/.test(document.querySelector('.panel ol.log')?.textContent ?? ''), null, { timeout: 30_000 }).catch(() => undefined);
 // The player starts two segments behind the newest: the first cells of the tail it joined at are never needed.
 const last = await strip();
 const from = last.findIndex((c) => c.state === 'verified');

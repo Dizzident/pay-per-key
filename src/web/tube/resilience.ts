@@ -13,6 +13,7 @@
  */
 import { decodePaymentRequest } from '@cashu/cashu-ts';
 import { ChannelPayer } from '../../lib/channel-payer.ts';
+import { checksPossible } from '../give-away.ts';
 import { localStore } from '../local-store.ts';
 import { MultiMintWallet, chooseMint, normalizeMint } from '../../lib/multi-mint.ts';
 import type { Manifest } from '../../lib/manifest.ts';
@@ -39,7 +40,11 @@ export class TubeMints {
     const mw = await MultiMintWallet.open(urls, { store: (m) => ls(key('tube-wallet', m)), prefer: localStorage.getItem(PREFER) ?? undefined });
     if (!mw.mints.length) throw new Error('no mint is reachable');
     const payers = new Map<string, ChannelPayer>();
-    for (const m of mw.mints) payers.set(m, await ChannelPayer.load(mw.get(m)!, ls(key('tube-channels', m))));
+    // Change is swept later, each at its own moment, by the page's scheduler (give-away.ts scheduleChecks), which keeps
+    // it alone and away from viewings (review 2026-12-23, item 6). Without Web Locks nothing is scheduled: swept at
+    // the close, as until then.
+    const sweeps = checksPossible() ? { sweepsBy: 'caller' as const } : { changeDelaySec: [0, 0] as [number, number] };
+    for (const m of mw.mints) payers.set(m, await ChannelPayer.load(mw.get(m)!, ls(key('tube-channels', m)), sweeps));
     return new TubeMints(mw, payers, normalizeMint(primary));
   }
 
@@ -76,13 +81,24 @@ export class TubeMints {
   }
 
   /** Header text: total, channels, and how many mints it is spread over. */
+  /** Is change waiting to be swept at any mint, kept by any tab? */
+  get changeWaiting() {
+    return [...this.payers.values()].some((p) => p.changeStored());
+  }
+
+  /** Change of closed channels waiting at the mint to be swept back (each at its own moment). */
+  get changePending() {
+    return [...this.payers.values()].reduce((t, p) => t + p.changePending, 0);
+  }
+
   balanceText(): string {
     const held = this.inChannels;
+    const change = this.changePending;
     const spread = this.mints.filter((m) => this.wallets.get(m)!.balance > 0).length;
     // Given by the mint, not stored yet (storage full, audit Q2): in this tab only until there is room.
     const unsaved = this.mints.reduce((t, m) => t + this.wallets.get(m)!.unsavedBalance, 0);
     const aside = this.interrupted;
-    return `${this.wallets.balance}${held ? ` (+${held} in channels)` : ''}${unsaved ? ` (+${unsaved} not saved yet: storage full)` : ''}${aside ? ` (+${aside} set aside by an interrupted payment)` : ''}${spread > 1 ? ` at ${spread} mints` : ''}`;
+    return `${this.wallets.balance}${held ? ` (+${held} in channels)` : ''}${change ? ` (+${change} change on its way back)` : ''}${unsaved ? ` (+${unsaved} not saved yet: storage full)` : ''}${aside ? ` (+${aside} set aside by an interrupted payment)` : ''}${spread > 1 ? ` at ${spread} mints` : ''}`;
   }
 
   get prefer() {

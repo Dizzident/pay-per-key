@@ -34,7 +34,7 @@ import { packageContent, type PackageResult } from '../src/lib/packager.ts';
 import { startKeyServer } from '../src/lib/keyserver.ts';
 import { startSeeder } from '../src/lib/seeder.ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
-import { ChannelPayer } from '../src/lib/channel-payer.ts';
+import { ChannelPayer, type ChannelPayerOptions } from '../src/lib/channel-payer.ts';
 import { startChannelReceiver } from '../src/lib/channel-receiver.ts';
 import { StateDb } from '../src/lib/state-db.ts';
 import { startWatchtower } from '../src/tube/watchtower.ts';
@@ -43,7 +43,7 @@ import { pubkeyOf, sign } from '../src/tube/nostr.ts';
 import { startOhttpRelay } from '../src/lib/ohttp-relay.ts';
 import { GATEWAY_PATH, fetchGatewayPins, installOhttp } from '../src/lib/ohttp.ts';
 import { memoryStore } from './linkability-model.ts';
-import { scheduleChecks, sharedChecks } from '../src/web/give-away.ts';
+import { checkLaterOff, scheduleChecks, sharedChecks } from '../src/web/give-away.ts';
 import type { LastActivity, ViewingActivity as Activity } from '../src/web/viewing-activity.ts';
 
 /** The S4 module, loaded when a test needs it (on main it did not exist: only those tests fail there). */
@@ -183,10 +183,10 @@ describe('channel decisions (needs the test mint)', { skip: !mintUp && `no mint 
     return v;
   }
   const owed = (ks: Ks, site: string) => fetch(`${ks.url}/referrals/${site}`).then(async (r) => ((await r.json()) as { owedMsat: number }).owedMsat);
-  const payerWith = async (sats: number) => {
+  const payerWith = async (sats: number, opts: ChannelPayerOptions = {}) => {
     const wallet = await ViewerWallet.open(MINT);
     await wallet.topUp(sats);
-    return ChannelPayer.load(wallet, memoryStore());
+    return ChannelPayer.load(wallet, memoryStore(), opts);
   };
 
   // ---------------------------------------------------------------- S2
@@ -372,7 +372,7 @@ describe('channel decisions (needs the test mint)', { skip: !mintUp && `no mint 
   describe("S5: a finished viewing's close goes as a give-away does", () => {
     /** A payer with one 16-sat channel (scope 'v') on `ks`, 2 keys of `v` bought on it (through the page's fetch). */
     async function twoKeys(ks: Ks, v: PackageResult) {
-      const payer = await payerWith(40);
+      const payer = await payerWith(40, { changeDelaySec: [0, 0] }); // (its change back at once: this is about the close)
       for (let i = 0; i < 2; i++) {
         const url = `${ks.url}/content/${v.contentId}/key/${i}`;
         const p = await payer.pay(ks.url, 1, { capacity: 16, lifetime: 3600, scope: 'v' }, new URL(url).pathname);
@@ -424,7 +424,7 @@ describe('channel decisions (needs the test mint)', { skip: !mintUp && `no mint 
       const ks = await keyServer();
       const v = await video(ks);
       for (const ahead of [1, 8]) {
-        const payer = await payerWith(40);
+        const payer = await payerWith(40, { changeDelaySec: [0, 0] });
         const url = `${ks.url}/content/${v.contentId}/key/0`;
         const p = await payer.pay(ks.url, 1, { capacity: 16, lifetime: 3600, scope: 'v', ahead }, new URL(url).pathname);
         assert.equal((await fetch(url, { headers: { 'X-PPK-Channel': p.header } })).status, 200);
@@ -725,5 +725,183 @@ describe('channel decisions (needs the test mint)', { skip: !mintUp && `no mint 
         await again.close();
       }
     });
+  });
+});
+
+// ------------------------------------------------------------------ amounts (a), the viewer's change (review item 6)
+
+describe("amounts (a), completed: the viewer sweeps its change later too, alone (needs the test mint)", { skip: !mintUp && `no mint at ${MINT}` }, () => {
+  let root: string;
+  let ks: Awaited<ReturnType<typeof startKeyServer>>;
+  let v: PackageResult;
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  before(async () => {
+    root = await mkdtemp(join(tmpdir(), 'ppk-change-later-'));
+    ks = await startKeyServer({ outDir: root, mintUrl: MINT, stateFile: ':memory:', channels: { privkey: newSecpKey().sk, minLifetime: 1, checkMs: 3_600_000, checkOutputsMs: 3_600_000 } });
+    v = await packageContent({ generateSeconds: 16, segmentSeconds: 4, unit: 'sat', keyServer: ks.url, mints: [MINT], creator: generateCreatorKeys(), outDir: root, pricePerSegment: 1, title: 'change-later' });
+  });
+  after(async () => {
+    await ks.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  /** A viewing of 3 keys on a 16-sat channel, settled at its end: 13 sat of change (less fees) for the viewer. */
+  async function viewed(store = memoryStore(), opts: ChannelPayerOptions = {}) {
+    const wallet = await ViewerWallet.open(MINT);
+    await wallet.topUp(40);
+    const payer = await ChannelPayer.load(wallet, store, opts);
+    for (let i = 0; i < 3; i++) {
+      const url = `${ks.url}/content/${v.contentId}/key/${i}`;
+      const p = await payer.pay(ks.url, 1, { capacity: 16, lifetime: 3600, scope: 'v' }, new URL(url).pathname);
+      assert.equal((await fetch(url, { headers: { 'X-PPK-Channel': p.header } })).status, 200);
+    }
+    const before = wallet.balance;
+    const settled = await payer.settle(undefined, { scope: 'v' });
+    return { wallet, payer, store, before, settled };
+  }
+
+  it('by default, the change is not swept at the close: it waits, kept, 10 minutes to 12 hours, and the wallet has none of it yet', async () => {
+    const t0 = Math.floor(Date.now() / 1000);
+    const { wallet, payer, before, settled } = await viewed();
+    assert.equal(settled.closed, 1);
+    assert.deepEqual({ returned: settled.returned, inWallet: wallet.balance - before }, { returned: 0, inWallet: 0 }, 'nothing swept at the close');
+    assert.equal(settled.later, 13, 'the 13 sat of change wait');
+    const [c] = payer.list();
+    assert.equal(c?.state, 'change');
+    assert.equal(c?.change, 13);
+    assert.ok(c!.sweepAfter! >= t0 + 600 && c!.sweepAfter! <= Math.floor(Date.now() / 1000) + 43_200, `due in 10 minutes to 12 hours (${c!.sweepAfter! - t0} s)`);
+    assert.equal(payer.changePending, 13);
+    assert.deepEqual(payer.changeDue(), [], 'not due yet');
+  });
+
+  it('kept across a reload; swept when due, alone, and the record forgotten', async () => {
+    const { wallet, store, before } = await viewed(memoryStore(), { sweepsBy: 'caller' });
+    const again = await ChannelPayer.load(wallet, store, { sweepsBy: 'caller' });
+    const [c] = again.list();
+    assert.equal(c?.state, 'change', 'still there after a reload');
+    assert.deepEqual(again.changeDue(), []);
+    assert.deepEqual(again.changeDue(c!.sweepAfter!), [c!.channelId], 'due at its moment');
+    const r = await again.sweepChange(c!.channelId, { busy: () => true });
+    assert.deepEqual(r, { returned: 0, done: false }, 'not while busy');
+    const swept = await again.sweepChange(c!.channelId);
+    assert.equal(swept.done, true);
+    assert.ok(swept.returned > 0 && swept.returned <= 13, `swept: ${swept.returned} sat (13 less the fee)`);
+    assert.equal(wallet.balance - before, swept.returned);
+    assert.deepEqual(again.list(), [], 'forgotten once swept');
+    assert.deepEqual(await again.sweepChange(c!.channelId), { returned: 0, done: true }, 'nothing more to do');
+  });
+
+  it("on its own timer (sweepsBy 'timer', the default): swept at its moment; one found overdue at a reload gets a fresh delay over the whole window", async () => {
+    const { wallet, payer, before } = await viewed(memoryStore(), { changeDelaySec: [1, 1] });
+    assert.equal(wallet.balance, before, 'not at the close');
+    for (let i = 0; i < 100 && payer.list().length; i++) await sleep(100);
+    assert.deepEqual(payer.list(), [], 'swept about a second later');
+    assert.ok(wallet.balance > before, 'the change is in the wallet');
+    // Overdue at a reload: the process was down at its moment.
+    const store = memoryStore();
+    const first = await viewed(store, { sweepsBy: 'caller', changeDelaySec: [1, 1] });
+    await sleep(1500);
+    const t0 = Math.floor(Date.now() / 1000);
+    const later = await ChannelPayer.load(first.wallet, store, { changeDelaySec: [1, 100_000] });
+    const due = later.list()[0]!.sweepAfter!;
+    assert.ok(due > t0 + 2, `a fresh delay over the window, not at once (${due - t0} s)`);
+  });
+
+  it("a day before its keyset expires (NUT-02 final_expiry) at the latest, whatever its delay", async () => {
+    const wallet = await ViewerWallet.open(MINT);
+    await wallet.topUp(40);
+    const inner = wallet.wallet as unknown as { getKeyset: (id?: string) => { expiry?: number } };
+    const real = inner.getKeyset.bind(wallet.wallet);
+    const soon = Math.floor(Date.now() / 1000) + 86_400 + 120;
+    const payer = await ChannelPayer.load(wallet, memoryStore(), { sweepsBy: 'caller' });
+    for (let i = 0; i < 3; i++) {
+      const url = `${ks.url}/content/${v.contentId}/key/${i}`;
+      const p = await payer.pay(ks.url, 1, { capacity: 16, lifetime: 3600, scope: 'v' }, new URL(url).pathname);
+      assert.equal((await fetch(url, { headers: { 'X-PPK-Channel': p.header } })).status, 200);
+    }
+    // The keyset now says it expires in a day and two minutes (set after the channel opened, which refuses such a keyset).
+    inner.getKeyset = (id?: string) => {
+      const k = real(id) as object;
+      return new Proxy(k, { get: (t, prop) => (prop === 'expiry' ? soon : ((v) => (typeof v === 'function' ? v.bind(t) : v))(Reflect.get(t, prop, t))) }) as { expiry?: number };
+    };
+    try {
+      await payer.settle(undefined, { scope: 'v' });
+    } finally {
+      inner.getKeyset = real;
+    }
+    const due = payer.list()[0]!.sweepAfter!;
+    assert.ok(due <= soon - 86_400, `due ${due - (soon - 86_400)} s after a day before the keyset expires`);
+  });
+
+  it('"Close all" sweeps the change of what it closes at once (the viewer asked for its money back), but leaves change waiting since earlier closes to its own moment', async () => {
+    const { wallet, payer } = await viewed(memoryStore(), { sweepsBy: 'caller' });
+    assert.equal(payer.list()[0]?.state, 'change', 'an earlier viewing’s change, waiting');
+    // A second viewing, left open (a crash), then "Close all".
+    for (let i = 0; i < 2; i++) {
+      const url = `${ks.url}/content/${v.contentId}/key/${i}`;
+      const p = await payer.pay(ks.url, 1, { capacity: 16, lifetime: 3600, scope: 'w' }, new URL(url).pathname);
+      assert.equal((await fetch(url, { headers: { 'X-PPK-Channel': p.header } })).status, 200);
+    }
+    const before = wallet.balance;
+    const r = await payer.settle();
+    assert.equal(r.closed, 1, 'the open channel closed');
+    assert.ok(r.returned > 0 && wallet.balance - before === r.returned, `its change swept at once (${r.returned} sat)`);
+    assert.deepEqual(payer.list().map((c) => c.state), ['change'], 'the earlier change still waits');
+  });
+
+  it('turning "Check later" off keeps the time of the last check or sweep while it still decides the gap (a sweep runs whatever the setting)', async () => {
+    const shared = sharedChecks('ppk-check-later-off-gap');
+    const now = Date.now();
+    shared.write({ last: now - 60_000, inFlight: [{ id: 'x', at: now }] });
+    await checkLaterOff([], shared);
+    assert.deepEqual(shared.read(), { last: now - 60_000, inFlight: [] }, 'a minute ago: kept, so no sweep comes within 10 minutes of it');
+    shared.write({ last: now - 11 * MIN, inFlight: [] });
+    await checkLaterOff([], shared);
+    assert.deepEqual(shared.read(), { last: 0, inFlight: [] }, 'over 10 minutes ago: forgotten');
+  });
+
+  it('whether change waits is read from the store, whichever tab kept it (the app keeps the time of the last payment for the other tabs while it does)', async () => {
+    const store = memoryStore();
+    const other = await ChannelPayer.load(await ViewerWallet.open(MINT), store, { sweepsBy: 'caller' }); // another tab, loaded first
+    assert.equal(other.changeStored(), false);
+    await viewed(store, { sweepsBy: 'caller' });
+    assert.equal(other.changeStored(), true, 'change another tab keeps counts');
+    assert.equal(other.changePending, 0, '(a channel this tab does not know)');
+  });
+
+  it('the page scheduler sweeps due change whatever "Check later" says, never while a viewing is busy, and keeps sweeps apart like checks', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    try {
+      let busy = true;
+      const swept: string[] = [];
+      const due = new Set(['X', 'Y']);
+      const payer = {
+        givenDue: () => [],
+        changeDue: () => [...due],
+        sweepChange: async (id: string, opts?: { busy?: () => boolean | Promise<boolean> }) => {
+          if (opts?.busy && (await opts.busy())) return { returned: 0, done: false };
+          swept.push(`${id}@${Date.now()}`);
+          due.delete(id);
+          return { returned: 5, done: true };
+        },
+        checkGiven: async () => assert.fail('no check: the setting is off'),
+      } as unknown as ChannelPayer;
+      const stop = scheduleChecks(() => [payer], { busy: () => busy, enabled: () => false, shared: sharedChecks('ppk-check-later-sweeps') });
+      const run = async (ms: number) => {
+        for (let t = 0; t < ms; t += 10_000) {
+          mock.timers.tick(10_000);
+          for (let i = 0; i < 5; i++) await Promise.resolve();
+        }
+      };
+      await run(3 * 3600_000);
+      assert.equal(swept.length, 0, 'not while busy');
+      busy = false;
+      await run(6 * 3600_000);
+      stop();
+      assert.equal(swept.length, 2, `both swept, with the setting off: ${swept.join(', ')}`);
+      const [a, b] = swept.map((x) => Number(x.split('@')[1]));
+      assert.ok(Math.abs(b! - a!) >= 10 * MIN, `each alone: ${Math.abs(b! - a!) / MIN} minutes apart`);
+    } finally {
+      mock.timers.reset();
+    }
   });
 });

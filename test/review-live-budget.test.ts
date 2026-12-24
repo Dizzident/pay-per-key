@@ -26,8 +26,10 @@ import { startKeyServer } from '../src/lib/keyserver.ts';
 import { startSeeder } from '../src/lib/seeder.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
 import { ViewerWallet, type ProofStore } from '../src/lib/viewer-wallet.ts';
-import { ChannelPayer } from '../src/lib/channel-payer.ts';
+import { ChannelPayer, type ChannelPayerOptions } from '../src/lib/channel-payer.ts';
 import { KeySession } from '../src/web/session.ts';
+/** Change swept at the close: these tests check the wallet right after a settle (the default sweeps later: review 2026-12-23, item 6). */
+const SWEEP_NOW: ChannelPayerOptions = { changeDelaySec: [0, 0] };
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
 const mintUp = await fetch(`${MINT}/v1/info`).then((r) => r.ok, () => false);
@@ -79,7 +81,7 @@ describe('review: a long live viewing at the default budget (needs the test mint
 
     const wallet = await ViewerWallet.open(MINT);
     await wallet.topUp(150);
-    const payer = await ChannelPayer.load(wallet, memoryStore());
+    const payer = await ChannelPayer.load(wallet, memoryStore(), SWEEP_NOW);
     const m = liveManifest(body);
     let stopped: string | undefined;
     const s = new KeySession(m, `${files.url}/content/${streamId}/start.json`, wallet, { live: true, budget: 40, mode: 'channel', channels: payer, onEvent: (e) => void (e.type === 'stopped' && (stopped = e.reason)) });

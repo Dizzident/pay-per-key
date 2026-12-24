@@ -133,7 +133,8 @@ describe('linkability with paid seeders (a real seeder; needs a local test mint)
     const a = await viaSeeder(me, 'A', videos[0]!, 2, () => offers, false);
     offers = []; // the seeder's offer lapses (or is replaced by one for another mint): the app drops it
     await me.run('A', () => a.settleChannels());
-    assert.deepEqual(me.payer().list().filter((c) => c.state !== 'closed').map((c) => c.keyServer), [], "every channel of the viewing closed, the seeder's too");
+    // (Closed: forgotten, or kept only for its change's later sweep, review 2026-12-23, item 6.)
+    assert.deepEqual(me.payer().list().filter((c) => c.state !== 'closed' && c.state !== 'change').map((c) => c.keyServer), [], "every channel of the viewing closed, the seeder's too");
     await viaSeeder(me, 'B', videos[1]!, 3, () => offer);
     await spendAll([me]);
     const { r } = await analyse('seeder offer dropped', [...crowd, me], ['ks', 'seeder', 'mint', 'ks+seeder', 'seeder+mint', 'ks+seeder+mint']);
@@ -225,7 +226,7 @@ describe('linkability with release agents, two mints, and a sponsor (needs local
     const atB = [...at2.store.ever.values()];
     assert.equal(atB.length, 1, 'B paid by a channel');
     assert.equal(new URL(atB[0]!.params.mint).port, new URL(MINT2).port, 'at the second mint');
-    assert.deepEqual(at2.payer().list(), [], 'closed, then forgotten (audit Q1)');
+    assert.deepEqual(at2.payer().list().filter((c) => c.state !== 'change'), [], 'closed, then forgotten (audit Q1), or kept only for its change’s later sweep (review 2026-12-23, item 6)');
     await spendAll([at1, at2]);
     const { r } = await analyse('two mints', [...crowd, at1, at2], ['ks', 'mint', 'ks+mint']);
     results['two mints'] = r;
