@@ -5,7 +5,7 @@ import { bytesToHex, hexToBytes } from '../lib/iso.ts';
 const sha256Hex = async (data: ArrayBuffer | Uint8Array): Promise<string> => bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', data as BufferSource)));
 import { prepayLocked, spendFromPurse, type PrepaidPurse } from '../lib/locked.ts';
 import { levelCount, segmentAt, type Manifest, type SegmentEntry } from '../lib/manifest.ts';
-import { mintDidNothing, type ViewerWallet } from '../lib/viewer-wallet.ts';
+import type { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { ChannelRefused, ShortOfFunds, ViewingEnded, type ChannelPayer } from '../lib/channel-payer.ts';
 import { holdViewing } from '../lib/viewing-lock.ts';
 import { agentClock, buyKeyFromAgents, prepayAgent, releaseKeyPrice, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../lib/release.ts';
@@ -52,7 +52,25 @@ const MAX_BAD_SEEDERS = 2;
  * 300 s, past the 45 s of patience.
  */
 const SEEDER_ANSWER_MS = 15_000;
-const SEEDER_BYTES_MS = 30_000;
+/**
+ * The time limit of a paid seeder request, its answer and its bytes
+ * together. The seeder redeems the token before it sends anything, and
+ * through OHTTP the answer comes only once the whole segment has been
+ * relayed, so giving up early loses the price (review-dec3 6). 15 s, plus
+ * the segment's size at the slowest rate waited for: 1 Mbit/s, or 500 kbit/s
+ * through a relay (`relayed`), the size from the segment's duration and its
+ * rendition's average bitrate (5 Mbit/s if the manifest does not say).
+ * At least 30 s, at most 280 s (undici gives up at 300).
+ */
+const SEEDER_PAID_MIN_MS = 30_000;
+const SEEDER_PAID_MAX_MS = 280_000;
+const SEEDER_RATE_BPS = 1_000_000;
+const SEEDER_RATE_RELAYED_BPS = 500_000;
+const ASSUMED_BITRATE = 5_000_000;
+/** A take-back at the mint, and a question about a token's state (NUT-07). */
+const TAKE_BACK_MS = 30_000;
+/** What `timed` throws when the time is up (the work may still finish). */
+class TimeLimit extends Error {}
 /** `run(signal)`, abandoned (and aborted) after `ms`. */
 async function timed<T>(run: (signal: AbortSignal) => Promise<T>, ms: number, what: string): Promise<T> {
   const ac = new AbortController();
@@ -61,7 +79,7 @@ async function timed<T>(run: (signal: AbortSignal) => Promise<T>, ms: number, wh
     return await Promise.race([
       run(ac.signal),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => (ac.abort(), reject(new Error(`${what}${what ? ' ' : ''}in ${ms / 1000} s`))), ms);
+        timer = setTimeout(() => (ac.abort(), reject(new TimeLimit(`${what}${what ? ' ' : ''}in ${Math.round(ms / 1000)} s`))), ms);
       }),
     ]);
   } finally {
@@ -77,7 +95,18 @@ export type SessionEvent =
   /** A payment channel to the creator was opened (one mint swap); keys are now paid by signature. */
   | { type: 'channel'; capacity: number }
   /** One attempt to fetch an encrypted segment from a mirror (ok: it matched the manifest hash); `paid`, to a seeder, `how`. */
-  | { type: 'mirror'; index: number; url: string; ok: boolean; detail?: string; paid?: number; busy?: boolean; how?: 'channel' | 'token' }
+  | {
+      type: 'mirror';
+      index: number;
+      url: string;
+      ok: boolean;
+      detail?: string;
+      paid?: number;
+      busy?: boolean;
+      how?: 'channel' | 'token';
+      /** About an earlier attempt's token, taken back later (a request to the mint for this viewing, as a payment is): no new attempt. */
+      later?: boolean;
+    }
   /** The free mirrors were busy: the app may tell seeders there is demand. */
   | { type: 'busy'; index: number }
   | { type: 'ledger' }
@@ -136,6 +165,8 @@ export interface SessionOptions {
    * source (review R4). What it shows the mint: docs/SEEDING.md.
    */
   seedTokens?: boolean;
+  /** Requests go through an OHTTP relay: a seeder paid by token is given twice the time (see SEEDER_PAID_MIN_MS). */
+  relayed?: boolean;
   /** How long to keep retrying a segment whose sources are all busy (buffering) before giving up. Default 45 s. */
   patienceMs?: number;
   /**
@@ -182,16 +213,24 @@ export class KeySession {
    */
   seedFees = 0;
   /**
-   * Seeders that cost this viewing money for nothing when paid by token: one
-   * kept a token and served nothing, served bytes that do not match the
-   * manifest, or took a token we could not take back. A seeder is anyone who
-   * posts an offer, and each attempt is a fresh token, so it is never paid
-   * again in this viewing: at most one price lost to each, as a channel's
-   * re-signed balance is lost once (review-dec 1). After MAX_BAD_SEEDERS of
-   * them, no more seeder tokens in this viewing (channel mode opens at most
-   * two seeder channels).
+   * Seeders never paid by token again in this viewing: one kept a token and
+   * served nothing (twice, if the time ran out: see `lostTo`), served bytes
+   * that do not match the manifest, or answered 200 and stopped. A seeder is
+   * anyone who posts an offer, and each attempt is a fresh token: at most one
+   * price lost to each, two to a slow one, as a channel's re-signed balance
+   * is lost once (review-dec 1). A token the mint could not be asked about
+   * is not held against the seeder (review-dec3 4).
    */
   private badSeeders = new Set<string>();
+  /**
+   * Seeders that kept a token and gave nothing usable for it in this viewing,
+   * blamed or not: one whose answer had not all come within the time limit
+   * (`paidLimitMs`) may have been sending it still, so the first time it is
+   * only backed off, as one that turns a token away is (review-dec3 6).
+   * After MAX_BAD_SEEDERS of them, no more seeder tokens in this viewing
+   * (channel mode opens at most two seeder channels).
+   */
+  private lostTo = new Set<string>();
   /**
    * Seeders whose 402 asked for a token and which then turned it away (503,
    * 404, 400) without redeeming it: each take-back costs two swaps' fees. Not
@@ -380,7 +419,7 @@ export class KeySession {
       if (byToken) {
         let got: Awaited<ReturnType<KeySession['segmentByToken']>>;
         try {
-          got = await this.segmentByToken(index, sd.url, url, sd.price, seg.cipherSha256);
+          got = await this.segmentByToken(index, level, sd.url, url, sd.price, seg.cipherSha256);
         } catch (e) {
           if (e instanceof ViewingEnded) throw e;
           unpaid = (e as Error).message;
@@ -393,7 +432,7 @@ export class KeySession {
           return got;
         }
         if (got === 'skip') {
-          if (this.badSeeders.size >= MAX_BAD_SEEDERS) unpaid = `two seeders took money for nothing in this viewing: no more seeder tokens until the next`;
+          if (this.lostTo.size >= MAX_BAD_SEEDERS) unpaid = `two seeders took money for nothing in this viewing: no more seeder tokens until the next`;
           continue;
         }
         if (this.lastSeeder === sd.url) this.lastSeeder = undefined;
@@ -451,7 +490,7 @@ export class KeySession {
 
   /** May this seeder be sent a token for this segment now (review-dec 1 and 5)? */
   private mayPayByToken(seeder: string, index: number) {
-    if (this.badSeeders.has(seeder) || this.badSeeders.size >= MAX_BAD_SEEDERS) return false;
+    if (this.badSeeders.has(seeder) || this.lostTo.size >= MAX_BAD_SEEDERS) return false;
     const t = this.turnedAway.get(seeder);
     return !t || (!t.segments.has(index) && Date.now() >= t.until);
   }
@@ -460,9 +499,9 @@ export class KeySession {
    * One segment from a paid seeder for a fresh ecash token (mode `online`,
    * `seedTokens`), one token at a time in the viewing (`tokenTurn`).
    */
-  private segmentByToken(index: number, seeder: string, url: string, offer: number, cipherSha256: string): Promise<ArrayBuffer | 'busy' | 'tampered' | 'refused' | 'skip'> {
+  private segmentByToken(index: number, level: number, seeder: string, url: string, offer: number, cipherSha256: string): Promise<ArrayBuffer | 'busy' | 'tampered' | 'refused' | 'skip'> {
     const run = this.tokenTurn.then((): Promise<ArrayBuffer | 'busy' | 'tampered' | 'refused' | 'skip'> | 'skip' =>
-      this.mayPayByToken(seeder, index) ? this.buyByToken(index, seeder, url, offer, cipherSha256) : 'skip',
+      this.mayPayByToken(seeder, index) ? this.buyByToken(index, level, seeder, url, offer, cipherSha256) : 'skip',
     );
     this.tokenTurn = run.catch(() => undefined);
     return run;
@@ -481,7 +520,7 @@ export class KeySession {
    * the price is lost, and the seeder is never paid again in this viewing.
    * What left the wallet is counted in `spent`, fees included.
    */
-  private async buyByToken(index: number, seeder: string, url: string, offer: number, cipherSha256: string): Promise<ArrayBuffer | 'busy' | 'tampered' | 'refused'> {
+  private async buyByToken(index: number, level: number, seeder: string, url: string, offer: number, cipherSha256: string): Promise<ArrayBuffer | 'busy' | 'tampered' | 'refused'> {
     const unit = this.manifest.unit;
     const note = (ok: boolean, detail: string | undefined, more: { busy?: boolean; paid?: number } = {}) => this.opts.onEvent({ type: 'mirror', index, url, ok, detail, ...more, ...(more.paid && { how: 'token' as const }) });
     let probe: Response;
@@ -519,16 +558,26 @@ export class KeySession {
     if (this.ending) throw new ViewingEnded();
     const { token, cost } = await this.wallet.pay(price);
     // From here the token is out, and every way this ends is accounted for (review-dec2 1): bytes that match, or the
-    // token taken back, or the seeder blamed and never paid again in this viewing.
+    // token taken back, or the seeder blamed and never paid again in this viewing, or (the mint not answering) the
+    // token tried again later.
     let res: Response | undefined;
     let bytes: ArrayBuffer | undefined;
     let error = '';
+    let slow = false;
     try {
-      res = await timed((signal) => fetch(url, { headers: { 'X-Cashu': token }, signal }), SEEDER_ANSWER_MS, 'no answer');
-      if (res.status === 200) bytes = await timed(() => res!.arrayBuffer(), SEEDER_BYTES_MS, 'the bytes did not all come');
-      else error = `${res.status} ${await timed(() => res!.text(), SEEDER_ANSWER_MS, '').catch(() => '')}`.trim();
+      await timed(
+        async (signal) => {
+          res = await fetch(url, { headers: { 'X-Cashu': token }, signal });
+          if (res.status === 200) bytes = await res.arrayBuffer();
+          else error = `${res.status} ${await res.text().catch(() => '')}`.trim();
+        },
+        this.paidLimitMs(index, level),
+        'no answer',
+      );
     } catch (e) {
-      error = res ? `${res.status}, but ${(e as Error).message}` : `no answer (${(e as Error).message})`;
+      slow = e instanceof TimeLimit;
+      const r = res as Response | undefined;
+      error = r ? `${r.status}, but ${slow ? `the bytes did not all come ${(e as Error).message.replace(/^no answer /, '')}` : (e as Error).message}` : `no answer (${(e as Error).message})`;
     }
     if (bytes && (await sha256Hex(bytes)) === cipherSha256) {
       this.spent += cost;
@@ -537,75 +586,116 @@ export class KeySession {
       note(true, undefined, { paid: price });
       return bytes;
     }
-    if (bytes) error = 'bytes do not match the manifest hash';
-    // Nothing usable: take the token back. The mint answers that it is spent (the seeder has it), or takes it back, or
-    // cannot be asked now (the wallet then holds it aside for "Take it back": not the seeder's doing).
-    let back: number | undefined;
-    let held = false;
-    try {
-      back = await this.wallet.receive(token);
-    } catch (e) {
-      held = !mintDidNothing(e); // the mint not answering: not the seeder's doing
-    }
-    const served = res?.status === 200; // it said it was paid, then served nothing usable
-    if (back !== undefined) {
-      const fees = cost - back;
+    const badBytes = !!bytes;
+    if (badBytes) error = 'bytes do not match the manifest hash';
+    const cut = (res as Response | undefined)?.status === 200 && !bytes && !slow; // answered 200, then the bytes stopped
+    const tb = await this.takeBack(token);
+    if ('back' in tb) {
+      const fees = cost - tb.back;
       this.spent += fees;
       this.seedFees += fees;
     } else {
+      // The seeder has it, or the mint cannot tell now: counted as paid (a later take-back undoes it).
       this.spent += cost;
       this.bandwidth += price;
       this.seedFees += cost - price;
     }
-    if (served || (back === undefined && !held)) {
-      // Kept the token, or answered 200 and served bytes that do not fit or not all of them: never paid again here.
+    if ('held' in tb) this.takeBackLater(token, cost, price, index, url, tb.underWay, tb.unspent);
+    const money =
+      'back' in tb
+        ? `token taken back (${cost - tb.back} ${unit} in mint fees)`
+        : 'spent' in tb
+          ? `the seeder kept the token (lost ${price} ${unit})`
+          : `the token could not be taken back yet (${tb.unspent ? 'the mint has not taken it in' : 'the mint did not answer'}): trying again for a few minutes, in this page only`;
+    const paid = 'back' in tb ? {} : { paid: price };
+    // Blamed: bytes that do not match, or a 200 whose bytes stopped; or the token kept with nothing usable in return,
+    // except when the time ran out (the bytes may still have been coming: backed off the first time, blamed the second).
+    const again = this.lostTo.has(seeder);
+    if (badBytes || cut || 'spent' in tb) this.lostTo.add(seeder);
+    if (badBytes || cut || ('spent' in tb && (!slow || again))) {
       this.badSeeders.add(seeder);
-      const money = back !== undefined ? `token taken back (${cost - back} ${unit} in mint fees)` : held ? `the mint could not be asked to take the token back (lost ${price} ${unit} unless it answers later)` : `the seeder kept the token (lost ${price} ${unit})`;
-      if (held) this.takeBackLater(token, cost, price, note);
-      note(false, `${error}; ${money}; not paying it again in this viewing`, back === undefined ? { paid: price } : {});
-      return bytes ? 'tampered' : 'refused';
+      note(false, `${error}; ${money}; not paying it again in this viewing`, paid);
+      return badBytes ? 'tampered' : 'refused';
     }
-    // Turned away (or no answer) and the token came back, or could not be settled now: two swaps' fees for nothing at
-    // least. Not again for this segment, and not for a while for any (a seeder that invites tokens and refuses them
-    // all costs one take-back per segment at most).
+    // Turned away, too slow (once), or no answer, with the token back or not settled yet: not the seeder's fault as far
+    // as can be told. Not again for this segment, and not for a while for any (a seeder that invites tokens and refuses
+    // them all costs one take-back per segment at most).
     const t = this.turnedAway.get(seeder) ?? { segments: new Set<number>(), until: 0, times: 0 };
     t.segments.add(index);
     t.until = Date.now() + 30_000 * 2 ** Math.min(t.times++, 6);
     this.turnedAway.set(seeder, t);
-    if (held) this.takeBackLater(token, cost, price, note);
-    const money = back !== undefined ? `token taken back (${cost - back} ${unit} in mint fees)` : `the mint could not be asked to take the token back: trying again for a few minutes (in this page only)`;
-    note(false, `${error}; ${money}; not sending it another for this segment, nor any for ${Math.round((t.until - Date.now()) / 1000)} s`);
+    note(false, `${error}; ${money}; not sending it another for this segment, nor any for ${Math.round((t.until - Date.now()) / 1000)} s`, paid);
     return 'refused';
   }
 
+  /** The time limit for a paid seeder request, its bytes included (see SEEDER_PAID_MIN_MS). */
+  private paidLimitMs(index: number, level: number) {
+    const seconds = segmentAt(this.manifest, level, index)?.duration ?? 10;
+    const bitrate = (level === 0 ? this.manifest.video?.bandwidth : this.manifest.renditions?.[level - 1]?.bandwidth) || ASSUMED_BITRATE;
+    const ms = SEEDER_ANSWER_MS + ((seconds * bitrate) / (this.opts.relayed ? SEEDER_RATE_RELAYED_BPS : SEEDER_RATE_BPS)) * 1000;
+    return Math.min(SEEDER_PAID_MAX_MS, Math.max(SEEDER_PAID_MIN_MS, ms));
+  }
+
   /**
-   * A token a seeder turned away whose take-back the mint could not be asked
-   * about (no answer): counted as paid meanwhile, and tried again a few
-   * times. Its proofs live only in this page, so closing it first loses them
-   * (as a key token's take-back does). Never blames the seeder: a later "spent"
-   * could be our own first take-back, done but unanswered.
+   * Take a token back. `back`: what came back. `spent`: the mint says it is
+   * spent (NUT-07), by the seeder (a take-back of ours whose answer was lost
+   * is settled by the wallet, NUT-09). `held`: the mint refused for a passing
+   * reason (a 400 with code 0, a rate limit, a keyset change), did not
+   * answer, or not in time; `unspent` if it said the token is not spent;
+   * `underWay`, the take-back still under way if the time ran out
+   * (review-dec3 4).
    */
-  private takeBackLater(token: string, cost: number, price: number, note: (ok: boolean, detail: string) => void) {
-    const tries = [2_000, 10_000, 30_000, 60_000, 120_000];
+  private async takeBack(token: string): Promise<{ back: number } | { spent: true } | { held: true; underWay?: Promise<number>; unspent?: boolean }> {
+    const attempt = this.wallet.receive(token);
+    void attempt.catch(() => undefined);
+    try {
+      return { back: await timed(() => attempt, TAKE_BACK_MS, 'the mint did not answer') };
+    } catch (e) {
+      if (e instanceof TimeLimit) return { held: true, underWay: attempt };
+    }
+    const spent = await timed(() => this.wallet.tokenSpent(token), TAKE_BACK_MS, '').catch(() => undefined);
+    return spent ? { spent: true } : { held: true, unspent: spent === false };
+  }
+
+  /**
+   * A token that could not be taken back yet: counted as paid meanwhile, and
+   * tried again at 1 or 2, 10, 30, 60 and 120 s (first the take-back still
+   * under way, if any). Its proofs live only in this page, so closing it
+   * first loses them (as a key token's take-back does). Never blames the
+   * seeder. Each try is a request to the mint for this viewing: an event
+   * with `paid` before and after it, which the app stamps as it does the
+   * viewing's payments, so no scheduled sweep or check comes within 10
+   * minutes of it (review-dec3 10).
+   */
+  private takeBackLater(token: string, cost: number, price: number, index: number, url: string, underWay?: Promise<number>, unspent?: boolean) {
+    const tries = [unspent ? 1_000 : 2_000, 10_000, 30_000, 60_000, 120_000];
+    const stamp = (detail?: string) => this.opts.onEvent({ type: 'mirror', index, url, ok: false, paid: price, how: 'token', later: true, ...(detail && { detail }) });
+    let done = false;
+    const credit = (back: number) => {
+      if (done) return;
+      done = true;
+      // Undo "paid" and count the fees of making and taking back.
+      this.spent -= back;
+      this.bandwidth -= price;
+      this.seedFees += price - back;
+      stamp(`token taken back after all (${cost - back} ${this.manifest.unit} in mint fees)`);
+      this.opts.onEvent({ type: 'ledger' });
+    };
     const attempt = (k: number) => {
-      const timer = setTimeout(() => {
-        this.wallet.receive(token).then(
-          (back) => {
-            // Undo "paid" and count the fees of making and taking back.
-            this.spent -= back;
-            this.bandwidth -= price;
-            this.seedFees += price - back;
-            note(false, `token taken back after all (${cost - back} ${this.manifest.unit} in mint fees)`);
-            this.opts.onEvent({ type: 'ledger' });
-          },
-          (e) => {
-            if (!mintDidNothing(e) && k + 1 < tries.length) attempt(k + 1);
-          },
-        );
+      if (k >= tries.length || done) return;
+      const timer = setTimeout(async () => {
+        stamp();
+        const r = await this.takeBack(token);
+        if ('back' in r) return credit(r.back);
+        stamp();
+        if ('spent' in r) return; // the seeder redeemed it after all
+        if (r.underWay) r.underWay.then(credit, () => attempt(k + 1));
+        else attempt(k + 1);
       }, tries[k]);
       (timer as { unref?: () => void }).unref?.();
     };
-    attempt(0);
+    if (underWay) underWay.then(credit, () => attempt(0));
+    else attempt(0);
   }
 
   /**

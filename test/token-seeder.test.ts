@@ -548,7 +548,7 @@ describe('token-paid seeders (needs the test mint)', { skip: !up && `no mint at 
       });
       await assert.rejects(s.fetchCipher(0));
       const told = events.filter((e) => e.type === 'mirror' && e.url.startsWith(url)).map((e) => (e.type === 'mirror' ? e.detail : '')).join('; ');
-      assert.match(told, /503 busy; the mint could not be asked to take the token back: trying again/);
+      assert.match(told, /503 busy; the token could not be taken back yet \(the mint did not answer\): trying again/);
       assert.doesNotMatch(told, /not paying it again/, 'not blamed on the seeder');
       assert.equal(s.spent, before - wallet.balance, 'counted in the budget meanwhile, as what left the wallet');
       down = false;
@@ -563,7 +563,7 @@ describe('token-paid seeders (needs the test mint)', { skip: !up && `no mint at 
     }
   });
 
-  it('a seeder that never answers the paid request holds the segment 15 s, not undici\'s 300 s; its token comes back', { timeout: 60_000 }, async () => {
+  it('a seeder that never answers the paid request holds the segment for its time limit (15 s, plus the segment at 1 Mbit/s: 35 s here), not undici\'s 300 s; its token comes back', { timeout: 90_000 }, async () => {
     const m = video.signed.manifest;
     const silent = createServer((req, res) => {
       if (typeof req.headers['x-cashu'] !== 'string') return void res.writeHead(402, { 'X-Cashu': new PaymentRequest(undefined, undefined, 1, 'sat', [MINT], undefined, true).toEncodedCreqA() }).end('payment required');
@@ -582,13 +582,70 @@ describe('token-paid seeders (needs the test mint)', { skip: !up && `no mint at 
       const t0 = Date.now();
       await assert.rejects(s.fetchCipher(0));
       const took = Date.now() - t0;
-      assert.ok(took >= 14_000 && took < 25_000, `gave up after ${took} ms`);
+      assert.ok(took >= 34_000 && took < 50_000, `gave up after ${took} ms`);
       const told = events.filter((e) => e.type === 'mirror' && e.url.startsWith(url)).map((e) => (e.type === 'mirror' ? e.detail : '')).join('; ');
-      assert.match(told, /no answer \(no answer in 15 s\); token taken back/);
+      assert.match(told, /no answer \(no answer in 35 s\); token taken back/);
+      assert.doesNotMatch(told, /not paying it again/, 'not blamed: it took nothing');
       assert.equal(s.bandwidth, 0, 'nothing paid to it');
     } finally {
       silent.closeAllConnections();
       await new Promise<void>((r) => silent.close(() => r()));
+    }
+  });
+
+  it('a take-back the mint holds without an answer holds the viewing no longer than 30 s: the token is held for later and taken back once the mint answers', { timeout: 120_000 }, async () => {
+    const m = video.signed.manifest;
+    // The mint through a proxy that, once `hold` is set, keeps each swap unanswered (and unforwarded) until released.
+    let hold = false;
+    const held: (() => void)[] = [];
+    const proxy = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', async () => {
+        if (hold && req.url === '/v1/swap') await new Promise<void>((r) => held.push(r));
+        const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : Buffer.concat(chunks);
+        const r = await fetch(`${MINT}${req.url}`, { method: req.method, headers: { 'Content-Type': 'application/json' }, body }).catch(() => undefined);
+        if (!r) return void res.writeHead(502).end();
+        res.writeHead(r.status, { 'Content-Type': 'application/json' }).end(Buffer.from(await r.arrayBuffer()));
+      });
+    });
+    await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r));
+    const mint = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
+    const release = () => (hold = false, held.splice(0).forEach((r) => r()));
+    // A seeder that turns the paid request away without redeeming it, as the mint stops answering swaps.
+    const seederSrv = createServer((req, res) => {
+      if (typeof req.headers['x-cashu'] !== 'string') return void res.writeHead(402, { 'X-Cashu': new PaymentRequest(undefined, undefined, 1, 'sat', [mint], undefined, true).toEncodedCreqA() }).end('payment required');
+      hold = true;
+      res.writeHead(503, { 'X-Reason': 'busy' }).end('busy');
+    });
+    await new Promise<void>((r) => seederSrv.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${(seederSrv.address() as { port: number }).port}`;
+    try {
+      const wallet = await ViewerWallet.open(mint);
+      await wallet.topUp(20);
+      const before = wallet.balance;
+      const events: SessionEvent[] = [];
+      const s = new KeySession(m, manifestUrl, wallet, {
+        budget: 100, mode: 'online', seedTokens: true, patienceMs: 0, onEvent: (e) => events.push(e),
+        sources: (i) => [`http://127.0.0.1:1/${m.segments[i]!.cipherSha256}`], seeders: () => [{ url, price: 1 }],
+      });
+      const t0 = Date.now();
+      const outcome = await Promise.race([s.fetchCipher(0).then(() => 'got it', () => 'gave up'), new Promise((r) => setTimeout(() => r('still waiting'), 50_000))]);
+      const took = Date.now() - t0;
+      const told = () => events.filter((e) => e.type === 'mirror' && e.url.startsWith(url)).map((e) => (e.type === 'mirror' ? e.detail : '')).join('; ');
+      assert.equal(outcome, 'gave up', `the segment was held ${took} ms by a take-back the mint never answered (${held.length} swaps held)`);
+      assert.ok(took >= 29_000 && took < 50_000, `gave up after ${took} ms`);
+      assert.match(told(), /503 busy; the token could not be taken back yet \(the mint did not answer\): trying again/);
+      assert.doesNotMatch(told(), /not paying it again/, 'not blamed on the seeder');
+      release();
+      await until(() => /token taken back after all/.test(told()), 30_000);
+      assert.equal(s.bandwidth, 0, 'nothing paid to the seeder in the end');
+      assert.equal(s.spent, before - wallet.balance, 'only the fees of making and taking it back');
+    } finally {
+      release();
+      await new Promise<void>((r) => seederSrv.close(() => r()));
+      proxy.closeAllConnections();
+      await new Promise<void>((r) => proxy.close(() => r()));
     }
   });
 });
