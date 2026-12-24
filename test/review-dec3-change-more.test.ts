@@ -94,8 +94,11 @@ describe('review-dec3: the viewer’s later change sweep, the fixes (needs the t
     const before = w2.balance;
     await p2.settleOnLoad();
     assert.equal(w2.balance - before, 0, 'not fetched at load: that would tie its viewing to this visit');
+    const outs = ([...records(cs.m).values()][0]?.sweep_outputs as unknown[] | undefined)?.length ?? 0;
     const all = await p2.settle();
-    assert.deepEqual({ returned: all.returned, gained: w2.balance - before, left: records(cs.m).size }, { returned: held, gained: held, left: 0 }, '"Close all" fetches it, and the record goes');
+    // Taken in by a swap (adopt; round 4, finding 4: it may have been stored and spent since): less its input fee.
+    const fee = w2.wallet.getFeesForKeyset(outs, w2.wallet.keysetId).toNumber();
+    assert.deepEqual({ returned: all.returned, gained: w2.balance - before, left: records(cs.m).size }, { returned: held - fee, gained: held - fee, left: 0 }, '"Close all" fetches it (by a swap: less its fee), and the record goes');
   });
 
   /**

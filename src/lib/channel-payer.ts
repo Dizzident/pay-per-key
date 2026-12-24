@@ -81,6 +81,8 @@ interface Stored extends SenderState {
 
 /** The Web Lock a tab holds on a channel it keeps for its wallet (unstored), so another tab leaves it alone (lib/viewing-lock.ts). */
 const UNSTORED_LOCK = 'ppk-unstored:';
+/** The Web Lock a tab holds while it sweeps a record's change, so no other tab sweeps the same one meanwhile (round 4). */
+const SWEEP_LOCK = 'ppk-sweep:';
 /** Without Web Locks, a channel kept for a wallet is taken for its page's only after this long (seconds). */
 const UNSTORED_ORPHAN_AFTER = 86_400;
 
@@ -893,10 +895,17 @@ export class ChannelPayer {
    * wallet has stored it (walletStored); if the page goes first, it is
    * fetched from the mint again later (recoverUnstored): a viewing's only
    * by "Close all", as its left-over channels are.
+   *
+   * `unsavedBefore`: what the wallet held unsaved before this channel's
+   * money came in. Kept only if that grew: this channel's money is among
+   * what the wallet could not store, not only someone else's (a top-up held
+   * in the tab). Round 4 of the review, finding 4: a record kept whenever
+   * the wallet held anything unsaved was fetched again by "Close all" after
+   * its money had been stored and spent.
    */
-  private async retire(s: Stored) {
+  private async retire(s: Stored, unsavedBefore?: number) {
     s.state = 'closed';
-    if (this.wallet.allStored !== false) return this.forget(s.channel_id);
+    if (this.wallet.allStored !== false || (unsavedBefore !== undefined && (this.wallet.unsavedBalance ?? 0) <= unsavedBefore)) return this.forget(s.channel_id);
     s.unstored ??= Math.floor(Date.now() / 1000);
     if (!this.awaiting.has(s.channel_id)) this.awaiting.set(s.channel_id, await holdLock(UNSTORED_LOCK + s.channel_id));
     await this.save();
@@ -954,10 +963,14 @@ export class ChannelPayer {
           : s.status === 'refunded'
             ? await this.sender(s).refundProofs(this.wallet.wallet)
             : await this.sender(s).sweptProofs(this.wallet.wallet);
-        const before = this.wallet.balance + (this.wallet.unsavedBalance ?? 0);
-        if (proofs?.length) await this.wallet.add(proofs);
-        fetched += this.wallet.balance + (this.wallet.unsavedBalance ?? 0) - before;
-        await this.retire(s);
+        const unsavedBefore = this.wallet.unsavedBalance ?? 0;
+        const before = this.wallet.balance + unsavedBefore;
+        // Restored from the mint: perhaps stored since (by the tab that kept the record, or a later visit) and even
+        // spent. In the wallet, stored: nothing to take in. Otherwise taken in only if unspent, swapped for fresh ones
+        // (adopt: one input fee), never added as they are (round 4, finding 4: added, they were counted twice, spent).
+        if (proofs?.length && !this.wallet.holdsStored(proofs)) await this.wallet.adopt(proofs);
+        fetched += Math.max(0, this.wallet.balance + (this.wallet.unsavedBalance ?? 0) - before);
+        await this.retire(s, unsavedBefore);
       };
       const free = await ifFree(UNSTORED_LOCK + s.channel_id, () => fetchBack().catch(() => undefined)).catch(() => undefined);
       if (free === undefined && now - s.unstored! > UNSTORED_ORPHAN_AFTER) await fetchBack().catch(() => undefined);
@@ -1263,8 +1276,34 @@ export class ChannelPayer {
     });
   }
 
-  /** sweepChange's work, in this payer's queue. */
+  /**
+   * sweepChange's work, in this payer's queue, holding the record's lock: the page's scheduler (one tab at a time) and
+   * "Close all" (sweepUrgent, in any tab) never sweep one record together, each on outputs of its own (round 4).
+   * Held by another tab: not swept here (done false; its moment comes again). Without Web Locks: swept.
+   */
   private async sweepOne(s: Stored): Promise<{ returned: number; done: boolean }> {
+    const r = await ifFree(SWEEP_LOCK + s.channel_id, () => this.sweepHeld(s)).catch(() => undefined);
+    if (r === undefined) return this.sweepHeld(s);
+    return r.ran ? r.value : { returned: 0, done: false };
+  }
+
+  private async sweepHeld(s: Stored): Promise<{ returned: number; done: boolean }> {
+    // As stored now: another tab may have swept it just before this one took the lock.
+    const stored = this.base.has(s.channel_id) ? this.storedNow()?.(s.channel_id) : undefined;
+    if (stored === null) {
+      this.drop(s);
+      this.base.delete(s.channel_id);
+      return { returned: 0, done: true };
+    }
+    if (stored !== undefined && stored !== this.base.get(s.channel_id)) {
+      try {
+        const next = JSON.parse(stored) as Stored;
+        if (next.state !== 'change') return { returned: 0, done: true };
+        if (next.sweep_outputs) s.sweep_outputs = next.sweep_outputs;
+      } catch {
+        /* unreadable: as this tab has it */
+      }
+    }
     if (!s.change) return { returned: 0, done: true };
     if (!s.changeKeys) {
       // From before item 12 (see armSweeps), its keyset unknown to the wallet then.
@@ -1282,6 +1321,7 @@ export class ChannelPayer {
     const held = () => w.balance + (w.unsavedBalance ?? 0);
     const proofs = deserializeProofs(s.change!);
     const before = held();
+    const unsavedBefore = w.unsavedBalance ?? 0;
     try {
       // A sweep of ours that reached the mint, its answer or this record's removal lost (a crash, a page killed between
       // the two writes): its proofs again, from the mint, perhaps spent since. Taken in only if unspent (adopt), never
@@ -1327,7 +1367,7 @@ export class ChannelPayer {
       // (Worth nothing any more, the fee having risen above it: nothing to wait for.)
       if (!(e instanceof SpilmanError && e.code === 'dust')) return { returned: 0, done: false };
     }
-    await this.retire(s);
+    await this.retire(s, unsavedBefore);
     return { returned: Math.max(0, held() - before), done: true };
   }
 
@@ -1436,6 +1476,7 @@ export class ChannelPayer {
       return Math.max(0, held() - before);
     };
     for (const s of candidates) {
+      const unsavedBefore = w.unsavedBalance ?? 0;
       try {
         const sender = this.sender(s);
         if (s.status === 'unfunded') {
@@ -1524,7 +1565,7 @@ export class ChannelPayer {
         }
         closed++;
         peers.push(s.keyServer);
-        await this.retire(s);
+        await this.retire(s, unsavedBefore);
       } catch {
         // The mint or the receiver failed mid-way: the channel is still ours; try again later.
       }

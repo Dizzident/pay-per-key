@@ -846,6 +846,12 @@ export class ViewerWallet {
     await loadMint(this.wallet, true);
   }
 
+  /** Are all of these proofs in this wallet, stored (as it last read or wrote its store)? Asks the mint nothing. */
+  holdsStored(proofs: Proof[]): boolean {
+    const have = new Set(this.proofs.filter((p) => this.baseProofs.has(p.secret)).map((p) => p.secret));
+    return proofs.every((p) => have.has(p.secret));
+  }
+
   /** Value the mint gave that is not stored yet (storage full): held in this tab, not spendable until it is written. */
   get unsavedBalance(): number {
     return total(this.held);

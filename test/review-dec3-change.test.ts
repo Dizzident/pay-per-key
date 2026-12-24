@@ -84,8 +84,11 @@ describe('review-dec3: the viewer’s later change sweep, round-2 fixes (needs t
     await p2.settleOnLoad();
     await p2.settle(); // "Close all": fetches change a page could not store (recoverUnstored(true))
     const gained = w2.balance + w2.unsavedBalance - before;
+    // (Round 4, chan: what is fetched again is taken in by a swap (adopt), never added as it is, since it may have been
+    // stored and spent since (finding 4): less that swap's input fee.)
+    const fee = w2.wallet.getFeesForKeyset((rec.sweep_outputs as unknown[]).length, w2.wallet.keysetId).toNumber();
     assert.ok(
-      gained >= held,
+      gained >= held - fee,
       `the swept change (${held} sat, signed at the mint, its outputs in the stored record) came back ${gained} sat at the next visit, "Close all" included. The record (state "closed", no sender_secret_key) is not isCurrent (channel-payer.ts:218-219: only a record with sender_secret_key, or one in state "change"), so ChannelPayer.load skips it: listed ${listed}, left over ${leftOver}. Still in storage, never read again: ${[...cs.m.keys()].length} entr${[...cs.m.keys()].length === 1 ? 'y' : 'ies'}`,
     );
   });

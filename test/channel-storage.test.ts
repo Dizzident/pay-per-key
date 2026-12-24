@@ -242,9 +242,13 @@ describe('closed channels are forgotten (audit Q1; needs the test mint)', { skip
     await p.settleOnLoad();
     assert.equal(w.balance, before, 'not fetched at load: that would tell the mint and the key server the viewer of that viewing is back');
     assert.equal(p.list().length, 1);
+    // Taken in by a swap (adopt), only if unspent: it may have been stored and spent since (review 2026-12-23 round 4,
+    // finding 4). Less that swap's input fee.
+    const outs = (JSON.parse([...d.cs.m.values()].find((x) => x.includes('"sweep_outputs"')) ?? '{}') as { sweep_outputs?: unknown[] }).sweep_outputs?.length ?? 0;
+    const fee = w.wallet.getFeesForKeyset(outs, w.wallet.keysetId).toNumber();
     const r = await p.settle(); // "Close all"
-    assert.equal(w.balance, expected, 'the change, from the mint');
-    assert.equal(r.returned, expected - before);
+    assert.equal(w.balance, expected - fee, 'the change, from the mint, less the swap that takes it in');
+    assert.equal(r.returned, expected - fee - before);
     assert.deepEqual([...d.cs.m.keys()], [], 'then forgotten');
     const states = await w.wallet.checkProofsStates((w as unknown as { proofs: Proof[] }).proofs);
     assert.ok(states.every((x) => x.state === 'UNSPENT'));

@@ -383,7 +383,9 @@ async function openWallet() {
       });
     // Nothing is playing yet, so settle every channel left from an earlier
     // visit (e.g. a closed tab): unused prepaid credit and change come back.
-    void tubeMints.settleAll().then(refreshBalance, () => undefined).finally(() => activity.settledOutside());
+    // Busy while it talks to the mint, as a top-up is, not only from when it ends (round 4, finding 11).
+    const mints = tubeMints;
+    void activity.during(() => mints.settleAll()).then(refreshBalance, () => undefined);
     // Change whose mint retires its keyset within a week (round 3): its own moment waits for a quiet one, which a
     // short visit never has; nothing else brings it back without tying it to this visit, so the viewer decides.
     const urgent = [...tubeMints.payers.values()].reduce((t, p) => t + p.changeUrgent, 0);
@@ -1541,7 +1543,7 @@ function network() {
             ),
           ),
           // Not the channels of a video playing now, in this tab or another (its viewing's Web Lock is held: lib/viewing-lock.ts).
-          h('button', { class: 'secondary', title: 'Channels of videos playing now, in this tab or another, are left alone until those videos end. Change still waiting from videos already closed comes back at its own moment, unless its mint retires it within a week.', onclick: async () => (await channels?.settle().finally(() => activity.settledOutside()), refreshBalance(), network()) }, 'Close all and take the change back'),
+          h('button', { class: 'secondary', title: 'Channels of videos playing now, in this tab or another, are left alone until those videos end. Change still waiting from videos already closed comes back at its own moment, unless its mint retires it within a week.', onclick: async () => (await activity.during(async () => channels?.settle()).catch(() => undefined), refreshBalance(), network()) }, 'Close all and take the change back'),
           channels.leftOver
             ? h(
                 'p',

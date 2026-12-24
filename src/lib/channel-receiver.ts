@@ -174,7 +174,10 @@ export interface ChannelReceiverOptions {
    * back or found spent (the tower took it), and throwing if the mint cannot
    * tell: for a token made for an upload that got no answer, kept (in the
    * channel's row) for the next round, and taken back if that round's fee
-   * differs or the channel has closed meanwhile.
+   * differs or the channel has closed meanwhile. A take-back that fails is
+   * tried again after 1 minute, then 2, 4, ... up to an hour between tries;
+   * after `takeBackGiveUpSec` (default 7 days) of failures the token is
+   * given up for lost, and logged (review round 4).
    */
   /**
    * A watchtower that closes our channels if this service dies (src/tube/watchtower.ts).
@@ -187,8 +190,17 @@ export interface ChannelReceiverOptions {
    * balance grow payment by payment (the viewer's pace). Channels closed while
    * active (the usual case) never reach it.
    */
-  watchtower?: { url: string; accountSk: string; everyMs?: number; leadSec?: number; idleSec?: number; nearSec?: number; payFee?: (amount: number) => Promise<string | undefined>; takeBack?: (token: string) => Promise<void> };
+  watchtower?: { url: string; accountSk: string; everyMs?: number; leadSec?: number; idleSec?: number; nearSec?: number; payFee?: (amount: number) => Promise<string | undefined>; takeBack?: (token: string) => Promise<void>; takeBackGiveUpSec?: number };
 }
+
+/** A failed take-back of a kept fee token is tried again after this (seconds), doubling up to TAKE_BACK_RETRY_MAX. */
+const TAKE_BACK_RETRY_FIRST = 60;
+const TAKE_BACK_RETRY_MAX = 3600;
+/** A kept fee token whose take-back has failed this long is given up for lost (seconds). */
+const TAKE_BACK_GIVE_UP = 7 * 86_400;
+
+/** A kept fee token (Usage.towerToken): `failedAt`, the first failed take-back; `tries` since; `nextAt`, the next try (unix seconds). */
+type TowerToken = { fee: number; token: string; failedAt?: number; tries?: number; nextAt?: number };
 
 export type Send = (status: number, body: string | Uint8Array, headers?: Record<string, string>) => void;
 
@@ -233,7 +245,7 @@ interface Usage {
    * the paid upload): the tower may have it or not. Used for the next round's upload if the fee is the same, else
    * taken back (watchtower.takeBack), and so at the channel's close.
    */
-  towerToken?: { fee: number; token: string };
+  towerToken?: TowerToken;
 }
 
 /** One row per channel in the StateDb: the NUT-XX record and our usage of it, written together. */
@@ -249,7 +261,7 @@ interface Row {
   /** Usage.pending, its proofs serialized. */
   pending?: { proofs: ReturnType<typeof serializeProofs>; due: number };
   payerAsked?: boolean;
-  towerToken?: { fee: number; token: string };
+  towerToken?: TowerToken;
 }
 
 /**
@@ -674,13 +686,27 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
    * it, as before there was one; with no tower configured now (a restart without one), it is kept, with its row.
    */
   async function takeBackTowerToken(id: string, u: Usage): Promise<boolean> {
-    if (!u.towerToken) return true;
+    const t = u.towerToken;
+    if (!t) return true;
     if (!tower) return false;
     if (tower.takeBack) {
+      const now = Math.floor(Date.now() / 1000);
+      // Failing for long (the mint refuses it for good, say): given up, rather than asked about every round for ever.
+      if (t.failedAt !== undefined && now - t.failedAt >= (tower.takeBackGiveUpSec ?? TAKE_BACK_GIVE_UP)) {
+        o.log(`error: a watchtower fee of ${t.fee} ${o.unit} kept for channel ${id.slice(0, 8)} could not be taken back for ${Math.round((now - t.failedAt) / 3600)} h (${t.tries ?? 0} tries): given up for lost`);
+        delete u.towerToken;
+        persist(id);
+        return true;
+      }
+      if (t.nextAt !== undefined && now < t.nextAt) return false;
       try {
-        await tower.takeBack(u.towerToken.token);
+        await tower.takeBack(t.token);
       } catch (e) {
-        o.log(`error: taking back a watchtower fee of ${u.towerToken.fee} ${o.unit} (channel ${id.slice(0, 8)}): ${(e as Error).message}; tried again next round`);
+        const tries = (t.tries ?? 0) + 1;
+        const wait = Math.min(TAKE_BACK_RETRY_FIRST * 2 ** (tries - 1), TAKE_BACK_RETRY_MAX);
+        Object.assign(t, { failedAt: t.failedAt ?? now, tries, nextAt: now + wait });
+        persist(id);
+        o.log(`error: taking back a watchtower fee of ${t.fee} ${o.unit} (channel ${id.slice(0, 8)}): ${(e as Error).message}; tried again in ${wait} s`);
         return false;
       }
     }
