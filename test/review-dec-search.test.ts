@@ -134,7 +134,7 @@ function fetchFor(nodes: ReturnType<typeof fakeNode>[], seen: { url: string; byt
 
 /** A wallet that pays with a made-up token and counts what it paid. */
 function fakeWallet() {
-  const w = { paid: 0, pay: async (n: number) => ((w.paid += n), { token: `cashuBfake${'A'.repeat(300)}`, refund: async () => true }) };
+  const w = { paid: 0, pay: async (n: number) => ((w.paid += n), { token: `cashuBfake${'A'.repeat(300)}`, cost: n, refund: async () => true }) };
   return w;
 }
 
