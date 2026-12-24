@@ -12,7 +12,8 @@
  * - (review-dec4) a lookup that gets no answer changes nothing the relay can see in later
  *   searches, and costs no fee per search: its token, still unspent, goes with that node's next
  *   lookups (KEEP_SENDS); a token PENDING after a node had it counts as kept, and is checked
- *   again; a refusal held does not take a paid lookup's place, and a token that does not decode
+ *   again (a later "spent" is the node's unless a take-back between may have done it: TakeBack's
+ *   `unsure` without `idle`); a refusal held does not take a paid lookup's place, and a token that does not decode
  *   is refused at once and small.
  * The assertions count requests, bytes, states at the mint and flags, not wall-clock time (but for
  * the hold, which is a lower bound).
@@ -29,7 +30,7 @@ import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex } from '../src/lib/iso.ts';
 import type { NostrEvent } from '../src/tube/nostr.ts';
 import { TOKENIZER, buildIndex, indexEvent, manifestBytes, parseIndexEvent, sha256Hex, type BuildOptions, type BuiltIndex, type Manifest } from '../src/tube/dsearch/index.ts';
-import { DSearchClient, KEEP_SENDS, LOOKUP_BYTES, parseNodeOffer, type NodeOffer, type SearchWallet } from '../src/tube/dsearch/client.ts';
+import { DSearchClient, KEEP_SENDS, LOOKUP_BYTES, TAKE_BACK_AGAIN_MS, parseNodeOffer, type NodeOffer, type SearchWallet } from '../src/tube/dsearch/client.ts';
 import { startSearchNode } from '../src/tube/dsearch/node.ts';
 import { IndexFunder } from '../src/tube/dsearch/funder.ts';
 import type { ChannelPayer } from '../src/lib/channel-payer.ts';
@@ -368,6 +369,36 @@ describe('dsearch refusals: a token PENDING after the node had it (review-dec4, 
     await assert.rejects(c.search('retro'));
     assert.equal(lookups(), 1, 'and not asked again');
   });
+
+  /** The checks again, every 20 ms rather than from 2 s on, for `f`. */
+  const quick = async (f: () => Promise<void>) => {
+    const was = TAKE_BACK_AGAIN_MS.splice(0, TAKE_BACK_AGAIN_MS.length, ...TAKE_BACK_AGAIN_MS.map(() => 20));
+    try {
+      await f();
+    } finally {
+      TAKE_BACK_AGAIN_MS.splice(0, TAKE_BACK_AGAIN_MS.length, ...was);
+    }
+  };
+
+  it('refused, PENDING, a take-back between that did nothing (idle), then spent: the node is caught', () =>
+    quick(async () => {
+      const { c, url } = setup('refuse', ['PENDING', { unsure: 'refused: nothing signed', idle: true }, { spent: true }]);
+      await assert.rejects(c.search('fractal'));
+      const t0 = Date.now();
+      while (c.stats.aside > 0 && Date.now() - t0 < 10_000) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(c.stats.aside, 0, 'checked to the end');
+      assert.ok(c.flagged.has(url), 'a take-back that did nothing cannot have spent it: the node did');
+    }));
+
+  it('refused, PENDING, a take-back between the mint could not settle, then spent: not caught (it may be that take-back)', () =>
+    quick(async () => {
+      const { c, url } = setup('refuse', ['PENDING', { unsure: 'the mint did not answer' }, { spent: true }]);
+      await assert.rejects(c.search('fractal'));
+      const t0 = Date.now();
+      while (c.stats.aside > 0 && Date.now() - t0 < 10_000) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(c.stats.aside, 0, 'checked to the end');
+      assert.deepEqual([...c.flagged.keys()], [], 'perhaps spent by our own take-back, its answer lost');
+    }));
 
   it('no answer, its token PENDING: counted as kept; the second catches the node', async () => {
     const { c, url, lookups } = setup('silent', ['PENDING']);

@@ -377,7 +377,7 @@ export class DSearchClient {
     });
   }
 
-  /** A token turned away, taken back: 'spent' if the mint says another spent it, 'pending' if it is in a payment; set aside and tried again if the mint could not settle it. */
+  /** A token turned away, taken back: 'spent' if the mint says another spent it, 'pending' if it is in a payment (TakeBack's `unsure` with `pending`); set aside and tried again if the mint could not settle it. */
   private async settle(takeBack: () => Promise<TakeBack>, status: number | undefined): Promise<'back' | 'spent' | 'pending' | 'aside'> {
     const r = await takeBack().catch((e: Error): TakeBack => ({ unsure: e.message }));
     if ('back' in r) {
@@ -385,8 +385,8 @@ export class DSearchClient {
       return 'back';
     }
     if ('spent' in r) return 'spent';
-    if ('pending' in r) return 'pending';
-    this.o.log?.(`a token${status ? ` refused (HTTP ${status})` : ''} could not be taken back now (${r.unsure}): set aside, tried again`);
+    if (r.pending) return 'pending';
+    this.o.log?.(`a token${status ? ` refused (HTTP ${status})` : ''} could not be taken back now (${r.unsure}${r.noRoom ? ', no room to write it down' : ''}): set aside, tried again`);
     this.watch(takeBack);
     return 'aside';
   }
@@ -396,8 +396,10 @@ export class DSearchClient {
    * apart from any search, until it comes back or is spent; `done(spent)` then says which (spent: by
    * another, as far as can be told). A "spent" after a take-back the mint could not settle is never
    * taken as another's: it may be that take-back's own, carried out with its answer lost (a stored
-   * wallet then has it under "Take it back"). Tokens kept or set aside live in this client only: a
-   * page closed first loses them (as a key token's take-back does).
+   * wallet then has it under "Take it back"); one known to have done nothing (`idle`: refused with
+   * nothing signed, PENDING, or stopped before the mint) cannot have spent it, and leaves the
+   * blame where it was. Tokens kept or set aside live in this client only: a page closed first loses
+   * them (as a key token's take-back does).
    */
   private watch(takeBack: () => Promise<TakeBack>, done?: (spent: boolean) => void) {
     this.stats.aside++;
@@ -407,8 +409,8 @@ export class DSearchClient {
         void takeBack()
           .catch((e: Error): TakeBack => ({ unsure: e.message }))
           .then((r) => {
-            if ('unsure' in r) ours = true;
-            if (('unsure' in r || 'pending' in r) && k + 1 < TAKE_BACK_AGAIN_MS.length) return attempt(k + 1);
+            if ('unsure' in r && !r.idle) ours = true;
+            if ('unsure' in r && k + 1 < TAKE_BACK_AGAIN_MS.length) return attempt(k + 1);
             this.stats.aside--;
             if ('back' in r) this.stats.takenBack++;
             if ('back' in r || 'spent' in r) done?.('spent' in r && !ours);
