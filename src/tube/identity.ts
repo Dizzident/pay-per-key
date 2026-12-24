@@ -245,8 +245,10 @@ export class IdentityBook {
    */
   async resolve(q: Querier, pubkeys: string[]): Promise<void> {
     const now = Date.now();
-    const todo = [...new Set(pubkeys)].filter((p) => HEX64.test(p) && now - (this.resolvedAt.get(p) ?? 0) > this.ttlMs);
-    if (!todo.length) return;
+    // All of them, if any is due: what the relay is asked then depends on the page alone, not on what this
+    // device resolved lately, which would let a relay (or its OHTTP gateway) tie the page to earlier ones.
+    const todo = [...new Set(pubkeys)].filter((p) => HEX64.test(p)).sort();
+    if (!todo.some((p) => now - (this.resolvedAt.get(p) ?? 0) > this.ttlMs)) return;
     const events = new Map<string, NostrEvent>();
     const fetch = async (filters: Filter[]) => {
       const evs = (await q.query(filters).catch(() => ({ events: [] as NostrEvent[] }))).events;

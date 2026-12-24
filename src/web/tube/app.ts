@@ -47,6 +47,7 @@ import { TubeMints, authorsFor, followCreators, forSiteRules, identities } from 
 import { discovery } from './discover-ui.ts';
 import { networkPrivacyPanel, setupNetworkPrivacy, type OhttpConfig } from '../network-privacy.ts';
 import { relayPools } from './nostr-reads.ts';
+import { NOSTR_POLL_MS, postTooLarge } from '../../tube/nostr-ohttp.ts';
 import { GiveAway, checkLaterOff, checksPossible, scheduleChecks } from '../give-away.ts';
 
 // ------------------------------------------------------------------ helpers
@@ -224,7 +225,8 @@ const isLive = (v: VideoInfo) => v.event.kind === KIND.live;
 
 /** Streams live now on the selected relays, that this site carries. */
 async function loadLive(extra: { authors?: string[] } = {}) {
-  const res = await pool.query([{ kinds: [KIND.live], '#t': [PPK_TAG], limit: 50, ...(extra.authors ? { authors: extra.authors } : {}) }]);
+  // (Older pages only for the listing everyone gets: how many pages a channel's read takes would say which channel. Review-dec F8.)
+  const res = await pool.query([{ kinds: [KIND.live], '#t': [PPK_TAG], limit: 50, ...(extra.authors ? { authors: extra.authors } : {}) }], undefined, { pages: extra.authors ? 1 : 4 });
   const out: { v: VideoInfo; seenOn: string[]; live: LiveInfo }[] = [];
   for (const ev of res.events) {
     const live = parseLive(ev);
@@ -238,6 +240,8 @@ async function loadLive(extra: { authors?: string[] } = {}) {
   return out.sort((a, b) => b.v.publishedAt - a.v.publishedAt);
 }
 const profiles = new Map<string, Profile>();
+/** When each profile was last asked for (asked again after a minute, with everyone else on the page). */
+const profilesAt = new Map<string, number>();
 const serverLists = new Map<string, string[]>();
 /** Per mirror: segments served and refused this browsing session, and the last refusal. */
 const mirrorStats = new Map<string, { served: number; refused: number; last?: string }>();
@@ -246,7 +250,7 @@ async function loadVideos(extra: { authors?: string[]; search?: string; tag?: st
   // A creator who moved to a new key (GAPS D5) is still the same creator: query every key of its chain.
   if (extra.authors) extra = { ...extra, authors: await authorsFor(pool, extra.authors) };
   const filter = { kinds: [KIND.video], '#t': [extra.tag ?? PPK_TAG], limit: 200, ...(extra.authors ? { authors: extra.authors } : {}), ...(extra.search ? { search: extra.search } : {}) };
-  const res = await pool.query([filter]);
+  const res = await pool.query([filter], undefined, { pages: extra.authors || extra.search || extra.tag ? 1 : 8 });
   const out: { v: VideoInfo; seenOn: string[] }[] = [];
   for (const ev of res.events) {
     const v = parseVideo(ev);
@@ -267,9 +271,12 @@ async function loadVideos(extra: { authors?: string[]; search?: string; tag?: st
 }
 
 async function loadProfiles(pubkeys: string[]) {
-  const missing = [...new Set(pubkeys)].filter((p) => !profiles.has(p));
-  if (!missing.length) return;
-  noteProfiles((await pool.query([{ kinds: [KIND.profile, KIND.blossomServers], authors: missing }])).events);
+  // Everyone on the page, not only those not seen yet: what the relay is asked then depends on the page alone,
+  // not on what this browser remembers, which would let its gateway tie this page to earlier ones. Review-dec.
+  const all = [...new Set(pubkeys)].sort();
+  if (!all.length || all.every((p) => (profilesAt.get(p) ?? 0) > Date.now() - 60_000)) return;
+  for (const p of all) profilesAt.set(p, Date.now());
+  noteProfiles((await pool.query([{ kinds: [KIND.profile, KIND.blossomServers], authors: all }])).events);
 }
 function noteProfiles(events: NostrEvent[]) {
   for (const ev of events) {
@@ -966,7 +973,8 @@ async function watch(pk: string, d: string, live = false) {
       : [];
   let lastWant = 0;
   const announceDemand = () => {
-    if (stream || Date.now() - lastWant < 10_000) return;
+    // (At most one per poll: through OHTTP a post goes with the next poll of the offers, so it adds no request. Review-dec F4.)
+    if (stream || Date.now() - lastWant < NOSTR_POLL_MS) return;
     lastWant = Date.now();
     // Signed by a throwaway key: says "this video is wanted", not who wants it.
     // Mined in a worker first: seeders count it only with proof of work (GAPS D8).
@@ -1260,23 +1268,46 @@ async function loadComments(v: VideoInfo, box: HTMLElement) {
     heading.textContent = `${shown.length} comment${shown.length === 1 ? '' : 's'}`;
   };
   const heading = h('h3', {}, 'Comments');
+  let loaded: NostrEvent[] = [];
+  const older = h('button', { class: 'secondary small' }, 'Older comments');
+  older.hidden = true;
   post.onclick = async () => {
     const body = text.value.trim();
     if (!body) return;
+    // Every post and read to a relay is one size (review-dec F3): a comment that would not fit is not sent.
+    const tooBig = postTooLarge(commentEvent(v, body), enabledRelays());
+    if (tooBig) return void (result.textContent = `This comment is ${tooBig}.`);
     post.disabled = true;
     const ev = await signWithWork(commentEvent(v, body), viewerKey(), await powFor(KIND.comment, enabledRelays()), (p) => (result.textContent = progressText(p)));
+    result.textContent = 'Sending…';
     const res = await pool.publish(ev);
-    result.textContent = [...res].map(([u, r]) => `${relayName(u)}: ${r.ok ? 'saved' : `refused (${r.message})`}`).join(' · ');
+    result.textContent = [...res].map(([u, r]) => `${relayName(u)}: ${r.ok ? (r.message.startsWith('held') ? r.message : 'saved') : `refused (${r.message})`}`).join(' · ');
     text.value = '';
     post.disabled = false;
-    await refresh();
+    // Shown here at once, not read back: through OHTTP the relay's gateway holds it a while (review-dec F4),
+    // and a read just as it appears there would point at this browser.
+    if ([...res.values()].some((r) => r.ok)) render((loaded = [...loaded.filter((e) => e.id !== ev.id), ev]));
   };
+  const filter = () => ({ kinds: [KIND.comment], '#A': identities.addressesOf(v), limit: 200 });
   const refresh = async () => {
     // Under every address the video's creator announced it with (one per key), minus a retired key's later posts.
-    const res = await pool.query([{ kinds: [KIND.comment], '#A': identities.addressesOf(v), limit: 200 }]);
-    const events = res.events.filter((e) => identities.accepts(e));
-    await loadProfiles(events.map((e) => e.pubkey));
-    render(events);
+    const res = await pool.query([filter()]);
+    loaded = res.events.filter((e) => identities.accepts(e));
+    older.hidden = !res.more;
+    await loadProfiles(loaded.map((e) => e.pubkey));
+    render(loaded);
+  };
+  // Through OHTTP an answer is one size and holds the newest comments that fit (review-dec F8): older ones
+  // only when asked for here, as reading on by itself would show how many comments the video has.
+  older.onclick = async () => {
+    older.disabled = true;
+    const res = await pool.query([{ ...filter(), until: Math.min(...loaded.map((e) => e.created_at)) }]);
+    const got = res.events.filter((e) => identities.accepts(e) && !loaded.some((x) => x.id === e.id));
+    loaded = [...loaded, ...got];
+    older.hidden = !res.more || !got.length;
+    older.disabled = false;
+    await loadProfiles(loaded.map((e) => e.pubkey));
+    render(loaded);
   };
   box.replaceChildren(
     heading,
@@ -1284,6 +1315,7 @@ async function loadComments(v: VideoInfo, box: HTMLElement) {
     h('p', { class: 'muted small' }, `Comments are signed with a pseudonymous key kept in this browser. It is not linked to your wallet or to anything you paid for. ${POW_COMMENT_HINT}`),
     result,
     list,
+    older,
   );
   await refresh();
 }
@@ -1292,7 +1324,7 @@ async function loadComments(v: VideoInfo, box: HTMLElement) {
 
 /** Storage offers on the relays (one replaceable note per host). */
 async function storageOffers(): Promise<StorageOffer[]> {
-  const res = await pool.query([{ kinds: [KIND.storageOffer], limit: 200 }]);
+  const res = await pool.query([{ kinds: [KIND.storageOffer], limit: 200 }], undefined, { pages: 8 });
   return res.events.map(parseStorageOffer).filter((o): o is StorageOffer => !!o && o.mint === config.mint);
 }
 
