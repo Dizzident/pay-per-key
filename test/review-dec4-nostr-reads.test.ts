@@ -13,7 +13,7 @@
  *
  * (nostrohttp, after the fix: the timing test asserts that every answer the
  * OHTTP relay waited for took at least the gateway's fixed answer time, and
- * fails its sign test only if all 25 pairs are slower, 1 run in 33 million by
+ * fails its sign test only if 23 or more of 25 pairs are slower, 1 run in 100,000 by
  * chance where 1 in 500 was; the sizes test compares the requests sent
  * together at a page's start as a set, as their order at the relay is the
  * client's scheduling, not the video's.)
@@ -31,7 +31,7 @@ import { OhttpClient } from '../src/lib/ohttp.ts';
 import { KIND, PPK_TAG, RelayPool, pubkeyOf, seedOfferEvent, sign } from '../src/tube/nostr.ts';
 import { startRelay } from '../src/tube/relay.ts';
 import { NOSTR_ANSWER_MS, startNostrGateway } from '../src/tube/nostr-gateway.ts';
-import { FIRST_ROUND_READS, relayHttpUrl, type PoolSent } from '../src/tube/nostr-ohttp.ts';
+import { FIRST_ROUND_READS, NOTHING, relayHttpUrl, unpackFilter, type PoolSent } from '../src/tube/nostr-ohttp.ts';
 import { relayPools } from '../src/web/tube/nostr-reads.ts';
 import type { NetworkPrivacy } from '../src/web/network-privacy.ts';
 
@@ -154,10 +154,11 @@ describe('review-dec4 nostrohttp: the read side of the review-dec3 fixes', () =>
     const pub = new RelayPool([nostr.url]);
     // Video q: quiet, one offer. Videos f and g: flooded, 500 offers each (kind 30065 asks no proof of work:
     // anyone, the OHTTP relay's operator too, can post them from fresh keys), more than two 64 KiB reads hold.
+    // Video h: 260, a little more than two reads hold (the rest read on, on a few poll slots: test 2).
     assert.ok([...(await pub.publish(offer('q', 'http://honest-q.example'))).values()][0]!.ok);
     const T = Math.floor(Date.now() / 1000) - 120;
-    for (const d of ['f', 'g']) {
-      const all = Array.from({ length: 500 }, (_, i) => offer(d, `http://flood-${d}-${i}.example`, T - (i % 90)));
+    for (const [d, n] of [['f', 500], ['g', 500], ['h', 260]] as const) {
+      const all = Array.from({ length: n }, (_, i) => offer(d, `http://flood-${d}-${i}.example`, T - (i % 90)));
       for (let i = 0; i < all.length; i += 50) await Promise.all(all.slice(i, i + 50).map((e) => pub.publish(e)));
     }
     pub.close();
@@ -232,9 +233,9 @@ describe('review-dec4 nostrohttp: the read side of the review-dec3 fixes', () =>
       me.pool.close();
     }
     t.diagnostic(`${reads.text}; ${polls.text}`);
-    // Binomial(25, 1/2): P(X = 25) is 3e-8. With no difference, it fails by chance about once in 33 million runs.
+    // Binomial(25, 1/2): P(X >= 23) is 1e-5, so with no difference this fails by chance about once in 100,000 runs.
     assert.ok(
-      reads.slower < PAIRS && polls.slower < PAIRS,
+      reads.slower < 23 && polls.slower < 23,
       `the OHTTP relay times the gateway's answers: ${reads.text}; ${polls.text}. Every request for that video's offers (its first round's two reads, and every poll slot: the same filters, no limit) is slower, so the flood of review-dec3 finding 1 still names the addresses that open the video, by timing instead of count`,
     );
     // Every answer was held to the gateway's answer time (from the OHTTP relay's clock: one-sided, so load cannot fail it).
@@ -247,18 +248,22 @@ describe('review-dec4 nostrohttp: the read side of the review-dec3 fixes', () =>
   it("a flooded video's page and a quiet one's send the same requests, of the same sizes, on the same slots, while the flooded one's first round is read on (deep pages on alternate slots)", async () => {
     // Holds-check of the count fix: two devices, one on a quiet video, one on a flooded video whose first round
     // leaves offers for later slots. The OHTTP relay must see the same number of requests and answers of the same
-    // sizes from each, and the pools' polls on the same slots.
-    const POLL = 400;
+    // sizes from each, and the pools' polls on the same slots. Judged on what each pool says it sent and what
+    // the OHTTP relay passed, as multisets where order is the client's scheduling. (A slot is skipped only if the
+    // last poll is still unanswered: at 400 ms, 150 ms past the answer time, load alone skipped one now and then,
+    // 3 runs in 10 at load 15-18; a slot whose last read was still being checked was skipped too, until a slot was
+    // free once answered. So 1 s: 750 ms past it; and video h, whose first round leaves a few read-on slots.)
+    const POLL = 1000;
     const quiet = device('127.0.0.32', { pollMs: POLL });
     const flood = device('127.0.0.33', { pollMs: POLL });
     const n0 = atRelay.length;
     const got = { q: new Set<string>(), f: new Set<string>() };
     quiet.pool.newPage();
     flood.pool.newPage();
-    const stops = [quiet.pool.subscribe(offersOf('q'), (ev) => got.q.add(ev.id)), flood.pool.subscribe(offersOf('f'), (ev) => got.f.add(ev.id))];
+    const stops = [quiet.pool.subscribe(offersOf('q'), (ev) => got.q.add(ev.id)), flood.pool.subscribe(offersOf('h'), (ev) => got.f.add(ev.id))];
     const polls = (s: PoolSent[]) => s.filter((x): x is Poll => x.kind === 'poll');
     try {
-      assert.ok(await until(() => got.q.size >= 1 && got.f.size >= 500), `everything came (${got.q.size}, ${got.f.size}): flooded sent ${flood.sent.map((x) => (x.kind === 'poll' ? `poll${x.page ? `:${x.page}` : ''}` : x.kind)).join(',')}`);
+      assert.ok(await until(() => got.q.size >= 1 && got.f.size >= 260, 60_000), `everything came (${got.q.size}, ${got.f.size}): flooded sent ${flood.sent.map((x) => (x.kind === 'poll' ? `poll${x.page ? `:${x.page}` : ''}` : x.kind)).join(',')}`);
       // Then as many more slots again, for both.
       const k = Math.max(polls(quiet.sent).length, polls(flood.sent).length) + 4;
       assert.ok(await until(() => polls(quiet.sent).length >= k && polls(flood.sent).length >= k), 'the polls went on');
@@ -339,28 +344,36 @@ describe('review-dec4 nostrohttp: the read side of the review-dec3 fixes', () =>
   it('a first round of NOTHING is the same request as a second page, and the gateway runs it at the relay as any read (one connection, one REQ)', async () => {
     // Holds-check: the quiet video's second first-round read is NOTHING; it must be one request through the relay,
     // of the same size, and the gateway must ask the relay for it (so it is not answered without the relay's round
-    // trip, which the OHTTP relay would see as a quicker answer).
-    const me = device('127.0.0.36', { pollMs: SLOW });
-    const n0 = atRelay.length;
-    const c0 = proxy.conns.length;
+    // trip, which the OHTTP relay would see as a quicker answer). Judged on what the pool says it sent and what the
+    // OHTTP relay and the relay saw from this address, after the page's NIP-11 read is known to have passed (it
+    // goes with the page's start, and under load it was still on its way when this once began counting).
+    const ip = '127.0.0.36';
+    const me = device(ip, { pollMs: SLOW });
+    const fromMe = () => atRelay.filter((r) => r.from === ip);
     const got = new Set<string>();
     me.pool.newPage();
-    await sleep(300);
-    const n1 = atRelay.length;
+    assert.ok(await until(() => me.sent.some((x) => x.kind === 'info') && fromMe().length >= 1), "the page's NIP-11 read passed the OHTTP relay");
+    const n1 = fromMe().length;
     const c1 = proxy.conns.length;
+    const s1 = me.sent.length;
     const stop = me.pool.subscribe(offersOf('q'), (ev) => got.add(ev.id));
     try {
       assert.ok(await until(() => got.size >= 1));
-      assert.ok(await until(() => atRelay.length - n1 >= FIRST_ROUND_READS));
-      await sleep(300);
+      assert.ok(await until(() => fromMe().length - n1 >= FIRST_ROUND_READS && proxy.conns.length - c1 >= FIRST_ROUND_READS));
     } finally {
       stop();
       me.pool.close();
     }
-    void n0;
-    void c0;
-    const reads = atRelay.slice(n1);
-    assert.equal(reads.length, FIRST_ROUND_READS, `the first round: ${reads.length} requests`);
+    const sent = me.sent.slice(s1);
+    assert.deepEqual(
+      sent.map((x) => x.kind),
+      Array(FIRST_ROUND_READS).fill('read'),
+      `the first round, as the pool sent it: ${sent.map((x) => x.kind).join(',')}`,
+    );
+    const asked = (JSON.parse(sent[1]!.body) as { req: Record<string, unknown>[] }).req.map((f) => unpackFilter(f));
+    assert.deepEqual(asked, [NOTHING], `the second read asks NOTHING: ${sent[1]!.body.slice(0, 120)}`);
+    const reads = fromMe().slice(n1);
+    assert.equal(reads.length, FIRST_ROUND_READS, `the first round at the OHTTP relay: ${reads.length} requests`);
     assert.equal(new Set(reads.map((r) => `${r.req}/${r.res}`)).size, 1, `sizes: ${reads.map((r) => `${r.req}/${r.res}`).join(' ')}`);
     const conns = proxy.conns.slice(c1);
     assert.equal(conns.length, FIRST_ROUND_READS, `the gateway's connections to the relay for the first round: ${conns.length} (${conns.map((c) => c.req.slice(0, 80)).join(' | ')})`);

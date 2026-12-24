@@ -36,6 +36,7 @@ export function relayPools(np: NetworkPrivacy, o: Pick<ObliviousOptions, 'pollMs
       hold: o.hold,
       onSent: o.onSent,
       fetch: (url, init) => client.fetch(url, init),
+      idle: () => client.idle(),
       route: async (relay) => {
         // As any other server: a pinned gateway key, checked against the OHTTP relay's shared cache (key consistency);
         // in Preferred mode, else the key the OHTTP relay hands out. Either way padded to the one request size

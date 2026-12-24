@@ -151,8 +151,8 @@ describe('review-dec4 nostrohttp: the commenters’ names are asked for as the c
     const slower = (a: number, b: number) => gaps[b]!.filter((g, i) => g > gaps[a]![i]!).length;
     const text = `gap from the comments' answer to the next request, median: ${COUNTS.map((n) => `${n} comments ${median(gaps[n]!).toFixed(1)} ms`).join(', ')}; 100 later than 0 in ${slower(0, 100)} of ${TRIPLES} triples, 100 later than 25 in ${slower(25, 100)}, 25 later than 0 in ${slower(0, 25)}; sizes at the relay ${[...sizes].join(', ')}`;
     t.diagnostic(text);
-    // Binomial(25, 1/2): P(X = 25) is 3e-8, so with no difference these fail by chance about once in 33 million runs each.
-    assert.ok(slower(0, 100) < TRIPLES && slower(25, 100) < TRIPLES, `the lookup waits on the comments' check, so its gap grows with their number: ${text}`);
+    // Binomial(25, 1/2): P(X >= 23) is 1e-5, so with no difference these fail by chance about once in 100,000 runs each.
+    assert.ok(slower(0, 100) < 23 && slower(25, 100) < 23, `the lookup waits on the comments' check, so its gap grows with their number: ${text}`);
     assert.deepEqual(late, [], `the lookup waited for the check: ${late.slice(0, 3).join('; ')} (${text})`);
     assert.equal(sizes.size, 1, `requests or answers of more than one size: ${text}`);
   });

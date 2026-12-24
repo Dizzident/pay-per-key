@@ -5,7 +5,7 @@
  * live stream's, the home page), with three relays, as a site would name.
  * Polls run here every POLL_MS and are scaled to the app's NOSTR_POLL_MS.
  * And how long a video page's reads take (its comments and their authors'
- * names, ready to show; its seed offers' first round), with the gateway's
+ * names, ready to show; its seed offers, checked; its first round's answers), with the gateway's
  * fixed answer time ANSWER_MS (default NOSTR_ANSWER_MS). (Not a way to time
  * answers as they come, as before review-dec4 finding 3: the relay gets
  * only what is left of ANSWER_MS, so a short one times empty answers, and
@@ -70,7 +70,9 @@ async function page(label: string, video: boolean) {
   pool.newPage?.();
   // As app.ts's video page: its seed offers' subscription and its comments at once, their authors' profiles asked
   // for as the comments' answers come (comment-reads.ts), and both shown once checked.
-  const stop = video ? pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [manifest] }], () => undefined) : () => undefined;
+  let offers = 0;
+  let offersAt = 0;
+  const stop = video ? pool.subscribe([{ kinds: [KIND.seedOffer], '#d': [manifest] }], () => void (offers++, (offersAt = performance.now() - t0))) : () => undefined;
   const shown = await readComments(pool, { kinds: [KIND.comment], '#A': [address], limit: 200 }, () => true);
   const named = performance.now() - t0;
   if (!shown.comments.length) throw new Error(`no comments came: ${ANSWER_MS} ms leaves the relay no time to answer`);
@@ -86,7 +88,7 @@ async function page(label: string, video: boolean) {
   await sleep(100);
   const perHour = (b: number) => ((b / TICKS) * (3_600_000 / APP_POLL_MS)) / 1e6;
   console.log(
-    `${label.padEnd(34)} answers held ${ANSWER_MS} ms: comments and their authors' names in ${named.toFixed(0)} ms, every read of the page's load in ${all.toFixed(0)} ms`,
+    `${label.padEnd(34)} answers held ${ANSWER_MS} ms: comments and their authors' names in ${named.toFixed(0)} ms,${video ? ` its ${offers} seed offers by ${offersAt.toFixed(0)} ms,` : ''} every read of the page's load in ${all.toFixed(0)} ms`,
   );
   console.log(
     `${''.padEnd(34)} load: ${load.n} requests, ${(load.up / 1e3).toFixed(0)} kB up, ${(load.down / 1e3).toFixed(0)} kB down;` +
