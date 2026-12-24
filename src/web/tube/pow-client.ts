@@ -24,9 +24,12 @@ export function relayPow(url: string): Promise<Record<string, number>> {
     p = (async () => {
       try {
         const res = await fetch(url.replace(/^ws/, 'http'), { headers: { Accept: 'application/nostr+json' }, signal: AbortSignal.timeout(2000) });
+        if (!res.ok) throw new Error(`NIP-11: ${res.status}`);
         const lim = ((await res.json()) as { limitation?: { min_pow_difficulty?: number; min_pow_by_kind?: Record<string, number> } }).limitation ?? {};
         return { '*': Number(lim.min_pow_difficulty) || 0, ...(lim.min_pow_by_kind ?? {}) };
       } catch {
+        // Not kept: the next post asks again (through OHTTP, from the page's own read once it comes).
+        asks.delete(url);
         return {};
       }
     })();
