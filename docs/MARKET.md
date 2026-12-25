@@ -29,8 +29,9 @@ ephemeral, from a throwaway key): how many pieces, their size, the mint, and
 optionally a top price. Every host with room answers with a **signed quote**
 (kind 20068): its price as it would be with the piece stored, valid for ten
 minutes. The quote is binding: uploading with `X-PPK-Bid: <quote id>` gets
-that price, or a refusal if the quote is unknown, used or expired. The agent
-then never has to trust a list price that might have moved.
+that price, or a refusal if the quote is unknown, used or expired. (Correction,
+2026-12-25: that is the host's side. The agent does not yet hold a host to its
+quote strictly enough; this is being repaired.)
 
 ## Choosing: price against record
 
@@ -112,6 +113,8 @@ unit tests but never fired in a simulation.
   quotes (409), and the buyer moves to the next host.
 - **Prices for agreed contracts never change.** A host that fills up can't
   reprice its old contracts; only new ones pay more.
+- **A good record is not proof of an honest host.** A patient cheat earns one
+  too, and a published record shows which hosts a creator uses.
 - **Attestations are claims, not proofs.** They are only as good as the
   attesters a buyer trusts. A trusted attester could lie about a host, and
   the host can't answer it.

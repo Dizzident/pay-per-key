@@ -5,6 +5,25 @@ Nobody seeds a video nobody watches. A backup is the creator paying to keep it
 anyway: hosts are paid to store pieces of it, checked every period, and
 replaced when they fail.
 
+> **Experimental: do not rely on this as your only copy** (reviewed
+> 2026-12-25; repairs are under way).
+>
+> - **Keep your own copy.** For most creators a disk at home and an ordinary
+>   cloud account are simpler, cheaper and safer than what follows. (A cloud
+>   account names its owner.)
+> - **A backup can be lost with no one cheating.** If the agent misses one
+>   check or payment, honest hosts can delete their pieces before it tries
+>   again.
+> - **We cannot tell whether two hosts are the same person.** If they are, the
+>   whole backup can go in one day.
+> - **Passing checks is not a promise.** A check does not show that a piece is
+>   stored separately from the others, and a host that passes can still refuse
+>   to give the piece back.
+> - **The odds and costs first published here were too good.** They are
+>   corrected below.
+> - **Nobody can sell storage "for good".** Prices move, and an endowment is
+>   money held by one mint: if the mint closes, it is gone.
+
 ## How it works
 
 1. **Pieces.** The creator's backup agent takes the video's encrypted blobs
@@ -27,7 +46,9 @@ replaced when they fail.
    check with probability (1 − f)^samples. With 16 samples, a host that kept
    half is caught 65,535 times in 65,536. One that kept 90% is caught 81% of
    the time per check, and within three periods 99% of the time. A host that
-   is caught once is never paid again.
+   is caught once is never paid again. What a check shows is that whoever
+   answers for the host's key could produce those chunks at that moment; it
+   does not show where they are kept, or that the host is a separate person.
 4. **Repair.** A piece is lost when its host:
    - fails a check;
    - says it no longer has the piece (404);
@@ -77,7 +98,9 @@ the creator would pay just to never lose it:
 - how long a repair takes.
 
 The model steps from one check to the next:
-- pieces lost during an interval are noticed together at its end;
+- pieces lost during an interval are noticed together at its end (the agent
+  as written waits for a **second** missed check when a host is silent, so its
+  real odds are worse: see the table below);
 - their replacements arrive `repair` days later;
 - the video is lost as soon as n − k + 1 pieces are missing at once.
 
@@ -88,10 +111,13 @@ The model steps from one check to the next:
 The fixed cost covers the checks, channel fees and each host's minimum
 charge per period. It is why "more, smaller pieces" does not always win.
 
-**Paying once, for good**, if storage keeps getting cheaper by g a year and
+**Paying once**, if storage keeps getting cheaper by g a year and
 money is worth d a year more now than later:
 
     one-time = cost × (1 + d) / (d + g)
+
+This is arithmetic, not an offer. Ecash earns nothing, and nobody can promise
+that storage keeps getting cheaper: do not read it as a price for "for good".
 
 A backup is worth buying while the expected loss it avoids, (loss without −
 loss with) × V, is more than it costs. The calculator also finds the cheapest
@@ -99,27 +125,38 @@ layout that meets a target, such as "lose it at most 1 time in 1,000 a year".
 
 Example: an hour of video (375 MB), 20,000 sat of earnings next year, halving
 yearly, so V ≈ 36,000 sat; hosts at 11 sat per GB-month, 5% vanishing a month,
-weekly checks, one-day repairs, 50 sat per host per year.
+weekly checks, one-day repairs.
 
-| Layout | Stored | Lost in a year | Cost a year | Once, for good |
-|---|---|---|---|---|
-| one copy | 1× | 46% | – | – |
-| 2 full copies | 2× | 1 in 107 | 199 sat | 1,393 sat |
-| 3 full copies | 3× | 1 in 7,700 | 299 sat | 2,089 sat |
-| 6 pieces, any 4 | 1.5× | 1 in 400 | 374 sat | 2,620 sat |
-| 10 pieces, any 6 | 1.67× | 1 in 176,000 | 583 sat | 4,077 sat |
-| 16 pieces, any 10 | 1.6× | under 1 in a million | 879 sat | 6,154 sat |
+| Layout | Stored | Lost in a year: the calculator | The agent as written | Cost a year: the calculator | As it works today |
+|---|---|---|---|---|---|
+| 3 full copies | 3× | 1 in 7,700 | **1 in 1,500** | 299 sat | **about 780 sat** |
+| 6 pieces, any 4 | 1.5× | 1 in 400 | **1 in 77 (1.3%)** | 374 sat | **1,564 sat** |
+| 10 pieces, any 6 | 1.67× | 1 in 176,000 | **1 in 9,200** | 583 sat | **about 2,600 sat** |
 
-At $100,000 per bitcoin, three copies cost 30¢ a year, or $2.09 once. With no
-fixed cost per host, erasure coding is cheaper than copies at every level of
-safety. Adding the fixed cost is what makes three copies cheapest at 1 in
-1,000.
+**Use the bold columns.** The calculator on the publish page still shows the
+other two until it is corrected. How the bold figures were found:
+- **Odds:** simulated. The calculator assumes a vanished host is noticed at the
+  next check; the agent waits for two missed checks, a week apart. Both
+  assume that hosts fail independently, that no check of ours is ever missed,
+  and that 5% of hosts vanish a month, a figure with **no source**.
+- **With one operator behind all six hosts,** failing as often as any single
+  host, the yearly loss is **46%**, the same as one copy.
+- **Cost:** 1,564 sat was measured over eight weekly payments to six hosts and
+  scaled up to a year; the others are calculated from it. Each payment opens a
+  channel of its own, so about 5 sat leave the creator for every 1 that
+  reaches a host. The calculator allowed 50 sat per host per year for this.
+  At $49,347 per bitcoin (2026-12-25), 1,564 sat is about 77¢.
+- **What would change it:** paying every four weeks with ecash locked to each
+  host came to 156 sat a year (8¢) for the same six hosts, measured over four
+  payments and scaled up. That is not built into the agent yet.
 
 ## Checking the model (`scripts/backup-sim.ts`)
 
 ### Monte Carlo
 
-A Monte Carlo of the agent, with 100,000 simulated years per row:
+A Monte Carlo of the model's own rules, with 100,000 simulated years per row.
+It shares the model's assumption that a loss is noticed at the next check, so
+it confirms the arithmetic, not the odds of the agent as written (above):
 - hosts vanish at random;
 - a loss is noticed at the next check;
 - it is replaced after the repair time.
@@ -173,6 +210,11 @@ operators is the defence, and it is not built (GAPS D11).
   there, not the ones that might join.
 
 ## Endowments: paying hosts after the creator is gone (D10)
+
+> **Experimental, and not safe for money yet.** The way auditors decide to
+> move a host's pay is too easily misled, and is to be repaired. A longer term
+> is also a longer bet on one mint and on the price of storage in sats: we
+> suggest a year at most.
 
 Without an endowment, someone has to pay every period, after checking the
 proofs. An endowment pays for N periods at once, from standard Cashu parts
@@ -345,7 +387,7 @@ Locked ecash does neither:
 For the example (three copies, 299 sat a year, `endowmentCost` in
 `src/lib/backup-math.ts`):
 
-| Term | Periods | Paid to hosts | Fees and move margin | 3 auditors at 1 sat a period | Locked | Calculator, once, for good |
+| Term | Periods | Paid to hosts | Fees and move margin | 3 auditors at 1 sat a period | Locked | Calculator, paid once |
 |---|---|---|---|---|---|---|
 | 5 years | monthly | 1,620 | 360 | 360 | 2,340 | 2,093 |
 | 10 years | monthly | 3,240 | 720 | 720 | 4,680 | 2,093 |
@@ -409,7 +451,12 @@ For the example (three copies, 299 sat a year, `endowmentCost` in
   An endowment pays for a fixed number of periods from locked ecash. It is
   not "for good": it is bounded by the mint's lifetime and costs more than the
   calculator's one-time price (GAPS D10).
-- **Sybils and correlated hosts** (above).
+- **Sybils and correlated hosts** (above). No storage network we looked at can
+  prove that two hosts are two people.
+- **Hosts that pass checks without storing what they are paid for, or that
+  refuse downloads.** Planned: each host's piece encrypted differently, so
+  that one copy cannot stand in for another, and the creator's own copy kept
+  by default.
 - **Repairs read k pieces,** that is, the whole video's size, for each loss.
   Codes with cheaper repair exist (regenerating codes, LRC); at this scale it
   does not matter.
