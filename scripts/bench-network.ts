@@ -29,6 +29,8 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
+/** First of the ports used on the host (PPK_BENCH_PORT, so that two runs can go side by side). */
+const PORT = Number(process.env.PPK_BENCH_PORT ?? 7450);
 const { values: a } = parseArgs({
   options: {
     profiles: { type: 'string', default: 'broadband,4g,3g' },
@@ -158,8 +160,8 @@ const { generateCreatorKeys } = await import('../src/lib/crypto.ts');
 const { buildWeb } = await import('../src/web/build.ts');
 
 const dir = await mkdtemp(join(tmpdir(), 'ppk-net-'));
-const KS_PORT = 7451;
-const WEB_PORT = 7452;
+const KS_PORT = PORT + 1;
+const WEB_PORT = PORT + 2;
 const mintPort = Number(new URL(a.mint!).port);
 const children: ChildProcess[] = [];
 const cleanup = async () => {

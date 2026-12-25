@@ -1,14 +1,15 @@
 import Hls, { type HlsConfig, type Loader, type LoaderCallbacks, type LoaderConfiguration, type LoaderContext, type LoaderStats } from 'hls.js';
 import type { KeySession } from './session.ts';
 
-const freshStats = (): LoaderStats => {
-  const now = performance.now();
-  return {
-    aborted: false, loaded: 0, retry: 0, total: 0, chunkCount: 0, bwEstimate: 0,
-    loading: { start: now, first: 0, end: 0 },
-    parsing: { start: 0, end: 0 },
-    buffering: { start: 0, first: 0, end: 0 },
-  };
+/**
+ * Begin a load in the record hls.js already holds (`frag.stats = loader.stats`,
+ * before load()): never another object, or hls.js reads a load that began at
+ * 0, takes every segment for far too slow and picks qualities on that.
+ */
+const begin = (stats: LoaderStats): LoaderStats => {
+  Object.assign(stats, { aborted: false, loaded: 0, total: 0, chunkCount: 0, bwEstimate: 0 });
+  Object.assign(stats.loading, { start: performance.now(), first: 0, end: 0 });
+  return stats;
 };
 
 /** Loader trace for debugging: enable with localStorage.ppkDebug = "1". */
@@ -43,7 +44,7 @@ export function payingLoader(session: KeySession, playlists?: (url: string) => s
       const playlist = (context.type === 'manifest' || context.type === 'level') && playlists ? playlists(context.url) : undefined;
       if (playlist !== undefined) {
         this.context = context;
-        const stats = (this.stats = freshStats());
+        const stats = begin(this.stats);
         const t = setTimeout(() => {
           stats.loading.first = stats.loading.end = performance.now();
           stats.loaded = stats.total = playlist.length;
@@ -57,14 +58,17 @@ export function payingLoader(session: KeySession, playlists?: (url: string) => s
       if (keyIndex === undefined && segIndex === undefined) return super.load(context, config, callbacks);
 
       this.context = context;
-      this.stats = freshStats();
-      const stats = this.stats;
+      const stats = begin(this.stats);
       this.pending = { context, stats, callbacks };
       const current = () => generation === this.generation;
       const done = (data: ArrayBuffer) => {
         if (!current()) return debug(`drop stale result for ${context.url.split('/').pop()} (key stays cached)`);
         this.pending = undefined;
         stats.loading.first = stats.loading.end = performance.now();
+        // A segment is often here already, fetched to check its key: what tells hls.js the link's speed is how long
+        // its download took, not this hand-over.
+        const took = segIndex && session.fetchTime(segIndex.index, segIndex.level);
+        if (took !== undefined) stats.loading.first = stats.loading.start = stats.loading.end - took;
         stats.loaded = stats.total = data.byteLength;
         // Hand hls.js its own copy: it may transfer the buffer to its worker,
         // which would detach (empty) the copy we keep for re-use.

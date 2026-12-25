@@ -259,7 +259,18 @@ Not changed:
 - **Buffer length** (`maxBufferLength` 8 s). A 16 s buffer was no better on poor 3G (24.4 s stalled against 21.6 s): the link cannot fill even an 8 s buffer. A longer buffer would also buy keys further ahead of what is watched, and a viewer who stops early would have paid for keys they never use.
 - **How far ahead keys are bought.** On every profile, a key takes a fraction of a segment's fetch time (0.9 s against 3.6–4 s on poor 3G). Channel mode's `aheadSegments` was not measured here, because the app's default is `online`.
 
-Still open: on poor 3G every run still stalls 8–9 times. hls.js stays at 240p, which the link cannot quite carry. 144p would fit, and a viewer can choose it in ppk·tube's quality menu. One suspect was hls.js's bandwidth estimate: the player fetches a segment's bytes (to check them) before buying its key, so hls.js only times the later hand-over from cache. Reporting the real fetch times to hls.js did not change the levels it chose, so that change was reverted and the cause is still unknown.
+**The cause, found 2026-12-25.** Our loader answered hls.js with a new timing record, while hls.js kept the one the loader was born with, whose start stayed 0. So hls.js chose qualities on wrong timings (and an earlier attempt to report real fetch times never reached it). The loader now fills in the record hls.js holds, with each segment's real download time. Before and after, the same day on a busy machine (medians of 3 runs on 3G, 2 on the others):
+
+| profile | | first frame | stalls | time stalled | quality after the first segment | segments fetched, of 10 |
+|---|---|---|---|---|---|---|
+| poor 3G | before | 4,481 ms | 9 | 24.2 s | 240p | 11 |
+| poor 3G | after | 5,311 ms | 6 | **6.7 s** | 144p | 10 |
+| 4G | before | 1,538 ms | 0 | 0 | 240p | 11 |
+| 4G | after | 1,287 ms | 0 | 0 | 240p, then 360p in one run | 10 |
+| broadband | before | 560 ms | 0 | 0 | 240p | 11 |
+| broadband | after | 730 ms | 0 | 0 | **360p (the best there is)** | 10 |
+
+First-frame differences are within what the machine's load moves them by between runs: the first segment is fetched the same way. Still open: a 750 kbit/s link with 2% loss stalls about 6 times even at 144p.
 
 ## Home page
 

@@ -190,7 +190,7 @@ The last row is the limit: an attacker who pays the work still gets copies made.
 - Then a token for the price and the mint's fee for redeeming it, made as key tokens are (`ViewerWallet.pay`: standard amounts, no DLEQ, fresh for each request).
 - In the app, the request goes through the OHTTP relay to the seeder's own gateway, whose key is pinned in its signed offer, as every request to a seeder does. A test buys a whole video that way.
 - It never pays more than the seeder's signed offer, which is the same for every viewer.
-- **A change of quality can cost a segment more.** Each quality is a file of its own. If the player changes quality with a segment already bought, it may buy that segment again in the new one, from a seeder by token or by channel (seen in the browser: 7 files for 6 segments). The key is not bought again, and no file is paid for twice.
+- **A change of quality can cost a segment more.** Each quality is a file of its own, so a segment bought just before the player changes quality is bought again in the new one (its key is not). Until 2026-12-25 this happened in nearly every viewing, through a bug (GAPS P13).
 - A refusal, or no answer: the token is taken back (a swap). If the seeder redeemed it and served nothing, the price is lost and counted, as with a key server that keeps a token.
 - **A bad seeder is paid once at most** (since 2026-12-24, [review fixes](#review-fixes-2026-12-24)). A seeder that kept a token and served nothing, served bytes that do not match, or answered 200 and stopped is not paid again in that viewing. One that kept a token and had not finished answering when the time ran out is backed off the first time and blamed the second ([round 3](#review-fixes-round-3-2026-12-24)). A seeder whose token the mint says is PENDING (put into a Lightning payment, which a take-back never does) counts at once and is not paid again while it holds it ([round 4](#review-fixes-round-4-2026-12-24)). After two seeders that took a token for nothing, blamed or not, or hold one, the viewing pays no seeder by token at all: channel mode opens at most two seeder channels. One seeder token at a time in the viewing: each waits for the outcome of the one before, so segments asked for at once cannot all pay bad seeders (since round 2; it was one at a time per seeder).
 - **Time limits:** 15 s for the free check. The paid request, its bytes included, gets 15 s plus the segment's size at 1 Mbit/s, or at 500 kbit/s through the OHTTP relay (the size from the segment's duration and the rendition's average bitrate, 5 Mbit/s if the manifest does not say); at least 30 s, at most 280 s. A 4 s segment of a manifest without a bitrate gets 35 s direct, a 10 s segment at 5 Mbit/s gets 65 s direct and 115 s relayed. Once the bytes have begun, at least 64 KiB must come in each 10 s (about 52 kbit/s), or the seeder is treated as one whose time ran out: a seeder that drips its bytes no longer holds the viewing's one token slot for the whole limit. Through OHTTP the bytes come at once with the answer, so this only applies to a seeder reached directly. The take-back gets 30 s. Before round 2, a seeder that never answered held the segment up to undici's 300 s; in round 2 the limits were 15 s for the answer and 30 s for the bytes.
@@ -363,6 +363,19 @@ Fail first: both review tests failed on 0033b4e as in the "before" column. The t
 - **`test/linkability.test.ts`:** the scenarios and amounts above, plain and rerandomized.
 - **`test/review-channels.test.ts` R4:** unchanged, passes.
 - **`scripts/seed-smoke.ts --online`** (browser, against the demo; not run by this branch's author): the viewer is in Per-segment mode with the setting on. Free mirrors are busy for it, it finishes on segments bought with tokens, and no channel is opened or closed. The ledger matches the log, and the seeders' own counts of segments sold, and sold for tokens, agree.
+
+## Under load (`scripts/bench-seeder.ts`, 2026-12-25)
+
+One seeder in its own process, 32 viewers at once, on a busy machine (load average about 25), local test mint:
+
+| | segments a second | MB/s | waiting, median / p99 |
+|---|---|---|---|
+| paid by channel, 0.11 MB segments | 402 | 45 | 54 / 272 ms |
+| paid by channel, 5.8 MB segments | 85 | 494 | 335 / 1,618 ms |
+| paid by token, 0.11 MB, before | 14 | 2 | 2,271 / 2,633 ms |
+| paid by token, 0.11 MB, now | **71** | 8 | 407 / 653 ms |
+
+Tokens were redeemed one mint swap at a time. Those waiting are now redeemed together (at most 64 tokens or 256 proofs a swap). If the mint refuses the lot, each is tried alone, so a bad token costs the others time and no money (`test/seeder-batch.test.ts`: 24 tokens took 24 swaps before, at most 6 now). The mint already saw this seeder redeem each token, so it learns nothing more. At one segment every 4 seconds, 71 a second is about 280 viewers. Not measured: a real network link, disks slower than NVMe, and OHTTP in front.
 
 ## Limits
 

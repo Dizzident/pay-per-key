@@ -17,6 +17,10 @@ import { DemandBook } from './demand.ts';
 import { attachOhttpGateway } from '../lib/ohttp-gateway.ts';
 import { pinTags } from '../lib/ohttp.ts';
 
+/** Most tokens, and most proofs, redeemed in one mint swap (mints cap a swap's inputs). */
+const BATCH_TOKENS = 64;
+const BATCH_PROOFS = 256;
+
 export interface SeederOptions {
   name: string;
   /** Where fetched blobs are kept while seeding. */
@@ -264,6 +268,73 @@ export async function startSeeder(o: SeederOptions) {
   const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 
   /**
+   * Tokens waiting for the mint: redeemed together in one swap as soon as the
+   * swap before is done, so a seeder is not held to one token per mint round
+   * trip. The mint already sees this seeder redeem each of them; together it
+   * learns nothing more.
+   */
+  type Waiting = { proofs: Proof[]; done: (worth: number) => void; fail: (e: unknown) => void };
+  const waiting: Waiting[] = [];
+
+  /** Take one token's proofs in at the mint; what they are worth to us (the mint's fee off, as for that token alone). */
+  function redeem(proofs: Proof[]): Promise<number> {
+    const p = new Promise<number>((done, fail) => waiting.push({ proofs, done, fail }));
+    collecting = collecting.then(redeemWaiting).catch(() => undefined);
+    return p;
+  }
+
+  async function redeemWaiting() {
+    const batch: Waiting[] = [];
+    const secrets = new Set<string>();
+    let n = 0;
+    for (let i = 0; i < waiting.length; ) {
+      const w = waiting[i]!;
+      // A proof twice in one swap fails the swap: the same token sent twice at once waits for the next one.
+      if (batch.length && (batch.length >= BATCH_TOKENS || n + w.proofs.length > BATCH_PROOFS || w.proofs.some((x) => secrets.has(x.secret)))) {
+        i++;
+        continue;
+      }
+      waiting.splice(i, 1);
+      batch.push(w);
+      n += w.proofs.length;
+      for (const x of w.proofs) secrets.add(x.secret);
+    }
+    if (!batch.length) return;
+    try {
+      await swapIn(batch);
+    } catch (e) {
+      // The mint refused the swap, so it took none of them in: one is bad (spent already, ...). Each on its own, so
+      // that a bad token costs the others nothing but time. Any other failure is the mint's, and theirs all alike.
+      if (batch.length === 1 || !(e instanceof MintOperationError)) return void batch.forEach((w) => w.fail(e));
+      for (const w of batch) await swapIn([w]).catch(w.fail);
+    }
+  }
+
+  async function swapIn(batch: Waiting[]) {
+    stats.mintRedemptions++;
+    let got: Proof[];
+    const at = dw.counters();
+    try {
+      got = await collector.receive(batch.flatMap((w) => w.proofs));
+    } catch (e) {
+      // Refused by the mint (spent already, ...): nothing came in. Anything else: the swap may have gone through.
+      // Only this swap's outputs (from the counters before it): an older swap's would not be these tokens' payment.
+      if (e instanceof MintOperationError) throw e;
+      const found = await dw.recover(collector, new Set(), at).catch(() => [] as Proof[]);
+      if (!found.length) throw e;
+      got = found;
+    }
+    await vw.add(got); // earnings become working capital
+    dw.markSaved();
+    if (o.earningsFile) await appendFile(o.earningsFile, JSON.stringify(serializeProofs(got)) + '\n', { mode: 0o600 });
+    // Split over the tokens: each at its worth alone; what the shared fee saved goes with the first.
+    let extra = got.reduce((t, p) => t + p.amount.toNumber(), 0);
+    const worth = batch.map((w) => w.proofs.reduce((t, p) => t + p.amount.toNumber(), 0) - collector.getFeesForProofs(w.proofs).toNumber());
+    for (const w of worth) extra -= w;
+    batch.forEach((w, i) => w.done(worth[i]! + (i === 0 ? extra : 0)));
+  }
+
+  /**
    * A segment paid with a fresh ecash token (`X-Cashu`, NUT-24 style), as the
    * key server takes them in `online` mode: at our mint and unit, worth the
    * price after the mint's fee for taking it in (or the price before a change,
@@ -294,35 +365,14 @@ export async function startSeeder(o: SeederOptions) {
     // Paid at the price it last saw advertised, within the grace period after a change (as for channels).
     const charge = net >= price ? price : Date.now() < previous.until && net >= previous.price ? previous.price : undefined;
     if (charge === undefined) return refuse(`insufficient: ${price} ${unit} per segment after the mint's fee of ${fee} for taking the token in`);
-    const run = collecting.then(async () => {
-      stats.mintRedemptions++;
-      let got: Proof[];
-      const at = dw.counters();
-      try {
-        got = await collector.receive(token);
-      } catch (e) {
-        // Refused by the mint (spent already, ...): nothing came in. Anything else: the swap may have gone through.
-        // Only this swap's outputs (from the counters before it): an older swap's would not be this token's payment.
-        if (e instanceof MintOperationError) throw e;
-        const found = await dw.recover(collector, new Set(), at).catch(() => [] as Proof[]);
-        if (!found.length) throw e;
-        got = found;
-      }
-      await vw.add(got); // earnings become working capital
-      dw.markSaved();
-      return got;
-    });
-    collecting = run.catch(() => undefined);
-    let got: Proof[];
+    let worth: number;
     try {
-      got = await run;
+      worth = await redeem(proofs);
     } catch (e) {
       return refuse(`payment rejected: ${(e as Error).message}`);
     }
-    const n = got.reduce((t, p) => t + p.amount.toNumber(), 0);
-    stats.earned += n;
+    stats.earned += worth;
     stats.tokenPayments++;
-    if (o.earningsFile) await appendFile(o.earningsFile, JSON.stringify(serializeProofs(got)) + '\n', { mode: 0o600 });
     return { charge };
   }
 

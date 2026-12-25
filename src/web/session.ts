@@ -244,6 +244,8 @@ export class KeySession {
   /** Verified encrypted segments, by index. */
   /** Verified encrypted segments, by `${level}:${index}`. */
   readonly ciphers = new Map<string, ArrayBuffer>();
+  /** How long each segment's download took, ms (of the request that brought it), for the player's choice of quality. */
+  private fetchTimes = new Map<string, number>();
   /**
    * The quality level being played (0: main rendition; see manifest.segmentAt).
    * All levels share each segment's key, so a key is bought once whatever the level.
@@ -405,6 +407,11 @@ export class KeySession {
     return p;
   }
 
+  /** How long this segment's download took, ms, if it has been fetched. */
+  fetchTime(index: number, level = this.level): number | undefined {
+    return this.fetchTimes.get(`${level}:${index}`);
+  }
+
   /** A segment already fetched at any level (to check a key without fetching more). */
   private anyCipher(index: number): { level: number; bytes: ArrayBuffer } | undefined {
     for (let l = 0; l < levelCount(this.manifest); l++) {
@@ -436,6 +443,7 @@ export class KeySession {
     let busy = false;
     for (const url of sources) {
       const attempt = (ok: boolean, detail?: string) => this.opts.onEvent({ type: 'mirror', index, url, ok, detail });
+      const t0 = performance.now();
       try {
         const res = await fetch(url);
         if (!res.ok) {
@@ -444,12 +452,14 @@ export class KeySession {
           continue;
         }
         const bytes = await res.arrayBuffer();
+        const took = performance.now() - t0;
         if ((await sha256Hex(bytes)) !== seg.cipherSha256) {
           tampered = true;
           attempt(false, 'bytes do not match the manifest hash');
           continue;
         }
         attempt(true);
+        this.fetchTimes.set(`${level}:${index}`, took);
         this.ciphers.set(`${level}:${index}`, bytes);
         return bytes;
       } catch (e) {
@@ -473,6 +483,7 @@ export class KeySession {
       const url = `${sd.url}/${seg.cipherSha256}`;
       if (byToken) {
         let got: Awaited<ReturnType<KeySession['segmentByToken']>>;
+        const t0 = performance.now();
         try {
           got = await this.segmentByToken(index, level, sd.url, url, sd.price, seg.cipherSha256);
         } catch (e) {
@@ -483,6 +494,7 @@ export class KeySession {
         }
         if (got instanceof ArrayBuffer) {
           this.lastSeeder = sd.url;
+          this.fetchTimes.set(`${level}:${index}`, performance.now() - t0); // (its payment included: the seeder redeems before it serves)
           this.ciphers.set(`${level}:${index}`, got);
           return got;
         }
@@ -513,6 +525,7 @@ export class KeySession {
         const capacity = channelCapacity(sd.price, this.opts.channelSegments);
         await this.holdLive();
         if (this.ending) throw new ViewingEnded();
+        const t0 = performance.now();
         const { res, opened } = await payer!.buy(sd.url, url, sd.price, { capacity, lifetime: 3600, scope: this.scope });
         if (opened) this.seederChannels.add(sd.url);
         if (!res.ok) {
@@ -524,6 +537,7 @@ export class KeySession {
         this.spent += sd.price;
         this.bandwidth += sd.price;
         const bytes = await res.arrayBuffer();
+        const took = performance.now() - t0;
         if ((await sha256Hex(bytes)) !== seg.cipherSha256) {
           tampered = true;
           this.opts.onEvent({ type: 'mirror', index, url, ok: false, detail: `bytes do not match the manifest hash (lost ${sd.price} ${this.manifest.unit})`, paid: sd.price });
@@ -531,6 +545,7 @@ export class KeySession {
         }
         this.lastSeeder = sd.url;
         this.opts.onEvent({ type: 'mirror', index, url, ok: true, paid: sd.price, how: 'channel' });
+        this.fetchTimes.set(`${level}:${index}`, took);
         this.ciphers.set(`${level}:${index}`, bytes);
         return bytes;
       } catch (e) {
