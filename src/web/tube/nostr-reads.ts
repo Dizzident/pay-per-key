@@ -28,10 +28,11 @@ const originOf = (u: string) => {
 };
 
 export function relayPools(np: NetworkPrivacy, o: Pick<ObliviousOptions, 'pollMs' | 'hold' | 'onSent' | 'check'> = {}): (urls: string[]) => RelayPool {
+  // (Started whatever the setting, so that the site, whose scripts these are, does not see it.)
+  const check = o.check ?? workerChecker();
   const client = np.client;
   if (!client || np.mode === 'off') return (urls) => new RelayPool(urls);
   const mode = np.mode;
-  const check = o.check ?? workerChecker();
   return (urls) =>
     new ObliviousRelayPool(urls, {
       pollMs: o.pollMs,

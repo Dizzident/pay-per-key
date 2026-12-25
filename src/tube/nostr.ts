@@ -150,6 +150,8 @@ export interface QueryOptions {
    * the read is done.)
    */
   onAuthors?: (authors: string[]) => Promise<unknown> | void;
+  /** The page starts what comes next only once this is read (a video's key release, before it plays): checked apart from all else, so not after it. */
+  waited?: boolean;
 }
 
 /** The authors of these events as they came (unchecked: anything with a hex pubkey), newest first. */

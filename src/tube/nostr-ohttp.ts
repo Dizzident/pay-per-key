@@ -54,7 +54,7 @@
  * signature, and that it matches a filter asked), so it can withhold events,
  * as any relay can, but cannot forge or inject them.
  */
-import { verifyEvent } from 'nostr-tools/pure';
+import { verifiedSymbol, verifyEvent } from 'nostr-tools/pure';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { RelayPool, authorsOf, lookupOf, matchFilter, newestVersions, type Filter, type NostrEvent, type QueryOptions, type QueryResult } from './nostr.ts';
 
@@ -292,8 +292,9 @@ export interface ObliviousOptions {
    * app's is a Web Worker, web/tube/check-client.ts). Without it, or if it
    * rejects, they are checked here, in slices, when the pool is quiet; but
    * not for ever, and a slice then can delay a request by a few ms.
+   * `waited`: of a read the page waits for (QueryOptions).
    */
-  check?: (events: unknown[]) => Promise<(NostrEvent | undefined)[]>;
+  check?: (events: unknown[], waited: boolean) => Promise<(NostrEvent | undefined)[]>;
   /** How each relay is reached (default: through the OHTTP relay). */
   route?: (relay: string) => Promise<RelayRoute>;
   /** Told how each relay is reached, each time it is used. */
@@ -670,15 +671,25 @@ export class ObliviousRelayPool extends RelayPool {
   }
 
   /** Events checked off this thread (ObliviousOptions.check), as `checked` would have them; undefined if they cannot be. */
-  private async checkedAway(events: unknown[]): Promise<(NostrEvent | undefined)[] | undefined> {
+  private async checkedAway(events: unknown[], waited: boolean): Promise<(NostrEvent | undefined)[] | undefined> {
     if (!this.o.check) return undefined;
-    const known = events.map((x) => this.verified.get(String((x as { id?: unknown } | null)?.id)));
+    const known = events.map((x) => {
+      const id = (x as { id?: unknown } | null)?.id;
+      return typeof id === 'string' ? this.verified.get(id) : undefined;
+    });
     const rest = events.filter((_, i) => !known[i]);
     if (!rest.length) return known;
-    const got = await this.o.check(rest).catch(() => undefined);
+    const got = await this.o.check(rest, waited).catch(() => undefined);
     if (got?.length !== rest.length) return undefined;
     let k = 0;
-    return known.map((ev) => ev ?? this.keep(got[k++]));
+    return known.map((ev) => {
+      if (ev) return ev;
+      const good = got[k++];
+      // (nostr-tools' own mark of a checked event, which does not come back from another thread: without it, whoever
+      // checks it again here, as NetworkPrivacy.learn does, would do all the work on this thread after all.)
+      if (good) good[verifiedSymbol] = true;
+      return this.keep(good);
+    });
   }
 
   /** Kept, if it checked, so as not to be checked again. */
@@ -719,7 +730,7 @@ export class ObliviousRelayPool extends RelayPool {
    * 100-odd signatures, which take a while on a phone, never hold up a
    * request (review-dec4 follow-up).
    */
-  private async read(url: string, answers: PromiseSettledResult<Answer>[], filters: Filter[]): Promise<{ events: NostrEvent[]; more: boolean; error?: string }> {
+  private async read(url: string, answers: PromiseSettledResult<Answer>[], filters: Filter[], waited = false): Promise<{ events: NostrEvent[]; more: boolean; error?: string }> {
     const events = new Map<string, NostrEvent>();
     const errors: string[] = [];
     let more = false;
@@ -736,7 +747,7 @@ export class ObliviousRelayPool extends RelayPool {
         continue;
       }
       answered++;
-      const away = await this.checkedAway(a.value.events);
+      const away = await this.checkedAway(a.value.events, waited);
       for (const [i, x] of a.value.events.entries()) {
         if (performance.now() >= slice) {
           await this.quiet(until);
@@ -775,7 +786,7 @@ export class ObliviousRelayPool extends RelayPool {
    * follow-up). `first`: has the first answer's events as they came, before
    * any is checked; checking waits for what it returns.
    */
-  private async paged(url: string, filters: Filter[], max: number, first?: (events: unknown[]) => Promise<void>): Promise<{ events: NostrEvent[]; more: boolean; error?: string }> {
+  private async paged(url: string, filters: Filter[], max: number, first?: (events: unknown[]) => Promise<void>, waited = false): Promise<{ events: NostrEvent[]; more: boolean; error?: string }> {
     const pages: PromiseSettledResult<Answer>[][] = [];
     let lookup: Promise<void> | undefined;
     let next: Promise<PromiseSettledResult<Answer>[]> | undefined = this.request(url, filters);
@@ -802,7 +813,7 @@ export class ObliviousRelayPool extends RelayPool {
     let error: string | undefined;
     for (const [i, answers] of pages.entries()) {
       // (A later page that was not answered: what came before, and more to read.)
-      const got = await this.read(url, answers, filters).catch((e: Error) => {
+      const got = await this.read(url, answers, filters, waited).catch((e: Error) => {
         if (!i) throw e;
         return { events: [] as NostrEvent[], more: true, error: e.message };
       });
@@ -1143,7 +1154,7 @@ export class ObliviousRelayPool extends RelayPool {
             return void (await first?.in(url, got.events));
           }
           try {
-            const got = await this.paged(url, filters, opts.pages ?? 1, first && ((events) => first.in(url, events)));
+            const got = await this.paged(url, filters, opts.pages ?? 1, first && ((events) => first.in(url, events)), opts.waited);
             for (const ev of got.events) add(ev, url);
             if (got.error) errors.set(url, got.error);
             if (got.more) more = true;

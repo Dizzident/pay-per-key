@@ -17,5 +17,5 @@ export function threadChecker(slowMs = 0): { check: Checker; close: () => Promis
   const waiting = new Map<number, (r: Awaited<ReturnType<Checker>>) => void>();
   let n = 0;
   w.on('message', (m: { id: number; checked: Awaited<ReturnType<Checker>> }) => (waiting.get(m.id)?.(m.checked), waiting.delete(m.id)));
-  return { check: (events) => new Promise((r) => (waiting.set(n, r), w.postMessage({ id: n++, events }))), close: () => w.terminate() };
+  return { check: (events, _waited) => new Promise((r) => (waiting.set(n, r), w.postMessage({ id: n++, events }))), close: () => w.terminate() };
 }

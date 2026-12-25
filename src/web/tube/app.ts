@@ -1036,7 +1036,7 @@ async function watch(pk: string, d: string, live = false) {
   // (Not for a stream: its keys are made as it goes, and no agent holds them. Review P3.)
   const releaseEv = stream
     ? undefined
-    : (await pool.query([{ kinds: [KIND.keyRelease], authors: [pk], '#d': [m.contentId] }]).catch(() => ({ events: [] as NostrEvent[] }))).events.sort((a, b) => b.created_at - a.created_at)[0];
+    : (await pool.query([{ kinds: [KIND.keyRelease], authors: [pk], '#d': [m.contentId] }], undefined, { waited: true }).catch(() => ({ events: [] as NostrEvent[] }))).events.sort((a, b) => b.created_at - a.created_at)[0];
   // The viewer moved on while this page loaded: it starts nothing (no session, no polling, no cleanup of the next page's).
   if (gone()) return void stopOffers();
   const release = releaseEv ? parseKeyRelease(releaseEv) : undefined;
