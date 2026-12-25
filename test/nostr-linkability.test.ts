@@ -40,7 +40,8 @@ import { idsOf, links, state, type Ev, type Observer, type View } from './linkab
 
 const DEVICES = { c1: '127.0.0.6', c2: '127.0.0.7', me: '127.0.0.5' } as const;
 type Name = keyof typeof DEVICES;
-const POLL_MS = 400;
+/** Well above a read's fixed 250 ms at the gateway, as the app's 15 s is: at 400 ms, a loaded machine fitted one more poll between two reads. */
+const POLL_MS = 1200;
 const VIEWS: View[] = ['nostr', 'nostrgw', 'nostr+nostrgw', 'ohttp', 'ohttp+nostrgw', 'ohttp+nostr', 'ohttp+nostr+nostrgw'];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
