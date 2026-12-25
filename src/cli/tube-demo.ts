@@ -5,7 +5,9 @@
  *   - one key server per creator,
  *   - three sites with their own rules: Commons (open, reads the general
  *     relays), GameHub (gaming only, no politics, ad-supported, 10% commission)
- *     and Calm Corner (invite-only).
+ *     and Calm Corner (invite-only),
+ *   - Commons' search index: published by Commons, served by two search nodes,
+ *     for viewers who turn on "Search the whole index".
  * Publishes the demo videos the first time. Needs the test mint running.
  */
 import { rm, mkdir, writeFile, readFile, readdir } from 'node:fs/promises';
@@ -35,7 +37,11 @@ import { startWatchtower } from '../tube/watchtower.ts';
 import type { SignedManifest } from '../lib/manifest.ts';
 import { startRelay } from '../tube/relay.ts';
 import { loadSiteIdentity, startSite } from '../tube/site-server.ts';
-import type { SitePolicy } from '../tube/site.ts';
+import { judgeVideo, type SitePolicy } from '../tube/site.ts';
+import { startSearchNode } from '../tube/dsearch/node.ts';
+import { startIndexPublisher } from '../tube/dsearch/publisher.ts';
+import { ChannelPayer } from '../lib/channel-payer.ts';
+import { fileStore } from '../lib/file-store.ts';
 
 const { values: a } = parseArgs({
   options: {
@@ -55,8 +61,13 @@ const { values: a } = parseArgs({
     'mirror-capacity': { type: 'string' },
     /** Run without the OHTTP relay and the gateways (GAPS V1): every server and Nostr relay then sees viewers' addresses. */
     'no-ohttp': { type: 'boolean', default: false },
+    /** Added to every port here (not the mint's), so that a second demo, with a --root of its own, can run beside the first. */
+    'port-offset': { type: 'string', default: '0' },
   },
 });
+const offset = Number(a['port-offset']);
+if (!Number.isInteger(offset) || offset < 0 || offset > 50_000) throw new Error('--port-offset must be a whole number from 0 to 50000');
+const P = (port: number) => port + offset;
 const capacity = a['mirror-capacity'] ? { perSecond: Number(a['mirror-capacity']), replicationPerSecond: Math.max(1, Math.ceil(Number(a['mirror-capacity']) / 2)) } : {};
 const root = a.root!;
 const mint = a.mint!.replace(/\/$/, '');
@@ -72,7 +83,7 @@ await mkdir(root, { recursive: true });
 
 // Identities first: policies name creators, and creators name sites.
 const creators: ({ demo: (typeof DEMO)[number] } & Awaited<ReturnType<typeof loadOrCreateCreator>>)[] = [];
-for (const d of DEMO) creators.push({ demo: d, ...(await loadOrCreateCreator(root, d.name, d.about)) });
+for (const d of DEMO) creators.push({ demo: d, ...(await loadOrCreateCreator(root, d.name, d.about, P(7201))) });
 const creatorPk = (name: string) => pubkeyOf(creators.find((c) => c.creator.name === name)!.creator.nostrSk);
 const sitePk = new Map<SiteId, string>();
 for (const s of SITES) sitePk.set(s.id, (await loadSiteIdentity(join(root, 'sites', s.id))).pubkey);
@@ -108,11 +119,11 @@ async function service(name: string, script: string, args: string[], ready: stri
 let ohttp: { relay: string; gateways: Record<string, string>; keys: Record<string, PinnedKey[]> } | undefined;
 if (!a['no-ohttp']) {
   await mkdir(join(root, 'ohttp'), { recursive: true });
-  const relayUrl = 'http://127.0.0.1:7501';
-  await service('OHTTP relay', './ohttp-relay.ts', ['--port', '7501'], `${relayUrl}/stats`);
+  const relayUrl = `http://127.0.0.1:${P(7501)}`;
+  await service('OHTTP relay', './ohttp-relay.ts', ['--port', String(P(7501))], `${relayUrl}/stats`);
   const gateways: Record<string, string> = {};
   for (const [i, m] of allMints.entries()) {
-    const port = 7502 + i;
+    const port = P(7502 + i);
     await service(`OHTTP gateway for ${m}`, './ohttp-gateway.ts', ['--target', m, '--port', String(port), '--key-file', join(root, 'ohttp', `mint-gateway-${i + 1}.key`)], `http://127.0.0.1:${port}/.well-known/ohttp-gateway`);
     gateways[new URL(m).origin] = `http://127.0.0.1:${port}/.well-known/ohttp-gateway`;
   }
@@ -120,9 +131,9 @@ if (!a['no-ohttp']) {
   // relays' operators, and each site for its own relay), never by the OHTTP relay's: viewers read and post
   // through the OHTTP relay, so no Nostr relay sees their address. The relays speak only WebSocket; the
   // gateway runs each request over one of its own. Sites pin these gateways' keys in config.json.
-  const nostrRelays = ['ws://127.0.0.1:7001', 'ws://127.0.0.1:7002', ...SITES.filter((s) => s.relayPort).map((s) => `ws://127.0.0.1:${s.relayPort}`)];
+  const nostrRelays = [7001, 7002, ...SITES.flatMap((s) => s.relayPort ?? [])].map((x) => `ws://127.0.0.1:${P(x)}`);
   for (const [i, r] of nostrRelays.entries()) {
-    const port = 7511 + i;
+    const port = P(7511 + i);
     await service(`Nostr gateway for ${r}`, './nostr-gateway.ts', ['--relay', r, '--port', String(port), '--key-file', join(root, 'ohttp', `nostr-gateway-${i + 1}.key`)], `http://127.0.0.1:${port}/.well-known/ohttp-gateway`);
     gateways[new URL(relayHttpUrl(r)).origin] = `http://127.0.0.1:${port}/.well-known/ohttp-gateway`;
   }
@@ -133,10 +144,10 @@ if (!a['no-ohttp']) {
 }
 process.on('exit', () => children.forEach((c) => c.kill()));
 // Open relays ask NIP-13 proof of work for what anyone can post free: comments and wanted notes (GAPS D2, D8).
-const relayA = await startRelay({ name: 'Relay A', port: 7001, dataFile: join(root, 'relay-a.jsonl'), minPow: POW, log: say });
-const relayB = await startRelay({ name: 'Relay B', port: 7002, dataFile: join(root, 'relay-b.jsonl'), blockedAuthors: censored, minPow: POW, log: say });
-const mirrorA = await startBlossom({ name: 'Mirror A', port: 7101, dir: join(root, 'mirror-a'), takenDown: censored, log: say, ...capacity });
-const mirrorB = await startBlossom({ name: 'Mirror B', port: 7102, dir: join(root, 'mirror-b'), log: say, ...capacity });
+const relayA = await startRelay({ name: 'Relay A', port: P(7001), dataFile: join(root, 'relay-a.jsonl'), minPow: POW, log: say });
+const relayB = await startRelay({ name: 'Relay B', port: P(7002), dataFile: join(root, 'relay-b.jsonl'), blockedAuthors: censored, minPow: POW, log: say });
+const mirrorA = await startBlossom({ name: 'Mirror A', port: P(7101), dir: join(root, 'mirror-a'), takenDown: censored, log: say, ...capacity });
+const mirrorB = await startBlossom({ name: 'Mirror B', port: P(7102), dir: join(root, 'mirror-b'), log: say, ...capacity });
 const generalRelays = [
   { url: relayA.url, name: 'Relay A', note: 'carries everyone' },
   { url: relayB.url, name: 'Relay B', note: 'refuses to carry Rosa Quill' },
@@ -156,13 +167,13 @@ for (const [i, name] of ['Agent Ash', 'Agent Birch', 'Agent Cedar'].entries()) {
   const idFile = join(dir, 'identity.json');
   const id = (await readFile(idFile, 'utf8').then((t) => JSON.parse(t) as { sk: string }, () => undefined)) ?? { sk: newSecpKey().sk };
   await writeFile(idFile, JSON.stringify(id), { mode: 0o600 });
-  releaseAgents.push(await startReleaseAgent({ name, dir, mintUrl: mint, sk: id.sk, fee: [1, 1, 2][i]!, port: 7401 + i, flushMs: 20_000, log: (m) => console.log(`[${name}] ${m}`) }));
+  releaseAgents.push(await startReleaseAgent({ name, dir, mintUrl: mint, sk: id.sk, fee: [1, 1, 2][i]!, port: P(7401 + i), flushMs: 20_000, log: (m) => console.log(`[${name}] ${m}`) }));
 }
 
 // A watchtower: each key server hands it the latest signed close of every
 // channel (fee 1 sat per channel), and it closes them before expiry if the
 // key server is down then (docs/CHANNELS.md).
-const tower = await startWatchtower({ name: 'Night Watch', dir: join(root, 'watchtower'), mintUrl: mint, fee: 1, port: 7411, log: (m) => console.log(`[Night Watch] ${m}`) });
+const tower = await startWatchtower({ name: 'Night Watch', dir: join(root, 'watchtower'), mintUrl: mint, fee: 1, port: P(7411), log: (m) => console.log(`[Night Watch] ${m}`) });
 console.log(`watchtower: ${tower.url}`);
 
 /** Each creator's account key at the watchtower (only identifies their uploads). */
@@ -205,6 +216,32 @@ async function startKeyServers() {
 await startKeyServers();
 setInterval(() => void startKeyServers(), 5000).unref();
 
+// Two search nodes of independent operators, each on a loopback address of its
+// own: viewers reach them through the OHTTP relay, and the app never pairs a
+// relay and a node on one host (docs/DISTRIBUTED_SEARCH.md, "In the app").
+const SEARCH_INDEX = 'videos';
+const searchPool = new RelayPool([relayA.url, relayB.url]);
+const searchNodes: Awaited<ReturnType<typeof startSearchNode>>[] = [];
+for (const [i, name] of ['Finder North', 'Finder South'].entries()) {
+  const dir = join(root, 'search-nodes', `node-${i + 1}`);
+  await mkdir(dir, { recursive: true });
+  const idFile = join(dir, 'identity.json');
+  const id = (await readFile(idFile, 'utf8').then((t) => JSON.parse(t) as { nostrSk: string; channelSk: string }, () => undefined)) ?? { nostrSk: bytesToHex(generateSecretKey()), channelSk: newSecpKey().sk };
+  await writeFile(idFile, JSON.stringify(id), { mode: 0o600 });
+  try {
+    searchNodes.push(
+      await startSearchNode({
+        name, dir: join(dir, 'packs'), host: `127.0.0.${21 + i}`, port: P(7601 + i), nostrSk: id.nostrSk, channelSk: id.channelSk, mintUrl: mint,
+        prices: { lookup: 1, pack: i + 1 }, storage: { pricePerGBMonth: 10, periodSec: 3600, graceSec: 7200 }, relays: searchPool,
+        log: (m) => console.log(`[${name}] ${m}`),
+      }),
+    );
+  } catch (e) {
+    // (macOS has no 127.0.0.21 unless it is added: sudo ifconfig lo0 alias 127.0.0.21)
+    console.error(`could not start the search node ${name}: ${(e as Error).message}`);
+  }
+}
+
 // The sites. The app is the same static files for each, branded by its policy.
 const { tube, vault } = await buildWeb();
 // The viewer's wallet on its own origin (V5): sites ask it for money; it never runs their code.
@@ -217,22 +254,23 @@ const vaultServer = createServer(async (req, res) => {
   res.writeHead(body ? 200 : 404, { 'Content-Type': types[extname(path)] ?? 'text/plain', 'Cache-Control': 'no-store' });
   res.end(body ?? 'not found');
 });
-await new Promise<void>((r) => vaultServer.listen(8099, '127.0.0.1', r));
-const vaultUrl = 'http://127.0.0.1:8099';
+await new Promise<void>((r) => vaultServer.listen(P(8099), '127.0.0.1', r));
+const vaultUrl = `http://127.0.0.1:${P(8099)}`;
 const sites: ({ spec: (typeof SITES)[number] } & Awaited<ReturnType<typeof startSite>>)[] = [];
 for (const s of SITES) {
   const site = await startSite({
     dir: join(root, 'sites', s.id),
     initialPolicy: s.policy(creatorPk),
     appDir: tube,
-    port: s.port,
-    relayPort: s.relayPort,
+    port: P(s.port),
+    relayPort: s.relayPort && P(s.relayPort),
     readRelays: s.readsGeneralRelays ? generalRelays : [],
     mirrors,
     mint,
     viewerMints: allMints,
     vault: vaultUrl,
     ohttp,
+    ...(s.id === 'commons' && searchNodes.length && { search: { publisher: sitePk.get('commons')!, index: SEARCH_INDEX, by: 'Commons', nodes: searchNodes.map((n) => n.pubkey) } }),
     claimEveryMs: 15_000,
     log: say,
   });
@@ -329,12 +367,32 @@ if (ohttp) {
   pool.close();
 }
 
+// Commons publishes an index of everything it carries, and looks for changes twice a minute here, at demo speed.
+let indexPublisher: Awaited<ReturnType<typeof startIndexPublisher>> | undefined;
+if (searchNodes.length) {
+  const dir = join(root, 'sites', 'commons', 'search-index');
+  await mkdir(dir, { recursive: true });
+  const site = sites.find((s) => s.spec.id === 'commons')!;
+  const wallet = await ViewerWallet.open(mint, { store: fileStore(join(dir, 'wallet.json')) });
+  if (wallet.balance < 100) await wallet.topUp(200);
+  // (Its rules as they are now: the site's owner may edit the file.)
+  let policy = JSON.parse(await readFile(site.policyFile, 'utf8')) as SitePolicy;
+  setInterval(() => void readFile(site.policyFile, 'utf8').then((t) => void (policy = JSON.parse(t) as SitePolicy)).catch(() => undefined), 5000).unref();
+  indexPublisher = await startIndexPublisher({
+    dir, nostrSk: (await loadSiteIdentity(join(root, 'sites', 'commons'))).secrets.nostrSk, index: SEARCH_INDEX,
+    relays: generalRelays.map((r) => new RelayPool([r.url])), judge: (v) => judgeVideo(policy, v).ok, nodes: searchNodes.map((n) => n.url),
+    payer: await ChannelPayer.load(wallet, fileStore(join(dir, 'channels.json'))), everyMs: 30_000, payEveryMs: 3600_000, log: (m) => console.log(`[Commons' index] ${m}`),
+  });
+  await indexPublisher.round();
+}
+
 console.log(`
 Network up:
   general relays ${generalRelays.map((r) => `${r.url} (${r.name}: ${r.note})`).join('\n                 ')}
   mirrors        ${mirrors.map((m) => `${m.url} (${m.name}: ${m.note})`).join('\n                 ')}
   mint           ${mint}
   OHTTP          ${ohttp ? `relay ${ohttp.relay} (an independent operator: sees addresses, not requests); gateways for the mint${allMints.length > 1 ? 's' : ''} and the Nostr relays ${Object.values(ohttp.gateways).join(', ')}` : 'off (--no-ohttp): servers and Nostr relays see viewers\' addresses'}
+  search nodes   ${searchNodes.map((n) => n.url).join(', ') || 'none'} (Commons' index: Network & wallet, "Search the whole index")
 
 Sites (same open network, different rules):
 ${sites.map((s) => `  ${s.url}/  ${s.spec.policy(creatorPk).name}${s.relayUrl ? ` (relay ${s.relayUrl})` : ''}  policy: ${s.policyFile}`).join('\n')}
@@ -360,7 +418,7 @@ for (const [i, name] of hostNames.entries()) {
   if (i < 2 && wallet.balance < 20) await wallet.topUp(50); // working capital, to buy copies from other seeders
   seeders.push(
     await startSeeder({
-      name, dir: join(dir, 'blobs'), port: 7301 + i, nostrSk: id.nostrSk, channelSk: id.channelSk, mintUrl: mint, price: 1, wallet,
+      name, dir: join(dir, 'blobs'), port: P(7301 + i), nostrSk: id.nostrSk, channelSk: id.channelSk, mintUrl: mint, price: 1, wallet,
       relays: new RelayPool([relayA.url, relayB.url]), wantThreshold: 2, idleSec: 600, earningsFile: join(dir, 'earnings.jsonl'),
       seedOnDemand: i < 2, perSecond: 8, priceCeiling: 3,
       // Prices rise with how full a host is (to 3× when full); small disks, so it shows.
@@ -373,7 +431,8 @@ for (const [i, name] of hostNames.entries()) {
 console.log(`Paid seeders (watching the relays for videos in demand): ${seeders.slice(0, 2).map((x) => x.url).join(', ')}\nStorage hosts (backups, npm run tube:backup): ${seeders.map((x) => x.url).join(', ')}${a['mirror-capacity'] ? `\nMirrors serve at most ${a['mirror-capacity']} segments a second, then say "busy"` : ''}`);
 console.log(`Release agents (any 2 of 3 release a key): ${releaseAgents.map((x) => x.url).join(', ')}`);
 const shutdown = async () => {
-  for (const x of seeders) await x.close();
+  await indexPublisher?.close();
+  for (const x of [...seeders, ...searchNodes]) await x.close();
   for (const x of releaseAgents) await x.close();
   for (const ks of running.values()) await ks.close();
   vaultServer.close();

@@ -39,9 +39,17 @@ export interface SiteOptions {
    * none (the mint, a Nostr relay whose gateway is not at its own origin):
    * GAPS V1. The site pins the keys of its mirrors' and relays' gateways and
    * of these in config.json (it reads them itself, directly, and again every
-   * 10 minutes), and viewers use no others for them.
+   * 10 minutes), and viewers use no others for them. `operator`: the relay
+   * operator's Nostr keys, if known; no search node of theirs is asked
+   * through it.
    */
-  ohttp?: { relay: string; gateways?: Record<string, string> };
+  ohttp?: { relay: string; gateways?: Record<string, string>; operator?: string[] };
+  /**
+   * The search index viewers may choose to download (src/web/tube/full-search.ts):
+   * whose, and which search nodes to ask. Viewers are shown the publisher's
+   * name; turning it on is their choice to trust it.
+   */
+  search?: { publisher: string; index: string; by: string; nodes?: string[] };
   /** Policy to start from if <dir>/policy.json does not exist yet (pubkey is filled in). */
   initialPolicy: Omit<SitePolicy, 'pubkey'>;
   appDir: string;
@@ -292,7 +300,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     try {
       const path = decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname);
       if (path === '/config.json') {
-        return json(200, { mint: o.mint, ...(o.viewerMints?.length ? { mints: o.viewerMints } : {}), relays, mirrors: o.mirrors, site: await policyNow(), ...(o.vault ? { vault: o.vault } : {}), ...(o.ohttp ? { ohttp: { ...o.ohttp, keys: ohttpKeys } } : {}) });
+        return json(200, { mint: o.mint, ...(o.viewerMints?.length ? { mints: o.viewerMints } : {}), relays, mirrors: o.mirrors, site: await policyNow(), ...(o.vault ? { vault: o.vault } : {}), ...(o.search ? { search: o.search } : {}), ...(o.ohttp ? { ohttp: { ...o.ohttp, keys: ohttpKeys } } : {}) });
       }
       if (path === '/api/sponsor' && req.method === 'POST') {
         const body = (await readJson(req)) as { address?: string; index?: number };
