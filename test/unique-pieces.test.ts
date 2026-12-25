@@ -150,15 +150,16 @@ test('honest hosts pass; the creator restores with their key, anyone else only o
   const released = new Map([1, 2, 4, 5].map((i) => [i, own(i)])); // e.g. once the creator is gone
   assert.ok(same(await restore(d, undefined, (i) => released.get(i)), blobs), 'k released piece keys are enough for anyone');
 
-  // Host 3 goes. Its piece is made again under a new key: what it kept is of no use to the new host.
+  // The host of piece 3 loses it (which host that is, is chance: they ask the same price). It is made again under a new key: what it kept is of no use to the new host.
   const before = { ...d.pieces[3]!, key: own(3) };
-  await hosts[3]!.storage!.wipe();
+  const holds = (i: number) => hosts.find((h) => h.url === d.pieces[i]!.hosts[0])!;
+  await holds(3).storage!.wipe();
   assert.equal(await agent.check(true), 1);
   assert.equal(await agent.repair(offers, MINT, 'sat'), 1);
   assert.notEqual(d.pieces[3]!.sha256, before.sha256);
   assert.notEqual(own(3), before.key);
-  await hosts[0]!.close();
-  await hosts[1]!.close();
+  await holds(0).close();
+  await holds(1).close();
   assert.ok(same(await agent.restore(), blobs), 'and the repaired piece counts');
 });
 
