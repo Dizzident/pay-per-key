@@ -39,10 +39,16 @@ const seederStats = () => Promise.all(SEEDERS.map((u) => fetch(`${u}/stats`).the
 const ledger = (page: Page) =>
   page.$$eval('.ledger dt', (dts) => Object.fromEntries(dts.map((dt) => [dt.textContent!, dt.nextElementSibling!.textContent!])));
 
+/** Files a seeder served, by hash (unpaid requests get a 402): no file may be paid for twice. */
+const paidFiles: string[] = [];
 async function viewer(busyMirrors: boolean) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   page.on('pageerror', (e) => errors.push(e.message));
   page.on('console', (m) => m.type() === 'error' && !/status of (402|404|451|503)/.test(m.text()) && errors.push(m.text()));
+  page.on('response', (r) => {
+    const file = /:730\d\/([0-9a-f]{64})$/.exec(r.url())?.[1];
+    if (file && r.status() === 200 && r.request().method() === 'GET') paidFiles.push(file);
+  });
   if (busyMirrors) await page.route(SEGMENT, (r) => r.fulfill({ status: 503, headers: { 'X-Reason': 'busy: over capacity', 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'X-Reason' }, body: 'busy' }));
   await page.goto(COMMONS);
   // Direct requests (no OHTTP relay), so the busy-mirror route below sees the segment URLs.
@@ -88,7 +94,11 @@ async function viewer(busyMirrors: boolean) {
   const how = online ? 'with a fresh ecash token' : 'by channel signature';
   const lines = [...log.matchAll(new RegExp(`from seeder [^\\n]*bought for (\\d+) sat ${how}, hash ok`, 'g'))];
   const paidSum = lines.reduce((t, x) => t + Number(x[1]), 0);
-  expect(lines.length === keys, `all ${keys} segments bought from seeders ${how}, each checked against the manifest (${lines.length})`);
+  // The video has three qualities: a switch while a segment is on its way buys that segment again in the new one
+  // (another file; its key is not bought again). So every segment is bought, and no file twice.
+  const bought = new Set([...log.matchAll(new RegExp(`segment (\\d+): [^\\n]*from seeder [^\\n]*bought for \\d+ sat ${how}, hash ok`, 'g'))].map((x) => x[1]));
+  expect(bought.size === keys, `all ${keys} segments bought from seeders ${how}, each checked against the manifest (${lines.length} files)`);
+  expect(paidFiles.length === lines.length && new Set(paidFiles).size === paidFiles.length, `no file paid for twice (${paidFiles.length} paid downloads, ${new Set(paidFiles).size} different files)`);
   const l = await ledger(page);
   expect(parseInt(l['Paid to seeders for bandwidth'] ?? '0') === paidSum && paidSum >= keys, `paid seeders ${l['Paid to seeders for bandwidth']} for ${keys} segments (the log says ${paidSum})`);
   const toCreator = parseInt(l['Paid by you to the creator'] ?? '0');
@@ -99,9 +109,9 @@ async function viewer(busyMirrors: boolean) {
   } else expect(/closed the channel to seeder/.test(log), `the channel to the seeder closed when the video ended: ${log.match(/closed the channel to seeder[^\n]*/)?.[0]}`);
   const after = await seederStats();
   const delta = (k: 'segmentsSold' | 'tokenPayments' | 'channelsOpened') => after.reduce((t, s) => t + (s[k] ?? 0), 0) - before.reduce((t, s) => t + (s[k] ?? 0), 0);
-  expect(delta('segmentsSold') === keys, `the seeders' own counts agree: ${delta('segmentsSold')} segments sold (${after.map((s) => `${s.name}: ${s.segmentsSold}`).join(', ')})`);
+  expect(delta('segmentsSold') === lines.length, `the seeders' own counts agree: ${delta('segmentsSold')} segments sold (${after.map((s) => `${s.name}: ${s.segmentsSold}`).join(', ')})`);
   if (online) {
-    expect(delta('tokenPayments') === keys, `all of them for tokens, redeemed at the mint (${delta('tokenPayments')}; ${after.map((s) => `${s.name}: ${s.tokenPayments}`).join(', ')})`);
+    expect(delta('tokenPayments') === lines.length, `all of them for tokens, redeemed at the mint (${delta('tokenPayments')}; ${after.map((s) => `${s.name}: ${s.tokenPayments}`).join(', ')})`);
     expect(delta('channelsOpened') === 0, `no channel opened to a seeder (${delta('channelsOpened')})`);
   }
   expect(after.some((s) => s.videos.some((v) => v.title.startsWith(TITLE))), 'a seeder holds the video because it was in demand');
