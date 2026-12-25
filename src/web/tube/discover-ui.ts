@@ -8,11 +8,11 @@
  *    relay learns that someone opened one of them, when, and from which
  *    address; not what they watched, follow or search for.
  *  - Search runs on the cached index; a query goes to relays (NIP-50) only
- *    if the viewer asks, once or always.
+ *    if the viewer asks, once or always. Results' previews are fetched only
+ *    if the viewer asks: a mirror would see which videos the words found.
  *  - With "Search the whole index" on (full-search.ts), search runs on the
  *    index downloaded to this device, and a search makes no request that
- *    depends on its words: results' previews are not fetched by themselves (a
- *    mirror would see which videos the words found), and "Send searches to
+ *    depends on its words, and "Send searches to
  *    relays too" is set aside.
  *  - Following a list, the watch history and the choices below stay in this
  *    browser (local-state.ts). Nothing reports views or clicks.
@@ -360,7 +360,7 @@ export function discovery(ctx: DiscoverContext) {
       const more = list.filter((e) => !have.has(e.v.address));
       index.add(more.map((e) => e.v));
       state.saveIndex(index.toJSON());
-      extra.replaceChildren(h('h3', {}, `From relays (they saw “${q}”)`), ctx.relayErrors(errors) ?? '', more.length ? h('div', { class: 'grid' }, more.map((e) => ctx.card(e))) : h('p', { class: 'muted' }, 'Nothing more.'));
+      extra.replaceChildren(h('h3', {}, `From relays (they saw “${q}”)`), ctx.relayErrors(errors) ?? '', more.length ? withoutPreviews(more) : h('p', { class: 'muted' }, 'Nothing more.'));
     };
     const ask = h('button', { class: 'secondary' }, 'Also ask the relays');
     ask.onclick = () => void askRelays();
@@ -374,7 +374,7 @@ export function discovery(ctx: DiscoverContext) {
         state.searchRelays && !quiet ? '' : ask,
         state.searchRelays && !quiet ? '' : h('span', { class: 'muted' }, ' (they will see what you searched for)'),
       ),
-      entries.length ? (quiet ? withoutPreviews(entries) : h('div', { class: 'grid' }, entries.map((e) => ctx.card(e)))) : h('p', { class: 'muted' }, 'Nothing matched on this device.'),
+      entries.length ? withoutPreviews(entries) : h('p', { class: 'muted' }, 'Nothing matched on this device.'),
       extra,
     );
     if (state.searchRelays && !quiet) await askRelays();

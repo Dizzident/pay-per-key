@@ -9,11 +9,13 @@
  *   whose index it is;
  * - with no index to search, it falls back to the listings cached here, says
  *   why, and still sends nothing that depends on the words;
- * - with the setting off, the page is as it was.
+ * - with the setting off, the listings cached here are searched as before, and
+ *   previews still wait for the viewer's click.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { discovery, type DiscoverContext } from '../src/web/tube/discover-ui.ts';
+import { parseVideo, type VideoInfo } from '../src/tube/nostr.ts';
 import { buildIndex, indexEvent, manifestBytes } from '../src/tube/dsearch/index.ts';
 import type { EngineHit, HeldRecord } from '../src/web/tube/full-search.ts';
 import { catalogue } from './lib/dsearch-fixture.ts';
@@ -31,7 +33,7 @@ const h = ((tag: string, attrs: Record<string, unknown> = {}, ...kids: unknown[]
 }) as unknown as DiscoverContext['h'];
 const text = (x: unknown): string => (typeof x === 'string' || typeof x === 'number' ? String(x) : Array.isArray(x) ? x.map(text).join('') : x && typeof x === 'object' && 'kids' in x ? text((x as El).kids) : '');
 
-function page(full: { search: (q: string) => Promise<{ hits: EngineHit[]; from: HeldRecord } | { why: string } | undefined>; on: boolean }, stored: Record<string, string> = {}, policy: Partial<DiscoverContext['site']> = {}) {
+function page(full: { search: (q: string) => Promise<{ hits: EngineHit[]; from: HeldRecord } | { why: string } | undefined>; on: boolean }, stored: Record<string, string> = {}, policy: Partial<DiscoverContext['site']> = {}, found: { v: VideoInfo; seenOn: string[] }[] = []) {
   const kv = new Map(Object.entries(stored));
   (globalThis as { localStorage?: unknown }).localStorage = { getItem: (k: string) => kv.get(k) ?? null, setItem: (k: string, v: string) => void kv.set(k, v), removeItem: (k: string) => void kv.delete(k) };
   const asked: string[] = [];
@@ -46,7 +48,7 @@ function page(full: { search: (q: string) => Promise<{ hits: EngineHit[]; from: 
     enabledRelays: () => ['ws://a'], relayName: (u) => u, subs: new Set(),
     site: { name: 'Site', tagline: '', accent: '', pubkey: '0'.repeat(64), topics: {}, creators: { mode: 'open' }, ...policy } as DiscoverContext['site'],
     remember: () => undefined, nameOf: (p) => p.slice(0, 4),
-    relaySearch: async (q) => (asked.push(`relay search: ${q}`), { list: [], errors: new Map() }),
+    relaySearch: async (q) => (asked.push(`relay search: ${q}`), { list: found, errors: new Map() }),
     full,
   });
   return { d, asked, cards, shown: () => shown };
@@ -92,14 +94,16 @@ describe('the search page with the downloaded index', () => {
     assert.ok(!asked.flat().some((a) => /zzsecretword|fractal/.test(a)));
   });
 
-  it('off: the page is as it was (cached listings, previews, and relays only if the viewer chose)', async () => {
+  it('off: cached listings, and relays only if the viewer chose; previews are still not fetched by themselves (a mirror would see which videos the words found)', async () => {
     const index = { 'tube:index': JSON.stringify({ v: 1, completeAt: Date.now(), events: cat.videos.map((v) => v.event), names: {} }) };
     const p = page({ on: false, search: async () => undefined }, index);
     await p.d.search('fractal');
     assert.deepEqual(p.asked, []);
-    assert.ok(p.cards.length > 0 && p.cards.every((c) => c.preview));
-    const r = page({ on: false, search: async () => undefined }, { ...index, 'tube:search-relays': '1' });
-    await r.d.search('fractal');
-    assert.deepEqual(r.asked, ['relay search: fractal']);
+    assert.ok(p.cards.length > 0);
+    assert.deepEqual(p.cards.filter((c) => c.preview), [], 'previews fetched by themselves');
+    const r = page({ on: false, search: async () => undefined }, { ...index, 'tube:search-relays': '1' }, {}, [{ v: parseVideo(hit(5).e)!, seenOn: ['ws://a'] }]);
+    await r.d.search('zzsecretword');
+    assert.deepEqual(r.asked, ['relay search: zzsecretword']);
+    assert.deepEqual(r.cards.map((c) => c.preview), [false], 'what the relays found too: they saw the words, the mirrors need not');
   });
 });

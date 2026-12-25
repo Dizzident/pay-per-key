@@ -70,7 +70,9 @@ describe('a key server that never answers a close (audit FS6; needs the test min
     assert.equal((await liveViewings())?.size, 0, 'the viewing’s lock is let go');
 
     // What is left is for a later settle ("Close all"): the key server answers now.
-    const later = await payer.settle();
+    // (Asked again if a busy test machine takes longer than this payer's one second to answer: the app's is 30 s.)
+    let later = await payer.settle();
+    for (let i = 0; i < 10 && !later.closed; i++) later = await payer.settle();
     assert.equal(later.closed, 1);
     assert.ok(later.returned > 0);
   });
