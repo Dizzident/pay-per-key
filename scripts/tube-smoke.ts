@@ -85,10 +85,11 @@ await page.screenshot({ path: `${shots}/tube-watch.png`, fullPage: true });
 
 await page.fill('.comment-form textarea', 'Found this even though one relay dropped you. Paid 5 sat, no account.');
 await page.click('.comment-form button');
-await page.waitForFunction(() => /saved|refused/.test(document.querySelector('.post-result')?.textContent ?? ''));
+// (A post goes on each relay's next poll slot, 15 s apart, and its gateway holds it a while: review-dec F4.)
+await page.waitForFunction(() => /Relay [AB]: /.test(document.querySelector('.post-result')?.textContent ?? ''), null, { timeout: 90_000 });
 await page.waitForFunction(() => document.querySelector('.comment-list')?.textContent?.includes('(you)'), null, { timeout: 5000 }).catch(() => {});
 const saved = await page.locator('.post-result').innerText();
-expect(/Relay A: saved/.test(saved) && /Relay B: saved/.test(saved), `comment stored on both relays (${saved})`);
+expect(/Relay A: (saved|held)/.test(saved) && /Relay B: (saved|held)/.test(saved), `comment taken for both relays (${saved})`);
 expect((await page.locator('.comment-list').innerText()).includes('(you)'), 'comment appears, marked as yours');
 
 await page.click('.channel-row .subscribe');

@@ -233,9 +233,17 @@ async function watch(page: Page, title: string) {
 
   // A crash (no pagehide) leaves the channel. The next visit does NOT take it back by itself
   // (that would link the viewing to this visit, GAPS V2); the viewer can, knowingly.
+  // (Topped up first: with the change of the viewings above still to come back, the wallet is short of a whole channel,
+  // and would pay per key: amounts (c).)
+  await page.goto(`${COMMONS}#/network`);
+  const beforeTopUp = await balanceOf(page);
+  await page.click('#topup');
+  await page.waitForFunction((b) => parseInt(document.querySelector('#balance')?.textContent ?? '0') > b, beforeTopUp, { timeout: 30_000 });
   await page.goto(COMMONS);
   await page.waitForSelector('.grid .card');
   await playSome(page);
+  const openAtCrash = (await channelsIn(page)).filter((c) => c.state === 'open').length;
+  expect(openAtCrash === 1, `a channel is open as the page is about to crash (${openAtCrash})`);
   const beforeCrash = await balanceOf(page);
   const storage = await page.evaluate(() => JSON.stringify(localStorage));
   // Page.crash never answers (the page is gone): fire it and wait for the crash event instead.
