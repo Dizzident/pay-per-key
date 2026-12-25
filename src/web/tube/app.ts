@@ -49,7 +49,7 @@ import { networkPrivacyPanel, setupNetworkPrivacy, type OhttpConfig } from '../n
 import { relayPools } from './nostr-reads.ts';
 import { NOSTR_POLL_MS, pageAuthors, postTooLarge } from '../../tube/nostr-ohttp.ts';
 import { Drafts, KEPT_TEXT, askBeforeClosing, postOutcome, waitingText } from './post-status.ts';
-import { readComments } from './comment-reads.ts';
+import { olderThan, readComments } from './comment-reads.ts';
 import { GiveAway, checkLaterOff, checksPossible, scheduleChecks } from '../give-away.ts';
 import { ViewingActivity } from '../viewing-activity.ts';
 
@@ -1366,7 +1366,7 @@ async function loadComments(v: VideoInfo, box: HTMLElement) {
   // only when asked for here, as reading on by itself would show how many comments the video has.
   older.onclick = async () => {
     older.disabled = true;
-    const r = await readComments(pool, { ...filter(), until: Math.min(...loaded.map((e) => e.created_at)) }, (e) => identities.accepts(e), loaded);
+    const r = await readComments(pool, olderThan(filter(), loaded), (e) => identities.accepts(e), loaded);
     loaded = [...loaded, ...r.comments];
     older.hidden = !r.more || !r.comments.length;
     older.disabled = false;

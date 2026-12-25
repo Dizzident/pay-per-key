@@ -17,6 +17,7 @@
 import { RelayPool } from '../../tube/nostr.ts';
 import { NOSTR_REQUEST_BYTES, ObliviousRelayPool, relayHttpUrl, type ObliviousOptions } from '../../tube/nostr-ohttp.ts';
 import type { NetworkPrivacy } from '../network-privacy.ts';
+import { workerChecker } from './check-client.ts';
 
 const originOf = (u: string) => {
   try {
@@ -26,10 +27,11 @@ const originOf = (u: string) => {
   }
 };
 
-export function relayPools(np: NetworkPrivacy, o: Pick<ObliviousOptions, 'pollMs' | 'hold' | 'onSent'> = {}): (urls: string[]) => RelayPool {
+export function relayPools(np: NetworkPrivacy, o: Pick<ObliviousOptions, 'pollMs' | 'hold' | 'onSent' | 'check'> = {}): (urls: string[]) => RelayPool {
   const client = np.client;
   if (!client || np.mode === 'off') return (urls) => new RelayPool(urls);
   const mode = np.mode;
+  const check = o.check ?? workerChecker();
   return (urls) =>
     new ObliviousRelayPool(urls, {
       pollMs: o.pollMs,
@@ -37,6 +39,7 @@ export function relayPools(np: NetworkPrivacy, o: Pick<ObliviousOptions, 'pollMs
       onSent: o.onSent,
       fetch: (url, init) => client.fetch(url, init),
       idle: () => client.idle(),
+      check,
       route: async (relay) => {
         // As any other server: a pinned gateway key, checked against the OHTTP relay's shared cache (key consistency);
         // in Preferred mode, else the key the OHTTP relay hands out. Either way padded to the one request size

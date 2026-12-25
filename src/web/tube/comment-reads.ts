@@ -27,6 +27,9 @@ export interface CommentsRead {
   profiles: NostrEvent[];
 }
 
+/** The filter for comments older than those shown; with none shown (the first read timed out, say), the newest again. */
+export const olderThan = (filter: Filter, shown: NostrEvent[]): Filter => (shown.length ? { ...filter, until: Math.min(...shown.map((e) => e.created_at)) } : filter);
+
 /** One read of comments (`shown`: those already on the page, when reading older ones), and their authors' profiles. */
 export async function readComments(pool: Pick<RelayPool, 'query'>, filter: Filter, accepts: (ev: NostrEvent) => boolean, shown: NostrEvent[] = []): Promise<CommentsRead> {
   let lookup: Promise<NostrEvent[]> = Promise.resolve([]);

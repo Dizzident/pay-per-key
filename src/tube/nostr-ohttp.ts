@@ -287,6 +287,13 @@ export interface ObliviousOptions {
    * (OhttpClient.idle): checks wait for it (CHECK_SLICE_MS).
    */
   idle?: () => Promise<void> | undefined;
+  /**
+   * Checks events off this thread (checkedEvent for each, in order; the
+   * app's is a Web Worker, web/tube/check-client.ts). Without it, or if it
+   * rejects, they are checked here, in slices, when the pool is quiet; but
+   * not for ever, and a slice then can delay a request by a few ms.
+   */
+  check?: (events: unknown[]) => Promise<(NostrEvent | undefined)[]>;
   /** How each relay is reached (default: through the OHTTP relay). */
   route?: (relay: string) => Promise<RelayRoute>;
   /** Told how each relay is reached, each time it is used. */
@@ -659,8 +666,23 @@ export class ObliviousRelayPool extends RelayPool {
   private checked(x: unknown): NostrEvent | undefined {
     const id = x && typeof x === 'object' ? (x as { id?: unknown }).id : undefined;
     const known = typeof id === 'string' ? this.verified.get(id) : undefined;
-    if (known) return known;
-    const ev = checkedEvent(x);
+    return known ?? this.keep(checkedEvent(x));
+  }
+
+  /** Events checked off this thread (ObliviousOptions.check), as `checked` would have them; undefined if they cannot be. */
+  private async checkedAway(events: unknown[]): Promise<(NostrEvent | undefined)[] | undefined> {
+    if (!this.o.check) return undefined;
+    const known = events.map((x) => this.verified.get(String((x as { id?: unknown } | null)?.id)));
+    const rest = events.filter((_, i) => !known[i]);
+    if (!rest.length) return known;
+    const got = await this.o.check(rest).catch(() => undefined);
+    if (got?.length !== rest.length) return undefined;
+    let k = 0;
+    return known.map((ev) => ev ?? this.keep(got[k++]));
+  }
+
+  /** Kept, if it checked, so as not to be checked again. */
+  private keep(ev: NostrEvent | undefined): NostrEvent | undefined {
     if (ev) {
       if (this.verified.size >= VERIFIED_KEPT) this.verified.delete(this.verified.keys().next().value!);
       this.verified.set(ev.id, ev);
@@ -714,12 +736,13 @@ export class ObliviousRelayPool extends RelayPool {
         continue;
       }
       answered++;
-      for (const x of a.value.events) {
+      const away = await this.checkedAway(a.value.events);
+      for (const [i, x] of a.value.events.entries()) {
         if (performance.now() >= slice) {
           await this.quiet(until);
           slice = performance.now() + CHECK_SLICE_MS;
         }
-        const ev = this.checked(x);
+        const ev = away ? away[i] : this.checked(x);
         // (NIP-50 search is applied after merging, as RelayPool does: relays that ignore it return everything.)
         if (!ev || events.has(ev.id) || !filters.some((f) => matchFilter({ ...f, search: undefined }, ev))) continue;
         events.set(ev.id, ev);
