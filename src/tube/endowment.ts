@@ -557,6 +557,7 @@ export interface EndowOptions {
 
 /** The terms and every payment an endowment would lock, with each host's endowment key (asked of the host). */
 export async function planEndowment(o: Omit<EndowOptions, 'funder'>): Promise<{ terms: EndowmentTerms; specs: SlotSpec[]; record: EndowmentRecord; budget: EndowmentBudget }> {
+  if (o.descriptor.unique) throw new Error('auditors could not rebuild this backup’s pieces (each is encrypted under a key of its own): back it up with plain pieces to endow it');
   const fee = o.wallet.getKeyset().fee;
   const infos = await Promise.all(
     o.pieces.map(async (p) => {

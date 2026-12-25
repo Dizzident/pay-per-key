@@ -49,7 +49,7 @@ test('endowed backup: hosts paid with the creator gone; auditors catch a cheat a
   const creator = await ViewerWallet.open(MINT);
   await creator.topUp(200);
   const offers = (await pool.query([{ kinds: [KIND.storageOffer] }])).events.map(parseStorageOffer).filter((x) => !!x);
-  const agent = await BackupAgent.create({ blobs, manifestSha256: sha(blobs[0]!), title: 'Endowed', k: 2, n: 3, offers, mint: MINT, unit: 'sat', payer: await ChannelPayer.load(creator) });
+  const agent = await BackupAgent.create({ blobs, manifestSha256: sha(blobs[0]!), title: 'Endowed', plain: true, k: 2, n: 3, offers, mint: MINT, unit: 'sat', payer: await ChannelPayer.load(creator) });
   const holders = agent.report.pieces.map((p) => hosts.find((h) => h.url === p.host)!);
   const spares = hosts.filter((h) => !holders.includes(h));
   assert.equal(spares.length, 2);

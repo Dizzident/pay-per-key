@@ -9,6 +9,7 @@ import { curvePrice, type SupplyCurve } from '../lib/market.ts';
 import { deserializeProofs, OutputData, serializeProofs, type Proof, type SerializedOutputData, type Wallet } from '@cashu/cashu-ts';
 import { acceptSlots, claimOutputs, claimSlot, restoreClaim, slotLocktime, slotState, type EndowmentTerms } from '../lib/endowment.ts';
 import { newSecpKey, secpPublicKey } from '../lib/locked.ts';
+import { checkVoucher, voucherId } from '../lib/voucher.ts';
 
 export interface StorageOptions {
   dir: string;
@@ -25,7 +26,11 @@ export interface StorageOptions {
   capacityBytes?: number;
   /** One paid period: the owner proves-then-pays once per period. */
   periodSec: number;
-  /** Unpaid this long past a period, a piece is deleted. Default: one period. */
+  /**
+   * Unpaid this long past a period it was paid for, a piece is deleted.
+   * Default: 30 days, so that a creator can be ill or offline. A piece nobody
+   * has paid for yet gets one period at most.
+   */
   graceSec?: number;
   /** Largest piece accepted. */
   maxBytes?: number;
@@ -65,6 +70,8 @@ interface Contract {
   earned: number;
   challenges: number;
   lastHeader?: string;
+  /** Vouchers handed in: being claimed (with the claim's outputs), or claimed at `done` (ms). */
+  vouchers?: Record<string, { outputs?: SerializedOutputData[]; done?: number }>;
   /** Endowments paying for this piece, by endowment id. */
   endowments?: Record<string, { terms: EndowmentTerms; slots: HeldSlot[] }>;
 }
@@ -108,7 +115,8 @@ export async function startStorage(o: StorageOptions) {
   const endowKey = endowSk && secpPublicKey(endowSk);
   /** Paid up to (unix seconds): the last locktime of the endowment slots still held. */
   const paidUntil = (c: Contract) => Math.max(0, ...Object.values(c.endowments ?? {}).flatMap((e) => e.slots.map((x) => x.locktime)));
-  const grace = (o.graceSec ?? o.periodSec) * 1000;
+  const grace = (o.graceSec ?? Math.max(o.periodSec, 30 * 86_400)) * 1000;
+  const graceFor = (c: Contract) => (c.periodsPaid ? grace : Math.min(grace, o.periodSec * 1000));
   const maxBytes = o.maxBytes ?? 512 * 1024 * 1024;
   const save = () => writeFile(stateFile, JSON.stringify([...contracts.values()]));
   const capacity = o.capacityBytes ?? 16 * maxBytes;
@@ -138,7 +146,7 @@ export async function startStorage(o: StorageOptions) {
       send(200, JSON.stringify({ pricePerGBMonth: listPrice(), floor: curve.floor, ceiling: curve.ceiling, utilisation: stats.bytes / capacity, capacityBytes: capacity, unit: o.unit, mint: o.mintUrl, periodSec: o.periodSec, graceSec: grace / 1000, maxBytes, chunkSize: CHUNK, minimumPerPeriod: 1, channels: '/channel/info', ...(endowKey && { endowKey }) }), json);
       return true;
     }
-    const m = /^\/storage\/([0-9a-f]{64})(\/challenge|\/pay|\/status|\/endow)?$/.exec(path);
+    const m = /^\/storage\/([0-9a-f]{64})(\/challenge|\/pay|\/voucher|\/status|\/endow)?$/.exec(path);
     if (!m) return false;
     const sha = m[1]!;
     const c = contracts.get(sha);
@@ -191,6 +199,21 @@ export async function startStorage(o: StorageOptions) {
     }
     if (m[2] === '/endow' && req.method === 'POST') {
       send(...(await endow(c, await readBody(req, 8 << 20))));
+      return true;
+    }
+    if (m[2] === '/voucher' && req.method === 'POST') {
+      let proofs: Proof[];
+      try {
+        proofs = deserializeProofs((JSON.parse(await readBody(req)) as { proofs: string[] }).proofs);
+      } catch {
+        send(400, 'expected {"proofs": [...]}');
+        return true;
+      }
+      // (Two checkers may hand in the same one at once.)
+      const id = `${sha}:${proofs.map((p) => p.secret).sort().join()}`;
+      const turn = claims.get(id) ?? takeVoucher(c, proofs).finally(() => claims.delete(id));
+      claims.set(id, turn);
+      send(...(await turn));
       return true;
     }
     const bytes = m[2] === '/status' || m[2] === '/pay' ? undefined : await load(sha);
@@ -267,6 +290,60 @@ export async function startStorage(o: StorageOptions) {
   function registerBid(id: string, price: number, pieceBytes: number, validUntil: number) {
     for (const [k, b] of bids) if (b.validUntil < Date.now() / 1000) bids.delete(k);
     bids.set(id, { price, maxBytes: pieceBytes, validUntil });
+  }
+
+  const claims = new Map<string, Promise<[number, string]>>();
+  /**
+   * A period's pay as a voucher (lib/voucher.ts), from the creator or a
+   * checker of theirs: claimed at once. The same voucher twice is one
+   * period, answered alike.
+   */
+  async function takeVoucher(c: Contract, proofs: Proof[]): Promise<[number, string]> {
+    if (!o.endowment || !endowKey || !endowSk) return [404, 'this host takes no vouchers'];
+    const { wallet, deposit } = o.endowment;
+    const seen = (c.vouchers ??= {});
+    const id = voucherId(proofs);
+    if (!seen[id]?.done) {
+      try {
+        const why = checkVoucher(proofs, endowKey);
+        if (why) return [400, why];
+        const net = proofs.reduce((t, p) => t + p.amount.toNumber(), 0) - wallet.getFeesForProofs(proofs).toNumber();
+        if (net < c.price) return [402, `worth ${net}, and a period is ${c.price} ${o.unit}`];
+      } catch {
+        return [400, 'not proofs of this mint'];
+      }
+      // Kept before the claim, so that a lost answer can be fetched again (and that money is ours, whoever asks).
+      const v = (seen[id] ??= {});
+      v.outputs ??= claimOutputs(wallet, proofs).map((d) => OutputData.serialize(d));
+      await save();
+      let got: Proof[] | undefined;
+      try {
+        got = await claimSlot(wallet, proofs, endowSk, v.outputs.map((d) => OutputData.deserialize(d)));
+      } catch (err) {
+        got = await restoreClaim(wallet, v.outputs).catch(() => undefined);
+        if (!got) {
+          const state = await slotState(wallet, proofs).catch(() => 'unknown');
+          o.log(`could not claim a voucher for piece ${c.sha256.slice(0, 8)}: ${(err as Error).message}`);
+          if (state === 'unknown') return [503, 'the mint does not answer: try again'];
+          delete seen[id];
+          await save();
+          return [400, state === 'unspent' ? 'the mint refused it' : 'already spent'];
+        }
+      }
+      await deposit(got);
+      const net = got.reduce((t, p) => t + p.amount.toNumber(), 0);
+      const at = Date.now();
+      seen[id] = { done: at };
+      // (Forgotten after a year: long past any voucher's locktime.)
+      for (const [k, x] of Object.entries(seen)) if (x.done && at - x.done > 366 * 86_400_000) delete seen[k];
+      c.periodsPaid++;
+      c.earned += net;
+      c.lastPaid = at;
+      stats.periodsPaid++;
+      stats.earned += net;
+      await save();
+    }
+    return [200, JSON.stringify({ periodsPaid: c.periodsPaid })];
   }
 
   /**
@@ -363,7 +440,7 @@ export async function startStorage(o: StorageOptions) {
   async function tick() {
     await claimDue();
     for (const c of [...contracts.values()]) {
-      if (Date.now() - Math.max(c.lastPaid, paidUntil(c) * 1000) > o.periodSec * 1000 + grace) {
+      if (Date.now() - Math.max(c.lastPaid, paidUntil(c) * 1000) > o.periodSec * 1000 + graceFor(c)) {
         stats.droppedUnpaid++;
         await drop(c, 'unpaid');
       }

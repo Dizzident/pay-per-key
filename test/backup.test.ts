@@ -12,13 +12,14 @@ import { newSecpKey } from '../src/lib/locked.ts';
 import { KIND, RelayPool, parseStorageOffer, pubkeyOf } from '../src/tube/nostr.ts';
 import { startRelay } from '../src/tube/relay.ts';
 import { startSeeder } from '../src/tube/seeder.ts';
-import { BackupAgent, backupEvent, parseBackup, restore } from '../src/tube/backup.ts';
+import { BackupAgent, backupEvent, keysFrom, parseBackup, releasable, restore } from '../src/tube/backup.ts';
+import { backupSecret } from '../src/lib/piece-keys.ts';
 
 const MINT = 'http://127.0.0.1:3338';
 const newSk = () => bytesToHex(generateSecretKey());
 const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 
-test('backups: pieces on paid hosts, checked each period, repaired, restored by anyone', async (t) => {
+test('backups: pieces on paid hosts, checked each period, repaired, restored by their creator', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'ppk-backup-'));
   const relay = await startRelay({ name: 'R' });
   const pool = new RelayPool([relay.url]);
@@ -41,14 +42,16 @@ test('backups: pieces on paid hosts, checked each period, repaired, restored by 
   // The "video": a manifest and three encrypted segments (random bytes stand in).
   const blobs = [randomBytes(2_000), randomBytes(150_000), randomBytes(150_000), randomBytes(90_001)].map((b) => new Uint8Array(b));
   const creatorSk = newSk();
+  const secret = backupSecret(creatorSk);
   const wallet = await ViewerWallet.open(MINT);
   await wallet.topUp(300); // six channels, each funding a day of periods
   const payer = await ChannelPayer.load(wallet);
   const offers = (await pool.query([{ kinds: [KIND.storageOffer] }])).events.map(parseStorageOffer).filter((x) => !!x);
   assert.equal(offers.length, 8, 'every host announced a storage offer');
-  const publish = async (d: Parameters<typeof backupEvent>[0]) => void (await pool.publish(backupEvent(d, creatorSk)));
+  const publish = async (d: Parameters<typeof backupEvent>[0]) => void (await pool.publish(backupEvent(d, creatorSk, secret)));
 
-  const agent = await BackupAgent.create({ blobs, manifestSha256: sha(blobs[0]!), title: 'Test video', k: 4, n: 6, offers, mint: MINT, unit: 'sat', payer, publish, samples: 16 });
+
+  const agent = await BackupAgent.create({ blobs, manifestSha256: sha(blobs[0]!), title: 'Test video', secret, k: 4, n: 6, offers, mint: MINT, unit: 'sat', payer, publish, samples: 16 });
   const holders = () => hosts.filter((h) => (h.storage?.pieces().length ?? 0) > 0);
   assert.equal(holders().length, 6, 'six pieces on six different hosts');
   assert.deepEqual(
@@ -86,12 +89,16 @@ test('backups: pieces on paid hosts, checked each period, repaired, restored by 
   assert.equal(await agent.check(true), 2);
   assert.equal(await agent.repair(offers, MINT, 'sat'), 0, 'no unused host left to repair onto');
 
-  // Anyone with the relay can restore it from the creator's public record alone.
+  // The creator, with nothing left but their key, restores it from the record on the relays.
   const ev = (await pool.query([{ kinds: [KIND.backup], authors: [pubkeyOf(creatorSk)] }])).events[0]!;
-  const d = parseBackup(ev)!;
+  assert.ok(!JSON.stringify(ev).includes(sha(blobs[0]!)) && !JSON.stringify(ev).includes('Test video'), 'the relays are not told which video it is');
+  assert.equal(parseBackup(ev), undefined, 'nor can anyone else read the record');
+  const d = parseBackup(ev, backupSecret(creatorSk))!;
   assert.equal(d.title, 'Test video');
-  const back = await restore(d);
+  const back = await restore(d, undefined, keysFrom(d, backupSecret(creatorSk)));
   for (const b of blobs) assert.deepEqual(back.get(sha(b)), b, 'every blob restored byte for byte');
+  await assert.rejects(restore(d), /piece keys/, 'the record alone, without the keys, is not enough');
+  assert.equal((await restore(releasable(d, secret))).size, blobs.length, 'once the creator releases the piece keys, anyone can');
 
   // Settling the creator's channels pays the hosts.
   await payer.settle();

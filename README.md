@@ -30,8 +30,9 @@ Read [docs/CONCEPT.md](docs/CONCEPT.md) for the idea, [docs/FINDINGS.md](docs/FI
   See [docs/SEEDING.md](docs/SEEDING.md), which also maps the other roles that can be paid.
 - **Creators can pay to keep videos nobody is watching (experimental: keep your own copy; not safe as the only one yet):**
   - the video is stored as erasure-coded pieces with different hosts, each paid per period only after proving by random chunk checks that it still holds its piece;
-  - failed pieces are rebuilt onto new hosts, and anyone can restore the video from the creator's signed record;
-  - a calculator prices it against what the video is worth; its odds and costs are too good and are being corrected (six hosts really cost about 77¢ a year for an hour of video today, and lose about 1 backup in 77 a year if hosts are independent).
+  - each piece is encrypted under a key of its own, so hosts cannot share or fetch one instead of storing it;
+  - failed pieces are rebuilt onto new hosts from the creator's own copy; the creator can restore everything with their key alone, others once the piece keys are released;
+  - a calculator prices it against what the video is worth; six hosts cost about 77¢ a year for an hour of video today, most of it fees.
 
   See [docs/BACKUPS.md](docs/BACKUPS.md).
 - **Your money stays in your wallet:** a separate-origin wallet with a 12-word backup gives sites only the allowances you approve. See [docs/WALLET.md](docs/WALLET.md).

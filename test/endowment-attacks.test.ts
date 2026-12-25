@@ -43,7 +43,7 @@ async function setup(t: { after: (f: () => Promise<void>) => void }, hosts: { re
   await creator.topUp(400);
   const blobs = [2_000, 60_000, 50_001].map((n) => new Uint8Array(randomBytes(n)));
   const agent = await BackupAgent.create({
-    blobs, manifestSha256: sha256(blobs[0]!), title: 'Endowed', k: 2, n: 3, mint: MINT, unit: 'sat', payer: await ChannelPayer.load(creator),
+    blobs, manifestSha256: sha256(blobs[0]!), title: 'Endowed', plain: true, k: 2, n: 3, mint: MINT, unit: 'sat', payer: await ChannelPayer.load(creator),
     offers: hosts.map((h, i) => offerFor(h.real, h.url, MINT, 10 + i, periodSec)),
   });
   const keys = [newSecpKey(), newSecpKey(), newSecpKey()];

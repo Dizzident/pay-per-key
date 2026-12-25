@@ -36,7 +36,8 @@
     "tube:backup": "tsx src/cli/tube-backup.ts",
     "tube:curate": "tsx src/cli/tube-curate.ts",
     "tube:rotate": "tsx src/cli/tube-rotate.ts",
-    "tube:auditor": "tsx src/cli/tube-auditor.ts"
+    "tube:auditor": "tsx src/cli/tube-auditor.ts",
+    "tube:checker": "tsx src/cli/tube-checker.ts"
   },
   "dependencies": {
     "@cashu/cashu-ts": "^4.15.0",

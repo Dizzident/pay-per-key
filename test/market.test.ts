@@ -13,7 +13,7 @@ import { newSecpKey } from '../src/lib/locked.ts';
 import { KIND, RelayPool, parseStorageOffer } from '../src/tube/nostr.ts';
 import { startRelay } from '../src/tube/relay.ts';
 import { startSeeder } from '../src/tube/seeder.ts';
-import { BackupAgent, requestBids } from '../src/tube/backup.ts';
+import { BackupAgent, pieceBytesFor, requestBids } from '../src/tube/backup.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
 
@@ -76,7 +76,7 @@ test('storage market: bids, prices that follow utilisation, reputation, moving t
 
   const blobs = [randomBytes(2_000), randomBytes(1_500_000), randomBytes(1_500_000), randomBytes(998_000)].map((b) => new Uint8Array(b));
   const total = blobs.reduce((s, b) => s + b.length, 0);
-  const pieceBytes = Math.ceil(total / 4);
+  const pieceBytes = pieceBytesFor(total, 4);
   const wallet = await ViewerWallet.open(MINT);
   await wallet.topUp(2000);
   const payer = await ChannelPayer.load(wallet);

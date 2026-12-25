@@ -54,7 +54,7 @@ async function run(mint: string, unit: string, price: number, balance: number) {
   await creator.topUp(balance);
   const blobs = [new Uint8Array(randomBytes(PIECE * 4))];
   const agent = await BackupAgent.create({
-    blobs, manifestSha256: createHash('sha256').update(blobs[0]!).digest('hex'), title: 'Units', k: 4, n: 6, mint, unit, payer: await ChannelPayer.load(creator),
+    blobs, manifestSha256: createHash('sha256').update(blobs[0]!).digest('hex'), title: 'Units', plain: true, k: 4, n: 6, mint, unit, payer: await ChannelPayer.load(creator),
     offers: hosts.map(({ h, sk }) => ({ host: pubkeyOf(sk), url: h.url, pricePerGBMonth: perGBMonth, unit, mint, periodSec: PERIOD, maxBytes: 1 << 29 })),
   });
   const wallet = new Wallet(mint, { unit });

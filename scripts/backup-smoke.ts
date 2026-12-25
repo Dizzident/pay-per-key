@@ -5,11 +5,13 @@
  *   2. Half of one host's piece is damaged on disk and another's deleted: the next
  *      check catches both, does not pay them, and rebuilds the pieces on the
  *      two spare hosts.
- *   3. The video is restored from the public record alone, and every blob
- *      matches what the mirror serves.
+ *   3. The video is restored with the creator's key and the relays alone, and
+ *      every blob matches what the mirror serves. The creator's own copy is
+ *      there. A stranger can restore it once the creator releases the keys.
+ *   3b. The creator leaves it to a checker, which pays the hosts, and comes back.
  *   4. In a browser: the network page lists the storage hosts, and the
  *      publish page's calculator prices a backup from their live offers.
- * Usage: tsx scripts/backup-smoke.ts [browserPath]
+ * Usage: tsx scripts/backup-smoke.ts [browserPath] [portOffset]
  */
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -17,13 +19,16 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
+import { startChecker } from '../src/tube/checker.ts';
 
 const run = promisify(execFile);
 const exe = process.argv[2] ?? '/usr/bin/brave';
+/** The demo's --port-offset, if it has one. */
+const OFFSET = Number(process.argv[3] ?? 0);
 const ROOT = 'out/tube';
 const NAME = 'Kit Fox';
 const TITLE = 'Classic test card';
-const HOSTS = Array.from({ length: 8 }, (_, i) => ({ url: `http://127.0.0.1:${7301 + i}`, dir: join(ROOT, 'seeders', `seeder-${i + 1}`, 'blobs', 'storage', 'pieces') }));
+const HOSTS = Array.from({ length: 8 }, (_, i) => ({ url: `http://127.0.0.1:${7301 + OFFSET + i}`, dir: join(ROOT, 'seeders', `seeder-${i + 1}`, 'blobs', 'storage', 'pieces') }));
 let failures = 0;
 const expect = (ok: boolean, what: string) => {
   console.log(`${ok ? '✔' : '✖'} ${what}`);
@@ -58,18 +63,35 @@ const out2 = await backup();
 console.log(out2.trim().split('\n').map((l) => `    ${l}`).join('\n'));
 expect(out2.includes(`${bad!.url} lost: failed the chunk check`), `the damaged piece is caught (${bad!.url})`);
 expect(out2.includes(`${gone!.url} lost: says it no longer has the piece`), `the deleted piece is reported missing by its host (${gone!.url})`);
-expect((out2.match(/rebuilt piece \d from 4 others/g) ?? []).length === 2, 'both rebuilt from four others onto new hosts');
+expect((out2.match(/rebuilt piece \d and moved it/g) ?? []).length === 2, 'both rebuilt from the creator’s own copy onto new hosts');
 const last = out2.trim().split('\n').filter((l) => /^ {2}piece/.test(l));
 expect(last.length === 6 && last.every((l) => / ok,/.test(l)) && !last.some((l) => l.includes(bad!.url) || l.includes(gone!.url)), 'six good pieces again, none on the two failed hosts');
 
-// ---- 3. Restore from the public record
+// ---- 3. Restore
 const dir = await mkdtemp(join(tmpdir(), 'ppk-restore-'));
 const out3 = await backup('--restore', '--out', dir);
 expect(/every one matching its hash/.test(out3), 'restored from the record on the relays');
 const files = await readdir(dir);
-const same = await Promise.all(files.map(async (f) => (await readFile(join(dir, f))).equals(Buffer.from(await (await fetch(`http://127.0.0.1:7102/${f}`)).arrayBuffer()))));
+const same = await Promise.all(files.map(async (f) => (await readFile(join(dir, f))).equals(Buffer.from(await (await fetch(`http://127.0.0.1:${7102 + OFFSET}/${f}`)).arrayBuffer()))));
 expect(files.length > 1 && same.every(Boolean), `all ${files.length} blobs identical to the mirror's`);
 await rm(dir, { recursive: true });
+const own = (await readdir(join(ROOT, 'creators', 'kit-fox', 'backups'))).filter((f) => f.endsWith('.copy'));
+expect(own.length === 1, 'the creator keeps a copy of the encrypted files');
+const keys = join(tmpdir(), `ppk-released-${process.pid}.json`);
+await backup('--release', keys);
+const stranger = (await run('npx', ['tsx', 'src/cli/tube-backup.ts', '--root', ROOT, '--restore', '--from', keys], { timeout: 60_000 })).stdout;
+expect(/every one matching its hash/.test(stranger), 'a stranger restores it with the file the creator released');
+await rm(keys);
+
+// ---- 3b. Leave it to a checker, and come back
+const checkerDir = await mkdtemp(join(tmpdir(), 'ppk-checker-'));
+const checker = await startChecker({ name: 'Smoke checker', dir: checkerDir, allow: (u) => HOSTS.some((h) => h.url === u), tickMs: 1000 });
+expect(/left to 1 checker/.test(await backup('--leave', '3', '--checkers', checker.url)), 'left to a checker, with three periods’ pay locked to the hosts');
+await new Promise((r) => setTimeout(r, 45_000)); // (the demo's periods are 30 s)
+const out4 = await backup('--back');
+expect((out4.match(/[1-9]\d* paid, 0 failed/g) ?? []).length === 6, 'back: all six hosts were checked and paid meanwhile');
+await checker.close();
+await rm(checkerDir, { recursive: true });
 const st = await stats();
 expect(st.reduce((t, s) => t + (s.storage?.earned ?? 0), 0) > 0, `hosts earned ${st.reduce((t, s) => t + (s.storage?.earned ?? 0), 0)} sat in all for storage so far (pending in channels until the creator settles)`);
 
@@ -78,12 +100,13 @@ const browser = await chromium.launch({ executablePath: exe, headless: true });
 const page = await browser.newPage();
 const errors: string[] = [];
 page.on('pageerror', (e) => errors.push(e.message));
-await page.goto('http://127.0.0.1:8090/#/network');
+await page.goto(`http://127.0.0.1:${8090 + OFFSET}/#/network`);
 await page.waitForSelector('text=Farm shed', { timeout: 15_000 });
 expect((await page.locator('text=/sat per GB-month/').count()) === 8, 'network page lists the 8 storage hosts, cheapest first');
-await page.goto('http://127.0.0.1:8090/#/publish');
+await page.goto(`http://127.0.0.1:${8090 + OFFSET}/#/publish`);
 await page.waitForSelector('text=/median of 8 hosts/', { timeout: 15_000 });
 expect(true, 'calculator takes the storage price from the live offers');
+expect(/Keep your own copy/.test(await page.locator('#backup-warning').innerText()), 'and says plainly what a backup cannot promise');
 const pick = await page.locator('tr.pick strong').textContent();
 expect(pick === '3 full copies', `at 1-in-1,000 a year it recommends: ${pick}`);
 const target = page.getByLabel(/Acceptable chance/);

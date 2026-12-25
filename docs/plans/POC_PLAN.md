@@ -260,3 +260,10 @@ What payment amounts and coin denominations show the mint and the key server, in
 - ⏳ A ZK eligibility proof (age) via Longfellow ZK or Self.
 - ⏳ Manifest discovery and distribution over Nostr; segment distribution over BitTorrent or IPFS.
 - ⏳ ZK contingent payment: a SNARK proving that the released secret decrypts the segment.
+
+## Phase 15: Backup repairs ✅ COMPLETED (2026-12-25)
+- ✅ The agent: looks daily, tries a miss again within the hour, time and size limits, holds hosts to their price, restores chunk by chunk, keeps the creator's own copy.
+- ✅ Unique pieces (a key each), and a record on the relays only the creator can read.
+- ✅ Optional checkers for a creator who is away, with pay locked to each host.
+- ✅ Tests: ten attacks of `test/backup-attacks.test.ts` now fail; `test/checker.test.ts`, `test/unique-pieces.test.ts`.
+- **Left:** free junk uploads, the endowment auditors (`test/endowment-attacks.test.ts`), piece keys at release agents, rarer payments by default, pieces spread by network.

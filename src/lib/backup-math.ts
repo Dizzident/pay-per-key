@@ -26,14 +26,18 @@ function binomialPmf(n: number, p: number): number[] {
  * Chance of losing a video within `days` (default a year) when it is stored
  * as n pieces, any k of which rebuild it.
  *
- * Model (it matches a Monte Carlo of the backup agent within sampling error;
- * see scripts/backup-sim.ts): hosts vanish independently at `monthlyChurn`;
- * the agent checks every `checkDays`, so a lost piece is noticed at the next
- * check, and its replacement is in place `repairDays` after that check. The
+ * Model (scripts/backup-sim.ts checks the arithmetic): hosts vanish
+ * independently at `monthlyChurn`; a lost piece is noticed at the end of a
+ * `checkDays` interval, 3.5 days later on average for 7, and its replacement is in place `repairDays` after that check. The
  * video is lost the moment n - k + 1 pieces are missing at once. The chain is
  * stepped one check interval at a time: pieces lost during an interval are
  * all noticed together at its end, which is why their downtimes overlap more
  * than a simple Markov model (independent repairs) assumes.
+ *
+ * The agent looks daily and gives a silent host three days: as long without
+ * the piece, on average, as `checkDays: 7, repairDays: 1` here. Simulating
+ * the agent's own rule gives the same odds or a little better
+ * (scripts/backup-loss.ts). Independent hosts are an assumption nobody can check.
  */
 export function annualLoss(o: { n: number; k: number; monthlyChurn: number; checkDays: number; repairDays: number; days?: number }): number {
   const m = o.n - o.k + 1; // pieces missing at once that lose the video
@@ -119,7 +123,7 @@ export interface PlanInput {
   sizeBytes: number;
   pricePerGBMonth: number;
   monthlyChurn: number;
-  /** How often every host is checked. */
+  /** The longest a vanished host goes unnoticed (annualLoss). */
   checkDays: number;
   /** From noticing a lost piece to its replacement being in place. */
   repairDays: number;
@@ -130,11 +134,12 @@ export interface PlanInput {
   priceDecline?: number;
   discountRate?: number;
   /**
-   * Fixed cost per host per year, whatever the piece size: challenges,
-   * channel fees, a host's minimum charge per period. This is what stops
-   * "more, smaller pieces" from always winning.
+   * How often each host is paid, and what each payment costs in fees besides.
+   * A payment is a whole unit at least, so for small pieces these decide the
+   * cost, and "more, smaller pieces" does not always win. Without them, the
+   * cost is of the storage alone.
    */
-  perHostYear?: number;
+  payment?: { everyDays: number; fee: number };
 }
 
 export interface PlanRow extends Layout {
@@ -153,7 +158,7 @@ export function plan(o: PlanInput, layouts = LAYOUTS): PlanRow[] {
   const baseline = o.baselineLoss ?? annualLoss({ n: 1, k: 1, ...model });
   return layouts.map((l) => {
     const loss = l.n === 1 && o.baselineLoss !== undefined ? baseline : annualLoss({ ...l, ...model });
-    const cost = l.n === 1 ? 0 : annualCost({ ...l, sizeBytes: o.sizeBytes, pricePerGBMonth: o.pricePerGBMonth }) + l.n * (o.perHostYear ?? 0);
+    const cost = l.n === 1 ? 0 : !o.payment ? annualCost({ ...l, sizeBytes: o.sizeBytes, pricePerGBMonth: o.pricePerGBMonth }) : l.n * (365 / o.payment.everyDays) * (periodPrice(o.sizeBytes / l.k, o.pricePerGBMonth, o.payment.everyDays * 86_400) + o.payment.fee);
     const avoided = Math.max(0, baseline - loss) * o.value;
     return {
       ...l,

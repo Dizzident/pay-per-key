@@ -5,10 +5,16 @@
  *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" [--k 4 --n 6] [--watch] [--trust <pubkey>,…]
  *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" --status
  *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" --restore [--to http://mirror] [--out dir]
+ *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" --leave 30 --checkers http://…,http://…    going away: checkers check, and hand the hosts 30 periods' pay
+ *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" --back                                     back again: what they saw, and what is left of the pay
+ *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" --release keys.json                        write the record with the piece keys: whoever has the file can restore the encrypted video
+ *   npm run tube:backup -- --restore --from keys.json [--out dir]
+ * A copy of the encrypted files is kept with the creator's keys (--no-own-copy: not). --max-month N: the most the backup may cost a month, in sat.
+ * --attest publishes what this creator saw of each host, which also shows which hosts they use: off unless asked for.
  *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" --endow 12 --auditors http://127.0.0.1:7401,http://127.0.0.1:7402,http://127.0.0.1:7403 [--threshold 2] [--endow-period 30] [--grace 15] [--auditor-fee 1]
  *     pay for 12 future periods now (locked ecash the hosts claim each period; auditors check and can move a failed host's pay); see docs/BACKUPS.md
  */
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createHash } from 'node:crypto';
@@ -17,7 +23,8 @@ import { ChannelPayer } from '../lib/channel-payer.ts';
 import type { SignedManifest } from '../lib/manifest.ts';
 import { KIND, RelayPool, hostAttestationEvent, parseHostAttestation, parseStorageOffer, parseVideo, pubkeyOf, uploadBlob } from '../tube/nostr.ts';
 import { creatorDir, loadOrCreateCreator } from '../tube/publish.ts';
-import { BackupAgent, backupEvent, parseBackup, requestBids, restore, type Candidate } from '../tube/backup.ts';
+import { BackupAgent, backupEvent, keysFrom, parseBackup, pieceBytesFor, releasable, requestBids, restore, type BackupDescriptor, type Candidate } from '../tube/backup.ts';
+import { backupSecret, recordName } from '../lib/piece-keys.ts';
 import { HostLedger, type HostRecord } from '../lib/market.ts';
 import { Wallet } from '@cashu/cashu-ts';
 import { endowBackup, planEndowment } from '../tube/endowment.ts';
@@ -34,6 +41,14 @@ const { values: a } = parseArgs({
     restore: { type: 'boolean', default: false },
     to: { type: 'string' },
     out: { type: 'string' },
+    from: { type: 'string' },
+    release: { type: 'string' },
+    leave: { type: 'string' },
+    checkers: { type: 'string', default: '' },
+    back: { type: 'boolean', default: false },
+    'no-own-copy': { type: 'boolean', default: false },
+    'max-month': { type: 'string' },
+    attest: { type: 'boolean', default: false },
     /** Attesters (pubkeys, comma-separated) whose records of hosts count alongside ours. Strangers' never do. */
     trust: { type: 'string', default: '' },
     /** Endowment: pay for this many future periods now, with these auditors. */
@@ -45,6 +60,19 @@ const { values: a } = parseArgs({
     'auditor-fee': { type: 'string', default: '1' },
   },
 });
+const written = async (blobs: Map<string, Uint8Array>, title: string) => {
+  console.log(`restored "${title}": ${blobs.size} blobs, every one matching its hash`);
+  if (!a.out) return;
+  await mkdir(a.out, { recursive: true });
+  for (const [h, b] of blobs) await writeFile(join(a.out, h), b);
+  console.log(`written to ${a.out}`);
+};
+if (a.restore && a.from) {
+  // Anyone, with the file a creator released.
+  const d = JSON.parse(await readFile(a.from, 'utf8')) as BackupDescriptor;
+  await written(await restore(d, console.log), d.title);
+  process.exit(0);
+}
 if (!a.name || !a.title) {
   console.error('usage: npm run tube:backup -- --name "Creator" --title "part of a title" [--k 4 --n 6] [--watch | --status | --restore [--to mirror-url] [--out dir]]');
   process.exit(1);
@@ -54,6 +82,7 @@ const { creator } = await loadOrCreateCreator(a.root!, a.name);
 const pk = pubkeyOf(creator.nostrSk);
 const pool = new RelayPool(network.relays.map((r) => r.url));
 const dir = creatorDir(a.root!, creator.slug);
+const secret = backupSecret(creator.nostrSk);
 const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 
 const video = (await pool.query([{ kinds: [KIND.video], authors: [pk] }])).events
@@ -65,20 +94,15 @@ if (!video) {
 }
 
 if (a.restore) {
-  // Anyone could do this: it needs only the public backup record on the relays.
-  const ev = (await pool.query([{ kinds: [KIND.backup], authors: [pk], '#d': [video.manifestSha256] }])).events[0];
-  const d = ev && parseBackup(ev);
+  // The creator's key and the relays are enough. (Backups made for endowments, and older ones, have a public record.)
+  const events = (await pool.query([{ kinds: [KIND.backup], authors: [pk], '#d': [recordName(secret, video.manifestSha256), video.manifestSha256] }])).events;
+  const d = events.sort((x, y) => y.created_at - x.created_at).map((ev) => parseBackup(ev, secret)).find((x) => !!x);
   if (!d) {
     console.error('no backup record for this video on the relays');
     process.exit(1);
   }
-  const blobs = await restore(d, console.log);
-  console.log(`restored "${d.title}": ${blobs.size} blobs, every one matching its hash`);
-  if (a.out) {
-    await mkdir(a.out, { recursive: true });
-    for (const [h, b] of blobs) await writeFile(join(a.out, h), b);
-    console.log(`written to ${a.out}`);
-  }
+  const blobs = await restore(d, console.log, d.unique && keysFrom(d, secret));
+  await written(blobs, d.title);
   if (a.to) {
     for (const [i, [h, b]] of [...blobs].entries()) await uploadBlob(a.to, b, i === 0 ? 'application/json' : 'video/mp2t', h, creator.nostrSk, i === 0 ? 'manifest' : 'segment');
     console.log(`uploaded to ${a.to}: the video plays from there again`);
@@ -114,12 +138,24 @@ if (trusted.length)
     if (x) attested.set(x.host, [...(attested.get(x.host) ?? []), x]);
   }
 const attest = async () => {
+  if (!a.attest) return; // it shows which hosts this creator uses
   for (const [host, r] of ledger.entries()) await pool.publish(hostAttestationEvent({ host, ...r }, creator.nostrSk)).catch(() => undefined);
+};
+// The encrypted files, on this disk: repairs are made from them, and they survive every host.
+const copyFile = join(dir, 'backups', `${video.manifestSha256}.copy`);
+const ownCopy = {
+  load: () => readFile(copyFile).then((b) => new Uint8Array(b), () => null),
+  save: async (b: Uint8Array) => {
+    await writeFile(`${copyFile}.new`, b, { mode: 0o600 });
+    await rename(`${copyFile}.new`, copyFile);
+  },
 };
 const opts = {
   payer, store, samples: 16, log: console.log, attested,
+  ...(a['max-month'] && { maxMonthly: Number(a['max-month']) }),
+  ...(!a['no-own-copy'] && { own: ownCopy }),
   ledger: { hosts: ledger, save: () => writeFile(ledgerFile, JSON.stringify(ledger)) },
-  publish: async (d: Parameters<typeof backupEvent>[0]) => void (await pool.publish(backupEvent(d, creator.nostrSk))),
+  publish: async (d: BackupDescriptor) => void (await pool.publish(backupEvent(d, creator.nostrSk, d.unique && secret))),
 };
 
 let agent = await BackupAgent.load(opts);
@@ -144,8 +180,9 @@ if (!agent) {
     blobs.push(b);
   }
   const size = blobs.reduce((t, b) => t + b.length, 0);
-  const offers = await market(Math.ceil(size / Number(a.k)), Number(a.n));
-  agent = await BackupAgent.create({ ...opts, blobs, manifestSha256: video.manifestSha256, title: video.title, k: Number(a.k), n: Number(a.n), offers, mint: network.mint, unit: 'sat' });
+  const offers = await market(pieceBytesFor(size, Number(a.k)), Number(a.n));
+  if (a.endow) console.log('for an endowment the pieces are plain and the record public, as auditors must rebuild them: hosts can then share or fetch pieces, and pass checks without storing them (experimental)');
+  agent = await BackupAgent.create({ ...opts, blobs, manifestSha256: video.manifestSha256, title: video.title, k: Number(a.k), n: Number(a.n), secret, plain: !!a.endow, offers, mint: network.mint, unit: 'sat' });
 }
 
 const endowFile = join(dir, 'backups', `${video.manifestSha256}.endowment.json`);
@@ -176,6 +213,29 @@ if (a.endow) {
   process.exit(e.refused.length ? 1 : 0);
 }
 
+if (a.release) {
+  await writeFile(a.release, JSON.stringify(releasable(agent.descriptor, secret)), { mode: 0o600 });
+  console.log(`written to ${a.release}: whoever has it can restore the encrypted video (watching it still takes the video's keys). A host that gets it can fake its checks from then on.`);
+  pool.close();
+  process.exit(0);
+}
+if (a.leave) {
+  const { until } = await (async () => {
+    const need = agent!.report.pieces.reduce((t, p) => t + (p.price + 4) * Number(a.leave), 20);
+    if (wallet.balance < need) await wallet.topUp(need - wallet.balance); // test mint: the invoice pays itself
+    return agent!.leave({ checkers: a.checkers!.split(',').map((x) => x.trim()).filter(Boolean), periods: Number(a.leave) });
+  })();
+  console.log(`the hosts are checked and paid until ${new Date(until * 1000).toISOString()}; nobody repairs a lost piece meanwhile (--back when you return)`);
+  pool.close();
+  process.exit(0);
+}
+if (a.back) {
+  for (const { checker, report } of await agent.back()) {
+    console.log(report ? `${checker}:` : `${checker}: no answer`);
+    for (const p of report?.pieces ?? []) console.log(`  ${p.url}: ${p.checks} checks, ${p.paid} paid, ${p.failed} failed`);
+  }
+}
+
 const show = () => {
   const r = agent!.report;
   console.log(`"${agent!.descriptor.title}": ${agent!.descriptor.n} pieces (any ${agent!.descriptor.k}); ${r.checks} checks, ${r.failedChecks} failed, ${r.repairs} repairs, ${r.moves} moves, ${r.spent} sat paid`);
@@ -197,7 +257,13 @@ if (a.status) {
   console.log('checking each host once per period, repairing, and looking for cheaper hosts every few minutes; Ctrl-C to stop');
   const pieceBytes = agent.descriptor.shardSize;
   let lastLook = Date.now();
+  let lastOwn = 0;
   for (;;) {
+    if (Date.now() - lastOwn > 86_400_000) {
+      lastOwn = Date.now();
+      await agent.checkOwn();
+      await agent.settleVouchers();
+    }
     const lost = await agent.check();
     if (lost) await agent.repair(await market(pieceBytes, lost), network.mint, 'sat');
     if (Date.now() - lastLook > 300_000) {
@@ -208,7 +274,8 @@ if (a.status) {
     await new Promise((r) => setTimeout(r, 5000));
   }
 } else {
-  const lost = await agent.check(true);
+  await agent.checkOwn();
+  const lost = await agent.check(!a.back);
   if (lost) await agent.repair(await market(agent.descriptor.shardSize, lost), network.mint, 'sat');
   await attest();
   show();

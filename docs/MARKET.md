@@ -29,9 +29,9 @@ ephemeral, from a throwaway key): how many pieces, their size, the mint, and
 optionally a top price. Every host with room answers with a **signed quote**
 (kind 20068): its price as it would be with the piece stored, valid for ten
 minutes. The quote is binding: uploading with `X-PPK-Bid: <quote id>` gets
-that price, or a refusal if the quote is unknown, used or expired. (Correction,
-2026-12-25: that is the host's side. The agent does not yet hold a host to its
-quote strictly enough; this is being repaired.)
+that price, or a refusal if the quote is unknown, used or expired. The
+agent holds the host to it too: an upload answered with a higher price or a
+shorter period is not used.
 
 ## Choosing: price against record
 
@@ -46,7 +46,8 @@ starting from a prior. The prior is **the buyer's own failure rate across every
 host it has checked** (empirical Bayes): a stranger is assumed typical, not
 good. Before it has 100 checks, the prior is 1 in 100.
 
-- **Attestations.** Creators publish what they have seen of each host
+- **Attestations** (only with `--attest`: they show which hosts a creator uses).
+  Creators publish what they have seen of each host
   (kind 30067, one per attester and host: checks, failures, first and last
   seen). A buyer counts **only attesters it trusts** (`--trust`). Anyone
   else's praise could come from the host itself.

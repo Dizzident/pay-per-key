@@ -84,7 +84,7 @@ test('backup maths: durability, cost, value', () => {
   const rows = plan({ sizeBytes: 375e6, pricePerGBMonth: 10, monthlyChurn: 0.05, checkDays: 7, repairDays: 1, value: 5000 });
   assert.equal(rows[0]!.cost, 0);
   assert.equal(cheapestFor(rows, 1e-6)!.label, '30 pieces, any 20', 'with no cost per host, more and smaller pieces win');
-  const withOverhead = plan({ sizeBytes: 375e6, pricePerGBMonth: 10, monthlyChurn: 0.05, checkDays: 7, repairDays: 1, value: 5000, perHostYear: 5 });
+  const withOverhead = plan({ sizeBytes: 375e6, pricePerGBMonth: 10, monthlyChurn: 0.05, checkDays: 7, repairDays: 1, value: 5000, payment: { everyDays: 28, fee: 1 } });
   assert.equal(cheapestFor(withOverhead, 1e-6)!.label, '16 pieces, any 10', 'a fixed cost per host favours fewer pieces');
   assert.ok(rows.find((r) => r.n === 16)!.worth);
 });

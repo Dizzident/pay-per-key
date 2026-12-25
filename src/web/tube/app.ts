@@ -1640,12 +1640,11 @@ const fmtPeriod = (sec: number) => (sec % 86_400 === 0 ? `${sec / 86_400} d` : s
 
 /**
  * What a backup is worth, and which layout to buy. Everything is computed
- * here from the formulas in lib/backup-math.ts (the loss model matches a
- * simulation of the backup agent: scripts/backup-sim.ts).
+ * here from the formulas in lib/backup-math.ts.
  */
 function backupCalculator() {
   const f = {
-    sizeMB: 375, earnings: 20_000, decay: 50, extra: 0, discount: 5, price: 10, churn: 5, check: 7, repair: 1, perHost: 50, decline: 10, btcUsd: 100_000, target: 0.001,
+    sizeMB: 375, earnings: 20_000, decay: 50, extra: 0, discount: 5, price: 10, churn: 5, check: 7, repair: 1, payEvery: 7, fee: 4, btcUsd: 50_000, target: 0.001,
   };
   const out = h('div', {});
   const offersNote = h('span', { class: 'muted small' }, '');
@@ -1668,7 +1667,7 @@ function backupCalculator() {
     const value = videoValue({ nextYearEarnings: f.earnings, yearlyDecay: f.decay / 100, discountRate: f.discount / 100, extra: f.extra });
     const rows = plan({
       sizeBytes: f.sizeMB * 1e6, pricePerGBMonth: f.price, monthlyChurn: f.churn / 100, checkDays: Math.max(f.check, 0.01), repairDays: f.repair,
-      value, perHostYear: f.perHost, priceDecline: f.decline / 100, discountRate: Math.max(f.discount / 100, 0.001),
+      value, payment: { everyDays: Math.max(f.payEvery, 0.01), fee: f.fee },
     });
     const best = cheapestFor(rows, f.target);
     const worth = rows.filter((r) => r.worth).sort((a, b) => b.avoided - b.cost - (a.avoided - a.cost))[0];
@@ -1686,7 +1685,7 @@ function backupCalculator() {
         h(
           'thead',
           {},
-          h('tr', {}, ...['Layout', 'Stored', 'Lost in a year', 'Cost a year', 'Loss avoided a year', 'Pay once, for good'].map((t) => h('th', {}, t))),
+          h('tr', {}, ...['Layout', 'Stored', 'Lost in a year', 'Cost a year', 'Loss avoided a year'].map((t) => h('th', {}, t))),
         ),
         h(
           'tbody',
@@ -1700,7 +1699,6 @@ function backupCalculator() {
               h('td', { class: 'small' }, pct(r.loss)),
               h('td', { class: 'small' }, r.n === 1 ? '–' : `${sat(r.cost)} sat (${usd(r.cost)})`),
               h('td', { class: 'small' }, r.n === 1 ? '–' : h('span', { class: r.worth ? 'ok' : 'warn' }, `${sat(r.avoided)} sat`)),
-              h('td', { class: 'small' }, r.n === 1 ? '–' : `${sat(r.oneTime)} sat (${usd(r.oneTime)})`),
             ),
           ),
         ),
@@ -1709,7 +1707,7 @@ function backupCalculator() {
         'p',
         { class: 'muted small' },
         best
-          ? `To lose it with a chance of at most ${pct(f.target)} a year, buy ${best.label}: ${sat(best.cost)} sat a year, or ${sat(best.oneTime)} sat once if storage keeps getting ${f.decline}% cheaper a year. `
+          ? `To lose it with a chance of at most ${pct(f.target)} a year, buy ${best.label}: ${sat(best.cost)} sat a year. `
           : 'No layout here meets your target: check more often or pick hosts that last longer. ',
         worth ? `Paying for a backup is worth it while the loss it avoids (green) is more than it costs.` : 'At this value, no backup pays for itself: the loss avoided is less than the cost. Back it up only if keeping it matters for its own sake (raise "worth to you anyway").',
       ),
@@ -1730,7 +1728,8 @@ function backupCalculator() {
     'section',
     { class: 'calc' },
     h('h2', {}, 'Back it up: what is it worth?'),
-    h('p', {}, 'When nobody is watching, nobody seeds. To keep a video alive anyway, pay hosts to store it: ', h('code', {}, 'npm run tube:backup -- --name "Your Name" --title "My first video"'), ' cuts the encrypted video into n pieces, any k of which rebuild it, and gives each piece to a different host. Each period every host must prove it still holds its piece (random 4 KiB chunks against a hash it cannot fake) before it is paid; a host that fails is replaced by rebuilding its piece from k others. Anyone can restore the video from your signed record on the relays.'),
+    h('p', {}, 'When nobody is watching, nobody seeds. To keep a video alive anyway, pay hosts to store it: ', h('code', {}, 'npm run tube:backup -- --name "Your Name" --title "My first video"'), ' keeps a copy of the encrypted video on your disk, cuts it into n pieces, any k of which rebuild it, encrypts each piece under a key of its own, and gives each to a different host. Hosts must answer random checks of their piece to be paid; one that fails is replaced. You can restore the video with your key alone; others can once you release the piece keys.'),
+    h('div', { class: 'warn', id: 'backup-warning' }, h('strong', {}, 'Experimental. Before you pay:'), h('ul', {}, ...['Keep your own copy. Then nothing below can cost you the video.', 'We cannot tell whether two hosts are the same person. If they are, your backup can go in one day. The odds below assume they are not.', 'A host can prove for years that it has your piece, and still refuse to give it back.', 'Hosts delete your video some time after your payments stop (30 days, unless they say otherwise).', 'Prices move with bitcoin and with the price of disks. Nobody can sell you storage “for good”.'].map((x) => h('li', {}, x)))),
     h('h3', {}, 'The video'),
     field('sizeMB', 'Size', 'MB', '(about 375 MB for an hour at 0.8 Mbit/s)'),
     field('earnings', 'Earnings over the next year', 'sat'),
@@ -1739,12 +1738,12 @@ function backupCalculator() {
     h('h3', {}, 'The hosts'),
     priceInput,
     field('churn', 'Hosts that vanish each month', '%'),
-    field('check', 'Check every', 'days'),
+    field('check', 'A vanished host is noticed within', 'days', '(the agent looks daily and gives a silent host three days: 7 here, or a little better)'),
     field('repair', 'A repair takes', 'days'),
-    field('perHost', 'Fixed cost per host', 'sat a year', '(checks, channel fees, minimum charge per period)'),
+    field('payEvery', 'Each host is paid every', 'days', '(a whole sat at least: hosts set this)'),
+    field('fee', 'Mint fees for each payment', 'sat', '(4 measured on our test mint, paid weekly by channel; 1 with pay made ahead)'),
     h('h3', {}, 'Money'),
     field('discount', 'Money now is worth more by', '% a year'),
-    field('decline', 'Storage gets cheaper by', '% a year'),
     field('target', 'Acceptable chance of losing it', 'a year', '(0.001 = 1 in 1,000)'),
     field('btcUsd', 'Bitcoin price', 'USD', '(for the dollar figures only)'),
     out,

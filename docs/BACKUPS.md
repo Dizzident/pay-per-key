@@ -5,77 +5,119 @@ Nobody seeds a video nobody watches. A backup is the creator paying to keep it
 anyway: hosts are paid to store pieces of it, checked every period, and
 replaced when they fail.
 
-> **Experimental: do not rely on this as your only copy** (reviewed
-> 2026-12-25; repairs are under way).
+> **Experimental: do not rely on this as your only copy.**
 >
-> - **Keep your own copy.** For most creators a disk at home and an ordinary
->   cloud account are simpler, cheaper and safer than what follows. (A cloud
->   account names its owner.)
-> - **A backup can be lost with no one cheating.** If the agent misses one
->   check or payment, honest hosts can delete their pieces before it tries
->   again.
+> - **Keep your own copy** (the agent does, by default). Then nothing below
+>   can cost you the video. For most creators a disk at home and an ordinary
+>   cloud account are simpler and cheaper than paid hosts. (A cloud account
+>   names its owner.)
 > - **We cannot tell whether two hosts are the same person.** If they are, the
 >   whole backup can go in one day.
-> - **Passing checks is not a promise.** A check does not show that a piece is
->   stored separately from the others, and a host that passes can still refuse
->   to give the piece back.
-> - **The odds and costs first published here were too good.** They are
->   corrected below.
+> - **A host can prove for years that it has your piece, and still refuse to
+>   give it back.**
+> - **Hosts delete your video after your payments stop:** 30 days, unless they
+>   say otherwise.
 > - **Nobody can sell storage "for good".** Prices move, and an endowment is
 >   money held by one mint: if the mint closes, it is gone.
+>
+> The agent was repaired on 2026-12-25 after the investigation in
+> [BACKUPS_INVESTIGATION.md](BACKUPS_INVESTIGATION.md), which describes the
+> code before that.
 
 ## How it works
 
 1. **Pieces.** The creator's backup agent takes the video's encrypted blobs
-   (the signed manifest and every segment, exactly as on the mirrors) and
-   erasure-codes them into **n pieces, any k of which rebuild everything**
-   (`src/lib/erasure.ts`: systematic Reed–Solomon over GF(256)). 6 pieces with
-   any 4 enough stores 1.5× the video and survives any 2 hosts failing at
-   once. Three full copies store 3× and survive the same.
-2. **Hosts.** Anyone can sell storage. A storage host announces a
-   replaceable Nostr note (kind 10066): price per GB-month, the length of a
-   period, the largest piece it takes, its mint. The demo seeders sell storage
-   too (`storage` option of `startSeeder`, `src/tube/storage.ts`). The agent
-   gives each piece to a different host, cheapest first, never two to one
-   operator key.
-3. **Proof, then payment.** The agent keeps only each piece's hash, size and
-   Merkle root over 4 KiB chunks. Once a period it asks every host for a few
-   random chunks with their Merkle paths (`src/lib/merkle.ts`). It pays for the
-   period, by channel signature as for keys and segments, only if every chunk
-   verifies. A host that has thrown away a fraction f of its piece passes one
-   check with probability (1 − f)^samples. With 16 samples, a host that kept
-   half is caught 65,535 times in 65,536. One that kept 90% is caught 81% of
-   the time per check, and within three periods 99% of the time. A host that
-   is caught once is never paid again. What a check shows is that whoever
-   answers for the host's key could produce those chunks at that moment; it
-   does not show where they are kept, or that the host is a separate person.
-4. **Repair.** A piece is lost when its host:
-   - fails a check;
-   - says it no longer has the piece (404);
-   - or cannot be reached twice in a row.
-
-   The agent then fetches k good pieces, rebuilds the missing one
-   byte-for-byte (its hash is checked), and gives it to a host it has not used
-   for this video.
-5. **A public record.** After every change, the creator signs a record
-   (addressable kind 30066, one per video) listing the hosts, hashes and
-   roots. **Anyone** can restore the video from it, with no key and no help
-   from the creator: fetch any k pieces, decode, and check every blob against
-   the creator's signed hashes. The record shows only ciphertext pieces; the
-   video still needs keys bought from the creator.
-6. **Hosts clean up.** A piece nobody has paid for within one period plus a
-   grace period is deleted.
-
-The agent holds hashes, not data, so the creator can hand the job to someone
-else. Whoever runs it can neither leak the video (it is ciphertext) nor fake
-the checks (the roots are in the creator's signed record).
+   (the signed manifest and every segment, exactly as on the mirrors), keeps a
+   copy of them on the creator's disk, and erasure-codes them into **n pieces,
+   any k of which rebuild everything** (`src/lib/erasure.ts`: systematic
+   Reed–Solomon over GF(256)). 6 pieces with any 4 enough stores 1.5× the
+   video and survives any 2 hosts failing at once. Three full copies store 3×
+   and survive the same.
+2. **Unique pieces.** Each piece is then encrypted once more under a key of its
+   own that no host is given (`src/lib/piece-keys.ts`: HKDF, AES-256-CTR).
+   Without this, any k pieces give all n, and the first k are slices of the
+   public files, so hosts could share one copy, or keep none and read the
+   mirror when asked. With it, a host can answer for a piece only by storing
+   it. A piece made again gets a new key, and sizes are padded to a few (12%
+   more at most), so hosts cannot tell a video by its size.
+3. **Hosts.** Anyone can sell storage. A storage host announces a replaceable
+   Nostr note (kind 10066): price per GB-month, the length of a period, the
+   largest piece it takes, its mint. The demo seeders sell storage too
+   (`storage` option of `startSeeder`, `src/tube/storage.ts`). The agent gives
+   each piece to a different host key, cheapest first. It holds a host to its
+   word: exactly for a quote, within a quarter for a list price that may have
+   moved. `--max-month` caps what a backup may cost.
+4. **Proof, then payment.** The agent keeps only each piece's hash, size and
+   Merkle root over 4 KiB chunks. It looks at every host daily (or once a
+   period, if that is shorter), asking for a few random chunks with their
+   Merkle paths (`src/lib/merkle.ts`), and pays once a period, only if every
+   chunk verifies. A host that has thrown away a fraction f of its piece
+   passes one check with probability (1 − f)^samples. With 16 samples, a host
+   that kept half is caught 65,535 times in 65,536. One that kept 90% is caught
+   81% of the time per check. A host that is caught once is never paid again.
+   What a check shows is that somebody stores that piece now. It does not show
+   that two hosts are two people.
+5. **A miss is not a loss.** A look or a payment that does not get through is
+   tried again within the hour, and hosts keep a piece for 30 days past its
+   paid period. If no host answers and neither does the mint, the agent takes
+   it to be offline itself and blames nobody. Every request has a time and a
+   size limit, so a host that never finishes an answer holds up no one.
+6. **Repair.** A piece is lost when its host fails a check, says it no longer
+   has the piece, or has been silent for three days (three periods, if they are
+   shorter than a day). The agent makes the piece again from the creator's own
+   copy, or from k others, and gives it to a host it has not used for this
+   video. A damaged own copy is made good from the hosts.
+7. **Restore.** The creator needs only their Nostr key: a record of the hosts,
+   hashes and roots (kind 30066) is on the relays, encrypted for them, under a
+   name that does not say which video it is for. It does show that they have a
+   backup. If fewer than k whole pieces can be had, the agent asks for chunks
+   instead: a host that refuses downloads, or whose piece has a bad spot, still
+   answers checks, and a check gives chunks.
+8. **Anyone else** needs the piece keys. `--release <file>` writes the record
+   with them, to give to whom the creator likes, and `--restore --from <file>`
+   uses it. The video still needs its own keys to be watched. Once hosts have
+   that file they can fake their checks. Release agents
+   ([KEY_RELEASE.md](KEY_RELEASE.md)) do not hold piece keys yet, so **if a
+   creator disappears without releasing them, strangers cannot restore the
+   video from its paid hosts.**
 
 ```bash
 npm run tube:backup -- --name "Ada Lattice" --title "Conway"            # back up (6 pieces, any 4), check and pay once
 npm run tube:backup -- --name "Ada Lattice" --title "Conway" --watch    # keep checking, paying and repairing
 npm run tube:backup -- --name "Ada Lattice" --title "Conway" --status
 npm run tube:backup -- --name "Ada Lattice" --title "Conway" --restore --out dir [--to http://mirror]
+npm run tube:backup -- --name "Ada Lattice" --title "Conway" --leave 30 --checkers http://…,http://…
+npm run tube:backup -- --name "Ada Lattice" --title "Conway" --back
 ```
+
+### Checkers: while the creator is away
+
+A creator who will be offline can leave a backup to **checkers**
+(`src/tube/checker.ts`, `npm run tube:checker`): anyone they choose, run by
+anyone. A checker asks the hosts for chunks as the agent does, and after a
+passed check hands the host its pay for the period.
+
+- **The pay is a voucher** (`src/lib/voucher.ts`): ecash locked to that one
+  host's key (NUT-11, `SIG_ALL`), which goes back to the creator after a
+  locktime. **A checker cannot spend it.** Together with a host, it could hand
+  over that host's vouchers unearned: the most that can go wrong is the pay
+  left for that host.
+- **What a checker is told:** hosts' addresses, pieces' hashes and roots, the
+  vouchers. Not which video, whose, or any key, so it cannot help a host fake
+  a piece either.
+- **What it learns:** that these pieces belong together, and the address of
+  whoever hires it, unless they come through an OHTTP relay (it runs a
+  gateway for that). With several checkers each is told of some pieces only:
+  every piece goes to two, so with two checkers both know all of them, and
+  with three each knows two thirds.
+- **What it cannot do:** repair. A piece lost while the creator is away stays
+  lost until they are back.
+- **Its report is a hint.** On `--back` the agent asks the mint which vouchers
+  were claimed, looks at every host itself, and pays on with the vouchers left.
+- **It asks only hosts that announce themselves on the relays,** so nobody can
+  aim it at other addresses.
+- **Not built:** paying checkers, or any way to know that a checker does not
+  run the hosts. Pick them as you would someone to water your plants.
 
 The demo runs 8 storage hosts (ports 7301–7308, 7 to 15 sat per GB-month) with
 30-second periods, so payments show up while you watch. In practice a period
@@ -94,28 +136,23 @@ the creator would pay just to never lose it:
 **The chance of losing it in a year** depends on four things:
 - the layout (n, k);
 - how often hosts vanish (churn per month);
-- how often the agent checks;
+- how soon a vanished host is noticed (the agent looks daily and gives it three
+  days, which comes to the same as noticing at the end of a week);
 - how long a repair takes.
 
 The model steps from one check to the next:
-- pieces lost during an interval are noticed together at its end (the agent
-  as written waits for a **second** missed check when a host is silent, so its
-  real odds are worse: see the table below);
+- pieces lost during an interval are noticed together at its end;
 - their replacements arrive `repair` days later;
 - the video is lost as soon as n − k + 1 pieces are missing at once.
 
 **The cost a year** is
 
-    size × n/k × price per GB-month × 12  +  n × a fixed cost per host
+    n × payments a year × (price of a piece per period, a whole sat at least + fees of a payment)
 
-The fixed cost covers the checks, channel fees and each host's minimum
-charge per period. It is why "more, smaller pieces" does not always win.
+This is why "more, smaller pieces" does not always win.
 
-**Paying once**, if storage keeps getting cheaper by g a year and
-money is worth d a year more now than later:
-
-    one-time = cost × (1 + d) / (d + g)
-
+**Paying once, for good:** if storage keeps getting cheaper by g a year and
+money is worth d a year more now than later, one-time = cost × (1 + d) / (d + g).
 This is arithmetic, not an offer. Ecash earns nothing, and nobody can promise
 that storage keeps getting cheaper: do not read it as a price for "for good".
 
@@ -125,38 +162,36 @@ layout that meets a target, such as "lose it at most 1 time in 1,000 a year".
 
 Example: an hour of video (375 MB), 20,000 sat of earnings next year, halving
 yearly, so V ≈ 36,000 sat; hosts at 11 sat per GB-month, 5% vanishing a month,
-weekly checks, one-day repairs.
+one-day repairs.
 
-| Layout | Stored | Lost in a year: the calculator | The agent as written | Cost a year: the calculator | As it works today |
-|---|---|---|---|---|---|
-| 3 full copies | 3× | 1 in 7,700 | **1 in 1,500** | 299 sat | **about 780 sat** |
-| 6 pieces, any 4 | 1.5× | 1 in 400 | **1 in 77 (1.3%)** | 374 sat | **1,564 sat** |
-| 10 pieces, any 6 | 1.67× | 1 in 176,000 | **1 in 9,200** | 583 sat | **about 2,600 sat** |
+| Layout | Stored | Lost in a year, **if hosts are independent** | Cost a year, paid weekly |
+|---|---|---|---|
+| 2 full copies | 2× | 1 in 107 | 521 sat |
+| 3 full copies | 3× | 1 in 7,700 | 782 sat |
+| 6 pieces, any 4 | 1.5× | 1 in 400 | 1,564 sat |
+| 10 pieces, any 6 | 1.67× | 1 in 176,000 | 2,607 sat |
 
-**Use the bold columns.** The calculator on the publish page still shows the
-other two until it is corrected. How the bold figures were found:
-- **Odds:** simulated. The calculator assumes a vanished host is noticed at the
-  next check; the agent waits for two missed checks, a week apart. Both
-  assume that hosts fail independently, that no check of ours is ever missed,
-  and that 5% of hosts vanish a month, a figure with **no source**.
-- **With one operator behind all six hosts,** failing as often as any single
-  host, the yearly loss is **46%**, the same as one copy.
-- **Cost:** 1,564 sat was measured over eight weekly payments to six hosts and
-  scaled up to a year; the others are calculated from it. Each payment opens a
-  channel of its own, so about 5 sat leave the creator for every 1 that
-  reaches a host. The calculator allowed 50 sat per host per year for this.
-  At $49,347 per bitcoin (2026-12-25), 1,564 sat is about 77¢.
-- **What would change it:** paying every four weeks with ecash locked to each
-  host came to 156 sat a year (8¢) for the same six hosts, measured over four
-  payments and scaled up. That is not built into the agent yet.
+- **With one operator behind every host,** failing as often as any single host,
+  the yearly loss is **46%** whatever the layout. With the creator's own copy as
+  well (a disk that fails in 5% of years), it is 1 in 620 or better (calculated,
+  `scripts/backup-loss.ts`).
+- **5% of hosts vanishing a month** is an input with no source.
+- **Until 2026-12-25** the agent gave a silent host a whole second period, and
+  the real odds for 6 pieces, any 4, were 1.3%, not 1 in 400. It now looks
+  daily and gives up after three days: 1 in 470 in a simulation of that rule.
+- **Cost:** a host is paid a whole sat at least, and each weekly payment costs
+  about 4 sat in mint fees (measured on a mint that charges 100 ppk). At
+  $49,347 per bitcoin (2026-12-25), 1,564 sat is about 77¢. Hosts set the
+  period: paid every four weeks with pay made ahead, the same six hosts came to
+  156 sat (8¢, measured over four payments and scaled up).
 
 ## Checking the model (`scripts/backup-sim.ts`)
 
 ### Monte Carlo
 
 A Monte Carlo of the model's own rules, with 100,000 simulated years per row.
-It shares the model's assumption that a loss is noticed at the next check, so
-it confirms the arithmetic, not the odds of the agent as written (above):
+It shares the model's assumptions, so it confirms the arithmetic, not that
+hosts are independent:
 - hosts vanish at random;
 - a loss is noticed at the next check;
 - it is replaced after the repair time.
@@ -453,10 +488,12 @@ For the example (three copies, 299 sat a year, `endowmentCost` in
   calculator's one-time price (GAPS D10).
 - **Sybils and correlated hosts** (above). No storage network we looked at can
   prove that two hosts are two people.
-- **Hosts that pass checks without storing what they are paid for, or that
-  refuse downloads.** Planned: each host's piece encrypted differently, so
-  that one copy cannot stand in for another, and the creator's own copy kept
-  by default.
+- **Free uploads.** A piece is kept for a period before anyone pays, so junk can
+  fill a host and raise its price (`test/backup-attacks.test.ts`, `todo`).
+- **Endowments need plain pieces,** as auditors must rebuild them, so hosts can
+  share or fetch those. Endowing a unique backup is refused.
+- **Hosts see the agent's address** unless it runs through an OHTTP relay,
+  which takes pieces up to 1 MiB (`test/backup-by-relay.test.ts`).
 - **Repairs read k pieces,** that is, the whole video's size, for each loss.
   Codes with cheaper repair exist (regenerating codes, LRC); at this scale it
   does not matter.

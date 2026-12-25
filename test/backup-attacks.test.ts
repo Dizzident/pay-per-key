@@ -1,10 +1,10 @@
 /**
  * Attacks on paid backups (docs/BACKUPS_INVESTIGATION.md, 2026-12-25). Each test
- * runs one against the project's own agent, hosts and payments, unchanged, and
- * ends with what a creator would expect of the design (`expected`). That fails
- * today, so the tests are marked `todo`. When it fails, the assertions marked
- * "because" must hold too: they show that it fails for the reason given and not
- * some other. Remove a `todo` when its fix lands and the test passes.
+ * runs one against the project's own agent, hosts and payments, and ends with
+ * what a creator would expect of the design (`expected`). All failed when
+ * written; one, marked `todo`, still does. When one fails, the assertions
+ * marked "because" must hold too: they show that it fails for the reason
+ * given and not some other.
  *
  * Needs the test mint on :3338 (npm run mint:start).
  */
@@ -55,7 +55,7 @@ async function creator(balance = 400) {
 const backUp = async (blobs: Uint8Array[], offers: Candidate[], payer: ChannelPayer, o: { k: number; n: number }) =>
   BackupAgent.create({ blobs, manifestSha256: sha256(blobs[0]!), title: 'Attacked', ...o, offers, mint: MINT, unit: 'sat', payer });
 
-test('one operator behind six keys keeps a third less than it is paid for, and loses everything at once', { timeout: 120_000, todo: 'FAILS: any k pieces give all n, so one disk answers for every key; pieces need their own encryption (unique-pieces.test.ts)' }, async (t) => {
+test('one operator behind six keys keeps a third less than it is paid for, and loses everything at once', { timeout: 120_000 }, async (t) => {
   // Honest hosts at the going price; the operator lists 0. The least anyone is paid is 1 sat a period, so it gives nothing up.
   const honest = await realHosts(6);
   const real = await realHosts(6, { price: 0 });
@@ -89,7 +89,7 @@ test('one operator behind six keys keeps a third less than it is paid for, and l
   });
 });
 
-test('three "full copies": one operator needs one, and two of the three pieces are the very same bytes', { timeout: 120_000, todo: 'FAILS: the copies are the same bytes, or a constant multiple of them' }, async (t) => {
+test('three "full copies": one operator needs one, and two of the three pieces are the very same bytes', { timeout: 120_000 }, async (t) => {
   const real = await realHosts(3);
   const { payer } = await creator();
   let record!: BackupDescriptor;
@@ -111,7 +111,7 @@ test('three "full copies": one operator needs one, and two of the three pieces a
   });
 });
 
-test('six hosts that store nothing pass every check by reading the public mirror, until the mirror goes', { timeout: 120_000, todo: 'FAILS: pieces 0..k-1 are slices of the public ciphertext, and an answer may take any time' }, async (t) => {
+test('six hosts that store nothing pass every check by reading the public mirror, until the mirror goes', { timeout: 120_000 }, async (t) => {
   const blobs = video(1_200_000);
   const mirror = await startBlossom({ name: 'Mirror', dir: join(root, 'mirror'), ohttp: false });
   const mirrorSk = newSk();
@@ -148,7 +148,7 @@ test('six hosts that store nothing pass every check by reading the public mirror
   });
 });
 
-test('two of six hosts store nothing and answer by asking the other four, whose checks are open and free', { timeout: 120_000, todo: "FAILS: a host's checks are open and free to anyone, other hosts included" }, async (t) => {
+test('two of six hosts store nothing and answer by asking the other four, whose checks are open and free', { timeout: 120_000 }, async (t) => {
   const honest = await realHosts(4);
   const real = await realHosts(2);
   const { payer } = await creator();
@@ -175,7 +175,7 @@ test('two of six hosts store nothing and answer by asking the other four, whose 
   });
 });
 
-test('a host quotes a low price and charges what it likes: the agent pays whatever the upload answer says', { timeout: 120_000, todo: 'FAILS: place() records the price and period in the upload answer' }, async (t) => {
+test('a host quotes a low price and charges what it likes: the agent pays whatever the upload answer says', { timeout: 120_000 }, async (t) => {
   // The host's real contract: 8 sat a period, periods of one second. Its signed, "binding" quote says 1 sat per GB-month and one-hour periods.
   const [cheat] = await realHosts(1, { price: 8 * 1000 * 2_592_000, periodSec: 1 });
   const honest = await realHosts(3);
@@ -208,7 +208,7 @@ test('a host quotes a low price and charges what it likes: the agent pays whatev
   });
 });
 
-test('one host that never finishes its answer stops the agent, and the honest hosts then delete their pieces unpaid', { timeout: 90_000, todo: 'FAILS: challengeHost has no time limit, and check() waits for every host' }, async (t) => {
+test('one host that never finishes its answer stops the agent, and the honest hosts then delete their pieces unpaid', { timeout: 90_000 }, async (t) => {
   // Two backups, side by side, with 2 s periods and 2 s of grace: one on six honest hosts (control), one with a host
   // that answers the first check and then trickles a byte at a time for ever. Both under the loop of `--watch`.
   let open = true;
@@ -255,7 +255,7 @@ test('one host that never finishes its answer stops the agent, and the honest ho
   });
 });
 
-test('a vanished host is noticed a whole period later than the loss figures assume', { timeout: 60_000, todo: 'FAILS: the second look is a whole period after the first' }, async (t) => {
+test('a vanished host is noticed a whole period later than the loss figures assume', { timeout: 60_000 }, async (t) => {
   // lib/backup-math.ts and scripts/backup-sim.ts: "a lost piece is noticed at the next check". The agent: after two unanswered checks, a period apart.
   const PERIOD = 6;
   const hosts = await realHosts(6, { periodSec: PERIOD, graceSec: 60 });
@@ -284,7 +284,7 @@ test('a vanished host is noticed a whole period later than the loss figures assu
   });
 });
 
-test('one missed check, or one payment that does not go through, and the honest hosts delete the backup', { timeout: 120_000, todo: 'FAILS: a host waits one period and a grace of one period; the agent asks again after two, plus its loop' }, async (t) => {
+test('one missed check, or one payment that does not go through, and the honest hosts delete the backup', { timeout: 120_000 }, async (t) => {
   // As when a laptop wakes before its Wi-Fi does, or the mint is down for a minute. Default timings (a grace of one period, a
   // look every 5 s), and periods of 12 s; the race is the same whatever the period's length. Hosts clear up every second here.
   // At their default of every 5 s it is a race that the backup lost in two runs of three.
@@ -326,7 +326,7 @@ test('one missed check, or one payment that does not go through, and the honest 
   });
 });
 
-test('hosts that pass every check but refuse downloads: paid in full, and nothing can be restored or repaired', { timeout: 120_000, todo: 'FAILS: a check and a download are different requests, and only the check is paid for' }, async (t) => {
+test('hosts that pass every check but refuse downloads: paid in full, and nothing can be restored or repaired', { timeout: 120_000 }, async (t) => {
   const honest = await realHosts(3);
   const real = await realHosts(3);
   const fronts = await Promise.all(real.map((h) => startFront(h.url, (r) => (r.method === 'GET' && /^\/storage\/[0-9a-f]{64}$/.test(r.path) ? { status: 403, body: 'pay 10,000 sat to this address' } : undefined))));
@@ -340,7 +340,7 @@ test('hosts that pass every check but refuse downloads: paid in full, and nothin
   let lost = 0;
   for (let i = 0; i < 3; i++) lost += await agent.check(true);
   const d = agent.descriptor;
-  await expected(lost > 0 || (await restore(d).then(() => true, () => false)), 'a backup whose every check passes can be restored', async () => {
+  await expected(lost > 0 || (await agent.restore().then(() => true, () => false)), 'a backup whose every check passes can be restored', async () => {
     assert.ok(agent.report.pieces.every((p) => p.periodsPaid === 3), 'because: the three hostage-takers are paid too');
     // The same hosts' answers to checks are enough to rebuild their pieces: a check is a download, 64 chunks at a time.
     const viaChecks: (Uint8Array | undefined)[] = [];
@@ -360,7 +360,7 @@ test('hosts that pass every check but refuse downloads: paid in full, and nothin
   });
 });
 
-test('three hosts each drop one 4 KiB chunk and keep their hashes: checks pass for years, and the video cannot be restored', { timeout: 240_000, todo: 'FAILS: restore() throws a piece away whole when its hash does not match' }, async (t) => {
+test('three hosts each drop one 4 KiB chunk and keep their hashes: checks pass for years, and the video cannot be restored', { timeout: 240_000 }, async (t) => {
   const honest = await realHosts(3);
   const real = await realHosts(3);
   const { payer } = await creator();
@@ -393,7 +393,7 @@ test('three hosts each drop one 4 KiB chunk and keep their hashes: checks pass f
   const chunks = chunkCount(d.shardSize);
   const lost = await agent.check(true);
   t.diagnostic(`16 samples miss one bad chunk of ${chunks} with probability ${((1 - 16 / chunks) * 100).toFixed(2)}% per check; this check found ${lost} of 3`);
-  await expected(await restore(d).then(() => true, () => false), 'a backup that lost 12 KiB of 60 MB can be restored', async () => {
+  await expected(await agent.restore().then(() => true, () => false), 'a backup that lost 12 KiB of 60 MB can be restored', async () => {
     assert.ok(lost < 3, 'because: a sample almost never meets the bad chunk');
     // 12 KiB of 60 MB is gone, no two chunks at the same position: decoded position by position, everything is there.
     const pieces = await Promise.all(d.pieces.map((p) => fetch(`${p.hosts[0]}/storage/${p.sha256}`).then(async (r) => new Uint8Array(await r.arrayBuffer()))));
