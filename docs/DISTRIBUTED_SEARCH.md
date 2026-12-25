@@ -4,7 +4,7 @@
 
 **Short answer:** the storage, payment and integrity parts work and are cheap. Privacy is the hard part. Only one mode reveals nothing more than today's on-device search: downloading the whole index (`full`), which costs 23 MB at 10,000 videos, 199 MB at 100,000 and 1.8 GB at 1,000,000. Asking a node (`query`, the OHTTP design) tells that node the words, though not who asked; one operator holding both the relay and the node also learns who. Fetching only the shards a search needs (`bucket`) was meant as a middle way, but the node can work out the words from which shards were fetched, nearly every time. Private information retrieval (PIR) hides the words from the node. A prototype for the word lookups, with results shown from cards on the device, works and the node's side is cheap; but the library's client needs gigabytes of memory (3.1 GB at 10,000 videos, 11.0 GB at 100,000), so a browser can run it only up to about 6,000 videos; and searches of several words find a fifth to a third of their top results ("PIR prototype"). **On-device search stays the default.** The other modes are opt-in, and each says what it reveals and to whom. Since this round, `full` grows by appending, so a viewer updates by fetching only what was added (2.7 MB after 1,000 new videos at 100,000), and every `query` answer is one size (256 KiB), so the relay no longer learns how common the words were. Since the December review, the client accepts only the one right `query` answer, so a node can refuse to answer but not choose what to leave out. Since its second round, a node that falsely says a search does not fit is caught, a node that keeps a payment and refuses is not paid again, and every lookup request and every refusal is one size.
 
-> Research prototype. Test mints only, no real money. Nothing here changes the app: its search is still on the device (`src/tube/search-index.ts`), and these modes are not offered in its UI.
+> Research prototype. Test mints only, no real money. The app's search is still on the device by default (`src/tube/search-index.ts`). `full` is offered in it as an opt-in setting ([In the app](#in-the-app-search-the-whole-index)); `query` is not offered.
 
 Contents: [What is built](#what-is-built) · [The modes](#the-modes-and-what-each-reveals) · [`full`, append-only](#full-an-index-that-grows-by-appending) · [`query`, one answer size](#query-one-answer-size) · [Threat model](#threat-model-who-learns-what) · [The OHTTP baseline in depth](#the-ohttp-baseline-in-depth) · [PIR](#option-c-private-information-retrieval) · [PIR prototype](#pir-prototype) · [Integrity](#integrity) · [Availability, Sybil and lazy nodes](#availability-sybil-and-lazy-nodes) · [Economics](#economics) · [Fit with Nostr](#fit-with-nostr) · [Measurements](#measurements) · [Against on-device search](#against-on-device-search) · [Recommendation](#recommendation) · [What stays open](#what-stays-open)
 
@@ -18,6 +18,7 @@ Contents: [What is built](#what-is-built) · [The modes](#the-modes-and-what-eac
 | Client | `src/tube/dsearch/client.ts` | Two modes, `full` and `query` (below); `bucket` was dropped (below) and the client refuses it. Checks every answer against the signed manifest; a node caught lying is flagged and another asked. Every result is a signed video event whose looked-up words must match the index's entries, so a dishonest publisher is caught too. |
 | Answers | `src/tube/dsearch/answer.ts` | What one `query` answer holds, how a node fills it, how the client fills it again to check it, and what it proves ([below](#query-one-answer-size)). |
 | Routes | `src/tube/dsearch/routes.ts` | Which relay to reach which node through, per search: never a relay and a node of the same operator (same key, a declared family, or the same host), and nothing at all when no other route exists. `guard`: one relay per session, the node chosen per search. `spread`: both chosen per search. |
+| In the app | `src/web/tube/full-search.ts`, `full-search-ui.ts`, `search-routes.ts`, `index-store.ts`, `search-engine.ts`, `fullsearch-worker.ts`; `src/tube/dsearch/publisher.ts` | `full` as an opt-in setting of ppk·tube, and the publisher a site runs for it ([below](#in-the-app-search-the-whole-index)). |
 | Inference | `src/tube/dsearch/inference.ts` | The record of the dropped `bucket` mode: which shards such a search fetched (`bucketFetches`), and what a node can work out from them. Not used by the client; the tests and the benchmark run it. |
 | PIR prototype | branch `pir` (e024ae9), not merged | Private word lookups: a ChalametPIR sidecar beside the node, values signed by the publisher, cards on the device, a WebAssembly client. Measured; not worth taking further ("PIR prototype"). |
 | Benchmarks | `scripts/bench-dsearch.ts`, `scripts/dsearch-timing.ts`, `scripts/lib/dsearch-synth.ts` | Synthetic catalogues of really signed events at 10k, 100k and 1M videos; each mode through a relay; the timing join. |
@@ -51,7 +52,7 @@ Recommendation 2, built (2026-12-23). Before, documents were numbered newest fir
 
 **Merging.** Segments would pile up, one per version, and each search would look in all of them. So when `mergeFactor` (default 8) of the newest segments are of one size class (sizes within a power of 8), they are merged into one: their live documents rebuilt into a new segment, keeping their slots, so the ranking does not change. Older segments are not touched. Merging every segment gives exactly the shards and packs a fresh build gives (tested). A viewer updating across a merge fetches the merged segment again; with a factor of 8, each document is fetched again about once per power of 8 the index grows by.
 
-**The client.** A pack store (`packs`, a Map by sha256; in the app it would be IndexedDB) keeps the packs between sessions. `sync()` takes every pack it holds, checks its hash against the signed manifest (a damaged copy is fetched again, tested), and fetches only the others, in the manifest's order. `fullOffer(manifest, store)` gives the label the app would show, from the manifest: "Download the search index (199 MB)", or, holding an earlier version, "Update the search index (2.7 MB)" (measured at 100,000 videos, after 1,000 new ones: [Measurements](#measurements)). It stays off by default, because of its size: it reveals nothing about searches.
+**The client.** A pack store (`packs`, a Map by sha256; in the app, IndexedDB) keeps the packs between sessions. `sync()` takes every pack it holds, checks its hash against the signed manifest (a damaged copy is fetched again, tested), and fetches only the others, in the manifest's order. `fullOffer(manifest, store)` gives the label's size, from the manifest (the app adds the price): "Download the search index (199 MB)", or, holding an earlier version, "Update the search index (2.7 MB)" (measured at 100,000 videos, after 1,000 new ones: [Measurements](#measurements)). It stays off by default, because of its size: it reveals nothing about searches.
 
 **What an update reveals.** The packs a viewer fetches are those added since the version it held, so the node learns which version that was, and the relay sees how much was fetched. This says how long ago the viewer last updated, nothing about what they search. A viewer that last updated long ago is one of fewer, so a node could tie its two updates together; fetching the whole index each time would avoid that, at the cost the append-only layout removes. The label says it.
 
@@ -61,6 +62,61 @@ Recommendation 2, built (2026-12-23). Before, documents were numbered newest fir
 - A video indexed late (published before the last version, but first seen now) gets a new, lowest slot, so among videos with an equal score it ranks as if it were the newest, until a fresh build renumbers everything. Edits keep their slot and are not affected.
 - Dead copies stay in their packs until a merge reaches their segment.
 - A creator renaming re-indexes all their videos (each one's entries hold the name's words).
+
+## In the app: "Search the whole index"
+
+Built 2026-12-25: `full` as a setting of ppk·tube, in Network & wallet. **Off by default**; search over the listings cached on the device stays the default, unchanged.
+
+**What the viewer sees.** Whose index it is (the publisher the site names in its `config.json`, `search`, with its key), and what it reveals and to whom. Turning it on asks for the size and the price, and stops: "Download the search index (23 MB, up to 9 sat)", from the signed manifest and the nodes' signed offers. Nothing is downloaded or paid before the viewer presses that. The most agreed to covers the dearest of the (at most three) nodes used and the mint's fees; the download stops and asks again rather than pass it.
+
+**Whom to trust is the viewer's choice, with the publisher named.** A publisher chooses what is in its index and can leave videos out. It cannot make a video up, or have one match words it does not hold: every result is its creator's signed event, checked on the device (`src/tube/dsearch/held.ts`). If the site names another publisher later, the index held stays in use, the page says so, and the new one is a new offer.
+
+| Who | Learns |
+|---|---|
+| The search node | That someone downloaded this version, when, and, on an update or a resumed download, which packs they already had. Not the address, unless the viewer turned network privacy off |
+| The OHTTP relay | The viewer's address, which node, when, and how many bytes: so that this address downloaded an index, or an update |
+| The Nostr relays (through their gateways) | That someone asked for this publisher's index and its nodes' offers: when the setting is turned on, and at each "Check for an update" |
+| The mint | That someone paid one node a few times in a row |
+| The site | Nothing: the search worker's script is loaded with every page, by everyone |
+| Anyone | **Never the words**: with the index on the device, nothing a search sends depends on them |
+
+- **A search sends nothing of its own.** The app's poll of the Nostr relays goes on, as on every page and the same on every page (TUBE.md). Results do not fetch their preview pictures by themselves: a mirror would see which videos the words found, and could guess the words; "Show previews" does, and says so. "Send searches to relays too" is set aside. This holds too when there is no index to search and the page falls back to the cached listings. *Opening* a result is a viewing, and shows what a viewing shows.
+- **Routes** (`src/web/tube/search-routes.ts`). With network privacy Required, only through the site's OHTTP relay, encrypted to a key the node's own offer pins, never a relay and node of one operator (same key, family or host, as far as is known: the site can name the relay operator's keys, `ohttp.operator`). Preferred gives the same here: a download can wait. If no node is left, the page says why and nothing is sent to any. Off, the viewer's own choice, goes directly, and the label says the node sees the address.
+- **Never by itself.** Nothing looks for updates in the background: it would show the relays and a node that a viewer with an index is there. So an index ages until the viewer asks; listings cached since it was made are shown under the results.
+- **Kept** in IndexedDB (`src/web/tube/index-store.ts`): each pack once checked, before the next is paid. "Delete it" removes all of it. Anyone using this browser can see that it is there.
+- **When something goes wrong**, searches use the cached listings, and the page says why:
+
+| | What happens |
+|---|---|
+| Interrupted, stopped, or no node answers | The packs here stay; only the rest is offered and paid later |
+| A lying node | Its pack is discarded, the node is not asked again in this visit, another goes on; the price of that one pack is lost |
+| No room | Said before paying where the browser tells; else it stops, keeps the pack just paid for in the page, and offers to go on for this visit only |
+| A damaged copy | Found on opening; only the damaged packs are offered again |
+| An older index from a relay | Ignored |
+| Two tabs | One downloads (a Web Lock); the other finds the packs here and does not pay again |
+| The worker fails or is silent for 30 s | The cached listings, with a message; the packs stay |
+
+What can still be lost: the price of one pack, to a lying node or to a page closed while a pack is on its way.
+
+**The publisher** (`src/tube/dsearch/publisher.ts`) is run by the site: it reads every listing, name and deletion on its Nostr relays, applies the site's rules, appends what changed, has the nodes store and serve it, and only then signs and announces it. A relay that does not answer in full skips the round, so its videos do not look deleted. In the demo, Commons publishes one, served by two nodes (127.0.0.21:7601 and 127.0.0.22:7602).
+
+**Measured in a browser** (`scripts/bench-fullsearch.ts`; Brave headless, everything on one desktop at load average 35 to 40, 10,000 synthetic videos, two runs):
+
+| | |
+|---|---|
+| Download | 23.0 MB in 3 packs |
+| Paid | 8 sat: 3 to the node, 5 in mint fees (test mint) |
+| Size and price shown after | 0.9 and 1.0 s |
+| Download, payment, checks, storing and opening | 3.6 and 3.0 s |
+| First search of the next visit, opening the index | 1.3 and 0.8 s |
+| Memory of the page's process (worker included) | 82 MB before; 276 MB at most; 213 to 216 MB after 27 searches |
+| A search, in the worker | median 74 and 50 ms, slowest 491 and 265 ms |
+| A search, until its results show | median 93 and 96 ms, slowest 506 and 323 ms |
+| Longest hold-up of the page's own thread | 94 and 222 ms while downloading; 60 ms and none while searching |
+
+Not measured: 100,000 videos in a browser (199 MB to download), phones, real networks.
+
+**Tests**, written against a first version without the guards, 15 of 16 failing there: `test/fullsearch.test.ts` (consent, budget, routes, resuming, no room, a lying node, another publisher, damage, two tabs; every request recorded during searches: none), `test/fullsearch-page.test.ts` (the search page asks no one, whatever the words; 4 of 5 failed on the page as it was), `test/fullsearch-publisher.test.ts`. `scripts/fullsearch-smoke.ts` does it in a browser against the demo, comparing what each search sends with what opening "About" sends.
 
 ## `query`: one answer size
 
@@ -606,7 +662,7 @@ Today's app searches on the device, over the listings it already holds: every vi
 
 ## Recommendation
 
-1. **Keep on-device search the default.** No mode here reveals less, and only `full` reveals as little. Nothing in the app changes.
+1. **Keep on-device search the default.** No mode here reveals less, and only `full` reveals as little. (Still so with `full` in the app: it is off until the viewer turns it on.)
 2. ✅ **Build `full` next, for catalogues up to about 100,000 videos.** (Built 2026-12-23: [`full`, append-only](#full-an-index-that-grows-by-appending). Fail-first, `test/dsearch-update.test.ts` on main: "version 2 kept 0 of version 1's 5 packs" and "version 2: fetched 6 of 6 packs, 96894 of 96894 bytes (not the whole index again)"; both pass now. Measured: 23 MB and 199 MB to download at 10k and 100k videos; after 1% new videos, an update of 290 KB and 2.7 MB, one pack each; searches as fast as on-device search on the same machine.) It is the one way to search past the device's listings without telling anyone anything. Two things are needed first: an append-only layout, so a new index version adds packs instead of changing them all (document shards are ordered newest first today, so one new video shifts every shard and forces a fresh download of everything), and a way to fetch only the newest packs. Offer it as "download the search index (197 MB)", off by default because of its size, not its privacy.
 3. ✅ **Keep `query` opt-in, with its label, through `guard` routes only.** (Its answers are now one size per index, 256 KiB, made of fixed-size proven pieces, and held to a fixed time; the label says what the relay learns: [`query`, one answer size](#query-one-answer-size). Fail-first, `test/dsearch-privacy.test.ts` on main: "answer sizes the relay saw: rare 34848, common 67616" and "\"sierpinski\": answered after 36 ms (fixed time: none)"; both pass now. After the December review, 2026-12-24: the client accepts only the one right answer, so a node can refuse but not choose what to leave out; a search whose headers do not fit is one lookup; the hold starts after payment. After its second round: a false `over` is caught; a node that keeps a payment and refuses is not paid again; every lookup request is one size, and every refusal is padded and held; one video adds at most 4,096 terms.) It is cheap and fast, and it reveals the words to one node that does not know who asked. It stays opt-in and labelled.
 4. ✅ **Drop `bucket`.** (Done 2026-12-23: the client refuses the mode, its label is gone, the node no longer serves single shards and the benchmark no longer runs it; `inference.ts`, its test and the benchmark's offline check keep the measurement. Fail-first: `test/dsearch-privacy.test.ts`, "'bucket' is not offered", failed on main with "Missing expected exception".) It was meant to hide the words from the node; measured, the node works them out from the shards nearly every time, and it costs 5 to 34 times as much as `query` (each of those sats a separate payment, two swaps at the mint), and takes seconds. It reveals about what `query` reveals, at many times the price. Keep it in the code as the measured negative result, not as an offered mode.
@@ -621,7 +677,7 @@ Today's app searches on the device, over the listings it already holds: every vi
 - **`query` answers are one size now** (256 KiB), so the relay no longer learns how common the words were from them, and the client accepts only the one right answer, so a node can refuse but not choose what to leave out. Left: a node that takes longer than the 250 ms hold shows it in the timing; searches of several very common words do not fit, and the client shows partial results; two words common in titles need many events, since the index does not record word order; an honest `over` that the manifest cannot settle costs a second lookup, which the relay sees; a refused token still gets 256 KiB for 20 KiB, as a paid lookup does, though what no client sends is refused small; a publisher could understate a piece's bits in its header, or a shard's largest record, which only a rebuild (or the shard) would show; answers are JSON with base64 inside, a third larger than binary. The pieces are records a PIR database could hold as they are (one value per (term, part), at most 4 KiB).
 - **The mint's capacity**: two swaps per paid request. `query` at scale needs several mints, or a way to pay for several requests at once without a lasting identifier.
 - **Index updates** no longer force a full new download in `full`: a viewer fetches the packs added since its version (above), plus a merged segment now and then. An update still tells the node which version the viewer held. A PIR server would still need a new setup per version (minutes, gigabytes of memory), unless it too works per segment.
-- **The manifest** is 2.7 MB at 1M videos and is fetched every session.
+- **The manifest** is 2.7 MB at 1M videos. (`query` fetches it every session; the app's `full` keeps it, and fetches one only when the viewer checks for an update.)
 - **Node CPU** per `query` grows with the index and with how common the words are: filling one answer took a median of 1 to 6 ms and at most about 0.3 s, offline (above), and the node keeps only 256 shards decoded, so at 1M most lookups also read a shard from its pack. A larger cache, or Merkle trees stored with the packs, should remove most of that.
 - **PIR for words** has no candidate whose client fits a browser at 100,000 videos ("PIR prototype"). With PIR, a node can also hide a word's results undetected, short of asking a second node or keeping a filter of the index's terms on the device.
 - **Not measured:** real networks, many nodes, many relays; phones; real catalogues (word distributions here are synthetic).

@@ -44,7 +44,9 @@ import { commissionTerms, describePolicy, judgeVideo, sponsors, type SitePolicy 
 import { POW_COMMENT_HINT, commentPow, powFor, progressText, signWithWork, splitComments } from './pow-client.ts';
 import { cheapestFor, plan, videoValue } from '../../lib/backup-math.ts';
 import { TubeMints, authorsFor, followCreators, forSiteRules, identities } from './resilience.ts';
-import { discovery } from './discover-ui.ts';
+import { discovery, type CardOptions } from './discover-ui.ts';
+import { fullSearchUi } from './full-search-ui.ts';
+import type { IndexSource } from './full-search.ts';
 import { networkPrivacyPanel, setupNetworkPrivacy, type OhttpConfig } from '../network-privacy.ts';
 import { relayPools } from './nostr-reads.ts';
 import { NOSTR_POLL_MS, pageAuthors, postTooLarge } from '../../tube/nostr-ohttp.ts';
@@ -107,6 +109,8 @@ interface Config {
   vault?: string;
   /** The OHTTP relay this site suggests (GAPS V1): key servers, mirrors, seeders and the mint never see the viewer's address. */
   ohttp?: OhttpConfig;
+  /** Whose search index viewers can download (full-search.ts): turning it on is the viewer's choice to trust this publisher. */
+  search?: IndexSource;
 }
 const config = (await (await fetch('config.json')).json()) as Config;
 // Before any request to a third party: from here on, fetch() to other origins goes through the relay.
@@ -479,7 +483,7 @@ const view = $('view');
 const show = (...c: Child[]) => view.replaceChildren(...c.filter((x): x is Node | string | number => x !== null && x !== undefined && x !== false).map((x) => (typeof x === 'number' ? String(x) : x)));
 let cleanup: (() => void) | undefined;
 
-function card(e: { v: VideoInfo; seenOn: string[] }, compact = false) {
+function card(e: { v: VideoInfo; seenOn: string[] }, compact = false, o: CardOptions = {}) {
   const { v, seenOn } = e;
   const relays = enabledRelays().length;
   return h(
@@ -488,7 +492,7 @@ function card(e: { v: VideoInfo; seenOn: string[] }, compact = false) {
     h(
       'div',
       { class: 'thumb' },
-      thumb(v),
+      o.preview === false ? h('div', { class: 'nothumb' }, 'preview not fetched') : thumb(v),
       isLive(v) ? h('span', { class: 'dur live' }, 'LIVE') : h('span', { class: 'dur' }, fmtDuration(v.duration)),
       !isLive(v) && sponsors(site, v) ? h('span', { class: 'price free' }, 'Free · ad-supported') : h('span', { class: 'price' }, cardPrice(v)),
     ),
@@ -500,8 +504,8 @@ function card(e: { v: VideoInfo; seenOn: string[] }, compact = false) {
         'div',
         {},
         h('div', { class: 'title' }, v.title),
-        h('div', { class: 'by' }, nameOf(v.pubkey)),
-        h('div', { class: 'sub' }, ago(v.publishedAt), ' · ', h('span', { class: seenOn.length < relays ? 'warn' : '' }, `on ${seenOn.length} of ${relays} relays`)),
+        h('div', { class: 'by' }, (!profiles.get(v.pubkey)?.name && o.by) || nameOf(v.pubkey)),
+        h('div', { class: 'sub' }, ago(v.publishedAt), ' · ', o.where ?? h('span', { class: seenOn.length < relays ? 'warn' : '' }, `on ${seenOn.length} of ${relays} relays`)),
       ),
     ),
   );
@@ -735,7 +739,7 @@ async function watch(pk: string, d: string, live = false) {
   if (!entry) {
     await (live ? loadLive({ authors: [pk] }) : loadVideos({ authors: [pk] }));
     if (gone()) return; // (the viewer moved on: this page draws nothing over the next)
-    entry = known();
+    entry = known() ?? (live ? undefined : discover.fromIndex(address)); // (from the downloaded index only if no relay has it now)
   }
   if (!entry) {
     show(h('p', { class: 'warn' }, `This ${live ? 'stream' : 'video'} was not found on the selected relays.`));
@@ -771,7 +775,7 @@ async function watch(pk: string, d: string, live = false) {
   if (moved) check(moved.ok, moved.text);
   check(
     missing.length ? null : true,
-    `Found on ${seenOn.map(relayName).join(', ')}`,
+    seenOn.length ? `Found on ${seenOn.map(relayName).join(', ')}` : 'Found in the downloaded search index',
     missing.length ? `; not returned by ${missing.map(relayName).join(', ')}` : '',
   );
 
@@ -1465,6 +1469,7 @@ function network() {
     h('h1', {}, 'Network & wallet'),
     h('p', { class: 'muted' }, 'Untick a server to see what happens without it. In this demo, Relay B and Mirror A have both dropped Rosa Quill: her videos still play, because the same signed data is available elsewhere.'),
     networkPrivacyPanel(privacy),
+    fullSearch.panel(),
     h('h2', {}, 'Relays (where announcements are found)'),
     h('table', { class: 'net' }, h('tbody', {}, relayRows)),
     h('h2', {}, 'Mirrors (where encrypted video is stored)'),
@@ -1825,6 +1830,14 @@ $('search').addEventListener('submit', (e) => {
   location.hash = q ? `#/search/${encodeURIComponent(q)}` : '#/';
 });
 
+// "Search the whole index" (opt-in): logic in full-search.ts, its parts and its settings in full-search-ui.ts.
+const fullSearch = fullSearchUi({
+  h, source: config.search, privacy, pool: () => pool,
+  wallet: (mint) => tubeMints?.wallets.get(mint),
+  during: (fn) => activity.during(fn),
+  paid: refreshBalance,
+});
+
 // Recommendations, curators' lists and local search (GAPS D3): logic in discover-ui.ts.
 const discover = discovery({
   h, show, card, relayErrors, site, nameOf, relayName, enabledRelays,
@@ -1835,6 +1848,7 @@ const discover = discovery({
     noteProfiles(profileEvents);
   },
   relaySearch: (q) => loadVideos({ search: q }),
+  full: fullSearch.full,
 });
 
 async function route() {
@@ -1883,6 +1897,7 @@ async function route() {
 }
 
 window.addEventListener('hashchange', () => void route());
+void fullSearch.full.start(); // (opens an index held on this device; asks no one anything)
 await openWallet();
 // Channels given away and kept for the viewer's check (opt-in): each checked alone, at its own moment, never while a viewing is busy (audit S4),
 // and only while the setting is on (read as stored: another tab may have turned it off). Every tab runs this; they keep their

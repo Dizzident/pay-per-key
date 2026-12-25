@@ -25,15 +25,16 @@
  * unnoticed. A node caught is flagged and the request goes to another.
  */
 import { verifyEvent } from 'nostr-tools/pure';
-import { parseVideo, type NostrEvent } from '../nostr.ts';
+import type { NostrEvent } from '../nostr.ts';
 import type { TakeBack } from '../../lib/viewer-wallet.ts';
 import {
-  IndexView, IntegrityError, KIND_SEARCH_NODE, MANIFEST_V, MAX_TERM, TOKENIZER, candidates, decodeDoc, decodeHeader, decodePiece, docBits, docsNeeded, entryTerm, fieldsOf, findEntry, manifestBytes, parseQuery, pieceFits, rank, recordKey, sha256Hex, shardOf, slotEntry, splitRecords, verifyRecord,
-  type DocRecord, type Entry, type Header, type IndexCommitment, type Manifest, type Piece, type QueryTerm, type RankedHit, type ShardRef,
+  IndexView, IntegrityError, KIND_SEARCH_NODE, MANIFEST_V, MAX_TERM, TOKENIZER, decodeDoc, decodeHeader, decodePiece, entryTerm, manifestBytes, parseQuery, pieceFits, recordKey, sha256Hex, shardOf, verifyRecord,
+  type DocRecord, type Header, type IndexCommitment, type Manifest, type Piece, type QueryTerm, type RankedHit, type ShardRef,
 } from './index.ts';
 import { LOOKUP_BYTES, MAX_RESULTS, MAX_WORDS, canonical, evaluate, knowledge, replayAnswer, replayOver, type Received, type TermKnowledge } from './answer.ts';
 import type { DocAnswer, LookupAnswer, RecordProof, TermAnswer } from './node.ts';
-import type { Router } from './routes.ts';
+import { openHeld, type Hash, type HeldIndex } from './held.ts';
+import type { Routes } from './routes.ts';
 
 /** The ways offered. ('bucket' was dropped: see the top of this file.) */
 export type Mode = 'full' | 'query';
@@ -78,9 +79,14 @@ export { IntegrityError };
 /**
  * Packs kept between sessions, by sha256 (in the app, IndexedDB): 'full'
  * fetches only the packs of a new version it does not hold, and checks
- * every one it takes from here against the signed manifest.
+ * every one it takes from here against the signed manifest. A Map is one.
  */
-export type PackStore = Map<string, Uint8Array>;
+export interface PackStore {
+  has(sha: string): boolean;
+  get(sha: string): Uint8Array | undefined | Promise<Uint8Array | undefined>;
+  /** Called with a pack already checked (and paid for); awaited before the next is fetched. */
+  set(sha: string, pack: Uint8Array): unknown;
+}
 
 /** Bytes, as the app shows them. */
 export function formatBytes(n: number): string {
@@ -96,7 +102,7 @@ export function formatBytes(n: number): string {
  * the whole index, or, for a viewer holding an earlier version's packs,
  * only the packs added since.
  */
-export function fullOffer(m: Manifest, store?: PackStore): { label: string; bytes: number; packs: number; reveals: string } {
+export function fullOffer(m: Manifest, store?: Pick<PackStore, 'has'>): { label: string; bytes: number; packs: number; reveals: string } {
   const missing = m.packs.filter((p) => !store?.has(p[0]));
   const bytes = missing.reduce((t, p) => t + p[1], 0);
   const update = missing.length < m.packs.length;
@@ -141,11 +147,13 @@ export interface ClientOptions {
   /** The fetch to reach nodes with: in the app, OHTTP through a relay. */
   fetch?: typeof fetch;
   /** Or relays to choose from, per search (src/tube/dsearch/routes.ts): never a relay of the node's own operator. */
-  router?: Router;
+  router?: Routes;
   /** Ask this many nodes the same lookup and compare ('query' mode; each one reads the words). Default 1. */
   crossCheck?: number;
   /** 'full': packs kept from earlier versions; the sync fetches only the others, and adds them here. */
   packs?: PackStore;
+  /** 'full': how packs are hashed (default: here, in JavaScript; the app uses WebCrypto, which does not hold up the page). */
+  hash?: Hash;
   log?: (m: string) => void;
 }
 
@@ -212,9 +220,8 @@ export class DSearchClient {
   private readonly keptBy = new Map<string, number>();
   private readonly f: typeof fetch;
   private holdings = new Map<string, Set<string>>();
-  /** Shards held: the whole index, after a sync ('full'). */
-  private shards = new Map<string, Uint8Array[]>();
-  private synced = false;
+  /** The whole index, after a sync ('full'). */
+  private held?: HeldIndex;
   /** Nodes caught while loading the manifest: reported with the next search. */
   private loadCaught: { node: string; why: string }[] = [];
 
@@ -516,46 +523,19 @@ export class DSearchClient {
     return { answer: canonical.doc(a.no, proofOf(a.proof, rec)), doc };
   }
 
-  /**
-   * The publisher's own honesty, for every document about to be shown: its
-   * event is signed by its creator and is a video, and every looked-up word's
-   * entry says exactly what the event (and the name it was indexed under)
-   * says. A wrong entry here is the publisher's doing (nodes cannot change
-   * entries), so the index is refused.
-   */
-  private checkPublisher(docs: Map<number, DocRecord>, entries: Map<string, Entry | null>) {
-    const m = this.manifest!;
-    for (const [no, d] of docs) {
-      if (!verifyEvent(d.e)) throw new IntegrityError('publisher', `document ${no} is not a validly signed event`);
-      const v = parseVideo(d.e);
-      if (!v) throw new IntegrityError('publisher', `document ${no} is not a pay-per-key video`);
-      const fields = fieldsOf(v, d.n);
-      for (const [t, e] of entries) {
-        const i = e ? e.docs.indexOf(no) : -1;
-        const said = i >= 0 ? e!.bits[i]! : 0;
-        const is = docBits(fields, t, m.minPrefix);
-        if (said !== is) throw new IntegrityError('publisher', `the index says "${t}" is ${said ? '' : 'not '}in document ${no} (bits ${said}), the event says ${is}`);
-      }
-    }
-  }
-
   // ---------------------------------------------------------------- the two ways
 
   async search(query: string, limit = 20): Promise<SearchResult> {
     this.o.router?.begin();
     await this.load();
     // A full copy first: never a shard fetched because of what was searched.
-    if (this.o.mode === 'full' && !this.synced) await this.sync();
+    if (this.o.mode === 'full' && !this.held) await this.sync();
     const q = parseQuery(query);
     const caught = this.loadCaught.splice(0);
     const reveals = REVEALS[this.o.mode];
     if (!q.terms.length) return { hits: [], proven: 0, complete: true, reveals, caught };
     if (this.o.mode === 'query') return { ...(await this.lookup(q, limit, caught)), reveals, caught };
-    const entries = this.entriesByShard(q.lookups);
-    const cs = candidates(q.terms, entries);
-    const docs = this.docsByShard(docsNeeded(cs, limit, q.terms.length > 1));
-    this.checkPublisher(docs, entries);
-    const hits = rank(cs, docs, q.phrase, q.terms.length > 1, limit);
+    const hits = this.held!.search(query, limit);
     return { hits, proven: hits.length, complete: true, reveals, caught };
   }
 
@@ -735,88 +715,66 @@ export class DSearchClient {
     return { hits, proven: ev.proven, complete: ev.complete };
   }
 
-  /** Shard n of segment k, of the copy held ('full': every shard is held after the sync). */
-  private shard(k: number, kind: 't' | 'd', n: number): Uint8Array[] {
-    const have = this.shards.get(`${k}${kind}${n}`);
-    if (!have) throw new Error(`shard ${k}${kind}${n} is not held: sync first`);
-    return have;
-  }
-
-  private entriesByShard(terms: string[]) {
-    const m = this.manifest!;
-    const out = new Map<string, Entry | null>();
-    for (const t of terms) {
-      const parts = m.segments.map((g, k) => ({ k, entry: findEntry(this.shard(k, 't', shardOf(t, g.termShards.length)), t) }));
-      out.set(t, slotEntry(t, this.view!, parts));
-    }
-    return out;
-  }
-
-  private docsByShard(nos: number[]) {
-    const out = new Map<number, DocRecord>();
-    for (const no of nos) {
-      const at = this.view!.locate(no);
-      if (!at) continue;
-      const rec = this.shard(at.k, 'd', Math.floor(at.pos / this.manifest!.docsPerShard))[at.pos % this.manifest!.docsPerShard];
-      if (rec) out.set(no, decodeDoc(rec));
-    }
-    return out;
-  }
-
   /**
-   * 'full': every pack, in order, the same requests for every viewer, before
-   * any search. With a pack store, only the packs it does not hold are
-   * fetched (after an update: those the new version added), each checked
-   * against the signed manifest. After this, searches make no requests.
+   * 'full': the packs the store does not hold, in the manifest's order, the
+   * same requests for every viewer who holds the same ones, before any
+   * search (after an update: those the new version added). Each is checked
+   * against the signed manifest and in the store before the next is paid
+   * for, so whatever interrupts this, only the rest is fetched next time.
+   * `stop`, asked before each pack: a request already paid for is finished.
    */
-  async sync(): Promise<{ bytes: number; packs: number }> {
+  async fetchPacks(store: PackStore, o: { stop?: () => boolean; progress?: (done: number, of: number, bytes: number) => void } = {}): Promise<{ bytes: number; packs: number; stopped?: true }> {
     this.o.router?.begin();
     const m = await this.load();
+    const hash = this.o.hash ?? sha256Hex;
     // Nodes caught here are reported with the next search, as those caught loading the manifest.
     const caught = this.loadCaught;
-    const store = this.o.packs;
     let bytes = 0;
     let fetched = 0;
-    const packs: Uint8Array[] = [];
-    for (let i = 0; i < m.packs.length; i++) {
-      const sha = m.packs[i]![0];
-      let got = store?.get(sha);
-      if (got && sha256Hex(got) !== sha) got = undefined; // a damaged copy: fetch it again
-      if (!got) {
-        for (const n of await this.nodesFor([i])) {
-          try {
-            const res = await this.request(n, `/dsearch/${this.x}/pack/${num(i)}`, n.prices.pack, caught);
-            if (!res.ok) continue;
-            const b = new Uint8Array(await res.arrayBuffer());
-            this.stats.bytesDown += b.length;
-            if (sha256Hex(b) !== sha) {
-              this.flag(n.url, `pack ${i} is not the signed one`, caught);
-              continue;
-            }
-            got = b;
-            break;
-          } catch {
-            /* next */
-          }
-        }
-        if (!got) throw new Error(`no node served pack ${i}`);
-        bytes += got.length;
-        fetched++;
-        store?.set(sha, got);
+    for (const [i, [sha, size]] of m.packs.entries()) {
+      const had = store.has(sha) ? await store.get(sha) : undefined;
+      if (had && (await hash(had)) === sha) {
+        o.progress?.(i + 1, m.packs.length, bytes);
+        continue;
       }
-      packs.push(got);
+      // (Not held, or a damaged copy.)
+      if (o.stop?.()) return { bytes, packs: fetched, stopped: true };
+      let got: Uint8Array | undefined;
+      for (const n of await this.nodesFor([i])) {
+        if (this.flagged.has(n.url)) continue;
+        try {
+          const res = await this.request(n, `/dsearch/${this.x}/pack/${num(i)}`, n.prices.pack, caught);
+          if (!res.ok) continue;
+          const b = new Uint8Array(await res.arrayBuffer());
+          this.stats.bytesDown += b.length;
+          if ((await hash(b)) !== sha) {
+            this.flag(n.url, `pack ${i} is not the signed one`, caught);
+            continue;
+          }
+          got = b;
+          break;
+        } catch {
+          /* next */
+        }
+      }
+      if (!got) throw new Error(`no node served pack ${i}`);
+      await store.set(sha, got);
+      // The size a viewer agreed to is the manifest's: a pack of another size is the publisher's lie.
+      if (got.length !== size) throw new IntegrityError('publisher', `pack ${i} is ${got.length} bytes, the manifest says ${size}`);
+      bytes += got.length;
+      fetched++;
+      o.progress?.(i + 1, m.packs.length, bytes);
     }
-    const cut = (ref: ShardRef) => {
-      const b = packs[ref[4]]!.subarray(ref[5], ref[5] + ref[3]);
-      if (sha256Hex(b) !== ref[0]) throw new IntegrityError('publisher', 'a shard is not where the manifest says');
-      return splitRecords(b);
-    };
-    this.shards.clear();
-    m.segments.forEach((g, k) => {
-      g.termShards.forEach((r, i) => this.shards.set(`${k}t${i}`, cut(r)));
-      g.docShards.forEach((r, i) => this.shards.set(`${k}d${i}`, cut(r)));
-    });
-    this.synced = true;
     return { bytes, packs: fetched };
+  }
+
+  /** 'full': every pack not held, then the index opened: after this, searches make no requests. */
+  async sync(): Promise<{ bytes: number; packs: number }> {
+    const store: PackStore = this.o.packs ?? new Map<string, Uint8Array>();
+    const r = await this.fetchPacks(store);
+    const opened = await openHeld(this.manifest!, (sha) => store.get(sha), this.o.hash);
+    if ('missing' in opened) throw new Error(`${opened.missing.length} pack(s) are not in the store`);
+    this.held = opened.index;
+    return r;
   }
 }

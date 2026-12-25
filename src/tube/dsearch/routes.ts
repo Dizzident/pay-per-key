@@ -64,6 +64,9 @@ export interface RouterOptions {
   fetchVia: (relay: RelayOffer) => typeof fetch;
 }
 
+/** What the client needs of a router: which nodes to ask, in what order, and how to reach each (undefined: not at all). */
+export type Routes = Pick<Router, 'begin' | 'order' | 'fetchTo'>;
+
 /** Chooses, per search, which nodes to ask and which relay to reach each through: never one operator's relay and node, never direct. */
 export class Router {
   private guard?: RelayOffer;

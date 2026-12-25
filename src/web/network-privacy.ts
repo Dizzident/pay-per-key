@@ -22,6 +22,8 @@ export interface OhttpConfig {
   relay: string;
   gateways?: Record<string, string>;
   keys?: Record<string, PinnedKey[]>;
+  /** The Nostr keys of the relay's operator, if the site knows them: a search node under one of them is never reached through it. */
+  operator?: string[];
 }
 
 const KEY = 'tube:ohttp';

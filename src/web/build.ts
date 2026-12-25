@@ -15,6 +15,8 @@ export async function buildWeb() {
     build({ ...common, entryPoints: [`${root}src/web/tube/pow-worker.ts`], outfile: `${root}tube/pow-worker.js` }),
     // Checks what Nostr relays answer, off the page's thread.
     build({ ...common, entryPoints: [`${root}src/web/tube/check-worker.ts`], outfile: `${root}tube/check-worker.js` }),
+    // Searches a downloaded index, off the page's thread.
+    build({ ...common, entryPoints: [`${root}src/web/tube/fullsearch-worker.ts`], outfile: `${root}tube/fullsearch-worker.js` }),
     build({ ...common, entryPoints: [`${root}src/web/vault/vault.ts`], outfile: `${root}vault/app.js` }),
   ]);
   return { player: `${root}player`, tube: `${root}tube`, vault: `${root}vault` };

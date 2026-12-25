@@ -9,6 +9,11 @@
  *    address; not what they watched, follow or search for.
  *  - Search runs on the cached index; a query goes to relays (NIP-50) only
  *    if the viewer asks, once or always.
+ *  - With "Search the whole index" on (full-search.ts), search runs on the
+ *    index downloaded to this device, and a search makes no request that
+ *    depends on its words: results' previews are not fetched by themselves (a
+ *    mirror would see which videos the words found), and "Send searches to
+ *    relays too" is set aside.
  *  - Following a list, the watch history and the choices below stay in this
  *    browser (local-state.ts). Nothing reports views or clicks.
  *  - Crediting a curator (off by default) tells the creator's key server,
@@ -19,11 +24,12 @@
  */
 import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex } from '../../lib/iso.ts';
-import { KIND, parseProfile, pubkeyOf, type NostrEvent, type RelayPool, type VideoInfo } from '../../tube/nostr.ts';
+import { KIND, parseProfile, parseVideo, pubkeyOf, type NostrEvent, type RelayPool, type VideoInfo } from '../../tube/nostr.ts';
 import { gatherCandidates, recommend, popularity, type Candidates, type Recommendation } from '../../tube/discovery.ts';
 import { curationTemplate, curatorCommission, type CuratedList } from '../../tube/curation.ts';
 import { LocalIndex, type StoredIndex } from '../../tube/search-index.ts';
 import { asIdentity } from '../../tube/identity.ts';
+import type { EngineHit, FullSearch } from './full-search.ts';
 import { judgeVideo, type CommissionTerms, type SitePolicy } from '../../tube/site.ts';
 import { LocalState } from './local-state.ts';
 import { powFor, progressText, signWithWork } from './pow-client.ts';
@@ -37,11 +43,17 @@ const listDrafts = new Drafts<ListDraft>();
 type Child = Node | string | number | null | undefined | false;
 type H = <K extends keyof HTMLElementTagNameMap>(tag: K, attrs?: Record<string, unknown>, ...children: (Child | Child[])[]) => HTMLElementTagNameMap[K];
 export type Entry = { v: VideoInfo; seenOn: string[] };
+/** How a card is drawn: `preview: false`, without fetching its picture; `by`, the creator's name where no profile is known; `where`, in place of the relays it was seen on. */
+export interface CardOptions {
+  preview?: boolean;
+  by?: string;
+  where?: string;
+}
 
 export interface DiscoverContext {
   h: H;
   show: (...c: Child[]) => void;
-  card: (e: Entry, compact?: boolean) => HTMLElement;
+  card: (e: Entry, compact?: boolean, o?: CardOptions) => HTMLElement;
   relayErrors: (errors: Map<string, string>) => Node | null;
   pool: () => RelayPool;
   enabledRelays: () => string[];
@@ -54,6 +66,8 @@ export interface DiscoverContext {
   nameOf: (pubkey: string) => string;
   /** NIP-50 search on the relays: sends the query. */
   relaySearch: (q: string) => Promise<{ list: Entry[]; errors: Map<string, string> }>;
+  /** The downloaded index (full-search.ts), if the viewer turned it on. */
+  full?: Pick<FullSearch, 'search' | 'on'>;
 }
 
 /** Referral terms for a viewing: the site's (as before) or, if the viewer chose, the curator's whose list led here. */
@@ -75,6 +89,8 @@ export function discovery(ctx: DiscoverContext) {
   const index = LocalIndex.fromJSON(state.loadIndex<StoredIndex>());
   const pins = { get: (k: string) => localStorage.getItem(`tube:id:${k}`), set: (k: string, v: string) => localStorage.setItem(`tube:id:${k}`, v) };
   let cands: (Candidates & { at: number }) | undefined;
+  /** Videos found in the downloaded index this session, by address (for the watch page, if no relay has them). */
+  const foundInIndex = new Map<string, Entry>();
   /** Lists seen this session, by address (to credit a curator on the watch page). */
   const listsSeen = new Map<string, CuratedList>();
 
@@ -131,7 +147,7 @@ export function discovery(ctx: DiscoverContext) {
       h('p', { class: 'small' }, 'Recommendations are worked out in this browser. Relays are asked for the same things whoever you are: every video, every curator list and every seeding offer, then the videos those public lists name. They see that someone opened this page, when, and from which address; not what you watched, follow or like. No view counts or clicks are reported to anyone.'),
       toggle('Keep a watch history on this device', state.keepHistory, (on) => (state.setKeepHistory(on), refresh()), '(off by default; kept only here, never sent; turning it off forgets it)'),
       h('div', {}, forget, ' ', forgetIndex),
-      toggle('Send searches to relays too', state.searchRelays, (on) => (state.searchRelays = on), '(off: search uses the listings cached here; on: relays see what you search for)'),
+      toggle('Send searches to relays too', state.searchRelays, (on) => (state.searchRelays = on), `(off: search uses the listings cached here; on: relays see what you search for${ctx.full?.on ? '. Set aside while “Search the whole index” is on, in Network & wallet: no search is then sent anywhere' : ''})`),
       toggle('Credit curators whose lists I watch from', state.creditCurators, (on) => (state.creditCurators = on), '(off: the site is credited as before; on: the creator’s key server learns which curator’s list led you to the video)'),
     );
   }
@@ -273,8 +289,65 @@ export function discovery(ctx: DiscoverContext) {
     );
   }
 
+  /**
+   * Results drawn without their previews: each picture is asked of a mirror
+   * by its hash, so together they would show it which videos the words found.
+   */
+  function withoutPreviews(entries: Entry[], options: (e: Entry) => CardOptions = () => ({})) {
+    const box = h('div', {});
+    const draw = (preview: boolean) => {
+      const show = h('button', { class: 'secondary small', id: 'show-previews' }, 'Show previews');
+      show.onclick = () => draw(true);
+      box.replaceChildren(
+        ...(preview ? [] : [h('p', { class: 'muted small' }, show, ' (not fetched by themselves: the mirrors would see which videos your words found, and could guess the words)')]),
+        h('div', { class: 'grid' }, entries.map((e) => ctx.card(e, false, { ...options(e), preview }))),
+      );
+    };
+    draw(false);
+    return box;
+  }
+
+  /**
+   * The page of a search over the downloaded index. Neither it nor the search
+   * asks anyone anything. (The app's own poll of the Nostr relays goes on as
+   * on every page, the same whatever the page is: nostr-ohttp.ts, newPage.)
+   */
+  function indexPage(q: string, hits: EngineHit[], from: { by: string; event: NostrEvent }) {
+    const names = new Map(hits.map((x) => [x.e.pubkey, x.n]));
+    const entries = hits
+      .map((x) => parseVideo(x.e))
+      .filter((v): v is VideoInfo => !!v)
+      .map(entry)
+      .filter((e) => judgeVideo(ctx.site, e.v).ok);
+    for (const e of entries) foundInIndex.set(e.v.address, e);
+    // Listings cached here since the index was made: found here too, without asking anyone.
+    const have = new Set(hits.map((x) => parseVideo(x.e)?.address));
+    const newer = index
+      .search(q)
+      .map((x) => entry(x.v))
+      .filter((e) => !have.has(e.v.address) && e.v.event.created_at > from.event.created_at && judgeVideo(ctx.site, e.v).ok);
+    const docs = Number(from.event.tags.find((t) => t[0] === 'docs')?.[1] ?? 0);
+    ctx.show(
+      h('h1', {}, `Results for “${q}”`),
+      h(
+        'p',
+        { class: 'muted small', id: 'searched' },
+        `Searched ${docs.toLocaleString('en')} videos in the index of ${from.by}, made ${new Date(from.event.created_at * 1000).toLocaleString()}, on this device. Your words were not sent anywhere, and nothing sent depends on them. `,
+        h('a', { href: '#/network' }, 'About this index'),
+      ),
+      entries.length ? withoutPreviews(entries, (e) => ({ by: names.get(e.v.pubkey), where: 'in the downloaded index' })) : h('p', { class: 'muted' }, 'Nothing matched in the index.'),
+      newer.length ? h('div', {}, h('h3', {}, 'Newer than the index, from the listings cached here'), withoutPreviews(newer)) : null,
+    );
+  }
+
   async function search(q: string) {
     ctx.show(h('p', { class: 'muted' }, 'Searching on this device…'));
+    const at = globalThis.location?.hash;
+    const full = await ctx.full?.search(q);
+    if (globalThis.location?.hash !== at) return; // (the viewer moved on meanwhile)
+    if (full && 'hits' in full) return indexPage(q, full.hits, full.from);
+    // On, but with no index to search: the cached listings, and still nothing sent that depends on the words.
+    const quiet = !!full;
     // Fill the index with the same request everyone sends; the query itself stays here.
     if (!index.covers(INDEX_FRESH_MS)) await candidates(true).catch(() => undefined);
     const hits = index.search(q);
@@ -293,17 +366,18 @@ export function discovery(ctx: DiscoverContext) {
     ask.onclick = () => void askRelays();
     ctx.show(
       h('h1', {}, `Results for “${q}”`),
+      full ? h('p', { class: 'warn small', id: 'fallback' }, full.why, ' ', h('a', { href: '#/network' }, 'Network & wallet')) : null,
       h(
         'p',
         { class: 'muted small' },
         `Searched ${index.size} video${index.size === 1 ? '' : 's'} cached in this browser${index.covers(INDEX_FRESH_MS) ? ', a complete listing of what the relays carry under pay-per-key' : ' (the relays may carry more than these)'}. Your query was not sent anywhere. `,
-        state.searchRelays ? '' : ask,
-        state.searchRelays ? '' : h('span', { class: 'muted' }, ' (they will see what you searched for)'),
+        state.searchRelays && !quiet ? '' : ask,
+        state.searchRelays && !quiet ? '' : h('span', { class: 'muted' }, ' (they will see what you searched for)'),
       ),
-      entries.length ? h('div', { class: 'grid' }, entries.map((e) => ctx.card(e))) : h('p', { class: 'muted' }, 'Nothing matched on this device.'),
+      entries.length ? (quiet ? withoutPreviews(entries) : h('div', { class: 'grid' }, entries.map((e) => ctx.card(e)))) : h('p', { class: 'muted' }, 'Nothing matched on this device.'),
       extra,
     );
-    if (state.searchRelays) await askRelays();
+    if (state.searchRelays && !quiet) await askRelays();
   }
 
   return {
@@ -311,6 +385,8 @@ export function discovery(ctx: DiscoverContext) {
     lists,
     list,
     search,
+    /** A video found in the downloaded index, for a watch page no relay has it for. */
+    fromIndex: (address: string) => foundInIndex.get(address),
     /** Add listings the app fetched anyway (home, topics, channels) to the local search index. */
     indexVideos(entries: Entry[]) {
       index.add(entries.map((e) => e.v));

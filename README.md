@@ -107,7 +107,7 @@ npx tsx scripts/backup-sim.ts      # durability: Monte Carlo against the model, 
 
 ```bash
 npm run mint:start      # if not already running
-npm run tube:demo       # 2 relays, 2 mirrors, 4 creators, 11 videos, 3 sites; first run publishes them
+npm run tube:demo       # 2 relays, 2 mirrors, 2 search nodes, 4 creators, 11 videos, 3 sites; first run publishes them
 ```
 
 | Site | URL | Rules |
@@ -163,6 +163,8 @@ How publishing and discovery work, and the limitations, are in [docs/TUBE.md](do
 | `src/lib/pow.ts`, `src/tube/demand.ts`, `src/web/tube/pow-client.ts`, `scripts/pow-bench.ts` | Against spam and fake demand: NIP-13 checks and mining; how seeders weigh wanted notes; mining in Web Workers and filtering comments in the app; mining speed in Node and a browser |
 | `src/lib/release.ts`, `src/tube/release-agent.ts` | Threshold key release: agents each hold a share of every key; viewers fall back to them when the key server is unreachable |
 | `src/lib/market.ts`, `scripts/market-sim.ts` | Supply curves, demand pricing, reliability scores; a simulated year of the storage market |
+| `src/tube/dsearch/`, `src/web/tube/full-search.ts`, `full-search-ui.ts` | Distributed search ([docs/DISTRIBUTED_SEARCH.md](docs/DISTRIBUTED_SEARCH.md)): a signed index kept by paid nodes; in the app, the opt-in "Search the whole index", downloaded and searched on the device |
+| `scripts/fullsearch-smoke.ts`, `bench-fullsearch.ts` | "Search the whole index" in a browser: a walk-through against the demo; its download, time and memory at 10,000 videos |
 | `scripts/backup-sim.ts`, `backup-smoke.ts` | Backup durability (Monte Carlo, correlated failure, live run); backups against the demo plus the calculator in a browser (13 checks) |
 | `scripts/sites-smoke.ts` | Browser walk-through of the three sites (24 checks) |
 | `scripts/tube-smoke.ts` | Browser walk-through: discovery, search, paid playback past a censoring mirror, comments, subscriptions |

@@ -381,7 +381,8 @@ Platforms recommend by watching everyone. Here nothing is watched: recommendatio
 |---|---|---|
 | For you, Curators, a list's page, filling the search index | Relays: that someone opened one of these pages, and when (and, with network privacy off, from which address). The requests are identical for every viewer (tested: `test/discovery.test.ts` compares the requests of viewers with different histories, subscriptions and lists; `scripts/discovery-privacy-check.ts` records the real app's WebSocket frames in a browser). | What the viewer watched, subscribes to, follows or likes. Key chains are resolved afresh and profiles fetched for every candidate creator, because "only the ones not cached yet" would show which ones were looked at. |
 | Subscriptions page | Relays: the same request as the home page. | Whom the viewer follows (before, the page asked relays for the followed creators by pubkey). |
-| Search | Nobody, by default. With relay search on, each relay sees the query (and the address it came from). | |
+| Search | The words: nobody, by default. The mirrors see which preview pictures the results page fetches (not from which address, through OHTTP), and so could guess what was searched for. With relay search on, each relay sees the query (and, with network privacy off, the address it came from). | |
+| Search with "Search the whole index" on (opt-in) | Nothing a search sends depends on its words: previews are fetched only if asked for. The download shows a search node that someone fetched this version of the index, and the OHTTP relay that this address downloaded that much from that node ([DISTRIBUTED_SEARCH.md](DISTRIBUTED_SEARCH.md#in-the-app-search-the-whole-index)). | The words, from anyone. |
 | Following a list, the watch history, the choices | Nobody: browser storage only (`src/web/tube/local-state.ts`). The history is off until the viewer turns it on, holds at most 200 entries for at most 90 days, and is wiped by "Forget my history" or by turning it off. | |
 | Crediting a curator (opt-in) | The creator's key server: with each key bought, which curator's list led to this video. It already knows the video and the viewer's address; it now also knows one curator they follow. | |
 | Commission totals | The referrer (a site or a curator): what it is owed, per key server, updated once per **epoch** (an hour by default, `referralEpochSec`; 20 s in the demo). Before, `GET /referrals/<pubkey>` changed the moment a key was bought, so polling it timed each viewing to the second. | Which video, or when within the hour. A referrer with few viewings can still tell that someone watched one of its listed videos by that creator that hour. |
@@ -393,13 +394,18 @@ Platforms recommend by watching everyone. Here nothing is watched: recommendatio
 
 **Limits.** At scale "every video" is not a request a client can make; the broad request then has to become something coarser that is still the same for many viewers (whole tags, time buckets, a curator's whole list), and a relay learns the coarse interest. Listings beyond the newest 500 (or 200 on Subscriptions) are not seen. Curator inclusions are only as honest as the proof of work makes them. Crediting curators is a choice between paying them and telling the creator's key server one more thing.
 
+### Search the whole index (opt-in)
+
+On-device search covers the listings this browser has loaded, 600 at most. In **Network & wallet → Search the whole index**, a viewer can download the index of everything the site's publisher covers, and search that on the device instead. It is off by default. Turning it on shows the size, the most it can cost, whose index it is and what it reveals; nothing is downloaded or paid until the viewer agrees, and an update fetches only what was added. The index is kept in IndexedDB until "Delete it", and searched in a Web Worker. At 10,000 videos: 23 MB, 8 sat on the test mint, about 3 s on one desktop, then 50 to 74 ms a search (medians). In the demo, Commons publishes an index and two search nodes serve it. How it works, who learns what, and what happens when something fails: [DISTRIBUTED_SEARCH.md, "In the app"](DISTRIBUTED_SEARCH.md#in-the-app-search-the-whole-index).
+
 ### Beyond the device: distributed, paid search (research)
 
-On-device search covers what the device holds. [DISTRIBUTED_SEARCH.md](DISTRIBUTED_SEARCH.md) explores searching a whole catalogue through nodes paid to keep an index (`src/tube/dsearch/`): downloading the whole index (`full`, reveals nothing more, 197 MB at 100,000 videos), asking a node through an OHTTP relay (`query`, reveals the words to the node but not who asked), fetching only the shards a search needs (`bucket`, which turned out to reveal the words too, so it was dropped), and PIR. None of it is in the app; on-device search stays the default.
+On-device search covers what the device holds. [DISTRIBUTED_SEARCH.md](DISTRIBUTED_SEARCH.md) explores searching a whole catalogue through nodes paid to keep an index (`src/tube/dsearch/`): downloading the whole index (`full`, reveals nothing more, 197 MB at 100,000 videos), asking a node through an OHTTP relay (`query`, reveals the words to the node but not who asked), fetching only the shards a search needs (`bucket`, which turned out to reveal the words too, so it was dropped), and PIR. Only `full` is in the app, as the setting above; on-device search stays the default.
 
 ### Tests
 
 - `test/discovery.test.ts`: NIP-51 list parsing (addresses only, `e` tags, `name` instead of `title`, newest version wins), curator commission rules, a site's relay storing only lists that name its videos; ranking (no signals: the same page for everyone; subscriptions, followed lists and watched tags; watched videos left out; fading history; seeders lift a video; lists without work don't count); the local index (every word, prefixes, tag-only, accents, creator names, ranking by field, persistence, bounded size, coverage); history off by default, nothing written while off, forgetting; and the request check: three viewers with different signals send identical requests, none naming a watched video, including the second round when the broad request is capped.
+- `test/fullsearch.test.ts`, `test/fullsearch-page.test.ts`, `test/fullsearch-publisher.test.ts`, `scripts/fullsearch-smoke.ts`: the downloaded index (DISTRIBUTED_SEARCH.md).
 - `test/sites.test.ts`: commission is invisible during the epoch it was earned in and visible from the next.
 - `scripts/discovery-privacy-check.ts` (a static copy of the app and its own relay, not the demo; `npm run build:web` first): the real For you page sends byte-identical requests for a viewer with a history, a subscription and a followed list and for a new viewer, no frame names the watched video or the followed list, the two pages differ, the watched video isn't recommended again; local search finds results and sends no query; with relay search on, the relay gets the NIP-50 query.
 
@@ -437,6 +443,8 @@ Standard parts only: [ohttp-ts](https://github.com/thibmeu/ohttp-ts) 1.0.0 (RFC 
 - **Off**: everything direct.
 
 The browser smokes that intercept segment or key-server URLs (`abr-smoke`, `release-smoke`, `seed-smoke`) switch it off, since the relay hides those URLs from the browser's network log too.
+
+**Search nodes** ("Search the whole index") are reached through the relay in both Required and Preferred, only with the key their own signed offer pins, and never when the relay and the node are known to be one operator's or are on one host; otherwise not at all.
 
 **Gateway keys are pinned in records the viewer already verifies.** RFC 9458 §3 requires the key configuration to be "authenticated and have integrity protection", and leaves how to the application. A key fetched through the relay is neither: a relay that hands out a key of its own can decrypt each request, re-encrypt it to the real gateway and pass the answer back, and so sees the address and the request together, without anyone noticing. `test/ohttp-keys.test.ts` runs that relay; against the code before pinning, it read the ecash token of every key purchase, through `installOhttp` (the browser's path) and `OhttpClient` (Node's) alike.
 
@@ -782,11 +790,14 @@ PPK_HEADED=1 npx tsx scripts/sites-smoke.ts  # the three sites: curation, sponso
 npm run tube:demo -- --fresh --extra-mints http://127.0.0.1:3339   # creators accept two mints; viewers keep money at both
 npm run tube:rotate -- --name "Ada Lattice"   # move a creator to a new key with its recovery key (restart the demo after)
 npm run tube:demo -- --no-ohttp   # without the OHTTP relay: every server sees viewers' addresses
+npm run tube:demo -- --root out/tube-2 --port-offset 12000   # a second demo beside the first (Commons on :20090)
+npx tsx scripts/fullsearch-smoke.ts   # "Search the whole index", in a browser
 ```
 
 | Port | What |
 |---|---|
 | 7001, 7002 | Relay A (carries everyone), Relay B (refuses Rosa Quill) |
+| 127.0.0.21:7601, 127.0.0.22:7602 | Search nodes Finder North and Finder South, serving Commons' index (on macOS, add those loopback addresses first; without them the demo runs without the index) |
 | 7101, 7102 | Mirror A (took Rosa's videos down: HTTP 451), Mirror B |
 | 7201+ | One key server per creator |
 | 7011, 7012 | GameHub's and Calm Corner's relays (they accept or refuse announcements) |
