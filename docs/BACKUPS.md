@@ -1,5 +1,8 @@
 # Paid backups (Phase 9)
 
+> **Not secure: a demonstration, pending completion.** Never use it with real money, and do not rely on it for privacy. See [SECURITY.md](../SECURITY.md).
+
+
 Paid seeding (SEEDING.md) keeps a video available while people watch it.
 Nobody seeds a video nobody watches. A backup is the creator paying to keep it
 anyway: hosts are paid to store pieces of it, checked every period, and

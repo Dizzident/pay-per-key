@@ -1,5 +1,8 @@
 # Known gaps
 
+> **Not secure: a demonstration, pending completion.** Never use it with real money, and do not rely on it for privacy. See [SECURITY.md](../SECURITY.md).
+
+
 Every known weakness of the proof of concept, in one place. Each entry says what goes wrong, what happens to it at the scale of a mainstream video platform (taken here as **a billion viewers, about an hour a day each**), and where it stands.
 
 The "At a billion viewers" column uses four verdicts:

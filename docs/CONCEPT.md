@@ -1,5 +1,8 @@
 # Concept: pay for data, not with your identity
 
+> **Not secure: a demonstration, pending completion.** Never use it with real money, and do not rely on it for privacy. See [SECURITY.md](../SECURITY.md).
+
+
 ## The goal
 
 Use the web as anonymously as you can shop in person with cash:

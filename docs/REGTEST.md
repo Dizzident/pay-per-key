@@ -1,5 +1,8 @@
 # Mints on real (test) Lightning
 
+> **Not secure: a demonstration, pending completion.** Never use it with real money, and do not rely on it for privacy. See [SECURITY.md](../SECURITY.md).
+
+
 The other test mints use Nutshell's FakeWallet backend: every invoice a
 mint issues pays itself, and it "pays" any invoice without contacting
 anyone. That is enough to test the Cashu side, but not a payment between

@@ -1,5 +1,8 @@
 # The viewer's wallet, outside the site (Phase 10, V5)
 
+> **Not secure: a demonstration, pending completion.** Never use it with real money, and do not rely on it for privacy. See [SECURITY.md](../SECURITY.md).
+
+
 Before this, a viewer's money lived in each video site's `localStorage`.
 - Clearing site data lost it.
 - Any script on the site, or a cross-site scripting bug, could take all of it.

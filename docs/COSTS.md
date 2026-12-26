@@ -1,5 +1,8 @@
 # What an hour of watching costs, and how low a price can go
 
+> **Not secure: a demonstration, pending completion.** Never use it with real money, and do not rely on it for privacy. See [SECURITY.md](../SECURITY.md).
+
+
 `tsx scripts/cost-model.ts` (prices are inputs at its top). Estimates from public prices of December 2026 and CPU times measured here (PERFORMANCE.md). Nothing was bought and no real money moved.
 
 **Short answer:** delivering an hour of 720p costs about $0.003 on the cheapest servers and about $0.012 on a budget CDN, with viewers' addresses hidden. That is 6 to 26 msat per 4-second segment, against the demo's 1,000. Bandwidth is nearly all of it. Prices that low need a mint with millisat units: on a mint with whole-sat fees, fees alone cost about $0.11 an hour.

@@ -1,5 +1,8 @@
 # Performance
 
+> **Not secure: a demonstration, pending completion.** Never use it with real money, and do not rely on it for privacy. See [SECURITY.md](../SECURITY.md).
+
+
 Measured on 2026-12-21. The machine was an AMD Ryzen 7 9800X3D running Node 24, with an NVMe disk on btrfs. The mint was a local Nutshell 0.22.1 test mint, and the browser was Brave, headless, with a fresh profile for each run.
 
 Each number below comes from a script in `scripts/`, so it can be measured again. "Before" means the code at 251af82, which is where the review started.

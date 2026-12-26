@@ -1,5 +1,8 @@
 # Threshold key release (Phase 10, T1)
 
+> **Not secure: a demonstration, pending completion.** Never use it with real money, and do not rely on it for privacy. See [SECURITY.md](../SECURITY.md).
+
+
 A creator's key server used to be the one thing a censor had to block, and the
 one machine that had to stay up. Now a creator can split every segment key
 among **release agents**: independent services that each hold one share. Any

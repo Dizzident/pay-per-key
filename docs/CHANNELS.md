@@ -1,5 +1,8 @@
 # Paying at scale: payment channels on ecash
 
+> **Not secure: a demonstration, pending completion.** Never use it with real money, and do not rely on it for privacy. See [SECURITY.md](../SECURITY.md).
+
+
 Paying per 4-second segment with ecash works, but every payment is a mint operation, and that is the first thing to break at scale (gap P1 in [GAPS.md](GAPS.md)). This document explains:
 - why that happens;
 - which fixes were considered;

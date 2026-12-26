@@ -1,5 +1,8 @@
 # Review of channel mode (2026-12-23)
 
+> **Not secure: a demonstration, pending completion.** Never use it with real money, and do not rely on it for privacy. See [SECURITY.md](../SECURITY.md).
+
+
 This is an independent, adversarial review of channel mode as of `a2c1de0`. It covers the viewer's payer (`src/lib/channel-payer.ts`), the receiver (`src/lib/channel-receiver.ts`, the channel parts of `src/lib/keyserver.ts`), and the session, give-away, viewing lock and in-flight code (`src/web/session.ts`, `src/web/give-away.ts`, `src/lib/viewing-lock.ts`, `src/lib/in-flight.ts`). It also covers the watchtower (`src/tube/watchtower.ts`) and the channel UI in `src/web/tube/app.ts`, all read against `docs/CHANNELS.md` and the draft spec (`docs/spec/nut-xx-spilman-0b88306.md`).
 
 Each demonstrated finding has a test in `test/review-channels.test.ts` that fails on `a2c1de0`:

@@ -1,5 +1,8 @@
 # Findings
 
+> **Not secure: a demonstration, pending completion.** Never use it with real money, and do not rely on it for privacy. See [SECURITY.md](../SECURITY.md).
+
+
 All numbers come from local runs on 2026-12-21:
 - two Nutshell 0.22.1 test mints in Docker, both with a fake Lightning backend: one with default fees, one with `MINT_INPUT_FEE_PPK=0`;
 - a 60-second test clip split into 15 segments of 4 s each, priced at 1 sat per key.

@@ -1,5 +1,8 @@
 # Paid backups: a fresh investigation (2026-12-25)
 
+> **Not secure: a demonstration, pending completion.** Never use it with real money, and do not rely on it for privacy. See [SECURITY.md](../SECURITY.md).
+
+
 What does a creator get for paying storage hosts? Which attacks work? What do
 others do about them? How should storage that has to last be priced, and what
 is worth building? This is a first-principles look at Phases 9 and 11

@@ -1,5 +1,8 @@
 # Live streams
 
+> **Not secure: a demonstration, pending completion.** Never use it with real money, and do not rely on it for privacy. See [SECURITY.md](../SECURITY.md).
+
+
 A creator streams live, and viewers pay per segment key while the stream is being made, as they do for videos. Plan and progress: [plans/LIVE_PLAN.md](plans/LIVE_PLAN.md).
 
 ```

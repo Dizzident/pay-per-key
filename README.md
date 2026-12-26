@@ -1,5 +1,14 @@
 # pay-per-key
 
+> [!WARNING]
+> **This is not secure. It is a demonstration, and it is not finished.**
+> - **Never use it with real money.** It has only been run on test mints, where the money is fake.
+> - **Do not rely on it to keep you anonymous or private,** or to protect anything that matters. That is what it aims for, not something it has been shown to do.
+> - **Do not put it on the internet.** Run it on your own machine only.
+> - **No human has audited it.** Reviews by AI agents have found serious flaws, some are known and still open, and more must be expected.
+>
+> What is known to be wrong: [docs/GAPS.md](docs/GAPS.md) and the newest review, [docs/REVIEW-55-2026-12-25.md](docs/REVIEW-55-2026-12-25.md). See also [SECURITY.md](SECURITY.md).
+
 A proof of concept for an ad-free, gatekeeper-free web, in which you **pay tiny amounts for the data you use, anonymously, and do the work on your own machine**.
 
 Encrypted content is public and can be mirrored by anyone. Each segment's decryption key is sold for a few sats of [Cashu](https://cashu.space) ecash over **HTTP 402** ([NUT-24](https://cashubtc.github.io/nuts/24)). The viewer decrypts and verifies everything locally. The creator's only online component is a small key server, and it never learns who the viewer is.
@@ -7,8 +16,6 @@ Encrypted content is public and can be mirrored by anyone. Each segment's decryp
 **New: [ppk·tube](docs/TUBE.md)**, a YouTube-style site with no platform behind it. Videos are announced on Nostr relays, stored on hash-addressed Blossom mirrors and paid for per segment. It also shows what happens when a relay and a mirror both try to drop a creator. Run it with `npm run tube:demo`. It includes three sites with different rules on the same network: a general one, a gaming-only one that pays for its viewers with an ad, and an invite-only one. Sites can take a referral commission on a video only where both the creator and the site agree to it.
 
 Read [docs/CONCEPT.md](docs/CONCEPT.md) for the idea, [docs/FINDINGS.md](docs/FINDINGS.md) for what was measured, and [docs/plans/POC_PLAN.md](docs/plans/POC_PLAN.md) for status.
-
-> **Research prototype.** Only test mints with a fake Lightning backend are used. Do not use it with real money.
 
 ## Results so far
 

@@ -1,5 +1,8 @@
 # The market for storage and bandwidth (Phase 10)
 
+> **Not secure: a demonstration, pending completion.** Never use it with real money, and do not rely on it for privacy. See [SECURITY.md](../SECURITY.md).
+
+
 Before this, sellers posted a fixed price they set by hand, and buyers took
 the cheapest. Now prices move without anyone setting them, buyers ask for
 quotes, and they weigh price against what they know of a seller's record.

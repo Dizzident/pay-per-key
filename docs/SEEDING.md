@@ -1,5 +1,8 @@
 # Paid seeding, and other paid roles
 
+> **Not secure: a demonstration, pending completion.** Never use it with real money, and do not rely on it for privacy. See [SECURITY.md](../SECURITY.md).
+
+
 **Question:** can the network pay anyone who helps it work, such as people who check payments for creators or serve video to the next viewer? Supply should grow as demand rises and fall away as it ends, like seeding a torrent, but paid.
 
 **Short answer:** yes. Paid seeding is built and measured here. Every other role that can be paid is listed below, with what it would need.

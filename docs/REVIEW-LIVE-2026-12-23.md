@@ -1,5 +1,8 @@
 # Review of live streams, 2026-12-23
 
+> **Not secure: a demonstration, pending completion.** Never use it with real money, and do not rely on it for privacy. See [SECURITY.md](../SECURITY.md).
+
+
 An independent adversarial review of the `live` branch (Phases 1–4 and the delay fix) looked for money and privacy problems, then correctness. It found **no regressions to the video path**. The shared changes are KeySession's `live` option, the paying loader's `playlists` callback and the key server's `load()`; each behaves as before for videos.
 
 Everything below is about the new live feature. Every item is fixed. Tests marked "failed before" were run against the code before the fix and failed.

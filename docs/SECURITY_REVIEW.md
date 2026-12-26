@@ -1,5 +1,8 @@
 # Security review packet: pay-per-key proof of concept
 
+> **Not secure: a demonstration, pending completion.** Never use it with real money, and do not rely on it for privacy. See [SECURITY.md](../SECURITY.md).
+
+
 > **2026-12-25:** a later review of the whole project found and fixed more, some of it against what is said below
 > (2.3, 2.9, 6.6): [REVIEW-55-2026-12-25.md](REVIEW-55-2026-12-25.md).
 

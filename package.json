@@ -2,7 +2,7 @@
   "name": "pay-per-key",
   "version": "0.1.0",
   "private": true,
-  "description": "Proof of concept: encrypted media distributed freely, per-segment decryption keys bought anonymously with Cashu ecash over HTTP 402.",
+  "description": "Demonstration only, not secure: encrypted media distributed freely, per-segment decryption keys bought anonymously with Cashu ecash over HTTP 402.",
   "type": "module",
   "license": "MIT",
   "engines": {
