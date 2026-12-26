@@ -12,6 +12,15 @@ import { HttpResponseError, MintOperationError, NetworkError, RateLimitError, se
  */
 export const REST_MS = 61_000;
 const until = new Map<string, number>();
+/** The least of a rest, without what is added for other programs' sake: when what cannot wait may ask. */
+const soonest = new Map<string, number>();
+/** When each mint last limited us. */
+const lastLimited = new Map<string, number>();
+/** Has this mint limited us within a day? */
+export const limitsUs = (mintUrl: string): boolean => Date.now() - (lastLimited.get(originOf(mintUrl)) ?? -Infinity) < 86_400_000;
+/** Until when a mint that limits us is kept for what cannot wait (channels about to end). */
+const kept = new Map<string, number>();
+export const keepFor = (mintUrl: string, ms: number) => void kept.set(originOf(mintUrl), Date.now() + ms);
 /** Rests in a row that ended in another refusal. */
 const refusals = new Map<string, number>();
 const originOf = (url: string) => new URL(url).origin;
@@ -25,6 +34,8 @@ setGlobalRequestOptions({
 /** This mint said "too many requests" (to a request not made by one of our wallets, which are seen above). */
 export function limitedBy(mintUrl: string, retryAfterMs = 0): void {
   const [at, now] = [originOf(mintUrl), Date.now()];
+  lastLimited.set(at, now);
+  soonest.set(at, Math.max(soonest.get(at) ?? 0, now + Math.max(REST_MS, Math.min(retryAfterMs, 3_600_000))));
   // (Several asked at once and refused are one refusal.)
   if ((until.get(at) ?? 0) <= now) refusals.set(at, (refusals.get(at) ?? 0) + 1);
   // Refused again right after a rest: another program at this address asks too. Two that each rest a minute would keep
@@ -32,8 +43,8 @@ export function limitedBy(mintUrl: string, retryAfterMs = 0): void {
   const rest = REST_MS * (1 + Math.random() * Math.min(2, (refusals.get(at) ?? 1) - 1));
   until.set(at, Math.max(until.get(at) ?? 0, now + Math.max(rest, Math.min(retryAfterMs, 3_600_000))));
 }
-/** How long this mint is to be left alone still (0: not). */
-export const restMs = (mintUrl: string): number => Math.min(3_600_000, Math.max(0, (until.get(originOf(mintUrl)) ?? 0) - Date.now()));
+/** How long this mint is to be left alone still (0: not). `urgent`: for a channel about to end, which waits for the minute only. */
+export const restMs = (mintUrl: string, urgent = false): number => Math.min(3_600_000, Math.max(0, ((urgent ? soonest : until).get(originOf(mintUrl)) ?? 0) - Date.now()));
 /** Nothing was sent: the mint is being left alone. */
 export class Resting extends RateLimitError {
   constructor(ms: number) {
@@ -42,9 +53,10 @@ export class Resting extends RateLimitError {
   }
 }
 /** Payments that wait come first when the rest is over; a single one, which anyone can send, some seconds later. */
-export function mayAskMint(mintUrl: string, single = false): void {
-  const ms = restMs(mintUrl);
+export function mayAskMint(mintUrl: string, single = false, urgent = false): void {
+  const ms = restMs(mintUrl, urgent);
   if (ms) throw new Resting(ms);
+  if (single && limitsUs(mintUrl) && (kept.get(originOf(mintUrl)) ?? 0) > Date.now()) throw new Resting(kept.get(originOf(mintUrl))! - Date.now());
   if (single && Date.now() - (until.get(originOf(mintUrl)) ?? 0) < 3000) throw new Resting(3000);
 }
 

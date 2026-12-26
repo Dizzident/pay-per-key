@@ -83,6 +83,14 @@ export interface WatchtowerOptions {
 
 const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-Cashu, Content-Type' };
 
+/** The form of a swap (what it is worth only the mint can say, when it is due). */
+function isSwap(x: unknown): x is SwapRequest {
+  const list = (ps: unknown, texts: string[]) =>
+    Array.isArray(ps) && ps.length > 0 && ps.length <= 1000 && ps.every((p: Record<string, unknown> | null) => !!p && Number.isSafeInteger(Number(p.amount)) && Number(p.amount) > 0 && texts.every((k) => typeof p[k] === 'string'));
+  const s = x as { inputs?: unknown; outputs?: unknown } | null | undefined;
+  return !!s && list(s.inputs, ['id', 'secret', 'C']) && list(s.outputs, ['id', 'B_']);
+}
+
 /** Does this answer to a swap decide it? Only the mint's own codes do (`aboutPayment`). */
 function final(status: number, text: string): boolean {
   if (status !== 400) return false;
@@ -127,7 +135,7 @@ export async function startWatchtower(o: WatchtowerOptions) {
       } else if (!final(res.status, text) && Date.now() / 1000 < r.closeBy + KEEP_TRYING_SEC) {
         // A fault of the mint's, or of something in front of it, says nothing of this close.
         const tries = (r.tries ?? 0) + 1;
-        Object.assign(r, { tries, next: Date.now() + Math.min(300_000, 1000 * 2 ** Math.min(tries, 9)), detail: `${res.status} ${text.slice(0, 200)}` });
+        Object.assign(r, { tries, next: Date.now() + Math.min(tries > 12 ? 3_600_000 : 300_000, 1000 * 2 ** Math.min(tries, 12)), detail: `${res.status} ${text.slice(0, 200)}` });
         log(`error: the mint did not take the close for ${key} (${r.detail}): handed in again`);
       } else {
         Object.assign(r, { status: 'failed', at: Date.now(), detail: `${res.status} ${text.slice(0, 200)}` });
@@ -144,8 +152,8 @@ export async function startWatchtower(o: WatchtowerOptions) {
   const tick = async () => {
     const now = Math.floor(Date.now() / 1000);
     // What must be closed soonest comes first. (Not asked at all while it limits us: that would keep its limit up.)
-    const due = watched.all().filter(([, r]) => r.status === 'waiting' && r.closeBy <= now && (r.next ?? 0) <= Date.now()).sort((a, b) => a[1].closeBy - b[1].closeBy);
-    for (const [key, r] of due) if (!restMs(o.mintUrl)) await submit(key, r);
+    const due = watched.all().filter(([, r]) => r.status === 'waiting' && r.closeBy <= now && (r.next ?? 0) <= Date.now()).sort((a, b) => (a[1].tries ?? 0) - (b[1].tries ?? 0) || a[1].closeBy - b[1].closeBy);
+    for (const [key, r] of due) if (!restMs(o.mintUrl, true)) await submit(key, r);
     if (!due.length) await purse.recoverLost();
   };
   const timer = setInterval(work.job('submitting closes', tick), o.checkMs ?? 5000);
@@ -176,7 +184,7 @@ export async function startWatchtower(o: WatchtowerOptions) {
       } catch {
         return send(400, { error: 'bad body' });
       }
-      if (!Number.isSafeInteger(u.balance) || u.balance < 0 || !Number.isSafeInteger(u.closeBy) || !Array.isArray(u.swap?.inputs) || !Array.isArray(u.swap?.outputs) || typeof u.sig !== 'string')
+      if (!Number.isSafeInteger(u.balance) || u.balance < 0 || !Number.isSafeInteger(u.closeBy) || !isSwap(u.swap) || typeof u.sig !== 'string')
         return send(400, { error: 'malformed upload' });
       let ok = false;
       try {
@@ -192,7 +200,7 @@ export async function startWatchtower(o: WatchtowerOptions) {
         if (typeof token !== 'string') return send(402, { error: `watching a channel costs ${o.fee} ${unit}`, fee: o.fee, unit, mint: o.mintUrl });
         // Closes that are due have the mint to themselves: anyone can send fees that are none, and use up what it allows us.
         const now = Math.floor(Date.now() / 1000);
-        if (restMs(o.mintUrl) || watched.all().some(([, r]) => r.status === 'waiting' && r.closeBy <= now)) return send(503, { error: 'the mint is busy: send it again in a minute' });
+        if (restMs(o.mintUrl) || watched.all().some(([, r]) => r.status === 'waiting' && r.closeBy <= now && r.closeBy > now - 120 && !r.tries)) return send(503, { error: 'the mint is busy: send it again in a minute' });
         try {
           const meta = getTokenMetadata(token);
           if (meta.mint.replace(/\/$/, '') !== o.mintUrl.replace(/\/$/, '') || meta.unit !== unit) return send(400, { error: 'token from another mint or unit' });

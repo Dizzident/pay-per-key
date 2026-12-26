@@ -1,4 +1,4 @@
-import { mayAskMint, restMs } from './mint-manners.ts';
+import { keepFor, limitsUs, mayAskMint, restMs } from './mint-manners.ts';
 import { newKeysets } from './keysets.ts';
 import { jsonAtMost, said } from './read-limit.ts';
 import type { IncomingMessage } from 'node:http';
@@ -389,8 +389,9 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
    * refunded after expiry), ask the mint which of our outputs it signed
    * (NUT-09) instead.
    */
-  async function execute(id: string, cooperative?: PaymentUpdate, checked?: boolean): Promise<{ proofs: Proof[]; reply: CloseReply }> {
+  async function execute(id: string, cooperative?: PaymentUpdate, checked?: boolean, spent = false): Promise<{ proofs: Proof[]; reply: CloseReply }> {
     try {
+      if (spent) throw new SpilmanError('funding_spent', 'the funding is spent, says the mint');
       // `latest`: a give-away that comes while the close's pre-check runs is carried out instead (review C1).
       const { proofs, notice } = await rcv.close(id, o.wallet, { cooperative, checked, latest: true });
       return { proofs, reply: { ...notice, executed: true } };
@@ -421,10 +422,10 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
    * `byPayer`: the payer's signed close request (see onClosed). `sweepNow`: our outputs are swept at once, whatever
    * `sweepDelaySec` (cash needed now). A close already running is returned as it is.
    */
-  function closeChannel(id: string, why: string, final?: PaymentUpdate, checked?: boolean, byPayer = false, sweepNow = false) {
+  function closeChannel(id: string, why: string, final?: PaymentUpdate, checked?: boolean, byPayer = false, sweepNow = false, spent = false) {
     const running = closing.get(id);
     if (running) return running;
-    const p = doClose(id, why, final, checked, byPayer, sweepNow).finally(() => (closing.delete(id), closeAt.delete(id)));
+    const p = doClose(id, why, final, checked, byPayer, sweepNow, spent).finally(() => (closing.delete(id), closeAt.delete(id)));
     closing.set(id, p);
     return p;
   }
@@ -438,7 +439,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
   }
 
   /** Execute the latest commitment at the mint (one swap) and sweep our outputs (one more: at once, or later, see sweepDelaySec). */
-  async function doClose(id: string, why: string, final?: PaymentUpdate, checked?: boolean, byPayer = false, sweepNow = false): Promise<CloseReply | undefined> {
+  async function doClose(id: string, why: string, final?: PaymentUpdate, checked?: boolean, byPayer = false, sweepNow = false, spent = false): Promise<CloseReply | undefined> {
     const rec = record(id);
     const u = usage.get(id);
     if (!rec || !u || u.closed) return u?.closed;
@@ -476,11 +477,11 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
         return u.closed;
       }
     }
-    if (!unused) mayAskMint(o.mintUrl, byPayer);
+    if (!unused) mayAskMint(o.mintUrl, byPayer, why === 'expiring');
     o.stats.mintRedemptions++;
     let out: Awaited<ReturnType<typeof execute>>;
     try {
-      out = unused ?? (await execute(id, cooperative, checked && !cooperative));
+      out = unused ?? (await execute(id, cooperative, checked && !cooperative, spent));
     } catch (e) {
       if (e instanceof SpilmanError && e.code === 'channel_blocked') noteBlocked(id);
       if (e instanceof SpilmanError && e.code === 'refunded' && rec.params.expiry_timestamp <= Date.now() / 1000) {
@@ -597,17 +598,38 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
 
   /** Channels past their end whose close keeps failing: asked for ever more rarely, an hour apart at most. */
   const closeAgain = new Map<string, { times: number; next: number }>();
+  let afterRest: ReturnType<typeof setTimeout> | undefined;
   async function closeExpiring() {
     const now = Math.floor(Date.now() / 1000);
     // While the mint limits how often it is asked, it is not: each try would keep the limit up, until all have expired.
-    if (restMs(o.mintUrl)) return;
-    // The soonest first; and where many expire together, some sooner, ten a minute: a mint may allow no more than 20.
-    const due = unclosed()
-      .sort((a, b) => a.params.expiry_timestamp - b.params.expiry_timestamp)
-      .filter((rec, i) => rec.params.expiry_timestamp - now <= closeMargin + Math.max(0, i - 20) * 6);
+    const left = (rec: ReceiverChannelRecord) => rec.params.expiry_timestamp - now;
+    const open = unclosed().sort((a, b) => left(a) - left(b));
+    const live = open.filter((rec) => left(rec) > 0);
+    // Where many end together, the first of them sooner, so that ten a minute are enough for all: only at a mint that limits us.
+    let sooner = 0;
+    if (limitsUs(o.mintUrl)) live.forEach((rec, i) => (sooner = Math.max(sooner, Math.min(i + 1, Math.ceil(i + 1 - 20 - (left(rec) - closeMargin) / 6)))));
+    const due = live.filter((rec, i) => left(rec) <= closeMargin || i < sooner);
+    // (Until they are closed, nobody's single token uses up what the mint allows.)
+    if (due.length) keepFor(o.mintUrl, 60_000);
+    const rest = restMs(o.mintUrl, true);
+    if (rest) {
+      if (due.length && !afterRest) {
+        afterRest = setTimeout(() => ((afterRest = undefined), work.job('closing expiring channels', closeExpiring)()), rest + 20);
+        afterRest.unref();
+      }
+      return;
+    }
+    // After those, the ones past their end: some can be closed still, if their payers have not taken the money back. The
+    // mint says which, without a swap; the others are looked into one at a time (that takes several questions).
+    const past = open.filter((rec) => left(rec) <= 0 && rec.signature && (closeAgain.get(rec.channel_id)?.next ?? 0) <= Date.now()).slice(0, 100);
+    const states = past.length ? await o.wallet.checkProofsStates(past.flatMap((rec) => rec.funding)).catch(() => []) : [];
+    let at = 0;
+    const gone = new Set<string>();
+    for (const rec of past) if (states.length && states.slice(at, (at += rec.funding.length)).every((s) => s.state === 'SPENT')) gone.add(rec.channel_id);
+    due.push(...past.filter((rec) => !gone.has(rec.channel_id)), ...past.filter((rec) => gone.has(rec.channel_id)).slice(0, 1), ...open.filter((rec) => left(rec) <= 0 && !rec.signature));
     // The pre-close checks of all due channels in one go (instead of one mint request per close).
     const checked = new Set<string>();
-    const toCheck = due.filter((r) => r.status === 'open' && r.signature && !isRerandomized(r)).map((r) => r.channel_id);
+    const toCheck = due.filter((r) => !gone.has(r.channel_id) && r.status === 'open' && r.signature && !isRerandomized(r)).map((r) => r.channel_id);
     if (toCheck.length) {
       const res = await rcv.checkCommitments(o.wallet, toCheck.map((channelId) => ({ channelId }))).catch((e: Error) => {
         o.log(`error: checking ${toCheck.length} expiring channels at the mint: ${e.message}`);
@@ -620,9 +642,9 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     }
     for (const rec of due) {
       if (rec.status === 'blocked') continue;
-      if (restMs(o.mintUrl)) return;
+      if (restMs(o.mintUrl, rec.params.expiry_timestamp > now)) return;
       if ((closeAgain.get(rec.channel_id)?.next ?? 0) > Date.now()) continue;
-      await closeChannel(rec.channel_id, 'expiring', undefined, checked.has(rec.channel_id)).then(
+      await closeChannel(rec.channel_id, 'expiring', undefined, checked.has(rec.channel_id), false, false, gone.has(rec.channel_id)).then(
         () => closeAgain.delete(rec.channel_id),
         (e: Error) => {
           o.log(`error: closing ${rec.channel_id.slice(0, 8)}: ${e.message}`);

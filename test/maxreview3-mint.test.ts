@@ -195,7 +195,8 @@ describe('locked payments that wait at a key server', { skip: noMint, timeout: 1
     const r = await outage(clean, 20, (path) => (path === '/v1/swap' ? [429, '{"detail":"Rate limit exceeded."}'] : undefined));
     t.diagnostic(`429 for swaps for 20 minutes, 40 flushes: ${r.asked} swaps sent; the money is in at minute ${r.at ?? '(not within the hour)'}`);
     assert.ok(r.asked <= 45, 'from the fourth 429 on the batch is halved down to single payments: up to 79 swaps for 40 payments instead of one');
-    assert.ok(r.at !== undefined && r.at <= 22, 'and each payment is put off for ever longer');
+    // (A mint that refuses again and again is left alone for three minutes at most.)
+    assert.ok(r.at !== undefined && r.at <= 24, 'and each payment is put off for ever longer');
   });
 
   it('do not hold up a clean stop while the mint’s swaps fail', async (t) => {

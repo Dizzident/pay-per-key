@@ -179,7 +179,7 @@ describe('shutting down with work in flight (needs the test mint)', { skip: !min
     const sk = newSecpKey().sk;
     const id = 'c'.repeat(64);
     const now = Math.floor(Date.now() / 1000);
-    const upload = signTowerUpload(sk, id, { balance: 1, closeBy: now, swap: { inputs: [], outputs: [] } as never });
+    const upload = signTowerUpload(sk, id, { balance: 1, closeBy: now, swap: { inputs: [{ id: '00', amount: 1, secret: 'x', C: '02' }], outputs: [{ id: '00', amount: 1, B_: '02' }] } });
     assert.equal((await fetch(`${tower.url}/tower/${towerAccount(sk)}/${id}`, { method: 'POST', body: JSON.stringify(upload) })).status, 200);
     const mint = holdMint('/v1/swap');
     let closing: Promise<void> | undefined;
