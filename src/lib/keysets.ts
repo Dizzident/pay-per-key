@@ -59,9 +59,10 @@ export const withKeysFor = (wallet: Wallet, proofs: Proof[]) => wallet.ensureOpe
 /**
  * Did the mint refuse, so that it surely did nothing? Its own error codes say
  * so, and so does any other 4xx: it did not like what it was sent (a secret
- * too long, say). Not "try later" (408, 425, 429), a 5xx, or no answer.
+ * too long, say). Not "try later" (408, 425, 429), a 5xx, or no answer; nor
+ * 401, 403 or 404, which a proxy says while the mint behind it is away.
  */
-export const refusedByMint = (e: unknown): boolean => e instanceof MintOperationError || (e instanceof HttpResponseError && e.status >= 400 && e.status < 500 && ![408, 425, 429].includes(e.status));
+export const refusedByMint = (e: unknown): boolean => e instanceof MintOperationError || (e instanceof HttpResponseError && e.status >= 400 && e.status < 500 && ![401, 403, 404, 408, 425, 429].includes(e.status));
 
 /**
  * What a service needs of its mint before it can start (`what` changes

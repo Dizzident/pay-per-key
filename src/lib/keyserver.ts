@@ -12,6 +12,7 @@ import { jsonAtMost } from './read-limit.ts';
 import { readBytes, startChannelReceiver } from './channel-receiver.ts';
 import { parsePaymentHeader } from './channel-wire.ts';
 import { StateDb } from './state-db.ts';
+import { restMs } from './mint-manners.ts';
 import { MintPurse, type PurseMoveResult } from './mint-purse.ts';
 import { normalizeMint } from './multi-mint.ts';
 import { attachOhttpGateway } from './ohttp-gateway.ts';
@@ -335,14 +336,22 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       if (opts.overflow === 'move' && opts.maxPerMint !== undefined && purses.some((p) => p.held >= opts.maxPerMint!)) work.job('moving the excess between mints', rebalance)();
     };
 
+    let afterRest: ReturnType<typeof setTimeout> | undefined;
+    started.push(() => clearTimeout(afterRest));
     /** Redeem queued locked proofs, one swap per mint. Must run well before their refund locktimes. */
-    async function flush() {
+    async function flush(last = false) {
       if (!opts.locked) return;
-      for (const p of purses) await p.flushLocked([opts.locked.privkey, ...(opts.locked.retired ?? [])]);
+      for (const p of purses) await p.flushLocked([opts.locked.privkey, ...(opts.locked.retired ?? [])], last);
+      // A mint that limits us is asked as soon as it may be again, before others use the limit up.
+      const rest = Math.max(...purses.filter((p) => p.pendingCount).map((p) => restMs(p.url)), 0);
+      if (rest && !last && !afterRest) {
+        afterRest = setTimeout(() => ((afterRest = undefined), work.job('redeeming locked proofs', flush)()), rest + 50);
+        afterRest.unref();
+      }
       stats.pendingLocked = pendingCount();
       afterIncome();
     }
-    const flushTimer = opts.locked ? setInterval(work.job('redeeming locked proofs', flush), opts.locked.flushMs ?? 30_000) : undefined;
+    const flushTimer = opts.locked ? setInterval(work.job('redeeming locked proofs', flush), opts.locked.flushMs ?? 65_000) : undefined;
     flushTimer?.unref();
     // Swaps whose answers were lost: the mint is asked again, so that the money does not wait for the next start.
     const lostTimer = setInterval(work.job('asking for lost answers', async () => {
@@ -359,8 +368,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       for (const url of opts.releaseAgents.urls()) {
         try {
           const r = await jsonAtMost<{ proofs: string[] }>(await fetch(`${url}/release/owed/${lockedPubkey}`, { headers: { Authorization: authHeader('GET', `${url}/release/owed/${lockedPubkey}`, opts.locked.privkey) }, signal: AbortSignal.timeout(30_000) }), 8 << 20);
-          // (At most 200 a time: the rest at the next round.)
-          const proofs = deserializeProofs(r.proofs).filter((p) => !collectedT.has(p.secret)).slice(0, 200);
+          const proofs = deserializeProofs(r.proofs).filter((p) => !collectedT.has(p.secret));
           if (!proofs.length) continue;
           const { amount, done, refused } = await primary.redeemEach(proofs, [opts.locked.privkey, ...(opts.locked.retired ?? [])]);
           db.atomic(() => {
@@ -903,7 +911,8 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
         await work.drain();
         for (const r of receivers.values()) await r.stop();
         await work.drain();
-        await flush().catch((e: Error) => log(`error: redeeming locked proofs: ${e.message}`));
+        clearTimeout(afterRest);
+        await flush(true).catch((e: Error) => log(`error: redeeming locked proofs: ${e.message}`));
         await settling;
         for (const p of purses) await p.idle();
         lease?.release();

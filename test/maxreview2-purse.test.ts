@@ -62,6 +62,10 @@ describe('after payments that failed', { skip: noMint, timeout: 60_000 }, () => 
     const answers = await Promise.all(Array.from({ length: 100 }, () => k.buy(ks.url, k.junk(4))));
     assert.ok(answers.every((s) => s === 400), 'control: none of them bought anything');
     k.m.limited = false;
+    // (A mint that limits us is left alone for a minute: asked sooner, Nutshell would go on refusing. That is over now.)
+    const real = Date.now;
+    Date.now = () => real() + 65_000;
+    clean.add(() => void (Date.now = real));
     const [asked, at] = [k.m.restores, Date.now()];
     assert.equal(await k.buy(ks.url, await k.real(w)), 200, 'control: a sale again');
     const during = k.m.restores - asked;

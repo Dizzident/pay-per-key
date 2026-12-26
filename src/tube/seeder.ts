@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { refusedByMint, tokenProofs, onceMintAnswers } from '../lib/keysets.ts';
+import { Resting, restMs } from '../lib/mint-manners.ts';
 import { httpAuth } from '../lib/http-auth.ts';
 import { mayAsk, plainAddress, saysPrivate } from './address.ts';
 import { NO_CAPACITY, startCapacity, type NotTaken } from './capacity.ts';
@@ -414,6 +415,8 @@ export async function startSeeder(o: SeederOptions) {
   }
 
   async function swapIn(batch: Waiting[]) {
+    const rest = restMs(o.mintUrl);
+    if (rest) throw new NotSent(new Resting(rest).message);
     stats.mintRedemptions++;
     let got: Proof[];
     const at = dw.counters();

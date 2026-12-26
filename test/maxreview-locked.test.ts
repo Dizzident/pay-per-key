@@ -252,15 +252,22 @@ describe('a locked proof', { skip: noMint, timeout: 60_000 }, () => {
       assert.equal(res.status, 400, 'refused at the door');
       purse.enqueueLocked([p]); // (as if a shape we do not know of had got past it)
     }
+    // Half an hour, with a flush every 30 s.
+    const swaps = () => mint.calls.filter((c) => JSON.stringify(c).includes('/v1/swap')).length;
     const per: number[] = [];
-    for (let i = 0; i < 3; i++) {
-      const before = mint.calls.length;
+    const real = Date.now;
+    clean.add(() => void (Date.now = real));
+    for (let i = 0; i < 60; i++) {
+      Date.now = () => real() + i * 30_000;
+      const before = swaps();
       await ks.flush();
       await purse.flushLocked(lockKey.sk);
-      per.push(mint.calls.length - before);
+      per.push(swaps() - before);
     }
-    t.diagnostic(`12 payments of 1 sat that the mint will never take: requests to the mint at each flush (every 30 s, with nothing new to redeem): ${per.join(', ')}; still queued: ${purse.pendingCount}`);
-    assert.ok(per[0]! > 12, 'control: each was tried by itself');
-    assert.ok(per[2]! <= 4, `${per[2]} requests every 30 s for ever; a mint that lets one address make 20 swaps a minute serves this key server nothing else`);
+    Date.now = real;
+    t.diagnostic(`12 payments of 1 sat that the mint will never take: swaps at each flush (every 30 s, with nothing new to redeem): ${per.join(', ')}; still queued: ${purse.pendingCount}`);
+    const late = per.slice(-20).reduce((a, b) => a + b, 0) / 10;
+    assert.ok(per[0]! > 0, 'control: they are tried');
+    assert.ok(late <= 7, `${late} swaps a minute for ever; a mint that lets one address make 20 swaps a minute serves this key server nothing else`);
   });
 });

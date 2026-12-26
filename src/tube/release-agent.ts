@@ -11,7 +11,8 @@
  *   GET  /release/<author>/<contentId>/share/<i>        402 with the price; with X-Cashu: the share (hex)
  *   GET  /release/owed/<creatorPubkey>                  the creator's co-signed proofs, until they are spent or expire
  */
-import { inSwaps, onlyEcash, refusedByMint, tokenProofs, onceMintAnswers } from '../lib/keysets.ts';
+import { inSwaps, onlyEcash, tokenProofs, onceMintAnswers } from '../lib/keysets.ts';
+import { SPACED_MS, restMs, swapInHalves } from '../lib/mint-manners.ts';
 import { authHeader, httpAuth } from '../lib/http-auth.ts';
 import { readBody } from '../lib/channel-receiver.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -141,53 +142,56 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
   const refused = new Map<string, { times: number; next: number }>();
   /** Worth no more than the mint's own fee: such wait for others. */
   const tooSmall = (ps: Proof[]) => ps.reduce((t, p) => t + p.amount.toNumber(), 0) <= wallet.getFeesForProofs(ps).toNumber();
-  /** Redeem fees in one swap, or in halves when the mint refuses that, so that one it will not take holds up no other. */
-  /** Times in a row that it failed while the mint answered other questions: from the third on that counts as a refusal (`odd`). */
+  /** Rounds in a row that brought nothing for no reason of the fees' (`odd`, lib/mint-manners.ts). */
   let stuck = 0;
-  async function redeemFees(fees: Proof[], odd = false): Promise<void> {
-    if (!fees.length) return;
+  let nextRound = 0;
+  async function redeemFees(fees: Proof[], odd: boolean) {
     const drop = (ps: Proof[]) => ps.forEach((p) => (feeQueue.delete(p.secret), refused.delete(p.secret)));
-    try {
-      const at = dw.counters();
-      const got = await wallet.receive({ mint: o.mintUrl, unit, proofs: fees }, { privkey: o.sk }).catch(async (e) => {
-        const found = await dw.afterFailure(wallet, at, e);
-        if (!found.length) throw e;
-        return found;
-      });
-      stuck = 0;
-      store(got, () => drop(fees));
-      stats.feesEarned += got.reduce((t, p) => t + p.amount.toNumber(), 0);
-      log(`redeemed ${fees.length} fee proofs in one swap`);
-    } catch (e) {
-      const states = await wallet.checkProofsStates(fees).catch(() => []);
-      db.atomic(() => drop(fees.filter((_, i) => states[i]?.state === 'SPENT')));
-      const left = fees.filter((_, i) => states[i]?.state !== 'SPENT');
-      // (Worth no more than the mint's fee, what is left after halving is refused before the mint is asked: counted as refused too.)
-      if (!refusedByMint(e) && !tooSmall(fees) && !(odd && states.length)) return void (states.length && stuck++), log(`error: redeeming fees: ${(e as Error).message}`);
-      if (fees.length > 1) {
-        const half = Math.ceil(left.length / 2);
-        await redeemFees(left.slice(0, half), odd);
-        return redeemFees(left.slice(half), odd);
-      }
-      for (const p of left) {
-        const times = (refused.get(p.secret)?.times ?? 0) + 1;
-        refused.set(p.secret, { times, next: Date.now() + Math.min(60_000 * 2 ** times, 86_400_000) });
-        log(`error: the mint refused a fee: ${(e as Error).message}`);
-        if (lockExpiry(p.secret) + 86_400 < Date.now() / 1000) db.atomic(() => drop([p]));
-      }
+    const r = await swapInHalves(fees, {
+      odd,
+      states: (ps) => wallet.checkProofsStates(ps),
+      swap: async (ps) => {
+        const at = dw.counters();
+        const got = await wallet.receive({ mint: o.mintUrl, unit, proofs: ps }, { privkey: o.sk }).catch(async (e) => {
+          const found = await dw.afterFailure(wallet, at, e);
+          if (!found.length) throw e;
+          return found;
+        });
+        store(got, () => drop(ps));
+        const amount = got.reduce((t, p) => t + p.amount.toNumber(), 0);
+        stats.feesEarned += amount;
+        log(`redeemed ${ps.length} fee proofs in one swap`);
+        return amount;
+      },
+    });
+    if (r.error) log(`error: redeeming fees: ${r.error.message}`);
+    db.atomic(() => drop(r.spent));
+    for (const p of [...r.refused, ...r.alone]) {
+      const times = (refused.get(p.secret)?.times ?? 0) + 1;
+      refused.set(p.secret, { times, next: r.alone.includes(p) ? 0 : Date.now() + Math.min(60_000 * 2 ** times, 86_400_000) });
+      if (lockExpiry(p.secret) + 86_400 < Date.now() / 1000) db.atomic(() => drop([p]));
     }
+    return r;
   }
 
   /** Redeem queued fees in one swap; forget owed proofs the creator has collected (spent) or that expired. */
-  const flush = () =>
+  const flush = (last = false) =>
     serial(async () => {
+      if (restMs(o.mintUrl)) return;
       const lost = await dw.askAgain(wallet, have());
       if (lost.length) store(lost);
       // (In another order each time, so that a good one is not refused for ever beside the same bad one.)
       const due = onlyEcash(deserializeProofs(feeQueue.all().map(([, v]) => v))).filter((p) => (refused.get(p.secret)?.next ?? 0) <= Date.now()).map((p) => [Math.random(), p] as const).sort((a, b) => a[0] - b[0]).map(([, p]) => p);
-      if (due.length && !tooSmall(due)) {
-        const odd = stuck >= 3;
-        for (const part of inSwaps(due)) await redeemFees(part, odd);
+      if (due.length && !tooSmall(due) && (Date.now() >= nextRound || last)) {
+        let [odd, amount] = [false, 0];
+        for (const part of inSwaps(due)) {
+          const r = await redeemFees(part, !last && stuck >= 3);
+          odd ||= r.odd;
+          amount += r.amount;
+          if (r.left.length && !r.amount) break;
+        }
+        stuck = odd && !amount ? stuck + 1 : 0;
+        nextRound = stuck > 3 ? Date.now() + SPACED_MS : 0;
       }
       const rows = owed.all();
       if (rows.length) {
@@ -198,7 +202,7 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
       }
       stats.owedNow = owed.size();
     });
-  const timer = setInterval(work.job('redeeming fees', flush), o.flushMs ?? 30_000);
+  const timer = setInterval(work.job('redeeming fees', () => flush()), o.flushMs ?? 65_000);
   timer.unref();
 
   const body = (req: IncomingMessage) => readBody(req, 4_000_000);
@@ -328,7 +332,7 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
       clearInterval(timer);
       const listening = new Promise<void>((r) => server.close(() => r()));
       await work.drain();
-      await flush().catch((e: Error) => log(`error: redeeming fees: ${e.message}`));
+      await flush(true).catch((e: Error) => log(`error: redeeming fees: ${e.message}`));
       db.close();
       await endConnections(server, listening);
     },

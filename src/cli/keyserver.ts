@@ -31,7 +31,7 @@ if (a.locked || a.channels) {
     sk = newSecpKey().sk;
     await writeFile(a['lock-key']!, JSON.stringify({ sk }), { mode: 0o600 });
   }
-  if (a.locked) locked = { privkey: sk, flushMs: 15_000 };
+  if (a.locked) locked = { privkey: sk, flushMs: 65_000 };
   if (a.channels) channels = { privkey: sk };
 }
 
