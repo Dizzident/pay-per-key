@@ -101,6 +101,8 @@ describe('a program whose wallet is a database (fileWallet)', { skip: noMint, ti
       t.diagnostic(`the payment at that moment: ${first}; then ${said.filter((x) => x === 'paid').length} of 9 made (${[...new Set(said)].join('; ')}); it had ${before} sat, and has ${w.balance}; set aside: ${w.interruptedBalance}`);
       assert.ok(said.every((x) => x === 'paid'), 'no payment meets the ecash of that swap again');
       assert.ok(w.balance >= before - 10 * (3 + 3), 'the change of the swap came back');
+      // (The wallet opened first is still in this process, and may be asking the mint about the same swap for a moment.)
+      for (let i = 0; i < 100 && w.interruptedBalance; i++) await sleep(100);
       assert.equal(w.interruptedBalance, 0);
     });
 });

@@ -23,7 +23,7 @@ import { maskPiece, newBackupSecret, newSalt, openRecord, padme, pieceKey, recor
 import { CHUNK, chunkCount, merkleRoot, randomIndices, verifyProof, type ChunkProof } from '../lib/merkle.ts';
 import type { ChannelPayer } from '../lib/channel-payer.ts';
 import { OutputData, Wallet, deserializeProofs, serializeProofs, type SerializedOutputData } from '@cashu/cashu-ts';
-import { claimSlot, restoreClaim, slotState } from '../lib/endowment.ts';
+import { claimSaved, restoreClaim, slotState } from '../lib/endowment.ts';
 import { newSecpKey } from '../lib/locked.ts';
 import { fundVouchers, voucherOutputs } from '../lib/voucher.ts';
 import { randomBytes } from 'node:crypto';
@@ -128,6 +128,8 @@ interface Voucher {
   amount: number;
   outputs: SerializedOutputData[];
   proofs?: string[];
+  /** Taken back: the outputs it went into, kept before the swap. */
+  refund?: { outputs?: SerializedOutputData[] };
   state: 'held' | 'paid' | 'back';
 }
 
@@ -638,8 +640,8 @@ export class BackupAgent {
   private async pay(p: Placement): Promise<boolean> {
     // First with pay made ahead for this host, if any is left.
     for (const v of this.s.vouchers ?? []) {
-      if (v.state !== 'held' || !v.proofs || v.piece !== this.s.descriptor.pieces[p.index]!.sha256 || v.locktime < Date.now() / 1000 + 300) continue;
-      const res = await fetch(`${p.host}/storage/${v.piece}/voucher`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ proofs: v.proofs }), signal: AbortSignal.timeout(30_000) }).catch(() => undefined);
+      if (v.state !== 'held' || !v.proofs || v.host !== p.host || v.piece !== this.s.descriptor.pieces[p.index]!.sha256 || v.locktime < Date.now() / 1000 + 300) continue;
+      const res = await fetch(`${p.host}/storage/${v.piece}/voucher`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ proofs: v.proofs, salt: v.salt }), signal: AbortSignal.timeout(30_000) }).catch(() => undefined);
       if (!res || res.status === 503) return false; // it may have it, or its mint is busy: the same one again next time
       if (!res.ok) break;
       v.state = 'paid';
@@ -678,8 +680,14 @@ export class BackupAgent {
     const until = Math.ceil(Date.now() / 1000 + (o.periods + 1) * longest);
     const vouchers = (this.s.vouchers ??= []);
     let locked = 0;
+    const thisTime = new Set<Voucher>();
     for (const p of pieces) {
-      if (!o.periods) break;
+      const due = (i: number) => (p.lastPaid ?? p.lastCheck) + (i + 1) * p.periodSec * 1000;
+      // What an earlier time away left (or a try that no checker took) pays the first periods, as far as its host can still claim it then.
+      const old = vouchers.filter((v) => v.piece === d.pieces[p.index]!.sha256 && v.host === p.host && v.state === 'held' && v.proofs).sort((x, y) => x.locktime - y.locktime);
+      let n = 0;
+      for (const v of old) if (n < o.periods && v.locktime > due(n) / 1000 + Math.max(3600, p.periodSec)) (v.due = due(n++)), thisTime.add(v);
+      if (n >= o.periods) continue;
       const res = await fetch(`${p.host}/storage/info`, { signal: AbortSignal.timeout(30_000) });
       const { endowKey } = JSON.parse(Buffer.from((await readAtMost(res, 65_536)) ?? []).toString()) as { endowKey?: string };
       if (!endowKey || !/^0[23][0-9a-f]{64}$/.test(endowKey)) throw new Error(`${p.host} takes no pay in advance`);
@@ -687,12 +695,13 @@ export class BackupAgent {
       const salt = randomBytes(32).toString('hex');
       // (Two weeks past the end, for a creator who comes back late: the checks go on, and so must the pay.)
       const locktime = until + Math.max(3600, Math.min(14 * 86_400, 2 * p.periodSec));
-      const outputs = voucherOutputs(wallet, { piece: d.pieces[p.index]!.sha256, salt, hostKey: endowKey, refundKey: refund.pk, locktime, net: p.price, count: o.periods });
+      const outputs = voucherOutputs(wallet, { piece: d.pieces[p.index]!.sha256, salt, hostKey: endowKey, refundKey: refund.pk, locktime, net: p.price, count: o.periods - n });
       const made = outputs.map((x, i): Voucher => ({
-        piece: d.pieces[p.index]!.sha256, host: p.host, due: (p.lastPaid ?? p.lastCheck) + (i + 1) * p.periodSec * 1000, locktime, refundSk: refund.sk, salt,
+        piece: d.pieces[p.index]!.sha256, host: p.host, due: due(n + i), locktime, refundSk: refund.sk, salt,
         amount: x.reduce((t, y) => t + y.blindedMessage.amount.toNumber(), 0), outputs: x.map((y) => OutputData.serialize(y)), state: 'held',
       }));
       vouchers.push(...made);
+      for (const v of made) thisTime.add(v);
       await this.save(); // before the swap: what a lost answer held is fetched again from these (settleVouchers)
       const proofs = await fundVouchers(funder, outputs);
       made.forEach((v, i) => (v.proofs = serializeProofs(proofs[i]!)));
@@ -703,7 +712,7 @@ export class BackupAgent {
     const jobs = o.checkers.map((url) => ({ url, job: { token: randomBytes(32).toString('hex'), until, pieces: [] } as CheckerJob }));
     pieces.forEach((p, i) => {
       const { sha256: sha, root, size } = d.pieces[p.index]!;
-      const pay = vouchers.filter((v) => v.piece === sha && v.state === 'held' && v.proofs).map((v) => ({ due: v.due, proofs: v.proofs!, salt: v.salt }));
+      const pay = vouchers.filter((v) => thisTime.has(v) && v.piece === sha && v.state === 'held' && v.proofs).sort((x, y) => x.due - y.due).map((v) => ({ due: v.due, proofs: v.proofs!, salt: v.salt }));
       for (let c = 0; c < copies; c++) jobs[(i + c) % jobs.length]!.job.pieces.push({ url: p.host, sha256: sha, root, size, chunkSize: d.chunkSize, everySec: Math.min(86_400, p.periodSec), pay });
     });
     this.s.checkers = [];
@@ -765,13 +774,21 @@ export class BackupAgent {
           continue;
         }
         v.proofs = serializeProofs(proofs);
-        if ((await slotState(wallet, proofs)) !== 'unspent') {
+        // (Taken back before, and the answer lost: what the mint signed then is ours.)
+        const earlier = v.refund?.outputs && (await restoreClaim(wallet, v.refund.outputs));
+        if (earlier) {
+          if ((await slotState(wallet, earlier)) === 'unspent') {
+            await funder.add(earlier);
+            back += earlier.reduce((t, p) => t + p.amount.toNumber(), 0);
+          }
+          v.state = 'back';
+        } else if ((await slotState(wallet, proofs)) !== 'unspent') {
           v.state = 'paid';
           this.s.spent += v.amount;
           const p = this.s.placements.find((x) => this.s.descriptor.pieces[x.index]!.sha256 === v.piece);
           if (p) p.periodsPaid++;
         } else if (v.locktime < Date.now() / 1000 - 1) {
-          const got = await claimSlot(wallet, proofs, v.refundSk);
+          const got = await claimSaved(wallet, proofs, v.refundSk, (v.refund ??= {}), async () => this.save());
           await funder.add(got);
           v.state = 'back';
           back += got.reduce((t, p) => t + p.amount.toNumber(), 0);

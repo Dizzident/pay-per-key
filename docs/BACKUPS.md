@@ -124,6 +124,8 @@ passed check hands the host its pay for the period.
   lost until they are back.
 - **Its report is a hint.** On `--back` the agent asks the mint which vouchers
   were claimed, looks at every host itself, and pays on with the vouchers left.
+  Those still left at the next `--leave` pay its first periods, and only what is
+  missing is locked; so a `--leave` that failed half way can be run again.
 - **It asks only hosts that announce themselves on the relays,** so nobody can
   aim it at other addresses.
 - **Not built:** paying checkers, or any way to know that a checker does not

@@ -550,7 +550,7 @@ export async function startSeeder(o: SeederOptions) {
   async function fetchBlob(sha: string, from: Sources, ctx: { deadline: number; budget: { left: number }; manifestSha: string; segments: number; ordered?: boolean }, ext = ''): Promise<Uint8Array> {
     const tooLong = new Set<string>();
     const failed = ctx.ordered ? failures(ctx.manifestSha) : new Map<string, number>();
-    for (let round = 0; Date.now() < ctx.deadline; round++) {
+    for (let round = 0; Date.now() < ctx.deadline && !work.stopping; round++) {
       const free = (typeof from === 'function' ? from() : from).filter((s) => !tooLong.has(s)).sort((a, b) => (failed.get(a) ?? 0) - (failed.get(b) ?? 0));
       for (const s of free) {
         const left = ctx.deadline - Date.now();
@@ -559,7 +559,7 @@ export async function startSeeder(o: SeederOptions) {
         const whole = setTimeout(() => stop.abort(), ctx.ordered ? Math.min(left, FILE_MS * 2 ** Math.min(3, failed.get(s) ?? 0)) : left);
         const head = ctx.ordered ? setTimeout(() => stop.abort(), Math.min(HEAD_MS, Math.max(500, left / 3))) : undefined;
         try {
-          const res = await fetch(`${s.replace(/\/$/, '')}/${sha}${ext}`, { headers: { 'X-PPK-Replicate': '1' }, ...(ctx.ordered && { redirect: 'error' as const }), signal: stop.signal });
+          const res = await fetch(`${s.replace(/\/$/, '')}/${sha}${ext}`, { headers: { 'X-PPK-Replicate': '1' }, ...(ctx.ordered && { redirect: 'error' as const }), signal: AbortSignal.any([stop.signal, following.signal]) });
           clearTimeout(head);
           const bytes = res.ok ? await readAtMost(res, ext ? MAX_MANIFEST : MAX_SEGMENT) : undefined;
           if (bytes && sha256(bytes) === sha) {
@@ -597,11 +597,11 @@ export async function startSeeder(o: SeederOptions) {
       }
       await new Promise((r) => setTimeout(r, Math.min(4000, 300 * 2 ** Math.min(round, 4)) * (0.5 + Math.random()))); // back off, with jitter
     }
-    throw new Error(`no source served ${sha.slice(0, 8)} in time`);
+    throw new Error(work.stopping ? 'shutting down' : `no source served ${sha.slice(0, 8)} in time`);
   }
 
   /** The seeder's OHTTP gateway keys, pinned in its signed offers: viewers encrypt to these and no others (GAPS V1). */
-  /** Aborted at close: live streams are followed no more. */
+  /** Aborted at close: live streams are followed no more, and no source of a copy is waited for. */
   const following = new AbortController();
   setMaxListeners(0, following.signal);
   let gateway: Awaited<ReturnType<typeof attachOhttpGateway>> | undefined;
@@ -898,7 +898,7 @@ export async function startSeeder(o: SeederOptions) {
     if (unproven >= (o.maxUnproven ?? 2)) return void log(`${o.name}: ${sha.slice(0, 8)} is wanted, but ${unproven} copies made on notes have not sold yet: waiting`);
     const strikes = demandBook.strikesOf(sha);
     log(`${o.name}: notes with proof of work wanting ${sha.slice(0, 8)} weigh ${total} (needs ${needed}${strikes ? `, raised after ${strikes} unsold cop${strikes === 1 ? 'y' : 'ies'}` : ''}) and its free mirrors are busy: fetching it`);
-    void seed(sha, [...src.sources], true);
+    void work.track(seed(sha, [...src.sources], true)).catch((e: Error) => log(`${o.name}: ${e.message}`));
   }
   const unsubscribe = o.seedOnDemand === false ? () => undefined : o.relays.subscribe([{ kinds: [KIND.want], since: now() - 5 }], onWant);
 
@@ -1116,7 +1116,7 @@ export async function startSeeder(o: SeederOptions) {
     storage,
     seeding: () => [...seeded.values()].map((v) => ({ manifestSha256: v.manifestSha256, title: v.title, sales: v.sales, earned: v.earned })),
     /** Seed a video now, without waiting for demand (e.g. a creator paying to pre-seed). */
-    seed,
+    seed: (...x: Parameters<typeof seed>) => work.track(seed(...x)),
     /** Run the housekeeping pass now (drop idle videos, refresh offers). */
     tick: () => work.track(tick()),
     /** Close every channel (to us and from us) and return the spendable balance. */
