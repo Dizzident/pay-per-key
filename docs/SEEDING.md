@@ -405,6 +405,7 @@ Offers are free to post, under any number of names and addresses, so someone can
 **What it keeps:** a seeder's address, up to three good segments, its failures, and the day; the hour of a loss. No video and no amount. It stays on the device, goes after 30 days without use, and the network page has a "Forget" button. Someone who can read the device's browser storage learns which seeders it used in that time, and seeders' public offers name the videos they hold.
 
 **What it does not do:**
+- By channel, a paid request that gets no answer counts as spent and as lost, like bytes that stop.
 - A device with no record yet cannot tell a fake from an honest newcomer: its first losses are how it learns. (For a video whose creator retains seeders, those come first: [RETAINERS.md](RETAINERS.md).)
 - Someone with many fakes can use up the four losses, and so keep a device from paying honest seeders it has not met. Free mirrors, and seeders it knows, still serve.
 - A seeder can serve three segments honestly and then take one payment for nothing. It loses its record by it.

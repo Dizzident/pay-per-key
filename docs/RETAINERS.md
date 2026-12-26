@@ -61,6 +61,7 @@ So a record is good evidence for the creator itself, and for others as far as th
 ## Limits
 
 - **A ticket shows that a paying viewer chose a seeder, not that the bytes came.** One that takes tickets and sends nothing is dropped by each viewer after one or two, and by the creator's tests.
+- **A seeder copies a video it was paid ahead for from free sources only.** It never buys it from other seeders: whoever sent the order could be the one selling.
 - **What was paid ahead is lost** if a seeder disappears: at most one purchase, which starts small and grows only with use.
 - **Only seeders that already offer a video are found.** They come with demand, so a new video has none yet.
 - **A seeder and a creator that work together** see when a ticket was issued and when one was used, and could guess from the times which belong together when few people watch. The same is true of buying a key and a segment.

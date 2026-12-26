@@ -250,6 +250,9 @@ export class ViewingEnded extends Error {
   }
 }
 
+/** Errors of `buy` thrown after the payment had gone out: the receiver may have it. */
+export const unanswered = new WeakSet<Error>();
+
 /**
  * The viewer's side of payment channels (NUT-XX Spilman channels, see
  * src/lib/spilman): at most one open channel per receiver, opened on first
@@ -807,6 +810,7 @@ export class ChannelPayer {
       } catch (e) {
         // No answer: the receiver may or may not have this payment (RS4). Any later answer on the channel settles it.
         await this.note(p.channelId, price);
+        unanswered.add(e as Error);
         throw e;
       }
       await this.note(p.channelId, undefined);

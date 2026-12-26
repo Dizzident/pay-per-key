@@ -453,7 +453,7 @@ export async function startSeeder(o: SeederOptions) {
         }
       }
       // The free sources are busy: buy it from a seeder that already has it.
-      for (const up of ext ? [] : await upstreamOffers(ctx.manifestSha)) {
+      for (const up of ext || ctx.budget.left <= 0 ? [] : await upstreamOffers(ctx.manifestSha)) {
         if (up.price > ctx.budget.left || up.price > vw.balance + payer.lockedRemaining) continue;
         try {
           const { res } = await payer.buy(up.url, `${up.url}/${sha}`, up.price, { capacity: up.price * ctx.segments, lifetime: 3600 });
@@ -482,7 +482,8 @@ export async function startSeeder(o: SeederOptions) {
     await o.relays.publish(seedOfferEvent({ name: o.name, manifestSha256: v.manifestSha256, url: base, price, unit, mint: o.mintUrl, expires: until }, o.nostrSk, await ohttpTags()));
   }
 
-  async function seed(manifestSha: string, sources: string[], onDemand = false) {
+  /** `freeOnly`: buy no segment from other seeders for it. Whoever asked for the copy could be the one selling. */
+  async function seed(manifestSha: string, sources: string[], onDemand = false, freeOnly = false) {
     if (seeded.has(manifestSha) || fetching.has(manifestSha)) return;
     fetching.add(manifestSha);
     try {
@@ -515,7 +516,8 @@ export async function startSeeder(o: SeederOptions) {
       // Every quality level (a viewer may be on any), the main one first.
       const all = Array.from({ length: levelCount(m) }, (_, l) => m.segments.map((_, i) => segmentAt(m, l, i)!)).flat();
       const price = all.length * o.price;
-      const ctx = { deadline, budget: { left: o.maxUpstreamPerVideo ?? 2 * price }, manifestSha, segments: all.length };
+      const allowance = freeOnly ? 0 : (o.maxUpstreamPerVideo ?? 2 * price);
+      const ctx = { deadline, budget: { left: allowance }, manifestSha, segments: all.length };
       for (const s of all) {
         const bytes = await fetchBlob(s.cipherSha256, sources, ctx);
         if (!seeded.has(manifestSha)) return; // dropped meanwhile
@@ -527,7 +529,7 @@ export async function startSeeder(o: SeederOptions) {
       }
       stats.fetched++;
       v.lastUseful = Math.max(v.lastUseful, Date.now()); // probation (idleSec to make a sale) starts with the whole copy
-      const bought = (o.maxUpstreamPerVideo ?? 2 * price) - ctx.budget.left;
+      const bought = allowance - ctx.budget.left;
       log(`${o.name}: now seeding "${m.title}" (${m.segments.length} segments, ${(v.bytes / 1024).toFixed(0)} KiB, checked against the signed manifest${bought ? `; paid ${bought} ${unit} to other seeders for the copy` : ''}) at ${o.price} ${unit} per segment`);
       void payer.settle().catch(() => undefined); // close our channels upstream: pays those seeders, returns our change
     } catch (e) {
@@ -546,7 +548,7 @@ export async function startSeeder(o: SeederOptions) {
       const got = await takeToken(token, amount);
       return 'error' in got ? got.error : undefined;
     },
-    hold: (sha, sources) => void work.track(seed(sha, sources)),
+    hold: (sha, sources) => void work.track(seed(sha, sources, false, true)),
     log: (m) => log(`${o.name}: ${m}`),
   });
 
@@ -640,7 +642,7 @@ export async function startSeeder(o: SeederOptions) {
       else if (v.offeredUntil - now() < ttl / 2) await publishOffer(v, now() + ttl).catch(() => undefined);
     }
     // Paid for ahead and not here (a restart, or a copy that failed): fetched again.
-    for (const x of capacity.videos()) if (!seeded.has(x.manifest)) void work.track(seed(x.manifest, x.sources));
+    for (const x of capacity.videos()) if (!seeded.has(x.manifest)) void work.track(seed(x.manifest, x.sources, false, true));
     demandBook.prune();
     for (const [sha, w] of wantSources) if (Date.now() - w.at > windowMs) wantSources.delete(sha);
   }

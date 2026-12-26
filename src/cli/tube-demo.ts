@@ -252,7 +252,7 @@ const { tube, vault } = await buildWeb();
 // The viewer's wallet on its own origin (V5): sites ask it for money; it never runs their code.
 await writeFile(join(vault, 'config.json'), JSON.stringify({ mint, ...(ohttp ? { ohttp } : {}) }));
 const vaultServer = createServer(async (req, res) => {
-  const path = new URL(req.url ?? '/', 'http://x').pathname.replace(/^\/$/, '/index.html');
+  const path = URL.canParse(req.url ?? '/', 'http://x') ? new URL(req.url ?? '/', 'http://x').pathname.replace(/^\/$/, '/index.html') : '';
   const types: Record<string, string> = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.map': 'application/json' };
   const file = /^\/[a-z.-]+$/.test(path) ? join(vault, path.slice(1)) : '';
   const body = file ? await readFile(file).catch(() => undefined) : undefined;

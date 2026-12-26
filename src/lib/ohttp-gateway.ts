@@ -329,6 +329,8 @@ export async function attachOhttpGateway(server: Server, o: GatewayOptions & { o
   const handlers = server.listeners('request') as ((req: IncomingMessage, res: ServerResponse) => void)[];
   server.removeAllListeners('request');
   server.on('request', (req: IncomingMessage, res: ServerResponse) => {
+    // (`GET //` is no URL: refused here, for every server with a gateway. Nothing else would catch the error.)
+    if (!URL.canParse(req.url ?? '/', 'http://x')) return void res.writeHead(400).end('malformed address');
     if (new URL(req.url ?? '/', 'http://x').pathname !== GATEWAY_PATH) {
       for (const h of handlers) h.call(server, req, res);
       return;

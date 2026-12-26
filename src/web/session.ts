@@ -8,7 +8,7 @@ const sha256Hex = async (data: ArrayBuffer | Uint8Array): Promise<string> => byt
 import { prepayLocked, spendFromPurse, type PrepaidPurse } from '../lib/locked.ts';
 import { levelCount, segmentAt, type Manifest, type SegmentEntry } from '../lib/manifest.ts';
 import type { TakeBack, ViewerWallet } from '../lib/viewer-wallet.ts';
-import { ChannelRefused, ShortOfFunds, ViewingEnded, type ChannelPayer } from '../lib/channel-payer.ts';
+import { ChannelRefused, ShortOfFunds, ViewingEnded, unanswered, type ChannelPayer } from '../lib/channel-payer.ts';
 import { holdViewing } from '../lib/viewing-lock.ts';
 import { agentClock, buyKeyFromAgents, prepayAgent, releaseKeyPrice, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../lib/release.ts';
 
@@ -610,6 +610,16 @@ export class KeySession {
       return bytes;
     } catch (e) {
       if (e instanceof ViewingEnded) throw e;
+      if (unanswered.has(e as Error)) {
+        // It has the payment and sent nothing: spent, and lost, as when its bytes stop.
+        this.spent += sd.price;
+        this.bandwidth += sd.price;
+        const again = this.lostTo.has(sd.url);
+        this.lostMoneyTo(sd.url, again);
+        const wait = this.backOff(sd.url, index);
+        note(false, `no answer to a payment: ${(e as Error).message} (${lost}); ${again ? 'not paying it again in this viewing' : `not paying it for ${wait} s`}`, { paid: sd.price });
+        return 'refused';
+      }
       if ((e as Error).name === 'TimeoutError') this.backOff(sd.url, index);
       note(false, `could not pay: ${(e as Error).message}`);
       return 'refused';
