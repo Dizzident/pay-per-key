@@ -791,6 +791,8 @@ export class ChannelPayer {
     price: number,
     want: ChannelWant,
     headers: Record<string, string> = {},
+    /** Give up on the answer, its body included, after this long. */
+    limitMs?: number,
   ): Promise<{ res: Response; opened?: { capacity: number } }> {
     let opened: { capacity: number } | undefined;
     /** A channel the receiver closed under us: its change is collected before this purchase returns (review R6). */
@@ -801,7 +803,7 @@ export class ChannelPayer {
       opened ??= p.opened;
       let res: Response;
       try {
-        res = await fetch(keyUrl, { headers: { ...headers, 'X-PPK-Channel': p.header } });
+        res = await fetch(keyUrl, { headers: { ...headers, 'X-PPK-Channel': p.header }, ...(limitMs && { signal: AbortSignal.timeout(limitMs) }) });
       } catch (e) {
         // No answer: the receiver may or may not have this payment (RS4). Any later answer on the channel settles it.
         await this.note(p.channelId, price);

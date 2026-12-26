@@ -7,6 +7,7 @@
  *   - a Cashu mint: the viewer's anonymous wallet
  * Nothing from a relay is trusted as HTML; every check that matters is done here.
  */
+import { DAY_LOSSES, SeederBook } from '../seeder-book.ts';
 import { announcedOrigins, cardPrice, priceCheck } from './listing.ts';
 import Hls from 'hls.js';
 import { generateSecretKey } from 'nostr-tools/pure';
@@ -207,6 +208,9 @@ function saveSettings() {
   store.set('seedTokens', settings.seedTokens);
   store.set('checkGiven', settings.checkGiven);
 }
+
+/** What this device remembers of paid seeders between viewings (seeder-book.ts): kept here only, sent nowhere. */
+const seederBook = new SeederBook({ get: () => store.get<unknown>('seederBook', undefined), set: (d) => store.set('seederBook', d) });
 
 /** Paid seeders seen this session (for the network page), by base URL. */
 const seenSeeders = new Map<string, SeedOffer>();
@@ -1059,6 +1063,7 @@ async function watch(pk: string, d: string, live = false) {
     onEvent,
     sources,
     seeders: seederList,
+    seederBook,
     seedPayer: channels,
     seedTokens: settings.seedTokens,
     relayed: privacy.mode !== 'off',
@@ -1495,6 +1500,15 @@ function network() {
         '(off unless you turn it on. No payment channel, and nothing links one viewing to another, but the mint sees the seeder redeem your token a moment after you make it: it learns that this viewing bought bytes from that seeder, and seeders’ offers are public, so that narrows the video to the few that seeder holds. Free mirrors show the mint nothing. The network-privacy relay sees which seeder you buy from too, as in payment-channel mode, and it knows your address. While free mirrors are busy, having it on also sets you apart from viewers who left it off. A seeder that takes a token and serves nothing, or serves wrong bytes, is not paid again in that viewing, and after two such seeders a viewing pays no more seeders. Cost: the seeder’s price, plus the mint’s fee for redeeming each token, which you pay on top (1 sat on this test mint), plus often a swap to make the token: about 2.7 sat for a 1-sat segment here, as for a key. Off: a video whose free mirrors are all busy waits for one)',
       ),
     ),
+    (() => {
+      const b = seederBook.summary();
+      const box = h('p', { class: 'small' }, `Remembered on this device: ${b.proven} seeder${b.proven === 1 ? '' : 's'} that served you, ${b.refused} not paid for now because they took money for nothing, ${b.lostToday} payment${b.lostToday === 1 ? '' : 's'} lost in the last day (at ${DAY_LOSSES}, only seeders that served you before are paid). `);
+      box.append(
+        h('button', { onclick: () => (seederBook.forget(), box.replaceChildren('Forgotten.')) }, 'Forget'),
+        h('span', { class: 'muted small' }, ' (their addresses, up to three good segments each, their failures, and the day; no video. Sent to no one, and forgotten after 30 days without use)'),
+      );
+      return box;
+    })(),
     seenSeeders.size
       ? h(
           'table',

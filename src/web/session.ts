@@ -1,4 +1,5 @@
 import { decodePaymentRequest } from '@cashu/cashu-ts';
+import type { SeederBook } from './seeder-book.ts';
 import { bytesToHex, hexToBytes } from '../lib/iso.ts';
 
 /** SHA-256 with the browser's native WebCrypto (5x faster than JS on megabyte segments, off the main thread). */
@@ -204,6 +205,8 @@ export interface SessionOptions {
    * in `online` mode, with `seedTokens`, by a fresh ecash token per segment.
    */
   seeders?: () => { url: string; price: number }[];
+  /** What this device remembers of seeders: which to pay first, and which not at all. */
+  seederBook?: SeederBook;
   /** Pays seeders (channel mode). */
   seedPayer?: ChannelPayer;
   /**
@@ -307,6 +310,10 @@ export class KeySession {
   private lastSeeder?: string;
   /** Seeders we opened channels to for this video: at most 2, so money is not scattered over many channels. */
   private seederChannels = new Set<string>();
+  /** Seeders paid by channel that have served a segment in this viewing. */
+  private servedHere = new Set<string>();
+  /** The turn of the others: one purchase at a time. */
+  private channelTurn: Promise<unknown> = Promise.resolve();
   /** Paid by the sponsoring site rather than the viewer. */
   sponsored = 0;
   /** Commission credited to the referring site, in millisats. */
@@ -478,7 +485,8 @@ export class KeySession {
     // Stay with a seeder that served us (in channel mode its channel is already open), else the given order. Nothing
     // once the viewing has ended: a segment asked for as the viewer leaves opens no channel and pays nothing (review R7).
     const offered = (payer || byToken) && !this.stopped && !this.ending ? (this.opts.seeders?.() ?? []) : [];
-    const ordered = [...offered.filter((x) => x.url === this.lastSeeder), ...offered.filter((x) => x.url !== this.lastSeeder)];
+    const inOrder = this.opts.seederBook?.order(offered) ?? offered;
+    const ordered = [...inOrder.filter((x) => x.url === this.lastSeeder), ...inOrder.filter((x) => x.url !== this.lastSeeder)];
     let unpaid: string | undefined;
     for (const sd of ordered) {
       if (this.spent + sd.price > this.opts.budget) break;
@@ -496,12 +504,14 @@ export class KeySession {
         }
         if (got instanceof ArrayBuffer) {
           this.lastSeeder = sd.url;
+          this.opts.seederBook?.served(sd.url);
           this.fetchTimes.set(`${level}:${index}`, performance.now() - t0); // (its payment included: the seeder redeems before it serves)
           this.ciphers.set(`${level}:${index}`, got);
           return got;
         }
         if (got === 'skip') {
-          if (this.tookForNothing() >= MAX_BAD_SEEDERS) unpaid = `two seeders took money for nothing in this viewing: no more seeder tokens until the next`;
+          unpaid = this.opts.seederBook?.refuses(sd.url) ?? unpaid;
+          if (this.tookForNothing() >= MAX_BAD_SEEDERS) unpaid = `two seeders took money for nothing in this viewing: no more seeders are paid until the next`;
           continue;
         }
         if (this.lastSeeder === sd.url) this.lastSeeder = undefined;
@@ -511,48 +521,17 @@ export class KeySession {
         if (got === 'tampered') tampered = true;
         continue;
       }
-      try {
-        if (!payer!.hasRoom(sd.url, sd.price, this.scope) && this.seederChannels.size >= 2 && !this.seederChannels.has(sd.url)) continue; // wait for ours instead
-        if (!payer!.hasRoom(sd.url, sd.price, this.scope)) {
-          // Ask before opening a channel (a mint swap, money locked until it closes): free, and a busy seeder says so.
-          const probe = await fetch(url);
-          void probe.body?.cancel();
-          if (probe.status !== 402) {
-            if (probe.status === 503 || probe.status === 404) busy = true; // 404: it advertised the video and is still copying it
-            this.opts.onEvent({ type: 'mirror', index, url, ok: false, detail: `${probe.status} ${probe.headers.get('X-Reason') ?? ''}`.trim(), busy: probe.status === 503 });
-            continue;
-          }
-        }
-        // The same size as any channel (its unused money is tied up until it closes).
-        const capacity = channelCapacity(sd.price, this.opts.channelSegments);
-        await this.holdLive();
-        if (this.ending) throw new ViewingEnded();
-        const t0 = performance.now();
-        const { res, opened } = await payer!.buy(sd.url, url, sd.price, { capacity, lifetime: 3600, scope: this.scope });
-        if (opened) this.seederChannels.add(sd.url);
-        if (!res.ok) {
-          if (res.status === 503 || res.status === 404) busy = true;
-          this.opts.onEvent({ type: 'mirror', index, url, ok: false, detail: `${res.status} ${await res.text()}`, busy: res.status === 503 });
-          if (this.lastSeeder === sd.url) this.lastSeeder = undefined;
-          continue;
-        }
-        this.spent += sd.price;
-        this.bandwidth += sd.price;
-        const bytes = await res.arrayBuffer();
-        const took = performance.now() - t0;
-        if ((await sha256Hex(bytes)) !== seg.cipherSha256) {
-          tampered = true;
-          this.opts.onEvent({ type: 'mirror', index, url, ok: false, detail: `bytes do not match the manifest hash (lost ${sd.price} ${this.manifest.unit})`, paid: sd.price });
-          continue;
-        }
-        this.lastSeeder = sd.url;
-        this.opts.onEvent({ type: 'mirror', index, url, ok: true, paid: sd.price, how: 'channel' });
-        this.fetchTimes.set(`${level}:${index}`, took);
-        this.ciphers.set(`${level}:${index}`, bytes);
-        return bytes;
-      } catch (e) {
-        if (e instanceof ViewingEnded) throw e;
-        this.opts.onEvent({ type: 'mirror', index, url, ok: false, detail: `could not pay: ${(e as Error).message}` });
+      // One that has served nothing in this viewing yet is tried with one segment at a time, however many are wanted at
+      // once, so that a fake is paid for one.
+      const got = await (this.servedHere.has(sd.url)
+        ? this.segmentByChannel(payer!, index, level, sd, url, seg.cipherSha256)
+        : (this.channelTurn = this.channelTurn.catch(() => undefined).then(() => this.segmentByChannel(payer!, index, level, sd, url, seg.cipherSha256))));
+      if (got instanceof ArrayBuffer) return got;
+      if (got === 'busy') busy = true;
+      if (got === 'tampered') tampered = true;
+      if (got === 'skip') {
+        unpaid = this.opts.seederBook?.refuses(sd.url) ?? unpaid;
+        if (this.tookForNothing() >= MAX_BAD_SEEDERS) unpaid = `two seeders took money for nothing in this viewing: no more seeders are paid until the next`;
       }
     }
     if (busy) this.opts.onEvent({ type: 'busy', index });
@@ -560,13 +539,94 @@ export class KeySession {
     throw new Error(tampered ? 'mirror served tampered data (nothing paid)' : unpaid ? `could not pay a seeder for segment ${index}: ${unpaid}` : `no mirror could serve segment ${index} (nothing paid)`);
   }
 
-  /** May this seeder be sent a token for this segment now (review-dec 1 and 5)? */
+  /** One segment from a paid seeder by payment channel (mode `channel`): paid once at most for bytes that do not come or do not match. */
+  private async segmentByChannel(payer: ChannelPayer, index: number, level: number, sd: { url: string; price: number }, url: string, cipherSha256: string): Promise<ArrayBuffer | 'busy' | 'tampered' | 'refused' | 'skip'> {
+    if (!this.mayPay(sd.url, index)) return 'skip';
+    const note = (ok: boolean, detail?: string, more: { busy?: boolean; paid?: number } = {}) => this.opts.onEvent({ type: 'mirror', index, url, ok, ...(detail && { detail }), ...more, ...(more.paid && { how: 'channel' as const }) });
+    const lost = `lost ${sd.price} ${this.manifest.unit}`;
+    try {
+      if (!payer.hasRoom(sd.url, sd.price, this.scope)) {
+        if (this.seederChannels.size >= 2 && !this.seederChannels.has(sd.url)) return 'skip'; // wait for ours instead
+        // Ask before opening a channel (a mint swap, money locked until it closes): free, and a busy seeder says so.
+        const probe = await timed((signal) => fetch(url, { signal }), SEEDER_ANSWER_MS, 'no answer');
+        void probe.body?.cancel();
+        if (probe.status !== 402) {
+          note(false, `${probe.status} ${probe.headers.get('X-Reason') ?? ''}`.trim(), { busy: probe.status === 503 });
+          return probe.status === 503 || probe.status === 404 ? 'busy' : 'refused'; // 404: it advertised the video and is still copying it
+        }
+      }
+      // The same size as any channel (its unused money is tied up until it closes).
+      const capacity = channelCapacity(sd.price, this.opts.channelSegments);
+      await this.holdLive();
+      if (this.ending) throw new ViewingEnded();
+      const t0 = performance.now();
+      const { res, opened } = await payer.buy(sd.url, url, sd.price, { capacity, lifetime: 3600, scope: this.scope }, {}, this.paidLimitMs(index, level));
+      if (opened) this.seederChannels.add(sd.url);
+      if (!res.ok) {
+        note(false, `${res.status} ${(await res.text()).slice(0, 200)}`, { busy: res.status === 503 });
+        if (this.lastSeeder === sd.url) this.lastSeeder = undefined;
+        // (One that has a channel opened and then sells nothing cost the fees of opening it: counted, not blamed.)
+        if (opened && !this.servedHere.has(sd.url)) this.opts.seederBook?.lost(sd.url, false);
+        return res.status === 503 || res.status === 404 ? 'busy' : 'refused';
+      }
+      this.spent += sd.price;
+      this.bandwidth += sd.price;
+      let bytes: ArrayBuffer;
+      try {
+        bytes = await readSteadily(res);
+      } catch (e) {
+        // Too slow, or cut off. The first time it may be the line: backed off. Then it is not paid again.
+        const again = this.lostTo.has(sd.url);
+        this.lostMoneyTo(sd.url, again);
+        const wait = this.backOff(sd.url, index);
+        note(false, `${(e as Error).message} (${lost}); ${again ? 'not paying it again in this viewing' : `not paying it for ${wait} s`}`, { paid: sd.price });
+        return 'refused';
+      }
+      if ((await sha256Hex(bytes)) !== cipherSha256) {
+        this.lostMoneyTo(sd.url, true);
+        note(false, `bytes do not match the manifest hash (${lost}); not paying it again in this viewing`, { paid: sd.price });
+        return 'tampered';
+      }
+      this.lastSeeder = sd.url;
+      this.servedHere.add(sd.url);
+      this.opts.seederBook?.served(sd.url);
+      note(true, undefined, { paid: sd.price });
+      this.fetchTimes.set(`${level}:${index}`, performance.now() - t0);
+      this.ciphers.set(`${level}:${index}`, bytes);
+      return bytes;
+    } catch (e) {
+      if (e instanceof ViewingEnded) throw e;
+      if ((e as Error).name === 'TimeoutError') this.backOff(sd.url, index);
+      note(false, `could not pay: ${(e as Error).message}`);
+      return 'refused';
+    }
+  }
+
   /** Seeders that took a token for nothing in this viewing, or hold one in a payment under way. */
   private tookForNothing() {
     return new Set([...this.lostTo, ...this.heldBy]).size;
   }
 
-  private mayPayByToken(seeder: string, index: number) {
+  /** It took money for this and gave nothing usable; `blamed`: not paid again in this viewing, nor for a while on this device. */
+  private lostMoneyTo(seeder: string, blamed: boolean) {
+    this.lostTo.add(seeder);
+    if (blamed) this.badSeeders.add(seeder);
+    if (this.lastSeeder === seeder) this.lastSeeder = undefined;
+    this.opts.seederBook?.lost(seeder, blamed);
+  }
+
+  /** Not again for this segment, and not for a while for any. Returns how long (s). */
+  private backOff(seeder: string, index: number) {
+    const t = this.turnedAway.get(seeder) ?? { segments: new Set<number>(), until: 0, times: 0 };
+    t.segments.add(index);
+    t.until = Date.now() + 30_000 * 2 ** Math.min(t.times++, 6);
+    this.turnedAway.set(seeder, t);
+    return Math.round((t.until - Date.now()) / 1000);
+  }
+
+  /** May this seeder be paid for this segment now (review-dec 1 and 5)? */
+  private mayPay(seeder: string, index: number) {
+    if (this.opts.seederBook?.refuses(seeder)) return false;
     if (this.badSeeders.has(seeder) || this.heldBy.has(seeder) || this.tookForNothing() >= MAX_BAD_SEEDERS) return false;
     const t = this.turnedAway.get(seeder);
     return !t || (!t.segments.has(index) && Date.now() >= t.until);
@@ -578,7 +638,7 @@ export class KeySession {
    */
   private segmentByToken(index: number, level: number, seeder: string, url: string, offer: number, cipherSha256: string): Promise<ArrayBuffer | 'busy' | 'tampered' | 'refused' | 'skip'> {
     const run = this.tokenTurn.then((): Promise<ArrayBuffer | 'busy' | 'tampered' | 'refused' | 'skip'> | 'skip' =>
-      this.mayPayByToken(seeder, index) ? this.buyByToken(index, level, seeder, url, offer, cipherSha256) : 'skip',
+      this.mayPay(seeder, index) ? this.buyByToken(index, level, seeder, url, offer, cipherSha256) : 'skip',
     );
     this.tokenTurn = run.catch(() => undefined);
     return run;
@@ -713,20 +773,17 @@ export class KeySession {
     // Blamed: bytes that do not match, or a 200 whose bytes stopped; or the token kept with nothing usable in return,
     // except when the time ran out (the bytes may still have been coming: backed off the first time, blamed the second).
     const again = this.lostTo.has(seeder);
-    if (badBytes || cut || 'spent' in tb) this.lostTo.add(seeder);
-    if (badBytes || cut || ('spent' in tb && (!slow || again))) {
-      this.badSeeders.add(seeder);
+    const blamed = badBytes || cut || ('spent' in tb && (!slow || again));
+    if (blamed || 'spent' in tb) this.lostMoneyTo(seeder, blamed);
+    if (blamed) {
       note(false, `${error}; ${money}; not paying it again in this viewing`, paid);
       return badBytes ? 'tampered' : 'refused';
     }
     // Turned away, too slow (once), or no answer, with the token back or not settled yet: not the seeder's fault as far
     // as can be told. Not again for this segment, and not for a while for any (a seeder that invites tokens and refuses
     // them all costs one take-back per segment at most).
-    const t = this.turnedAway.get(seeder) ?? { segments: new Set<number>(), until: 0, times: 0 };
-    t.segments.add(index);
-    t.until = Date.now() + 30_000 * 2 ** Math.min(t.times++, 6);
-    this.turnedAway.set(seeder, t);
-    note(false, `${error}; ${money}; not sending it another for this segment, nor any for ${Math.round((t.until - Date.now()) / 1000)} s`, paid);
+    const wait = this.backOff(seeder, index);
+    note(false, `${error}; ${money}; not sending it another for this segment, nor any for ${wait} s`, paid);
     return 'refused';
   }
 
@@ -778,11 +835,10 @@ export class KeySession {
         const wasHeld = t.held;
         letGo();
         if (t.ours) return stamp(`the token was spent, perhaps by a take-back of ours whose answer was lost: "Take it back" may return it`);
-        this.lostTo.add(t.seeder);
+        this.lostMoneyTo(t.seeder, !t.slow || wasHeld);
         // (Its time ran out, the first time: backed off already, not blamed, as when the mint answers at once. Round 5.
         // Not one that put the token into a payment meanwhile.)
         if (t.slow && !wasHeld) return stamp(`the seeder redeemed the token after all, too slow to send what it was for (lost ${t.price} ${unit})`);
-        this.badSeeders.add(t.seeder);
         return stamp(`the seeder redeemed the token after all (lost ${t.price} ${unit}); not paying it again in this viewing`);
       }
       if (!r.idle) t.ours = true;

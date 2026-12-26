@@ -388,13 +388,32 @@ A segment is paid for, and its answer never arrives: a dropped connection, a tun
 
 It is not asked again if it sent wrong bytes, or was sending the right ones too slowly. The seeder learns nothing new: only whoever sent the token has it. Tests: `test/token-retry.test.ts`.
 
+## Fake seeders
+
+Offers are free to post, under any number of names and addresses, so someone can offer every video, take payments and serve nothing (2026-12-25; `src/web/seeder-book.ts`, `test/fake-seeders.test.ts`).
+
+**Found first: by payment channel, one fake was paid for every segment.** The rule "wrong bytes lose one segment's price" held for tokens only. In the test a seeder sending junk was paid 7 times for 7 requests, and one that answered 200 and then stopped held the viewing for good. Now both ways of paying follow the same rules: one that sends wrong bytes is not paid again in that viewing, one whose bytes stop or drip is backed off and then not paid again, and two such seeders end paid seeding for the viewing. A seeder that has served nothing in the viewing yet is paid for one segment at a time, however many are wanted at once. (One that has served and then turns bad can be paid for the few segments under way at that moment.)
+
+**Between viewings,** the device remembers how seeders did:
+- **One that took money for nothing** is not paid for a day, then two, four, up to 30.
+- **One that has served three segments, with no loss since, comes first.** One without that record is chosen only at less than half its price.
+- **After four losses in 24 hours,** to any seeders, only those with that record are paid. This is what limits someone with endless new names: four prices a day for each device, not two for each viewing.
+
+**What it keeps:** a seeder's address, up to three good segments, its failures, and the day; the hour of a loss. No video and no amount. It stays on the device, goes after 30 days without use, and the network page has a "Forget" button. Someone who can read the device's browser storage learns which seeders it used in that time, and seeders' public offers name the videos they hold.
+
+**What it does not do:**
+- A device with no record yet cannot tell a fake from an honest newcomer: its first losses are how it learns.
+- Someone with many fakes can use up the four losses, and so keep a device from paying honest seeders it has not met. Free mirrors, and seeders it knows, still serve.
+- A seeder can serve three segments honestly and then take one payment for nothing. It loses its record by it.
+- Each site has its own storage, so each learns for itself.
+
 ## Limits
 
 - **Demand can still be faked, at a price.** Wanted notes need proof of work and only sales keep a copy ([Fake demand](#fake-demand)), so a flood without work moves nothing. Someone who pays the work (cheap on a GPU) can still make each seeder copy a video once per strike period, and seeders still lose that copy's bandwidth (or the upstream price, if they bought it from another seeder). An attacker who also runs a seeder could sell those copies to honest seeders; the strike and the `maxUnproven` cap bound it, not prevent it.
   - **Not built:** relays rate-limiting ephemeral events; seeders checking for themselves that the free mirrors named in a note really answer busy.
 - **Seeders see which addresses fetch which ciphertext,** like any mirror. A seeder's channel links one viewer's purchases from it. Addresses are now hidden: viewers reach seeders through the Oblivious HTTP relay (TUBE.md, "Network privacy"), so a seeder sees purchases, not who makes them. The channel's linking is inherent; spreading over seeders limits it. A token links nothing, but it shows the mint which seeder a viewing bought from ([above](#what-it-links-testlinkabilitytestts)), so token-paid seeders are opt-in.
 - **A token whose answer is lost twice is lost.** See [Asking again](#asking-again). A seeder that restarts in between has forgotten what the token bought.
-- **Many bad seeders cost each viewing two prices.** Offers are free to post, so one party can post many. Each viewing pays at most two seeders that serve nothing (the price and fees of one segment each); then its segments wait for free mirrors. The budget bounds the rest, fees included.
+- **Fake seeders still cost something:** at most two prices a viewing and four a day on one device, plus mint fees. See [Fake seeders](#fake-seeders).
 - **Key tokens' fees are still outside `spent`.** As before, `spent` counts a key at its price; the ledger's total, from the wallet, includes every fee.
 - **Bad tokens cost the seeder mint requests.** A replayed or double-spent token is refused by the mint, so each one costs the seeder a swap attempt, as at the key server.
 - **Long-tail videos still need a host.** Seeding follows demand, so a video nobody watches falls back to the creator's own mirror. A creator can pay a seeder to hold a video in advance: `seed()` exists, but there is no payment flow for it yet.

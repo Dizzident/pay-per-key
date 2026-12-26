@@ -279,3 +279,8 @@ What payment amounts and coin denominations show the mint and the key server, in
 ## Phase 17: Security review of the whole project ✅ COMPLETED (2026-12-25)
 - ✅ 23 findings by an independent AI reviewer, each reproduced or read here, fixed but for part of M8 (docs/REVIEW-55-2026-12-25.md).
 - **Left:** its "Still open" list; a human audit before real money.
+
+## Phase 18: Limiting what fake seeders cost ✅ COMPLETED (2026-12-25)
+- ✅ Channel payments follow the token rules: wrong or stopped bytes are paid once (one fake was paid for every segment before).
+- ✅ A device-only record of seeders: those that served come first, fakes are refused for a while, four losses a day at most (SEEDING.md, "Fake seeders").
+- ✅ Ctrl-C ends a live stream properly on a busy computer (npm scripts start node directly).
