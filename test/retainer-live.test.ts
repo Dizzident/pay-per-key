@@ -85,11 +85,12 @@ test('a retained seeder follows a live stream and serves it for tickets', { skip
 
   // The viewer: free mirrors busy after the first segment.
   const read = async () => (await (await fetch(`${ks.url}/live/${live!.streamId}`)).json()) as LiveWindow;
-  const first = await read();
-  const m = liveManifest(first.start.body);
-  let next = first.entries[0]!.body.index;
   const viewer = await ViewerWallet.open(MINT);
   await viewer.topUp(60);
+  // (From the newest on, with the wallet ready: the key server lists only the last few, and the oldest is soon gone.)
+  const first = await read();
+  const m = liveManifest(first.start.body);
+  let next = first.entries.at(-1)!.body.index;
   const events: SessionEvent[] = [];
   let free = true;
   const s = new KeySession(m, `${mirror.url}/${l.manifestSha256}.json`, viewer, {
