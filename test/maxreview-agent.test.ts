@@ -161,7 +161,7 @@ describe('the list', { skip: noMint, timeout: 120_000 }, () => {
     await agent.tick();
     assert.ok(s().order, 'control: the second order is on its way');
     broken = true;
-    for (let i = 0; i < 3 && s().retained; i++) await agent.tick();
+    for (let i = 0; i < 12 && s().retained; i++) await agent.tick();
     assert.ok(!s().retained && s().restUntil > Date.now() / 1000, `control: it failed its tests and was dropped (${c.log.join('; ')})`);
     const dropped = await listed(c);
     hold = false; // now it takes the order

@@ -995,7 +995,7 @@ export async function startRetainerAgent(o: {
       if (!r && !s.order && nowSec() < quietUntil(st)) continue;
       // (One that has the money, and is silent about the receipt, holds no place either.)
       if (!s.order?.taken) places--;
-      if (s.order || enough || (r && idle(s)) || s.fullUntil! > nowSec()) continue;
+      if (s.order || enough || (r && idle(s) && (usable(s) || !s.unused)) || s.fullUntil! > nowSec()) continue;
       try {
         s.paying = true;
         const did = slow.has(id) ? 'later' : await buyAhead(v, id, s, sk).finally(() => (s.paying = undefined));
