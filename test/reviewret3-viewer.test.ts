@@ -37,9 +37,12 @@ async function theatre(clean: Cleanup, segments: number) {
   const real = Date.now;
   Date.now = () => real() + ahead;
   clean.add(() => void (Date.now = real));
+  /** (On a busy computer a viewer's first request may never arrive. A seeder that then took the viewer for a test would say nothing of tests.) */
+  const here = { watched: false };
   /** One viewer, from the first segment on, at playing pace; the free hosts are busy, except for whoever got nothing from a seeder. */
   const watch = async (seller: { seller: string; url: string }, length: number) => {
     const seen = { wanted: 0, served: 0 };
+    here.watched = true;
     let mirrors = true;
     const page = new KeySession(v.manifest, `${free.url}/${v.manifestSha256}.json`, await wallet(length * 4 + 20), {
       budget: length * 4 + 10, mode: 'online', patienceMs: 0, sources: (i) => [`${mirrors ? free.url : 'http://127.0.0.1:1'}/${v.manifest.segments[i]!.cipherSha256}`],
@@ -55,9 +58,10 @@ async function theatre(clean: Cleanup, segments: number) {
       await page.buyKey(k);
     }
     ahead += 60_000;
+    here.watched = false;
     return seen;
   };
-  return { ...c, v, watch, at: new Map(v.manifest.segments.map((x, i) => [`/${x.cipherSha256}`, i])) };
+  return { ...c, v, watch, here, at: new Map(v.manifest.segments.map((x, i) => [`/${x.cipherSha256}`, i])) };
 }
 
 describe('viewers and tests', { skip: noMint, timeout: 300_000 }, () => {
@@ -76,7 +80,7 @@ describe('viewers and tests', { skip: noMint, timeout: 300_000 }, () => {
         if (i === undefined || typeof ticket !== 'string') return false;
         const start = Date.now() - i * 4000;
         const known = starts.some((x) => Math.abs(x - start) < 10_000);
-        if (i > 3 && !known) return false;
+        if (i > 3 && !known && !c.here.watched) return false;
         if (!known) starts.push(start);
         refused.add(ticket);
         if (!m.got.includes(ticket)) m.got.push(ticket);

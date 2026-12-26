@@ -36,9 +36,12 @@ async function theatre(clean: Cleanup, segments: number) {
   const real = Date.now;
   Date.now = () => real() + ahead;
   clean.add(() => void (Date.now = real));
+  /** (On a busy computer a viewer's first request may never arrive. A seeder that then took the viewer for a test would say nothing of tests.) */
+  const here = { watched: false };
   /** One viewer, from the first segment on, at playing pace; the free hosts are busy, except for whoever got nothing from a seeder. */
   const watch = async (seller: { seller: string; url: string }, length: number) => {
     const seen = { wanted: 0, served: 0 };
+    here.watched = true;
     let mirrors = true;
     const page = new KeySession(v.manifest, `${free.url}/${v.manifestSha256}.json`, await wallet(length * 4 + 20), {
       budget: length * 4 + 10, mode: 'online', patienceMs: 0, sources: (i) => [`${mirrors ? free.url : 'http://127.0.0.1:1'}/${v.manifest.segments[i]!.cipherSha256}`],
@@ -54,9 +57,10 @@ async function theatre(clean: Cleanup, segments: number) {
       await page.buyKey(k);
     }
     ahead += 60_000;
+    here.watched = false;
     return seen;
   };
-  return { ...c, v, watch, later: (sec: number) => void (ahead += sec * 1000), at: new Map(v.manifest.segments.map((x, i) => [`/${x.cipherSha256}`, i])) };
+  return { ...c, v, watch, here, later: (sec: number) => void (ahead += sec * 1000), at: new Map(v.manifest.segments.map((x, i) => [`/${x.cipherSha256}`, i])) };
 }
 
 describe('a seeder that serves the creator’s tests and nobody who watches from the start', { skip: noMint, timeout: 300_000 }, () => {
@@ -79,7 +83,7 @@ describe('a seeder that serves the creator’s tests and nobody who watches from
         if (i === 0) tests.push(began), seen.tests++;
         if (tests.some((x) => Math.abs(x - began) < 25_000)) return seen.served++, false;
         let viewer = viewers.find((x) => x.left > 0 && Math.abs(x.began - began) < 6000);
-        if (!viewer && i > 3) return seen.served++, false;
+        if (!viewer && i > 3 && !c.here.watched) return seen.served++, false;
         if (!viewer) viewers.push((viewer = { began, left: 3 }));
         viewer.left--;
         seen.refused++;
