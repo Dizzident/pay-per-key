@@ -30,7 +30,10 @@ Tests:
    - the creator's part per share.
 
    Viewers trust terms only from the video's own author. Agents store shares
-   per (author, video), so nobody else can replace them.
+   per (author, video), and take them only in a request the author signed over
+   its whole body, so nobody else can replace them. Older terms do not replace
+   newer ones. (Before 2026-12-26 the request was not signed: shares sent then
+   should be entrusted again.)
 2. **Buying.** The viewer prepays each agent in one swap. Per share it pays:
    - **the creator's part**, as ecash locked to the creator's key *and* the
      agent's, both required (NUT-11 `n_sigs` 2);

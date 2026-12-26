@@ -292,4 +292,6 @@ What payment amounts and coin denominations show the mint and the key server, in
 - ✅ Loyalty bonus for a long good run.
 - ✅ Retained seeders for live streams.
 - ✅ A hostile review (40 findings, all fixed, 2026-12-26): tickets made out to one seeder, orders checked before payment, an agent that believes less.
-- **Left:** storage hosts; time stamps for the records.
+- ✅ Two more reviews (2026-12-26), one of everything built lately and a third of the retainers: 60 findings, fixed with a test each that failed before. The worst were older than the retainers: one locked payment could buy many keys, a site sponsor's daily limit could be passed, release agents took shares from anyone.
+- **Note:** most of the third review's findings showed only when the agent is left alone for days: budgets outgrown, outages held against seeders, silence when it could do nothing.
+- **Left:** storage hosts; time stamps for the records; records that outgrow a relay's limit.

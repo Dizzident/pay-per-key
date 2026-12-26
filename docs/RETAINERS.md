@@ -2,14 +2,14 @@
 
 > **Not secure: a demonstration, pending completion.** Never use it with real money, and do not rely on it for privacy. See [SECURITY.md](../SECURITY.md).
 
-A creator buys capacity from seeders ahead: so many segments of a video, paid now, served later to its viewers. Being retained is the endorsement: a seeder is on the creator's list because the creator paid it, and it is paid because it passed the creator's tests and delivered. Built 2026-12-25: `src/tube/retainer.ts`, `src/tube/capacity.ts`, `src/tube/retainer-events.ts`, `src/lib/tickets.ts`; tickets, orders and the agent's checks redesigned on 2026-12-26 after two hostile reviews. Try it: `npm run tube:demo -- --fresh --retain`.
+A creator buys capacity from seeders ahead: so many segments of a video, paid now, served later to its viewers. Being retained is the endorsement: a seeder is on the creator's list because the creator paid it, and it is paid because it passed the creator's tests and delivered. Built 2026-12-25: `src/tube/retainer.ts`, `src/tube/capacity.ts`, `src/tube/retainer-events.ts`, `src/lib/tickets.ts`; tickets, orders and the agent's checks redesigned on 2026-12-26 after hostile reviews. Try it: `npm run tube:demo -- --fresh --retain`.
 
 ## It runs itself
 
 The creator sets a policy and a budget. An agent does the rest, for each video, over and over:
 
 1. **Find** the seeders that offer the video.
-2. **Test** them at random moments, through the OHTTP relay. A test of a retained seeder is a short viewing: two to five segments in a row from a random place, at playing pace, for tickets like a viewer's. Tests have a clock of their own, so nothing the agent signs announces one, or shows that none is coming.
+2. **Test** them at random moments, through the OHTTP relay. A test of a retained seeder is a short viewing: two to five segments in a row (now and then more) at playing pace, for tickets like a viewer's: half of them from the beginning, where most viewers start, the others from a random place. "Busy" is asked again after two seconds, and fails the test after three in a row, as a viewer's page does. Tests have a clock of their own, so nothing the agent signs announces one, or shows that none is coming.
 3. **Buy capacity** from the best that meet the policy, with one payment for a number of segments. The seeder signs a receipt.
 4. **Endorse:** publish the signed list of retained seeders, receipts included.
 5. **Count** what they deliver, by the tickets viewers gave them.
@@ -27,15 +27,28 @@ Offers are free to post and names cost nothing, so:
 - **A payment that came to nothing is asked back** until the mint says it is back or spent, also when its video has left the folder. Fees count against the budget.
 - **A seeder that has no room leaves its place to the next best,** and is asked again later.
 - **A slow seeder holds up a round once,** not once for each video. Names that nobody answers for are left alone for ten minutes.
-- **An outage of the OHTTP relay is nobody's failure** (the agent checks the way through it with a request to the creator's own key server), and neither is "no capacity left" if the seeder's tickets show that it is true.
+- **An outage of the way there is nobody's failure:** the agent checks the OHTTP relay with a request to the creator's own key server, or without a relay whether it reaches anybody at all. Neither is "no capacity left" if the seeder's tickets show that it is true; until they are read, that seeder is off the list.
+- **A seeder that took an order's money and gave no receipt** is off the list, and the same order is sent again for a week, ever more rarely. One that only refuses an order is asked again later, and tested meanwhile as long as it is listed.
+- **A receipt must be exactly a receipt:** known fields, 2 KB at most, since the list carries it to every viewer.
+- **One that goes away** (no offer, no answer) is tested at once, not when its turn comes.
 - **Private addresses are not asked,** unless all of the creator's own relays are on one (a test network).
 - **One agent at a time** works on a folder: a second one is refused.
+
+### Left alone
+
+It should run for months with nobody looking:
+
+- An order is as large as the budget and the wallet allow that day. A bonus larger than that is paid in parts.
+- An outage of the mint, the relays or the seeder is waited for, not held against anyone.
+- Streams that ended while the agent was off are settled when it runs again, for a month.
+- **Its log says, once a day, when it can do nothing:** the wallet is empty, no mirror takes its files of tickets, or its tests do not get through. Nothing fills its wallet by itself.
+- Services read the mint's keysets again when a token names a new one, so a mint that changes its keys stops nobody.
 
 ### Brand-new videos
 
 Seeders come with demand, so a new video has none. For videos published in the last `newVideoDays`, the agent asks seeders that have proved themselves: those that delivered `minDelivered` segments of this creator's other videos and pass its tests there, then those that trusted creators retain. They are paid the first purchase and fetch the video at once. From then on they are judged by what they do with it. One that is failing on any of the creator's videos is asked for none, and one that failed a new video is asked for no other until it has served more viewers elsewhere.
 
-Capacity that no viewer used is not bought again when it runs out, so a quiet video costs one purchase for each seeder at most. After 90 days that is tried once more, since a video may find its viewers late.
+Capacity that no viewer used is not bought again when it runs out, so a quiet video costs one purchase for each seeder at most. Its place is free for others two weeks later, and each further one waits twice as long. After 90 days it is tried once more itself, since a video may find its viewers late.
 
 ### Live streams
 
@@ -44,6 +57,7 @@ A stream has no seeders of its own when it starts, so they are chosen as for a b
 - **The first purchase is `liveSegments`** (60), since viewers of a stream all want the same segments at once. It is good for a day at most, and what is left when the stream ends is lost.
 - **The count goes on the record as soon as the stream is over,** and the bonus is paid then.
 - **The page asks a relay for the lists of all of the creator's live streams,** not for this one's, so the question does not name the stream. (It does say that a stream of this creator is watched.)
+- **The list carries the seeders' OHTTP keys,** from their own offers, since a stream's page reads no offers. For the seeders on it they count before what anyone else signs.
 - **Only capacity paid ahead.** Viewers do not pay seeders for a live stream themselves.
 - **A crowd that comes suddenly outruns it.** The agent looks about once a minute and at most doubles each time; a key that costs no more than the seeder asks leaves no room to grow. For a stream with many viewers, raise `liveSegments` and the budget first.
 
@@ -107,8 +121,8 @@ So a record is good evidence for the creator itself, and for others as far as th
 
 ## Limits
 
-- **A ticket shows that a paying viewer chose a seeder, not that the bytes came.** One that takes tickets and sends nothing is dropped by each viewer after two (after three, if it says "busy"), and by the creator's tests.
-- **The first tests, before a seeder is retained, are single purchases with a token.** Few viewers pay seeders that way, so a seeder can guess what they are. Those that count are the later ones. It can still show the creator the tickets it took.
+- **A ticket shows that a paying viewer chose a seeder, not that the bytes came.** One that takes tickets and sends nothing can still show the creator the tickets it took; it is dropped by each viewer after two (after three, if it says "busy" or "not here"), and by the creator's tests.
+- **The first tests, before a seeder is retained, are single purchases with a token.** Few viewers pay seeders that way, so a seeder can guess what they are. Those that count are the later ones.
 - **A seeder copies a video it was paid ahead for from free sources only.** It never buys it from other seeders: whoever sent the order could be the one selling.
 - **What was paid ahead is lost** if a seeder disappears: what is left of one purchase, which starts small and grows only with what its deliveries earned the creator.
 - **Offers under many names are one person's word many times.** One operator can hold all of a video's places. Trust, or a video's own mirrors, are the protection; there is no other.
@@ -118,6 +132,9 @@ So a record is good evidence for the creator itself, and for others as far as th
 - **Whoever runs the OHTTP relay the tests go through** could fail the tests of some seeders on purpose. Choose one that runs no seeders.
 - **The address check looks a name up once;** a name that then changes to a private address gets through. Keep services that trust this machine closed to it.
 - **A creator's first video** has no proven seeders to ask, unless it trusts other creators.
+- **What a seeder shows to everyone** (`/stats`, the room it has) is without exact counts, which read once a second would say when somebody watches, and by the sizes, what. Its owner sees them (a request signed with its key).
+- **A folder put back from an old copy** while the relay with the newest records is away could lead to two records with one number.
+- **A record names every seeder ever paid,** about 137 bytes each: beyond some 460 it is too large for many relays.
 - **A seeder and a creator that work together** see when a ticket was issued and when one was used, and could guess from the times which belong together when few people watch. The same is true of buying a key and a segment.
 - **Which seeders a creator pays, and how much, is public.** Its policy and total sales are not.
 - **Checking a ticket costs a seeder 11 ms,** so false ones can load it. They count against its capacity per second. Malformed and used ones are refused at no cost.
@@ -125,4 +142,4 @@ So a record is good evidence for the creator itself, and for others as far as th
 
 ## Tests
 
-`test/retainer.test.ts` (tickets; changed, missing, doubled and foreign records; and the whole cycle against a test mint, with a fake seeder that is tested and never retained, tickets used twice, made up or for another video, and one seeder that goes away and is dropped). `test/retainer-live.test.ts` does it for a live stream. `test/reviewret-*.test.ts` and `test/reviewret2-*.test.ts` came out of the two hostile reviews: at least one test for each finding, each of which failed before. `test/retainer-money.test.ts` pays while the mint loses answers or is away. `test/retainer-rules.test.ts` covers the rules added since. `scripts/retain-smoke.ts` does it in a browser.
+`test/retainer.test.ts` (tickets; changed, missing, doubled and foreign records; and the whole cycle against a test mint, with a fake seeder that is tested and never retained, tickets used twice, made up or for another video, and one seeder that goes away and is dropped). `test/retainer-live.test.ts` does it for a live stream. `test/reviewret-*`, `test/reviewret2-*`, `test/reviewret3-*` and `test/maxreview-*` came out of four hostile reviews: at least one test for each finding, each of which failed before. `test/retainer-money.test.ts` pays while the mint loses answers or is away. `test/retainer-rules.test.ts` covers the rules added since. `scripts/retain-smoke.ts` does it in a browser.

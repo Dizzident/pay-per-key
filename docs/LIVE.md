@@ -105,6 +105,6 @@ An independent review found 4 money issues, 4 privacy issues and 8 correctness i
 - **A signing key per stream**, delegated by the creator: the creator's manifest key signs every entry, so it is online for the whole stream.
 - **The window from mirrors**, cacheable, for large audiences. Every viewer now polls the creator's key server through OHTTP every quarter segment (at least 500 ms) while playing: 8,000 viewers at 2-s segments is 16,000 requests a second.
 - **Windows in chunks.** The window is one file, rewritten whole at each segment and parsed whole by the key server. Once a creator has more than about 30 long ended streams (over the key server's 64 MB window cache), asking for them in turn costs a full parse each time: about 7 ms of CPU for a 2-hour stream, so about 140 requests a second keep a core busy (review round 3). Fixed-size chunk files would bound both the packager's writes and the key server's parses.
-- **Seeders viewers pay themselves.** Seeders a creator pays ahead do serve streams ([RETAINERS.md](RETAINERS.md)).
+- **Seeders viewers pay themselves.** Seeders a creator pays ahead do serve streams ([RETAINERS.md](RETAINERS.md)); their OHTTP keys come with the creator's list.
 - **Lower delay** (shorter segments, LL-HLS parts).
 - **Channel size for live.** A larger channel would mean fewer mint swaps but a larger give-away at a closed tab. It stays at 16 keys, as for videos.

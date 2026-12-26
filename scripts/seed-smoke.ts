@@ -34,7 +34,7 @@ const expect = (ok: boolean, what: string) => {
   console.log(`${ok ? '✔' : '✖'} ${what}`);
   if (!ok) failures++;
 };
-interface SeederStats { name: string; segmentsSold: number; tokenPayments: number; channelsOpened: number; fetched: number; videos: { title: string; sales: number }[] }
+interface SeederStats { name: string; segmentsSold: number; tokenPayments: number; channelsOpened: number; fetched: number; videos: { title: string; }[] }
 const seederStats = () => Promise.all(SEEDERS.map((u) => fetch(`${u}/stats`).then((r) => r.json() as Promise<SeederStats>)));
 const ledger = (page: Page) =>
   page.$$eval('.ledger dt', (dts) => Object.fromEntries(dts.map((dt) => [dt.textContent!, dt.nextElementSibling!.textContent!])));

@@ -384,10 +384,11 @@ Tokens were redeemed one mint swap at a time. Those waiting are now redeemed tog
 
 A segment is paid for, and its answer never arrives: a dropped connection, a tunnel, a relay that restarts. Until 2026-12-25 the price was lost and the seeder blamed. Now:
 
-1. The viewer first tries to take the token back, as before. If that works, nothing was lost, and the token is never sent twice.
+1. The viewer first tries to take the token back, as before. If that works, nothing was lost, and the token is never sent twice. While the line is down that is tried every 10 s for two minutes, then more rarely, and as long as the page is open.
 2. If the mint says the token is spent, the viewer sends the **same token** once more, for the same segment (30 s at most). It costs nothing: that money is gone already.
 3. The seeder knows the token by its hash and serves the segment again, busy or not: twice at most, for five minutes, and only that segment. It counts no second sale.
-4. No luck: the seeder is judged by its first answer, as before.
+4. The same token sent twice at once is one sale: the second request waits for the first.
+5. No luck: the seeder is judged by its first answer, as before.
 
 It is not asked again if it sent wrong bytes, or was sending the right ones too slowly. The seeder learns nothing new: only whoever sent the token has it. Tests: `test/token-retry.test.ts`.
 
