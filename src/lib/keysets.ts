@@ -3,7 +3,7 @@
  * reads them when it starts; here they are read again when a token names one
  * it does not know, and now and then before it tells others which it takes.
  */
-import { HttpResponseError, MintOperationError, NetworkError, StaleKeysetError, type Proof, type Wallet } from '@cashu/cashu-ts';
+import { HttpResponseError, MintOperationError, NetworkError, StaleKeysetError, type Logger, type Proof, type Wallet } from '@cashu/cashu-ts';
 
 const read = new WeakMap<Wallet, { at: number; going?: Promise<boolean> }>();
 
@@ -67,16 +67,41 @@ export async function knowKeysets(wallet: Wallet, proofs: Proof[], others: strin
   await withKeysFor(wallet, proofs);
 }
 
+/** The mint is at work on a swap with these proofs or outputs (11002, 11004): this one, sent before, or another. */
+export const pendingAtMint = (e: unknown): boolean => e instanceof MintOperationError && (e.code === 11002 || e.code === 11004);
+
 /**
- * Did the mint refuse, so that it surely did nothing? Its own error codes say
- * so, and so does any other 4xx: it did not like what it was sent (a secret
- * too long, say). Not "try later" (408, 425, 429), a 5xx, or no answer; nor
- * 401, 403 or 404, which a proxy says while the mint behind it is away.
+ * Did the mint refuse, so that this request surely did nothing? Its own error
+ * codes say so, and so does any other 4xx: it did not like what it was sent (a
+ * secret too long, say). Not "try later" (408, 425, 429), a 5xx, or no answer;
+ * nor 401, 403 or 404, which a proxy says while the mint behind it is away;
+ * nor "pending", which it may say of this very request, sent before. (One that
+ * was sent before: `Resends`.)
  */
-export const refusedByMint = (e: unknown): boolean => e instanceof MintOperationError || (e instanceof HttpResponseError && e.status >= 400 && e.status < 500 && ![401, 403, 404, 408, 425, 429].includes(e.status));
+export const refusedByMint = (e: unknown): boolean => (e instanceof MintOperationError ? !pendingAtMint(e) : e instanceof HttpResponseError && e.status >= 400 && e.status < 500 && ![401, 403, 404, 408, 425, 429].includes(e.status));
 
 /** The mint signs nothing in these outputs' keyset any more (12001, 12002): it has changed it since they were made. */
 export const keysetRefused = (e: unknown): boolean => (e instanceof MintOperationError && (e.code === 12001 || e.code === 12002)) || e instanceof StaleKeysetError;
+
+/**
+ * For a wallet's `logger`: counts the requests that cashu-ts has sent again by
+ * itself. It does so with a swap, a claim or a melt after no answer or a 5xx,
+ * at a mint that keeps its answers (NUT-19), and tells nobody but its logger.
+ * What the last try is told then says nothing of the ones before: those may be
+ * on their way still, or the mint at work on them. (Should it stop saying so,
+ * test/maxreview10-late2.test.ts notices: "its database locked".)
+ */
+export class Resends implements Logger {
+  n = 0;
+  info(_: string, context?: Record<string, unknown>) {
+    if (context && 'retries' in context) this.n++;
+  }
+  error() {}
+  warn() {}
+  debug() {}
+  trace() {}
+  log() {}
+}
 
 /** The mint does not answer, or with a fault of its own (Nutshell: code 0, for a locked database): worth another try later. */
 export const mintIsAway = (e: unknown): boolean => (e instanceof MintOperationError ? !e.code : (e instanceof NetworkError || e instanceof HttpResponseError) && !refusedByMint(e));

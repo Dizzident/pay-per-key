@@ -9,7 +9,7 @@ import { periodPrice } from '../lib/backup-math.ts';
 import { curvePrice, type SupplyCurve } from '../lib/market.ts';
 import { onlyEcash } from '../lib/keysets.ts';
 import { deserializeProofs, serializeProofs, type Proof, type SerializedOutputData, type Wallet } from '@cashu/cashu-ts';
-import { acceptSlots, claimSaved, restoreClaim, slotLocktime, slotState, type EndowmentTerms } from '../lib/endowment.ts';
+import { acceptSlots, afterClaim, claimSaved, slotLocktime, slotState, type EndowmentTerms } from '../lib/endowment.ts';
 import { readRecord } from '../lib/file-store.ts';
 import { keyFile } from '../lib/key-file.ts';
 import { newSecpKey, secpPublicKey } from '../lib/locked.ts';
@@ -386,15 +386,15 @@ export async function startStorage(o: StorageOptions) {
         got = await claimSaved(wallet, proofs, endowSk, v, save);
       } catch (err) {
         if (restMs(wallet.mint.mintUrl)) return [503, 'the mint is busy: try again in some minutes'];
-        got = await (v.outputs ? restoreClaim(wallet, v.outputs) : Promise.resolve(undefined)).catch(() => undefined);
-        if (!got) {
-          const state = await slotState(wallet, proofs).catch(() => 'unknown');
+        const state = await afterClaim(wallet, proofs, v);
+        if (typeof state === 'string') {
           o.log(`could not claim a voucher for piece ${c.sha256.slice(0, 8)}: ${(err as Error).message}`);
-          if (state === 'unknown' || (state === 'unspent' && !aboutPayment(err))) return [503, 'the mint does not answer: try again'];
+          if (state === 'unknown' || state === 'pending' || (state === 'unspent' && !aboutPayment(err))) return [503, 'the mint has not decided: try again'];
           delete seen[id];
           await save();
           return [400, state === 'unspent' ? 'the mint refused it' : 'already spent'];
         }
+        got = state;
       }
       await deposit(got);
       const net = got.reduce((t, p) => t + p.amount.toNumber(), 0);
@@ -502,9 +502,10 @@ export async function startStorage(o: StorageOptions) {
               got = await claimSaved(wallet, proofs, endowSk, x, save);
             } catch (err) {
               if (restMs(wallet.mint.mintUrl)) return;
-              got = await (x.outputs ? restoreClaim(wallet, x.outputs) : Promise.resolve(undefined)).catch(() => undefined); // our earlier claim went through?
-              if (!got) {
-                if ((await slotState(wallet, proofs).catch(() => 'unknown')) !== 'spent') {
+              const state = await afterClaim(wallet, proofs, x); // (our earlier claim went through?)
+              if (typeof state !== 'string') got = state;
+              else {
+                if (state !== 'spent') {
                   o.log(`could not claim period ${x.period} of piece ${c.sha256.slice(0, 8)} yet: ${(err as Error).message}`);
                   const times = (again.get(x)?.times ?? 0) + 1;
                   again.set(x, { times, next: Date.now() + Math.min(3_600_000, 15_000 * 2 ** times) });

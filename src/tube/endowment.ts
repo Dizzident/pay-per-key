@@ -60,6 +60,7 @@ import {
   type Funder,
   type Funding,
   type SlotSpec,
+  afterClaim,
   checkRedirect,
   checkSlotProofs,
   checkTerms,
@@ -71,10 +72,8 @@ import {
   proposalInputs,
   proposeRedirect,
   redirectedProofs,
-  restoreClaim,
   slotFromJSON,
   slotLocktime,
-  slotState,
   slotToJSON,
   submitRedirect,
   termsId,
@@ -406,8 +405,9 @@ export class EndowmentAuditor implements Cosigner {
           got = await claimSaved(this.o.wallet, proofs, this.o.sk, s, () => this.save());
         } catch (e) {
           if (restMs(this.o.wallet.mint.mintUrl)) return total;
-          got = await (s.outputs ? restoreClaim(this.o.wallet, s.outputs) : Promise.resolve(undefined)).catch(() => undefined);
-          if (!got && (await slotState(this.o.wallet, proofs).catch(() => 'unknown')) !== 'spent') {
+          const state = await afterClaim(this.o.wallet, proofs, s);
+          if (typeof state !== 'string') got = state;
+          else if (state !== 'spent') {
             this.log(`could not claim the fee for period ${s.period} yet: ${(e as Error).message}`);
             const times = (this.again.get(s)?.times ?? 0) + 1;
             this.again.set(s, { times, next: Date.now() + Math.min(3_600_000, 15_000 * 2 ** times) });

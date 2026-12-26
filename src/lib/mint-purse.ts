@@ -15,7 +15,7 @@
  * quote there. Every step is recorded before the mint is asked, so a crash
  * at any point is resumed by resumeMoves().
  */
-import { SWAP_PROOFS, inSwaps, onlyEcash, onceMintAnswers } from './keysets.ts';
+import { SWAP_PROOFS, inSwaps, keysetRefused, onlyEcash, onceMintAnswers } from './keysets.ts';
 import { SPACED_MS, mayAskMint, restMs, swapInHalves } from './mint-manners.ts';
 import { randomBytes } from 'node:crypto';
 import { HttpResponseError, MeltQuoteState, MintOperationError, MintQuoteState, NetworkError, OutputData, StaleKeysetError, Wallet, deserializeProofs, getEncodedToken, serializeProofs, type P2PKOptions, type Proof, type SerializedOutputData } from '@cashu/cashu-ts';
@@ -357,7 +357,9 @@ export class MintPurse {
    * With a lock, the outputs are on record before the mint sees them: only
    * the payee can spend them, so one whose answer was lost (or that `also`
    * refused) is what the next payout to that key hands out, at its own
-   * amount (`also` is told which).
+   * amount (`also` is told which). If the mint has not signed them yet, it is
+   * asked for the same ones again: it may still be at work on the first try,
+   * and would then pay twice.
    */
   payOut(amount: number, opts: { lock?: P2PKOptions; also?: (token: string, amount: number) => void } = {}): Promise<string | undefined> {
     return this.serial(async () => {
@@ -377,23 +379,26 @@ export class MintPurse {
           });
           return token;
         }
-        made.delete(to);
+        amount = before.amount;
       }
       if (this.balance < amount + this.wallet.getFeesForProofs(this.proofs).toNumber()) return undefined;
       mayAskMint(this.url);
       await this.tidy();
       const swap = async () => {
         const at = this.dw.counters();
-        const outputs = opts.lock && this.lockedOutputs(amount, opts.lock);
-        if (to && outputs) made.put(to, { amount, outputs: outputs.map((o) => OutputData.serialize(o)) });
+        const again = to ? made.get(to) : undefined;
+        const outputs = again ? again.outputs.map((o) => OutputData.deserialize(o)) : opts.lock && this.lockedOutputs(amount, opts.lock);
+        if (to && outputs && !again) made.put(to, { amount, outputs: outputs.map((o) => OutputData.serialize(o)) });
         const op = outputs
           ? this.wallet.ops.send(outputs.reduce((t, o) => t + o.blindedMessage.amount.toNumber(), 0), this.proofs).asCustom(outputs)
           : this.wallet.ops.send(amount, this.proofs).includeFees(true);
         return op.run().catch(async (e) => {
           // The answer lost: what came of it (all of it, but for outputs locked to the payee) is the purse's, in place of what it spent.
           const dropped = await this.dropSpent(await this.dw.afterFailure(this.wallet, at, e));
-          const send = to && outputs && (await restoreOwnOutputs(this.wallet, made.get(to)!.outputs).catch(() => undefined));
+          const send = to && outputs && (await restoreOwnOutputs(this.wallet, made.get(to)!.outputs).then((x) => x ?? false, () => undefined));
           if (send) return { keep: this.proofs, send };
+          // (The mint has changed its keyset: it never signs these. The next try makes others, at the amount asked for then.)
+          if (to && send === false && keysetRefused(e)) made.delete(to);
           throw Object.assign(e as Error, { dropped });
         });
       };

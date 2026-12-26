@@ -48,14 +48,21 @@ export async function liveViewings(): Promise<Set<string> | undefined> {
  * a live operation from one whose page has gone.
  */
 export async function holdLock(name: string): Promise<(() => void) | undefined> {
+  return (await take(name, {})) || undefined;
+}
+
+/** The same, only if nobody holds it: false if someone does. */
+export const holdIfFree = (name: string): Promise<(() => void) | false | undefined> => take(name, { ifAvailable: true });
+
+async function take(name: string, options: LockOptions): Promise<(() => void) | false | undefined> {
   const locks = webLocks();
   if (!locks) return undefined;
   let release!: () => void;
   const released = new Promise<void>((r) => (release = r));
   const held = await new Promise<boolean>((done) => {
-    locks.request(name, () => (done(true), released)).catch(() => done(false));
+    locks.request(name, options, (lock) => (done(!!lock), lock ? released : undefined)).catch(() => done(false));
   });
-  return held ? release : undefined;
+  return held && release;
 }
 
 /**

@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { refusedByMint, tokenProofs, onceMintAnswers } from '../lib/keysets.ts';
+import { pendingAtMint, refusedByMint, tokenProofs, onceMintAnswers } from '../lib/keysets.ts';
 import { Resting, restMs } from '../lib/mint-manners.ts';
 import { httpAuth } from '../lib/http-auth.ts';
 import { mayAsk, plainAddress, saysPrivate } from './address.ts';
@@ -419,8 +419,8 @@ export async function startSeeder(o: SeederOptions) {
       await swapIn(batch);
     } catch (e) {
       // The mint refused the swap, so it took none of them in: one is bad (spent already, ...). Each on its own, so
-      // that a bad token costs the others nothing but time. Any other failure is the mint's, and theirs all alike.
-      if (batch.length === 1 || !refusedByMint(e)) return void batch.forEach((w) => w.fail(e));
+      // that a bad token (or one in use elsewhere) costs the others nothing but time. Any other failure is the mint's, and theirs all alike.
+      if (batch.length === 1 || !(refusedByMint(e) || pendingAtMint(e))) return void batch.forEach((w) => w.fail(e));
       for (const w of batch) await swapIn([w]).catch(w.fail);
     }
   }

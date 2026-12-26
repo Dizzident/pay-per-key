@@ -18,7 +18,7 @@
  * (scripts/bench-keyserver.ts, docs/PERFORMANCE.md): a flush per key cost
  * 0.85 ms; grouped, the flush stops mattering.
  */
-import { refusedByMint } from './keysets.ts';
+import { Resends, refusedByMint } from './keysets.ts';
 import { chmodSync, closeSync, existsSync, openSync } from 'node:fs';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
@@ -399,6 +399,9 @@ export function deterministicWallet(db: StateDb) {
   const settled = new Set<string>();
   /** When each of them is asked for again. */
   const asked = new Map<string, { times: number; next: number }>();
+  /** What cashu-ts has sent again by itself, now and at each `counters()`. */
+  const resends = new Resends();
+  const resentAt = new WeakMap<object, number>();
   /** Swaps the mint did whose proofs could not be written (a full disk): how far, per keyset. On record as lost as soon as anything can be written. */
   const failed = new Map<string, number>();
   /** (In a transaction.) As `recover` does at a start: later saves do not pass over them. */
@@ -443,7 +446,7 @@ export function deterministicWallet(db: StateDb) {
     },
   };
   return {
-    options: { bip39seed: Uint8Array.from(Buffer.from(seedHex, 'hex')), counterSource, secretsPolicy: 'deterministic' as const },
+    options: { bip39seed: Uint8Array.from(Buffer.from(seedHex, 'hex')), counterSource, secretsPolicy: 'deterministic' as const, logger: resends },
     /** Everything reserved so far has been stored. */
     markSaved: () => {
       db.atomic(() => {
@@ -459,15 +462,19 @@ export function deterministicWallet(db: StateDb) {
       for (const [k, n] of next.all()) if (n > (saved.get(k) ?? 0)) failed.set(k, n);
     },
     /**
-     * A swap begun at counters `at` failed with `e`. Refused by the mint: it
-     * signed nothing. Any other failure: it may have carried the swap out, and
-     * its answer is lost. Its outputs are asked for now, to be stored and
+     * A swap begun at counters `at` (`counters`) failed with `e`. Refused by
+     * the mint: it signed nothing. Any other failure, or one that was sent
+     * more than once: it may have carried the swap out, or may yet, and its
+     * answer is lost. Its outputs are asked for now, to be stored and
      * markSaved; if the mint does not answer, or has not signed them yet, they
      * are on record and `recover` asks again (review 55, M4).
      */
     async afterFailure(wallet: Wallet, at: Record<string, number>, e: unknown): Promise<Proof[]> {
       const { code: said, status } = (e ?? {}) as { code?: number; status?: number };
-      const code = refusedByMint(e) ? (said ?? (status === 400 ? 0 : -1)) : undefined;
+      const refusedWith = refusedByMint(e) ? (said ?? (status === 400 ? 0 : -1)) : undefined;
+      // (An error of the mint's own, or a proxy's 4xx, is about the last try only. Any other code says that this swap is
+      // none it will take, so it took none before.)
+      const code = (refusedWith === 0 || refusedWith === -1) && resends.n !== resentAt.get(at) ? undefined : refusedWith;
       // Spent or signed already (11001, 11003): perhaps by this very request, sent before (cashu-ts sends it again when the
       // line fails). The mint can say so now. Pending (11002, 11004): not decided yet, like a lost answer.
       // So with a quote issued already (20002).
@@ -476,7 +483,7 @@ export function deterministicWallet(db: StateDb) {
       const holes = next.all().filter(([k, n]) => n > (at[k] ?? 0)).map(([keysetId, n]) => ({ keysetId, start: at[keysetId] ?? 0, count: n - (at[keysetId] ?? 0), at: Date.now() }));
       /** Nothing was signed for these: nothing to look for at the next start (unless something before them is still open). */
       const nothing = (h: (typeof holes)[number]) => (saved.get(h.keysetId) ?? 0) === h.start && saved.put(h.keysetId, h.start + h.count);
-      if (code !== undefined && !finished && code !== 11002 && code !== 11004) {
+      if (code !== undefined && !finished) {
         db.atomic(() => holes.forEach(nothing));
         return [];
       }
@@ -540,7 +547,11 @@ export function deterministicWallet(db: StateDb) {
     /** Swaps whose outcome is not known yet. */
     unsure: () => lost.size() + failed.size,
     /** The next counter per keyset now (record it before an operation whose outputs may need restoring later). */
-    counters: (): Record<string, number> => Object.fromEntries(next.all()),
+    counters: (): Record<string, number> => {
+      const at = Object.fromEntries(next.all());
+      resentAt.set(at, resends.n);
+      return at;
+    },
     /**
      * `since`: restore from these counters instead of the last saved ones.
      * Needed for outputs whose answer is still pending (a melt's change)

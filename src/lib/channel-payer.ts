@@ -697,8 +697,8 @@ export class ChannelPayer {
       // outputs are deterministic, so ask the mint (NUT-09).
       const restored = await sender.restoreFunding(w.wallet).catch(() => undefined);
       if (!restored) {
-        if (restored === false) {
-          // The mint signed nothing: nothing is locked; forget the channel.
+        if (restored === false && !w.unsettled(sender.fundingOutputData())) {
+          // The mint signed nothing, and will not: nothing is locked; forget the channel.
           this.channels.splice(this.channels.indexOf(s), 1);
           this.senders.delete(s.channel_id);
           this.forgotten.add(s.channel_id);
@@ -1515,6 +1515,7 @@ export class ChannelPayer {
           const restored = await sender.restoreFunding(w.wallet).catch(() => undefined);
           if (restored === undefined) continue; // the mint did not answer: try again later
           if (!restored) {
+            if (w.unsettled(sender.fundingOutputData())) continue; // (it may happen still: the wallet does not know yet)
             // The funding swap never happened: nothing is locked, nothing to keep.
             this.forget(s.channel_id);
             continue;

@@ -109,7 +109,7 @@ function render() {
           h(
             'p',
             { class: 'small' },
-            `${wallet.interruptedBalance} ${unit} are set aside by a top-up or payment that was interrupted (the page went, or the mint did not answer, before its result was saved). They are not taken back by themselves: taking them back asks the mint what became of it, which tells the mint that whoever made it is back now. `,
+            `${wallet.interruptedBalance} ${unit} are set aside by a top-up or payment that was interrupted (the page went before its result was saved, or the mint did not say what became of it). They are not taken back by themselves: taking them back asks the mint what became of it, and has it swap them if nothing did (one fee), so that nothing can later. That tells the mint that whoever made it is back now. `,
             h('button', { class: 'secondary', id: 'vault-take-back', onclick: () => void takeBack() }, 'Take it back'),
           ),
         ]

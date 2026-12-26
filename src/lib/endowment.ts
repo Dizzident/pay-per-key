@@ -252,6 +252,8 @@ export function slotOutputs(t: EndowmentTerms, keyset: HasKeysetKeys, specs: Slo
 /** A wallet that can swap part of its balance into outputs someone prepared (ViewerWallet.sendToOutputs). */
 export interface Funder {
   sendToOutputs(amount: number, outputs: OutputData[]): Promise<Proof[]>;
+  /** May the mint still sign these, though it has not yet? The wallet sent them, and does not know what came of it. */
+  unsettled?(outputs: OutputData[]): boolean;
 }
 
 /** How far the funding of an endowment has come: for each slot its outputs, and its proofs once the mint has made them. */
@@ -266,7 +268,7 @@ export interface Funding {
  *
  * Nobody can take back what is locked, and only these outputs lead to it: so
  * they go to `save` before the first swap, and what is done after each. A
- * mint that is away or limits us is waited for (some ten minutes); `saved`
+ * mint that is away, limits us, or does not say what came of a swap, is waited for (some ten minutes); `saved`
  * goes on after a failure or a crash, asking first what the mint has signed.
  * `save(undefined)`: it failed with nothing locked.
  */
@@ -299,9 +301,12 @@ export async function fundEndowment(funder: Funder, wallet: Wallet, t: Endowment
         }
         return;
       } catch (e) {
-        const again = mintIsAway(e);
+        // (Not settled: the mint may be at work on it. "Insufficient balance" then says only that the first try holds the money.)
+        const again = mintIsAway(e) || !!funder.unsettled?.(outputs.map((x) => OutputData.deserialize(x)));
         if (!again || tries >= 12) {
-          const none = await restoreOwnOutputs(wallet, outputs).then((x) => !x, () => false);
+          const made = await restoreOwnOutputs(wallet, outputs).then((x) => !!x, () => undefined);
+          if (made && tries < 12) continue; // (signed after all: taken at the next turn)
+          const none = made === false;
           if (none && keysetRefused(e) && !renewed) {
             // The mint has changed its keyset: other outputs for all that is not locked yet.
             await wallet.loadMint(true);
@@ -384,12 +389,29 @@ export const claimSaved = (wallet: Wallet, proofs: Proof[], payeeSk: string, sav
 /** Outputs of a claim (or redirect) the mint already signed, fetched again (NUT-09); undefined if it never happened. */
 export const restoreClaim = (wallet: Wallet, outputs: SerializedOutputData[]) => restoreOwnOutputs(wallet, outputs);
 
-/** 'unspent' | 'spent' | 'pending' for a slot's proofs, from the mint (NUT-07). */
-export async function slotState(wallet: Wallet, proofs: Proof[]): Promise<'unspent' | 'spent' | 'mixed'> {
+/** A slot's proofs, from the mint (NUT-07). `pending`: it is at work on a swap with them, ours or another's. */
+export async function slotState(wallet: Wallet, proofs: Proof[]): Promise<'unspent' | 'spent' | 'pending' | 'mixed'> {
   const states = await wallet.checkProofsStates(proofs);
   if (states.every((s) => s.state === 'UNSPENT')) return 'unspent';
   if (states.every((s) => s.state === 'SPENT')) return 'spent';
-  return 'mixed';
+  return states.some((s) => s.state === 'PENDING') ? 'pending' : 'mixed';
+}
+
+/**
+ * What became of a claim (`claimSaved`) that failed: its proofs, if the mint
+ * has signed them after all; else the state of what it was to claim
+ * ('unknown': no answer). Only at 'spent' or 'mixed' was someone else first;
+ * at anything else the claim may still be carried out, so what was `saved` for it
+ * must be kept, and sent again as it was. (The state is asked first: a claim
+ * that goes through in between is not taken for someone else's doing.)
+ */
+export async function afterClaim(wallet: Wallet, proofs: Proof[], saved: { outputs?: SerializedOutputData[] }): Promise<Proof[] | Awaited<ReturnType<typeof slotState>> | 'unknown'> {
+  try {
+    const state = await slotState(wallet, proofs);
+    return (saved.outputs && (await restoreClaim(wallet, saved.outputs))) || state;
+  } catch {
+    return 'unknown';
+  }
 }
 
 // ---- redirects (auditors)

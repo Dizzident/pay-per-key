@@ -152,11 +152,10 @@ describe('a full storage and lost answers (audit Q2; needs the test mint)', { sk
     assert.ok(states.every((x) => x.state === 'UNSPENT'), 'and no spent input listed');
   });
 
-  it('the answer lost and the mint not answering after: the inputs are set aside, and the change is taken back from the mint later', async () => {
+  it('the answer lost and the mint not answering after: the inputs are set aside, and the change is taken back from the mint later, with the token that was never handed over', async () => {
     const st = quotaStore();
     const w = await ViewerWallet.open(MINT, { store: st });
     await w.topUp(200);
-    const fee = (ps: Proof[]) => w.wallet.getFeesForProofs(ps).toNumber();
     await assert.rejects(withMint({ '/v1/swap': async (go) => (await go(), lost()), '/v1/restore': lost }, () => w.pay(20)), /answer was lost/);
     assert.equal(records(st).length, 1, 'the record is left for the next load');
     assert.ok(w.balance < 200, 'its inputs are set aside here (not offered again)');
@@ -168,8 +167,8 @@ describe('a full storage and lost answers (audit Q2; needs the test mint)', { sk
     const held = (next as unknown as { proofs: Proof[] }).proofs;
     const states = await next.wallet.checkProofsStates(held);
     assert.ok(states.every((x) => x.state === 'UNSPENT'), 'no spent input listed');
-    // 200 less the 20 paid and the swap's input fee, less what the token's receiver pays (its fee was included).
-    assert.ok(next.balance >= 200 - 20 - 4 && next.balance < 200 - 20, `the change came back: ${next.balance}`);
+    // 200 less the swap's input fee: nobody was given the 20.
+    assert.equal(next.balance, 200 - 1, `all of it came back: ${next.balance}`);
     assert.equal(stored(st), held.length);
   });
 
@@ -186,7 +185,7 @@ describe('a full storage and lost answers (audit Q2; needs the test mint)', { sk
     assert.equal((await ViewerWallet.open(MINT, { store: st })).balance, 200);
   });
 
-  it('the request never reached the mint, and it cannot be asked: taken back later, the mint signed nothing, and the inputs are still there', async () => {
+  it('the request never reached the mint, and it cannot be asked: taken back later, the mint has signed nothing, and the inputs come back, swapped, so that it cannot reach it any more', async () => {
     const st = quotaStore();
     const w = await ViewerWallet.open(MINT, { store: st });
     await w.topUp(200);
@@ -194,9 +193,12 @@ describe('a full storage and lost answers (audit Q2; needs the test mint)', { sk
     const next = await ViewerWallet.open(MINT, { store: st });
     const aside = next.interruptedBalance;
     assert.ok(aside > 0 && next.balance === 200 - aside);
-    assert.equal(await next.takeBackInterrupted(), aside);
+    const before = (next as unknown as { interrupted: Map<string, { inputs: Proof[] }> }).interrupted;
+    const inputs = [...before.values()].flatMap((x) => x.inputs);
+    assert.equal(await next.takeBackInterrupted(), aside - 1, 'less the fee of one swap');
     assert.deepEqual(records(st), []);
-    assert.equal(next.balance, 200, 'nothing was spent');
+    assert.equal(next.balance, 200 - 1, 'nothing else was spent');
+    assert.ok((await next.wallet.checkProofsStates(inputs)).every((x) => x.state === 'SPENT'), 'the request, should it still come, finds its inputs spent');
   });
 
   it('an interrupted payment keeps its room until it is taken back: with the storage then filled to the brim, "Take it back" still stores it all', async () => {

@@ -781,14 +781,19 @@ export class BackupAgent {
     let back = 0;
     for (const v of held) {
       try {
-        // (No proofs: the swap that makes them was cut short. If the mint did sign, they are ours to fetch.)
+        // (No proofs: the swap that makes them was cut short. If the mint did sign, they are ours to fetch. While the
+        // wallet does not know what came of it, it may still sign. Asked first: the wallet may find out in between.)
+        const open = !v.proofs && funder.unsettled(v.outputs.map((x) => OutputData.deserialize(x)));
         const proofs = v.proofs ? deserializeProofs(v.proofs) : await restoreClaim(wallet, v.outputs);
+        if (!proofs && open) continue;
         if (!proofs) {
           v.state = 'back'; // never made: the money never left the wallet
           continue;
         }
         v.proofs = serializeProofs(proofs);
-        // (Taken back before, and the answer lost: what the mint signed then is ours.)
+        // (Taken back before, and the answer lost: what the mint signed then is ours. If it is at work on it still, no host
+        // has claimed it. The state is asked first: our own that goes through in between is not taken for a host's.)
+        const state = await slotState(wallet, proofs);
         const earlier = v.refund?.outputs && (await restoreClaim(wallet, v.refund.outputs));
         if (earlier) {
           if ((await slotState(wallet, earlier)) === 'unspent') {
@@ -796,7 +801,8 @@ export class BackupAgent {
             back += earlier.reduce((t, p) => t + p.amount.toNumber(), 0);
           }
           v.state = 'back';
-        } else if ((await slotState(wallet, proofs)) !== 'unspent') {
+        } else if (state === 'pending') continue;
+        else if (state !== 'unspent') {
           v.state = 'paid';
           this.s.spent += v.amount;
           const p = this.s.placements.find((x) => this.s.descriptor.pieces[x.index]!.sha256 === v.piece);
