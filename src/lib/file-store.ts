@@ -19,26 +19,37 @@ export const fileStore = (path: string): ProofStore => ({
  * database beside the file (`<path>.db`; what the file holds is moved into it
  * once). So a swap whose answer the program did not live to hear is settled
  * with the mint, not tried for ever with ecash that is spent. One program at
- * a time: LeaseHeld if another has it open.
+ * a time: LeaseHeld if another has it open. One that was paused (Ctrl-Z) for
+ * longer than the lease may find on waking that another has taken the wallet
+ * over: it writes nothing any more, neither here nor to files `beside` it.
  */
-export async function fileWallet(path: string): Promise<ProofStore & { close(): void }> {
+export async function fileWallet(path: string): Promise<ProofStore & { close(): void; /** A file that goes with the wallet (its channels): written only while the wallet is ours. */ beside(path: string): ProofStore }> {
   const db = new StateDb(`${path}.db`);
   const lease = await db.takeLease('wallet').catch((e: Error) => {
     db.close();
     throw e;
   });
   const t = db.table<string>('wallet');
+  let closed = false;
+  const ours = () => {
+    if (!closed && !lease.held()) throw new Error(`another program has taken over the wallet ${path} while this one was paused`);
+  };
   return {
     ...fileStore(path),
     entries: {
       sole: true,
       all: () => new Map(t.all()),
       get: (id) => t.get(id) ?? null,
-      set: (id, data) => t.put(id, data),
-      remove: (id) => t.delete(id),
-      together: (fn) => db.atomic(fn),
+      set: (id, data) => db.atomic(() => (ours(), t.put(id, data))),
+      remove: (id) => db.atomic(() => (ours(), void t.delete(id))),
+      together: (fn) => db.atomic(() => (ours(), fn())),
+    },
+    beside: (file) => {
+      const f = fileStore(file);
+      return { load: f.load, save: async (data) => (ours(), f.save(data)) };
     },
     close: () => {
+      closed = true;
       lease.release();
       db.close();
     },

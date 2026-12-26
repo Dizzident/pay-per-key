@@ -49,6 +49,8 @@ export interface Table<T> {
 /** An exclusive lease on a database (StateDb.takeLease). */
 export interface Lease {
   readonly id: string;
+  /** Still ours? A holder that was paused (Ctrl-Z, a sleeping computer) may find that another has taken it: ask before writing what the other may have changed. */
+  held(): boolean;
   /** Let it go (and stop renewing it): another holder may take it at once. */
   release(): void;
 }
@@ -214,6 +216,7 @@ export class StateDb {
     timer.unref();
     return {
       id,
+      held: () => !released && t.get(name)?.id === id,
       release: () => {
         if (released) return;
         stop();

@@ -43,7 +43,7 @@ import { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import { attachOhttpGateway } from '../../lib/ohttp-gateway.ts';
 import { startOhttpRelay } from '../../lib/ohttp-relay.ts';
 import { ChannelPayer, ShortOfFunds } from '../../lib/channel-payer.ts';
-import { fileStore, fileWallet } from '../../lib/file-store.ts';
+import { fileWallet } from '../../lib/file-store.ts';
 import { pinTags } from '../../lib/ohttp.ts';
 import { pubkeyOf, sign, type NostrEvent, type RelayPool } from '../nostr.ts';
 import { startStorage } from '../storage.ts';
@@ -630,7 +630,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
      * node owes it waits for the next batch, and the batch goes on.
      */
     settleRelays: async (offers: { url: string; event: NostrEvent }[]): Promise<{ relay: string; paid: number }[]> => {
-      payer ??= await ChannelPayer.load(purse, fileStore(join(o.dir, 'channels.json')));
+      payer ??= await ChannelPayer.load(purse, purseStore.beside(join(o.dir, 'channels.json')));
       const out: { relay: string; paid: number }[] = [];
       for (const [addr, owed] of credits) {
         const amount = Math.floor(owed + 1e-9);

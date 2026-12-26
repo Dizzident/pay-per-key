@@ -388,7 +388,7 @@ if (searchNodes.length) {
   indexPublisher = await startIndexPublisher({
     dir, nostrSk: (await loadSiteIdentity(join(root, 'sites', 'commons'))).secrets.nostrSk, index: SEARCH_INDEX,
     relays: generalRelays.map((r) => new RelayPool([r.url])), judge: (v) => judgeVideo(policy, v).ok, nodes: searchNodes.map((n) => n.url),
-    payer: await ChannelPayer.load(wallet, fileStore(join(dir, 'channels.json'))), everyMs: 30_000, payEveryMs: 3600_000, log: (m) => console.log(`[Commons' index] ${m}`),
+    payer: await ChannelPayer.load(wallet, store.beside(join(dir, 'channels.json'))), everyMs: 30_000, payEveryMs: 3600_000, log: (m) => console.log(`[Commons' index] ${m}`),
   });
   await indexPublisher.round();
 }

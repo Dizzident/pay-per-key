@@ -119,12 +119,17 @@ const fileStore = (f: string) => ({ load: () => readFile(f, 'utf8').catch(() => 
 await mkdir(join(dir, 'backups'), { recursive: true });
 // One run at a time looks after a video: each keeps the whole record of its backup (<video>.json, the refund keys of what
 // is locked included) and writes all of it, so two would overwrite each other's.
-if (!a.status)
-  await new StateDb(join(dir, 'backups', `${video.manifestSha256}.run.db`)).takeLease('run').catch((e: Error) => {
-    if (!(e instanceof LeaseHeld)) throw e;
-    console.error(`another run (--watch?) looks after the backup of "${video.title}": stop it first. Nothing was done or paid.`);
-    process.exit(1);
-  });
+const taken = () => {
+  console.error(`another run has taken over the backup of "${video.title}" while this one was paused: this one ends`);
+  process.exit(1);
+};
+const run = a.status ? undefined : await new StateDb(join(dir, 'backups', `${video.manifestSha256}.run.db`)).takeLease('run', { onLost: taken }).catch((e: Error) => {
+  if (!(e instanceof LeaseHeld)) throw e;
+  console.error(`another run (--watch?) looks after the backup of "${video.title}": end it first (Ctrl-C). Nothing was done or paid.`);
+  process.exit(1);
+});
+/** Before anything is written or paid: a run that was paused for half a minute may have lost its place to another. */
+const stillOurs = () => void (run && !run.held() && taken());
 // One program at a time has a wallet: while another run (--watch) has the creator's, this video gets one of its own, and keeps it.
 const purseFor = async () => {
   const [all, own] = [join(dir, 'backup'), join(dir, 'backups', video.manifestSha256)];
@@ -142,8 +147,9 @@ const purse = a.status ? undefined : await purseFor();
 const wallet = await ViewerWallet.open(network.mint, purse ? { store: purse.store } : {});
 if (!a.status && wallet.balance < 100) await wallet.topUp(200); // test mint: the invoice pays itself
 // A run ends long before a change sweep's later moment (10 min to 12 h), and its timers do not keep it alive: swept at the close.
-const payer = await ChannelPayer.load(wallet, purse ? fileStore(`${purse.path}channels.json`) : { load: async () => null, save: async () => undefined }, { changeDelaySec: [0, 0] });
-const store = fileStore(join(dir, 'backups', `${video.manifestSha256}.json`));
+const payer = await ChannelPayer.load(wallet, purse ? purse.store.beside(`${purse.path}channels.json`) : { load: async () => null, save: async () => undefined }, { changeDelaySec: [0, 0] });
+const recordStore = fileStore(join(dir, 'backups', `${video.manifestSha256}.json`));
+const store = { load: recordStore.load, save: async (d: string) => (stillOurs(), recordStore.save(d)) };
 // The market: hosts' standing offers, plus quotes made for this request (a host's quote wins over its list price).
 const market = async (pieceBytes: number, pieces: number): Promise<Candidate[]> => {
   const [list, bids] = await Promise.all([
@@ -322,6 +328,7 @@ if (a.status) {
   let lastLook = Date.now();
   let lastOwn = 0;
   for (;;) {
+    stillOurs();
     if (Date.now() - lastOwn > 86_400_000) {
       lastOwn = Date.now();
       await agent.checkOwn();

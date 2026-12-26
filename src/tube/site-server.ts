@@ -15,7 +15,7 @@ import { extname, join, normalize, resolve, sep } from 'node:path';
 import { decodePaymentRequest } from '@cashu/cashu-ts';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex, sha256Hex } from '../lib/iso.ts';
-import { fileStore, fileWallet } from '../lib/file-store.ts';
+import { fileWallet } from '../lib/file-store.ts';
 import { newSecpKey, secpPublicKey } from '../lib/locked.ts';
 import { verifyManifest, type Manifest, type SignedManifest } from '../lib/manifest.ts';
 import { defaultGateway, fetchGatewayPins, type PinnedKey } from '../lib/ohttp.ts';
@@ -162,7 +162,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
   const money = { sponsoredSpent: 0, sponsoredKeys: 0, sponsoredByChannel: 0, sponsoredByDay: new Map<string, number>(), commissionReceived: 0, commissionOwedMsat: new Map<string, number>() };
   // Sponsored keys go through a payment channel to each creator where the key
   // server offers one: one swap to open, a signature per key, no fee per key.
-  const channels = await ChannelPayer.load(wallet, fileStore(join(o.dir, 'channels.json')));
+  const channels = await ChannelPayer.load(wallet, walletStore.beside(join(o.dir, 'channels.json')));
   const SPONSOR_CHANNEL = { capacity: 200, lifetime: 6 * 3600 };
   const channelTimer = setInterval(() => void channels.refresh().then(() => channels.settle(undefined, { dueWithin: 600 })).catch(() => undefined), 30_000);
   channelTimer.unref();

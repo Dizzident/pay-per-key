@@ -195,7 +195,7 @@ export async function startSeeder(o: SeederOptions) {
 
   const ownStore = o.wallet ? undefined : await fileWallet(join(o.dir, 'wallet.json'));
   const vw = o.wallet ?? (await onceMintAnswers(() => ViewerWallet.open(o.mintUrl, { unit, store: ownStore }), (m) => log(`${o.name}: ${m}`)));
-  const payer = await ChannelPayer.load(vw, fileStore(join(o.dir, 'channels.json')));
+  const payer = await ChannelPayer.load(vw, (ownStore?.beside ?? fileStore)(join(o.dir, 'channels.json')));
   const myPubkey = pubkeyOf(o.nostrSk);
   const stats: SeederStats = {
     channelsOpened: 0,
