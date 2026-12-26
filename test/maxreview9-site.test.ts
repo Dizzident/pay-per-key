@@ -146,11 +146,12 @@ describe('a relay', { timeout: 60_000 }, () => {
     assert.ok(size < 5e6, 'every version stays on disk for good: one event that is replaced again and again fills it, and all of it is read at each start');
   });
 
-  it('takes no more than it has room for, says so, and still takes a newer version of what it has', async (t) => {
+  it('full of what it never gives up, takes no more, says so, and still takes a newer version of what it has', async (t) => {
     const clean = new Cleanup();
     t.after(clean.run);
     const told: boolean[] = [];
-    const r = await start(clean, { maxBytes: 1_000_000, onSubmission: (_: unknown, taken: boolean) => void told.push(taken) });
+    // (Else it makes room from the day on which most arrived: test/relay-full.test.ts.)
+    const r = await start(clean, { maxBytes: 1_000_000, lasting: () => true, onSubmission: (_: unknown, taken: boolean) => void told.push(taken) });
     const sks = Array.from({ length: 12 }, newSk);
     const answers = [];
     for (const sk of sks) answers.push(await r.publish(version(sk, 0)));

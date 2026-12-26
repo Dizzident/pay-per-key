@@ -266,9 +266,12 @@ test('retainers, end to end: seeders found, tested, paid ahead, endorsed, counte
   videos.push({ manifest: m2, manifestSha256: second.manifestSha256, sources: [mirror.url] }, { manifest: m3, manifestSha256: old.manifestSha256, sources: [mirror.url] });
   const offered = async () => (await pool.query([{ kinds: [KIND.seedOffer], '#d': [second.manifestSha256] }])).events.length;
   assert.equal(await offered(), 0, 'control: nobody offers it');
-  await agent.tick();
-  const l2 = (await pool.query([{ kinds: [KIND.retainers], authors: [agent.pubkey], '#d': [m2.contentId] }])).events.map((e) => parseRetainerList(e))[0]!;
   const workers = [...(await history()).sellers].filter(([, x]) => x.delivered >= 3).map(([k]) => k);
+  const newest = async () => (await pool.query([{ kinds: [KIND.retainers], authors: [agent!.pubkey], '#d': [m2.contentId] }])).events.map((e) => parseRetainerList(e))[0]!;
+  // (A seeder whose last order is still open is passed over in that round, and asked in the next.)
+  await agent.tick();
+  let l2 = await newest();
+  for (let i = 0; i < 5 && (l2?.retained.length ?? 0) < workers.length; i++) (await agent.tick(), (l2 = await newest()));
   assert.ok(workers.length >= 1);
   assert.deepEqual(l2.retained.map((r) => r.seller).sort(), workers.sort(), 'those with enough deliveries, and only those');
   for (const end = Date.now() + 15_000; !(await offered()) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 200));
