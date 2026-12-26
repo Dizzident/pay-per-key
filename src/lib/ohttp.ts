@@ -181,6 +181,7 @@ export function pinScope(ev: { kind: number; tags: string[][] }): string[] {
     case 10069: // search node offer (the node): its own server (src/tube/dsearch)
       return values('url');
     case 30068: // release terms (the creator): the release agents it chose
+    case 30069: // retainers (the creator): the seeders it paid ahead
       return values('r');
     default:
       return [];

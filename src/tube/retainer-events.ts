@@ -64,9 +64,10 @@ const LIVE_TAG = ['t', 'ppk-live'];
 export const listFilter = (creator: string, contentId?: string) => ({ kinds: [KIND.retainers], authors: [creator], ...(contentId ? { '#d': [contentId] } : { '#t': [LIVE_TAG[1]!] }) });
 export const recordFilter = (creator: string, manifestSha256?: string) => ({ kinds: [KIND.deliveryRecord], authors: [creator], ...(manifestSha256 ? { '#x': [manifestSha256] } : { '#t': [LIVE_TAG[1]!] }) });
 
-export function retainerListTemplate(l: Omit<RetainerList, 'creator'>, live = false) {
+/** `pins`: `ohttp` tags with the retained seeders' gateway keys (for the addresses in the list only: pinScope). */
+export function retainerListTemplate(l: Omit<RetainerList, 'creator'>, live = false, pins: string[][] = []) {
   const { contentId, manifestSha256, ...rest } = l;
-  return { kind: KIND.retainers as number, content: JSON.stringify(rest), tags: [['d', contentId], ['x', manifestSha256], ...l.retained.map((r) => ['p', r.seller]), ...(live ? [LIVE_TAG] : [])] };
+  return { kind: KIND.retainers as number, content: JSON.stringify(rest), tags: [['d', contentId], ['x', manifestSha256], ...l.retained.flatMap((r) => [['p', r.seller], ['r', r.url]]), ...pins, ...(live ? [LIVE_TAG] : [])] };
 }
 /** `at`: its time, later than the last one's, which it replaces. */
 export const retainerListEvent = (l: Omit<RetainerList, 'creator'>, sk: string, at?: number, live = false): NostrEvent => sign({ ...(at && { created_at: at }), ...retainerListTemplate(l, live) }, sk);

@@ -18,6 +18,7 @@
 import { randomBytes } from 'node:crypto';
 import { HttpResponseError, MeltQuoteState, MintOperationError, MintQuoteState, NetworkError, Wallet, deserializeProofs, getEncodedToken, serializeProofs, type P2PKOptions, type Proof } from '@cashu/cashu-ts';
 import { StateDb, deterministicWallet } from './state-db.ts';
+import { lockExpiry } from './locked.ts';
 import { mintId, normalizeMint } from './multi-mint.ts';
 
 const sum = (ps: Proof[]) => ps.reduce((t, p) => t + p.amount.toNumber(), 0);
@@ -109,7 +110,8 @@ export class MintPurse {
     const wallet = new Wallet(url, { unit: opts.unit, ...dw.options });
     await wallet.loadMint();
     const p = new MintPurse(url, opts.unit, opts.primary, sdb, wallet, dw, opts.hooks);
-    const recovered = await dw.recover(wallet, new Set(p.proofs.map((x) => x.secret))).catch((e) => (opts.hooks.log(`error: recovering unsaved proofs at ${url}: ${(e as Error).message}`), [] as Proof[]));
+    const recovered = await dw.recover(wallet, new Set(p.proofs.map((x) => x.secret)));
+    if (dw.unsure() && !recovered.length) opts.hooks.log(`an earlier swap at ${url} may have been carried out without our hearing of it: the mint will be asked again`);
     if (recovered.length) {
       p.commit([...p.proofs, ...recovered]);
       opts.hooks.log(`recovered ${sum(recovered)} ${opts.unit} at ${url} the mint had paid us but we had not saved (NUT-09 restore)`);
@@ -152,7 +154,8 @@ export class MintPurse {
   }
 
   /** Replace the purse, with `also` in the same transaction, and mark every reserved output saved. */
-  private commit(next: Proof[], also?: () => void) {
+  private commit(proofs: Proof[], also?: () => void) {
+    const next = [...new Map(proofs.map((p) => [p.secret, p])).values()]; // (each once, also when it was both answered and asked for)
     this.db.atomic(() => {
       for (const [k] of this.purseT.all()) this.purseT.delete(k);
       serializeProofs(next).forEach((v, i) => this.purseT.put(next[i]!.secret, v));
@@ -181,7 +184,9 @@ export class MintPurse {
         return found;
       });
       if (this.hooks.crashNow?.()) throw new Error('simulated crash after the mint answered');
+      // (The mint answers: the moment to ask for what an earlier lost answer left there.)
       this.commit([...this.proofs, ...received]);
+      await this.findLost();
       const amount = sum(received);
       if (opts.income === false) return amount;
       this.hooks.stats.earned += amount;
@@ -190,23 +195,64 @@ export class MintPurse {
     });
   }
 
+  /** Ask the mint for what lost answers left there (run now and then, not only at start-up). Returns what came in. */
+  recoverLost(): Promise<number> {
+    if (!this.dw.unsure()) return Promise.resolve(0);
+    return this.serial(() => this.findLost());
+  }
+  private async findLost(all = false): Promise<number> {
+    if (!this.dw.unsure()) return 0;
+    const found = await this.dw.askAgain(this.wallet, new Set(this.proofs.map((p) => p.secret)), all);
+    if (!found.length) return 0;
+    await this.dropSpent(found);
+    this.hooks.log(`recovered ${sum(found)} ${this.unit} at ${this.url} from a swap whose answer was lost (NUT-09 restore)`);
+    return sum(found);
+  }
+  /** Take the proofs out of the purse that the mint says are spent, and put these in. */
+  private async dropSpent(also: Proof[] = []): Promise<boolean> {
+    const states = await this.wallet.checkProofsStates(this.proofs).catch(() => []);
+    const left = this.proofs.filter((_, i) => states[i]?.state !== 'SPENT');
+    const dropped = left.length < this.proofs.length;
+    if (dropped || also.length) this.commit([...left, ...also]);
+    return dropped;
+  }
+
   /** Keep locked proofs accepted offline (stored before the key goes out), to redeem in a batch. */
   enqueueLocked(proofs: Proof[]) {
     this.db.atomic(() => serializeProofs(proofs).forEach((v, i) => this.queueT.put(proofs[i]!.secret, v)));
     this.queue.push(...proofs);
   }
 
-  /** Redeem every queued locked proof in one swap. Proofs the mint says are spent are dropped (redeemed before a crash, or refunded). */
+  /** Queued proofs that the mint refused, each by itself: how often, and when it is asked again. */
+  private readonly refused = new Map<string, { times: number; next: number }>();
+
+  /**
+   * Redeem every queued locked proof in one swap. Proofs the mint says are spent are dropped (redeemed before a crash, or
+   * refunded). One it refuses by itself is tried ever more rarely, and dropped a day after its locktime.
+   */
   async flushLocked(privkey: string | string[]): Promise<number> {
-    const batch = this.queue;
-    this.queue = [];
-    return this.flushBatch(batch, privkey);
+    const now = Date.now();
+    const gone = this.queue.filter((p) => (this.refused.get(p.secret)?.times ?? 0) > 0 && lockExpiry(p.secret) + 86_400 < now / 1000);
+    if (gone.length) {
+      this.db.atomic(() => gone.forEach((p) => this.queueT.delete(p.secret)));
+      gone.forEach((p) => this.refused.delete(p.secret));
+      this.hooks.log(`error: ${gone.length} locked proofs worth ${sum(gone)} ${this.unit} were never taken by ${this.url}, and their locktime is past: dropped`);
+    }
+    const left = this.queue.filter((p) => !gone.includes(p));
+    const due = (p: Proof) => (this.refused.get(p.secret)?.next ?? 0) <= now;
+    this.queue = left.filter((p) => !due(p));
+    const batch = left.filter(due);
+    if (this.tooSmall(batch)) return this.queue.push(...batch), 0; // (worth no more than the mint's fee: they wait for others)
+    // In another order each time, so that a good one is not refused for ever beside the same bad one.
+    return this.flushBatch(batch.map((p) => [Math.random(), p] as const).sort((a, b) => a[0] - b[0]).map(([, p]) => p), privkey);
   }
+  private tooSmall = (ps: Proof[]) => sum(ps) <= this.wallet.getFeesForProofs(ps).toNumber();
   private async flushBatch(batch: Proof[], privkey: string | string[]): Promise<number> {
     if (!batch.length) return 0;
     try {
       const amount = await this.redeem(batch, privkey);
       this.db.atomic(() => batch.forEach((p) => this.queueT.delete(p.secret)));
+      batch.forEach((p) => this.refused.delete(p.secret));
       this.hooks.log(`redeemed ${batch.length} locked proofs at ${this.url} in one swap: +${amount} ${this.unit}`);
       return amount;
     } catch (e) {
@@ -220,8 +266,39 @@ export class MintPurse {
         const half = Math.ceil(left.length / 2);
         return (await this.flushBatch(left.slice(0, half), privkey)) + (await this.flushBatch(left.slice(half), privkey));
       }
+      if (!isTransient(e)) {
+        for (const p of left) {
+          const times = (this.refused.get(p.secret)?.times ?? 0) + 1;
+          this.refused.set(p.secret, { times, next: Date.now() + Math.min(60_000 * 2 ** times, 86_400_000) });
+        }
+      }
       this.queue.push(...left);
       return 0;
+    }
+  }
+
+  /**
+   * Redeem proofs from someone we cannot trust to have checked them: together, or in halves when the mint refuses that,
+   * so that one it will not take holds up no other. Returns what came in, and the proofs that are done with (redeemed,
+   * or spent) and refused; the rest were not decided (the mint did not answer).
+   */
+  async redeemEach(proofs: Proof[], privkey: string | string[]): Promise<{ amount: number; done: Proof[]; refused: Proof[] }> {
+    if (!proofs.length || this.tooSmall(proofs)) return { amount: 0, done: [], refused: [] };
+    return this.redeemHalves(proofs, privkey);
+  }
+  private async redeemHalves(proofs: Proof[], privkey: string | string[]): Promise<{ amount: number; done: Proof[]; refused: Proof[] }> {
+    if (!proofs.length) return { amount: 0, done: [], refused: [] };
+    try {
+      return { amount: await this.redeem(proofs, privkey), done: proofs, refused: [] };
+    } catch (e) {
+      if (isTransient(e)) return { amount: 0, done: [], refused: [] };
+      if (proofs.length === 1) {
+        const [s] = await this.wallet.checkProofsStates(proofs).catch(() => []);
+        return s?.state === 'SPENT' ? { amount: 0, done: proofs, refused: [] } : { amount: 0, done: [], refused: proofs };
+      }
+      const half = Math.ceil(proofs.length / 2);
+      const [a, b] = [await this.redeemHalves(proofs.slice(0, half), privkey), await this.redeemHalves(proofs.slice(half), privkey)];
+      return { amount: a.amount + b.amount, done: [...a.done, ...b.done], refused: [...a.refused, ...b.refused] };
     }
   }
 
@@ -235,17 +312,22 @@ export class MintPurse {
   payOut(amount: number, opts: { lock?: P2PKOptions; also?: (token: string) => void } = {}): Promise<string | undefined> {
     return this.serial(async () => {
       if (this.balance < amount + this.wallet.getFeesForProofs(this.proofs).toNumber()) return undefined;
-      let op = this.wallet.ops.send(amount, this.proofs);
-      if (opts.lock) op = op.asP2PK(opts.lock);
-      const at = this.dw.counters();
-      const { keep, send } = await op.includeFees(true).run().catch(async (e) => {
-        // The answer lost: what came of it (all of it, but for outputs locked to the payee) is the purse's, in place of what it spent.
-        const found = await this.dw.afterFailure(this.wallet, at, e);
-        if (found.length) {
-          const states = await this.wallet.checkProofsStates(this.proofs);
-          this.commit([...this.proofs.filter((_, i) => states[i]?.state !== 'SPENT'), ...found]);
-        }
-        throw e;
+      const swap = async () => {
+        let op = this.wallet.ops.send(amount, this.proofs);
+        if (opts.lock) op = op.asP2PK(opts.lock);
+        const at = this.dw.counters();
+        return op.includeFees(true).run().catch(async (e) => {
+          // The answer lost: what came of it (all of it, but for outputs locked to the payee) is the purse's, in place of what it spent.
+          const dropped = await this.dropSpent(await this.dw.afterFailure(this.wallet, at, e));
+          throw Object.assign(e as Error, { dropped });
+        });
+      };
+      const { keep, send } = await swap().catch(async (e: Error & { dropped?: boolean }) => {
+        // Refused, for proofs that an earlier swap spent whose answer never came: they are gone from the purse now. Once more, with others.
+        if (!e.dropped || !((e as unknown) instanceof MintOperationError)) throw e;
+        await this.findLost(true);
+        if (this.balance < amount + this.wallet.getFeesForProofs(this.proofs).toNumber()) throw e;
+        return swap();
       });
       const token = getEncodedToken({ mint: this.url, unit: this.unit, proofs: send });
       try {

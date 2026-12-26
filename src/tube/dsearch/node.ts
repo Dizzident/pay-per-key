@@ -27,6 +27,7 @@
  * manifest; the node cannot add, drop or change an entry or a document
  * unnoticed, only refuse.
  */
+import { said } from '../../lib/read-limit.ts';
 import { writeWhole } from '../../lib/write-whole.ts';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { randomBytes } from 'node:crypto';
@@ -618,7 +619,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
           continue;
         }
         if (!res.ok) {
-          log(`${o.name}: could not pay relay ${relayUrl}: ${res.status} ${await res.text()}`);
+          log(`${o.name}: could not pay relay ${relayUrl}: ${res.status} ${await said(res)}`);
           continue;
         }
         credits.set(addr, owed - amount);

@@ -7,6 +7,7 @@
  * The policy lives in <dir>/policy.json and is re-read on use, so editing it
  * changes the site immediately.
  */
+import { jsonAtMost } from '../lib/read-limit.ts';
 import { readAtMost } from './backup.ts';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -225,8 +226,17 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     await ensureFloat();
     const terms = commissionTerms(p, v);
     const refHeaders: Record<string, string> = terms.percent > 0 ? { 'X-PPK-Referrer': pubkey, 'X-PPK-Commission': String(terms.percent) } : {};
+    // Counted before it is paid: the key server is the creator's, who may take the money and answer anything, or nothing.
+    // Only what really came back is taken off again.
+    const count = (n: number) => {
+      window.spent += n;
+      perViewer.set(viewerKey, window);
+      money.sponsoredByDay.set(day, (money.sponsoredByDay.get(day) ?? 0) + n);
+      money.sponsoredSpent += n;
+    };
     let res: Response;
     if (challenge.headers.get('X-PPK-Channels')) {
+      count(price);
       const bought = await channels.buy(m.keyServer, keyUrl, price, SPONSOR_CHANNEL, refHeaders);
       res = bought.res;
       if (bought.opened) log(`${p.name}: opened a ${bought.opened.capacity} sat payment channel to ${m.keyServer} for sponsored keys`);
@@ -234,18 +244,19 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
       money.sponsoredByChannel++;
     } else {
       const paid = await wallet.pay(price);
-      res = await fetch(keyUrl, { headers: { 'X-Cashu': paid.token, ...refHeaders }, signal: AbortSignal.timeout(60_000) });
-      if (res.status !== 200) {
-        await paid.refund();
-        return { status: 502, body: { error: `key server refused the site's payment (${res.status})` } };
+      count(price);
+      const answer = await fetch(keyUrl, { headers: { 'X-Cashu': paid.token, ...refHeaders }, signal: AbortSignal.timeout(60_000) }).catch(() => undefined);
+      if (answer?.status !== 200) {
+        const r = await wallet.takeBack(paid.token).catch(() => undefined);
+        if (r && 'back' in r) count(-Math.min(r.back, price));
+        return { status: 502, body: { error: `key server refused the site's payment (${answer?.status ?? 'no answer'})` } };
       }
+      res = answer;
     }
-    window.spent += price;
-    perViewer.set(viewerKey, window);
-    money.sponsoredByDay.set(day, today + price);
-    money.sponsoredSpent += price;
     money.sponsoredKeys++;
-    const key = Buffer.from(await res.arrayBuffer()).toString('base64');
+    const bytes = await readAtMost(res, 1024);
+    if (!bytes) return { status: 502, body: { error: 'the key server sent something else than a key' } };
+    const key = Buffer.from(bytes).toString('base64');
     return { status: 200, body: { key, paid: price, credited: Number(res.headers.get('X-PPK-Commission-Credited') ?? 0) } };
   }
 
@@ -265,7 +276,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
         const url = `${ks}/referrals/claim`;
         const auth = sign({ kind: 27235, content: '', tags: [['u', url], ['method', 'POST'], ['payout', secpPublicKey(secrets.payoutSk)]] }, secrets.nostrSk);
         const res = await fetch(url, { method: 'POST', headers: { Authorization: `Nostr ${Buffer.from(JSON.stringify(auth)).toString('base64')}` }, signal: AbortSignal.timeout(60_000) });
-        const r = (await res.json()) as { paid?: number; token?: string; owedMsat?: number; error?: string };
+        const r = await jsonAtMost<{ paid?: number; token?: string; owedMsat?: number; error?: string }>(res);
         money.commissionOwedMsat.set(ks, r.owedMsat ?? 0);
         if (r.token) {
           const got = await wallet.receive(r.token, secrets.payoutSk);

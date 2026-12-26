@@ -1,3 +1,5 @@
+import type { SignedManifest } from '../lib/manifest.ts';
+import { said } from '../lib/read-limit.ts';
 import { writeWhole } from '../lib/write-whole.ts';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import type { ContentTerms } from '../lib/keyserver.ts';
@@ -9,6 +11,7 @@ import { secpPublicKey } from '../lib/locked.ts';
 import { splitKeys, type ReleaseTerms } from '../lib/release.ts';
 import { packageContent } from '../lib/packager.ts';
 import { KIND, RelayPool, keyReleaseEvent, newestVersions, parseVideo, pubkeyOf, sign, tagValue, tagValues, uploadBlob, videoEvent, type NostrEvent } from './nostr.ts';
+import { entrustShares } from './release-agent.ts';
 import { migrateEvent, migrationKeyEvent, nutzapInfoEvent, onBehalfOf } from './identity.ts';
 import { newCreatorSecret, newRecoveryKey, nostrKeyFromWords } from './creator-keys.ts';
 import { PIN_TAG, defaultGateway, fetchGatewayPins, pinScope, pinTags } from '../lib/ohttp.ts';
@@ -312,6 +315,8 @@ export async function publishVideo(c: Creator, o: PublishVideoOptions): Promise<
     });
   // The gateway keys of the key server and mirrors it names, so viewers' requests to them cannot be read by the relay.
   const ev = sign({ ...template, tags: [...(await withFreshPins(template.kind, template.tags, { root: o.root, creator: c })), ...behalf(c)] }, c.nostrSk);
+  // Kept beside the keys: a move to a new key announces this again, not whatever is on the relays by then (rotateCreator).
+  await writeWhole(join(pkg.privateDir, 'announced.json'), JSON.stringify({ kind: ev.kind, content: ev.content, tags: ev.tags }, null, 2));
   const relays = await o.relays.publish(ev);
   reportPublish(log, `"${o.title}"`, relays);
   return { contentId: m.contentId, address: `${KIND.video}:${pubkeyOf(c.nostrSk)}:${m.contentId}`, manifestSha256, uploads, relays };
@@ -339,10 +344,9 @@ export async function entrustKeys(
   const terms: ReleaseTerms = { contentId: o.contentId, threshold: o.threshold, agents, sharePrice: o.sharePrice, creatorPubkey: secpPublicKey(c.lockSk), mint: o.mint, unit: o.unit ?? 'sat' };
   const ev = keyReleaseEvent(terms, c.nostrSk, [...behalf(c), ...(await ohttpPinTags(agents.map((a) => a.url)))]);
   const shares = await splitKeys(keys, agents.length, o.threshold);
-  const author = pubkeyOf(c.nostrSk);
   for (const [i, a] of agents.entries()) {
-    const r = await fetch(`${a.url}/release/${author}/${o.contentId}`, { method: 'PUT', body: JSON.stringify({ terms: ev, shares: shares[i] }) });
-    if (!r.ok) throw new Error(`release agent ${a.url} refused the shares: ${await r.text()}`);
+    const r = await entrustShares(a.url, ev, shares[i]!, c.nostrSk);
+    if (!r.ok) throw new Error(`release agent ${a.url} refused the shares: ${await said(r)}`);
   }
   await o.relays.publish(ev);
   log(`${c.name}: keys of ${o.contentId.slice(0, 8)}… split among ${agents.length} release agents (any ${o.threshold} release a key)`);
@@ -360,7 +364,9 @@ export async function entrustKeys(
  * `asOf` (unix seconds) is when the old key stops counting: leave it at now
  * after a loss; after a theft set it to before the theft, so whatever the
  * thief signed since is void. Only events signed before `asOf` are
- * re-announced. Release-agent terms name the old lock key, so they are not
+ * re-announced, and of the videos only those in this creator's folder (`root`):
+ * what was published from another computer is listed, to be published again
+ * from there. Release-agent terms name the old lock key, so they are not
  * re-announced: run entrustKeys again. Channels and locked proofs still open
  * at the key server are locked to the old (derived) key: close them first.
  */
@@ -403,10 +409,18 @@ export async function rotateCreator(
     if (ev.kind === KIND.video) {
       const v = parseVideo(ev);
       const own = v && (await readFile(join(creatorDir(root, c.slug), 'public', tagValue(ev, 'd') ?? '', 'manifest.json')).catch(() => undefined));
-      const why = !v ? 'it cannot be read' : v.keyServer !== keyServerUrl(c) ? `it names another key server, ${v.keyServer}` : own && createHash('sha256').update(own).digest('hex') !== v.manifestSha256 ? 'its manifest is not the one made here' : undefined;
+      const why = !v ? 'it cannot be read' : v.keyServer !== keyServerUrl(c) ? `it names another key server, ${v.keyServer}` : !own ? "it is not in this creator's folder here" : createHash('sha256').update(own).digest('hex') !== v.manifestSha256 ? 'its manifest is not the one made here' : undefined;
       if (why) {
-        log(`${c.name}: NOT announced again: ${tagValue(ev, 'title') ?? ev.id} (${why}). If you made that change yourself, publish it again.`);
+        log(`${c.name}: NOT announced again: ${tagValue(ev, 'title') ?? ev.id} (${why}). If it is yours, publish it again.`);
         continue;
+      }
+      // What it says besides (title, tags, addresses) as it was announced from here; of an older video, at least the title it was made with.
+      const id = tagValue(ev, 'd')!;
+      const made = await readFile(join(creatorDir(root, c.slug), 'private', id, 'announced.json'), 'utf8').then((x) => JSON.parse(x) as { content: string; tags: string[][] }, () => undefined);
+      if (made && tagValue({ ...ev, tags: made.tags }, 'd') === id) Object.assign(ev, { content: made.content, tags: made.tags });
+      else {
+        const { title } = (JSON.parse(own!.toString('utf8')) as SignedManifest).manifest;
+        ev.tags = ev.tags.map((x) => (x[0] === 'title' ? ['title', title] : x));
       }
     }
     if (ev.kind === KIND.blossomServers) log(`${c.name}: mirrors announced again: ${tagValues(ev, 'server').join(', ')} (check that they are yours)`);

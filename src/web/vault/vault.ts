@@ -13,6 +13,11 @@
  *   vault → opener  { type: 'ppk-vault-ready' }
  *   opener → vault  { type: 'allowance', id, amount, purpose } | { type: 'deposit', id, token }
  *   vault → opener  { type: 'ppk-vault-reply', id, ok, token?, amount?, error? }
+ *   opener → vault  { type: 'ppk-vault-got', id } (the reply is here) | { type: 'ppk-vault-gone', id } (nobody waits for it any more)
+ *
+ * Money given is kept here too until the site says it has it, and is taken
+ * back otherwise: the tab may be gone, or have stopped waiting. (Kept without
+ * the site's name.)
  */
 import { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import { localStore } from '../local-store.ts';
@@ -183,7 +188,41 @@ async function restore() {
 function reply(origin: string, msg: Record<string, unknown>) {
   (window.opener as Window | null)?.postMessage({ type: 'ppk-vault-reply', ...msg }, origin);
 }
-const closeSoon = () => popup && !pending.length && setTimeout(() => window.close(), 400);
+/** Requests answered with money, by site and id: the entry that keeps it. */
+const waiting = new Map<string, string>();
+const closeSoon = () => popup && !pending.length && !unconfirmed.size && setTimeout(() => window.close(), 400);
+
+/** Money given that the site has not confirmed yet: one entry for each. */
+const GIVEN = `${P}given:`;
+/** The site's confirmation comes at once if it comes at all. */
+const CONFIRM_MS = 5_000;
+const unconfirmed = new Map<string, { back: () => void; timer: ReturnType<typeof setTimeout> }>();
+const confirmed = (id: string) => {
+  clearTimeout(unconfirmed.get(id)?.timer);
+  unconfirmed.delete(id);
+  localStorage.removeItem(GIVEN + id);
+};
+/** The site did not say that it has the money: back into the wallet, unless it was spent after all. */
+async function reclaim(id: string, token: string) {
+  const u = unconfirmed.get(id);
+  clearTimeout(u?.timer);
+  unconfirmed.delete(id);
+  const r = await wallet.takeBack(token);
+  if ('back' in r && r.back !== undefined) {
+    u?.back();
+    note = `The site did not take ${r.back} ${unit}: they are back in the wallet.`;
+  }
+  if (('back' in r && r.back !== undefined) || 'spent' in r) localStorage.removeItem(GIVEN + id); // (else: asked again the next time this page opens)
+  render();
+}
+/** What an earlier visit gave and nobody confirmed. */
+async function reclaimEarlier() {
+  const keys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)!).filter((k) => k?.startsWith(GIVEN));
+  for (const k of keys) {
+    const { token, at } = JSON.parse(localStorage.getItem(k) ?? '{}') as { token?: string; at?: number };
+    if (token && Date.now() - (at ?? 0) > 60_000) await reclaim(k.slice(GIVEN.length), token).catch(() => undefined); // (younger: another window of this wallet may be waiting for it)
+  }
+}
 
 async function grant(origin: string, id: string, amount: number, perDay?: number) {
   // Counted before anything is awaited (audit round 6, C2): of requests posted at once, each is checked against
@@ -192,6 +231,10 @@ async function grant(origin: string, id: string, amount: number, perDay?: number
   const giveBack = record(origin, amount, perDay);
   try {
     const token = await wallet.withdraw(amount);
+    const key = crypto.randomUUID();
+    localStorage.setItem(GIVEN + key, JSON.stringify({ token, at: Date.now() }));
+    waiting.set(`${origin} ${id}`, key);
+    unconfirmed.set(key, { back: giveBack, timer: setTimeout(() => void reclaim(key, token).finally(closeSoon), CONFIRM_MS) });
     reply(origin, { id, ok: true, token, amount });
     note = `Gave ${amount} ${unit} to ${origin}.`;
   } catch (e) {
@@ -231,6 +274,17 @@ window.addEventListener('message', (e: MessageEvent) => {
     pending.push({ origin: e.origin, id, amount, purpose: String(m.purpose ?? '').slice(0, 200) });
     window.focus();
     render();
+  } else if (m.type === 'ppk-vault-got' || m.type === 'ppk-vault-gone') {
+    const asked = pending.findIndex((r) => r.origin === e.origin && r.id === id);
+    if (asked >= 0) {
+      pending.splice(asked, 1);
+      problem = `${e.origin} has stopped waiting for its answer. Ask again there.`;
+      render();
+    }
+    const key = waiting.get(`${e.origin} ${id}`);
+    waiting.delete(`${e.origin} ${id}`);
+    if (key && m.type === 'ppk-vault-got') (confirmed(key), closeSoon());
+    // ('gone' as the money was on its way: it is taken back when the time for the confirmation is up.)
   } else if (m.type === 'deposit' && typeof m.token === 'string') {
     void wallet.receive(m.token, undefined, { proven: true }).then(
       (amount) => {
@@ -245,4 +299,5 @@ window.addEventListener('message', (e: MessageEvent) => {
 });
 
 render();
+void reclaimEarlier();
 if (popup) (window.opener as Window).postMessage({ type: 'ppk-vault-ready' }, '*'); // carries nothing: the opener then sends its request to our exact origin

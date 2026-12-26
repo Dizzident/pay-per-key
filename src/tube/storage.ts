@@ -445,10 +445,14 @@ export async function startStorage(o: StorageOptions) {
     const held = (c.endowments ??= {});
     const e = (held[t.id] ??= { terms: t, slots: [] });
     if (JSON.stringify(e.terms) !== JSON.stringify(t)) return [409, 'different terms for the same endowment'];
-    const have = new Set(e.slots.flatMap((x) => deserializeProofs(x.proofs).map((p) => p.secret)));
-    const fresh = slots.filter((x) => x.proofs.every((p) => !have.has(p.secret)));
     // Worthless if already spent (e.g. moved away before it reached us).
-    for (const x of fresh) if ((await slotState(o.endowment.wallet, x.proofs)) !== 'unspent') return [400, `period ${x.period} is already spent`];
+    const secrets = (xs: { proofs: string[] }[]) => new Set(xs.flatMap((x) => deserializeProofs(x.proofs).map((p) => p.secret)));
+    const isNew = (x: { proofs: Proof[] }) => x.proofs.every((p) => !secrets(e.slots).has(p.secret));
+    for (const x of slots.filter(isNew)) if ((await slotState(o.endowment.wallet, x.proofs)) !== 'unspent') return [400, `period ${x.period} is already spent`];
+    // A payment names its host, not its piece: it keeps the first piece it is handed in for, and no other here. (Nothing is waited for from here on.)
+    const elsewhere = secrets([...contracts.values()].flatMap((x) => (x === c ? [] : Object.values(x.endowments ?? {}))).filter((x) => x.terms.id === t.id).flatMap((x) => x.slots));
+    if (slots.some((x) => x.proofs.some((p) => elsewhere.has(p.secret)))) return [409, 'these payments keep another piece here already'];
+    const fresh = slots.filter(isNew);
     for (const x of fresh) e.slots.push({ period: x.period, locktime: slotLocktime(t, x.period), proofs: serializeProofs(x.proofs) });
     await save();
     o.log(`endowment ${t.id.slice(0, 8)} for piece ${c.sha256.slice(0, 8)}: holding ${e.slots.length} periods, paid until ${new Date(paidUntil(c) * 1000).toISOString()}`);

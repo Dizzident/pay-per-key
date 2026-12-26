@@ -1,3 +1,4 @@
+import { jsonAtMost, said } from './read-limit.ts';
 import { OutputData, deserializeProofs, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { sha256Hex } from './iso.ts';
 import {
@@ -561,7 +562,7 @@ export class ChannelPayer {
     const json = JSON.stringify(body);
     const send = () =>
       this.ksFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: json, keepalive: true, credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' }).then((r) =>
-        r.ok ? (r.json() as Promise<CloseReply>) : (void r.body?.cancel(), Promise.reject(new Error(`close refused: ${r.status}`))),
+        r.ok ? jsonAtMost<CloseReply>(r) : (void r.body?.cancel(), Promise.reject(new Error(`close refused: ${r.status}`))),
       );
     return Promise.any([send(), send()]).catch(() => undefined);
   }
@@ -643,7 +644,7 @@ export class ChannelPayer {
     const wanted = Math.max(want.capacity, price);
     if (!w.canSend(this.fundingFor(wanted))) throw new ShortOfFunds(`insufficient balance for a channel of ${wanted} ${w.unit}: paying per key`);
     // A receiver taking several mints answers for the one named; others ignore the query (and the mint check below catches it).
-    const offer = (await this.ksFetch(`${keyServer}/channel/info?mint=${encodeURIComponent(this.wallet.mintUrl)}`).then((r) => (r.ok ? r.json() : undefined), () => undefined)) as ChannelOffer | undefined;
+    const offer = (await this.ksFetch(`${keyServer}/channel/info?mint=${encodeURIComponent(this.wallet.mintUrl)}`).then((r) => (r.ok ? jsonAtMost(r) : undefined), () => undefined)) as ChannelOffer | undefined;
     if (!offer?.receiver_pubkey) throw new Error('this key server does not take channel payments');
     if (normalizeMint(offer.mint) !== normalizeMint(w.mintUrl) || offer.unit !== w.unit) throw new Error('the key server takes another mint or unit');
     // The keyset this wallet pays tokens in, never one the receiver picks: a channel in a
@@ -715,7 +716,7 @@ export class ChannelPayer {
       // Not usable: settle() refunds it after expiry.
       s.state = 'closed-remote';
       await this.save();
-      throw new Error(`key server refused the channel: ${await res.text()} (the funding is refundable after expiry)`);
+      throw new Error(`key server refused the channel: ${await said(res)} (the funding is refundable after expiry)`);
     }
     return s;
   }
@@ -771,7 +772,7 @@ export class ChannelPayer {
     let found = 0;
     for (const s of this.channels.filter((c) => c.state === 'open' && c.status === 'open' && (opts.includeScoped !== false || c.scope === undefined))) {
       const st = await this.ksFetch(`${s.keyServer}/channel/${s.channel_id}`)
-        .then((r) => (r.ok ? (r.json() as Promise<ChannelStatus>) : undefined))
+        .then((r) => (r.ok ? jsonAtMost<ChannelStatus>(r) : undefined))
         .catch(() => undefined);
       if (st?.closed) {
         s.state = 'closed-remote';
@@ -815,7 +816,7 @@ export class ChannelPayer {
       }
       await this.note(p.channelId, undefined);
       if (res.status === 400 && attempt === 0) {
-        const why = await res.text();
+        const why = await said(res);
         if (/channel closed|channel blocked|unknown channel|too close to expiry/.test(why)) {
           // That last payment bought nothing: take it back, and stop using the channel.
           await p.undo();

@@ -35,6 +35,7 @@
  *   PUT  /auditor/endowment   a creator hands over { record, box } (box: slots sealed to this auditor)
  *   POST /auditor/review      a redirect proposal: 200 { signature } or 409 { refused }
  */
+import { jsonAtMost, said } from '../lib/read-limit.ts';
 import { readBody } from '../lib/channel-receiver.ts';
 import { writeWhole } from '../lib/write-whole.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -42,7 +43,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { schnorr } from '@noble/curves/secp256k1.js';
-import { OutputData, Wallet, serializeProofs, type Proof } from '@cashu/cashu-ts';
+import { OutputData, Wallet, serializeProofs, verifyMintSignatures, type Proof } from '@cashu/cashu-ts';
 import { rebuild } from '../lib/erasure.ts';
 import { HostLedger } from '../lib/market.ts';
 import { secpPublicKey } from '../lib/locked.ts';
@@ -77,7 +78,8 @@ import {
   type Slot,
   type SlotJSON,
 } from '../lib/endowment.ts';
-import { HOST_CHECK_WHY, challengeHost, fetchPiece, type BackupDescriptor, type HostCheck, type Store } from './backup.ts';
+import { mayAsk, plainAddress, saysPrivate } from './address.ts';
+import { HOST_CHECK_WHY, challengeHost, fetchPiece, transferMs, type BackupDescriptor, type HostCheck, type Store } from './backup.ts';
 
 /** What the creator gives every auditor besides the sealed slots. */
 export interface EndowmentRecord {
@@ -143,6 +145,10 @@ export interface AuditorOptions {
   store?: Store;
   /** Where the auditor's own fees go once claimed. */
   deposit?: (proofs: Proof[]) => Promise<unknown>;
+  /** May this address be asked? (Hosts are named by whoever sends an endowment.) Default: any plain http(s) address. */
+  mayAsk?: (url: string) => Promise<boolean>;
+  /** The shortest period taken on: each is checked `checksPerPeriod` times in it. Default 1 s. */
+  minPeriodSec?: number;
   log?: (m: string) => void;
 }
 
@@ -194,6 +200,8 @@ export class EndowmentAuditor implements Cosigner {
     return (this.held.get(id)?.slots ?? []).map(slotFromJSON);
   }
 
+  private fine = async (url: string) => plainAddress(url) && (await (this.o.mayAsk?.(url) ?? true));
+
   /** Take on an endowment: its record and this auditor's copies of the slots. Returns what is wrong, if anything. */
   async adopt(given: EndowmentRecord, slots: Slot[]): Promise<string | undefined> {
     const record = structuredClone(given); // ours to update as hosts are replaced
@@ -204,6 +212,7 @@ export class EndowmentAuditor implements Cosigner {
     if (record.payments !== paymentsHash(slots)) return 'these are not the payments the creator signed for';
     if (!t.auditors.includes(this.pubkey)) return 'these terms do not name this auditor';
     if (t.mint !== this.o.wallet.mint.mintUrl) return 'another mint';
+    if (t.periodSec < (this.o.minPeriodSec ?? 1)) return `a period must last ${this.o.minPeriodSec} s at least`;
     if (record.placements.length !== record.descriptor.n) return 'a placement for every piece is needed';
     for (const s of slots) {
       const payee = s.role === 'host' ? record.placements.find((p) => p.piece === s.piece)?.payee : t.auditors.find((a) => a === s.payee);
@@ -212,6 +221,13 @@ export class EndowmentAuditor implements Cosigner {
       const bad = checkSlotProofs(t, s.period, s.payee, s.proofs);
       if (bad) return `period ${s.period}: ${bad}`;
     }
+    for (const p of record.placements) if (!(await this.fine(p.url))) return `no address of a storage host: ${p.url}`;
+    // Is there any money? Signed by the mint, and not all of it spent (else whoever sends records has this auditor work for nothing).
+    const proofs = slots.flatMap((s) => s.proofs);
+    const { invalid } = await verifyMintSignatures(proofs, (id) => this.o.wallet.getKeyset(id), { require: true });
+    if (invalid.length || !proofs.length) return 'missing or invalid DLEQ (not signed by the mint)';
+    const left = (await this.o.wallet.checkProofsStates(proofs)).filter((s) => s.state === 'UNSPENT').length;
+    if (!left) return 'these payments are all spent';
     const h = this.held.get(t.id);
     if (h && JSON.stringify(h.record.terms) !== JSON.stringify(t)) return 'different terms for the same endowment';
     const held: Held = h ?? { record, slots: [], lastCheck: {}, unreachable: {}, approved: [], signed: [] };
@@ -304,9 +320,9 @@ export class EndowmentAuditor implements Cosigner {
       this.o.ledger?.record(cur.payee, old === 'ok');
       if (old === 'ok') return { refused: 'the host passed my own check' };
       if (old === 'unreachable' && !this.silentLongEnough(h, p.piece)) return { refused: 'the host has not been silent for long enough' };
-      if (!p.toUrl) return { refused: 'no new host named' };
+      if (!p.toUrl || !(await this.fine(p.toUrl))) return { refused: 'no new host named' };
       if (h.record.placements.some((x) => x.url === p.toUrl)) return { refused: 'the new host already holds a piece of this video' };
-      const info = (await fetch(`${p.toUrl}/storage/info`).then((r) => r.json(), () => undefined)) as { endowKey?: string } | undefined;
+      const info = (await fetch(`${p.toUrl}/storage/info`, { signal: AbortSignal.timeout(15_000), redirect: 'error' }).then((r) => jsonAtMost(r), () => undefined)) as { endowKey?: string } | undefined;
       if (info?.endowKey !== p.to) return { refused: 'the new host does not own the key named' };
       if ((await this.ownCheck(p.toUrl, h, p.piece)) !== 'ok') return { refused: 'the new host does not hold the piece' };
       h.approved.push(move); // (the placement changes once the mint has moved a payment: others may refuse)
@@ -412,11 +428,11 @@ export class EndowmentAuditor implements Cosigner {
     const net = due.length ? Math.min(...due.map((s) => afterSwaps(sum(s.proofs), fee, 2))) : Infinity;
     for (const url of candidates) {
       if (h.record.placements.some((x) => x.url === url)) continue;
-      const info = (await fetch(`${url}/storage/info`).then((r) => r.json(), () => undefined)) as { endowKey?: string; mint?: string; unit?: string } | undefined;
+      const info = (await fetch(`${url}/storage/info`, { signal: AbortSignal.timeout(15_000) }).then((r) => jsonAtMost(r), () => undefined)) as { endowKey?: string; mint?: string; unit?: string } | undefined;
       if (!info?.endowKey || info.mint !== t.mint || info.unit !== t.unit) continue;
-      const put = await fetch(`${url}/storage/${d.pieces[piece]!.sha256}`, { method: 'PUT', body: shard as unknown as BodyInit }).catch(() => undefined);
+      const put = await fetch(`${url}/storage/${d.pieces[piece]!.sha256}`, { method: 'PUT', body: shard as unknown as BodyInit, signal: AbortSignal.timeout(transferMs(shard.length)) }).catch(() => undefined);
       if (!put?.ok) continue;
-      const c = (await put.json()) as { root: string; price: number; periodSec: number };
+      const c = await jsonAtMost<{ root: string; price: number; periodSec: number }>(put);
       if (c.root !== d.pieces[piece]!.root) continue;
       const need = Math.ceil((c.price * t.periodSec) / c.periodSec);
       if (need > net) {
@@ -446,7 +462,7 @@ export class EndowmentAuditor implements Cosigner {
       if (due.length && !moved.length) return undefined;
       if (moved.length) {
         const r = await fetch(`${url}/storage/${d.pieces[piece]!.sha256}/endow`, { method: 'POST', body: JSON.stringify({ terms: t, slots: moved }) }).catch(() => undefined);
-        if (!r?.ok) this.log(`${url} did not take the moved payments (${r?.status} ${await r?.text()}); it can still fetch them from the mint`);
+        if (!r?.ok) this.log(`${url} did not take the moved payments (${r?.status} ${r && (await said(r))}); it can still fetch them from the mint`);
       }
       if (cur.payee === from) {
         // Nothing was left to move: record the new host ourselves.
@@ -486,7 +502,7 @@ export const httpCosigner = (url: string, pubkey: string): Cosigner => ({
   pubkey,
   review: async (p) => {
     const r = await fetch(`${url}/auditor/review`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(p) });
-    return (await r.json()) as { signature: string } | { refused: string };
+    return await jsonAtMost<{ signature: string } | { refused: string }>(r);
   },
 });
 
@@ -507,6 +523,8 @@ export interface AuditorServerOptions {
   /** Storage hosts to repair onto (e.g. from storage offers on the relays). */
   candidates?: () => Promise<string[]>;
   tickMs?: number;
+  /** Hosts on this computer or its network are asked too, and short periods taken (a demo, tests). Default: when the mint is on this network itself. */
+  local?: boolean;
   log?: (m: string) => void;
 }
 
@@ -516,12 +534,15 @@ export async function startAuditor(o: AuditorServerOptions) {
   await mkdir(o.dir, { recursive: true, mode: 0o700 });
   const wallet = new Wallet(o.mintUrl, { unit: o.unit ?? 'sat' });
   await wallet.loadMint();
+  const local = o.local ?? saysPrivate(o.mintUrl);
   const file = join(o.dir, 'auditor.json');
   const ledgerFile = join(o.dir, 'hosts.json');
   const ledger = HostLedger.from(await readFile(ledgerFile, 'utf8').catch(() => null));
   const earnedFile = join(o.dir, 'earned.json');
   const auditor = await EndowmentAuditor.load({
     sk: o.sk, wallet, ledger, log,
+    mayAsk: (url) => mayAsk(url, local),
+    minPeriodSec: local ? 1 : 3600,
     store: { load: () => readFile(file, 'utf8').catch(() => null), save: (d) => writeWhole(file, d) },
     // A real auditor would keep these in its wallet; the demo keeps them in a file.
     deposit: async (ps) => {
@@ -621,7 +642,7 @@ export async function planEndowment(o: Omit<EndowOptions, 'funder'>): Promise<{ 
   const fee = o.wallet.getKeyset().fee;
   const infos = await Promise.all(
     o.pieces.map(async (p) => {
-      const info = (await fetch(`${p.host}/storage/info`).then((r) => r.json())) as { endowKey?: string };
+      const info = (await fetch(`${p.host}/storage/info`).then((r) => jsonAtMost(r))) as { endowKey?: string };
       if (!info.endowKey) throw new Error(`${p.host} does not take endowments`);
       return { ...p, payee: info.endowKey };
     }),
@@ -661,12 +682,12 @@ export async function endowBackup(o: EndowOptions, plan?: Awaited<ReturnType<typ
   for (const pl of record.placements) {
     const mine = slots.filter((s) => s.role === 'host' && s.piece === pl.piece);
     const r = await fetch(`${pl.url}/storage/${o.descriptor.pieces[pl.piece]!.sha256}/endow`, { method: 'POST', body: JSON.stringify({ terms, slots: mine.map((s) => ({ period: s.period, proofs: serializeProofs(s.proofs) })) }) });
-    if (!r.ok) refused.push(`${pl.url}: ${r.status} ${await r.text()}`);
+    if (!r.ok) refused.push(`${pl.url}: ${r.status} ${await said(r)}`);
   }
   for (const a of o.auditors) {
     if (!a.url) continue;
     const r = await fetch(`${a.url}/auditor/endowment`, { method: 'PUT', body: JSON.stringify({ record, box: sealSlots(slots, a.pubkey) }) });
-    if (!r.ok) refused.push(`${a.url}: ${r.status} ${await r.text()}`);
+    if (!r.ok) refused.push(`${a.url}: ${r.status} ${await said(r)}`);
   }
   return { terms, slots, record, budget: b, refused };
 }

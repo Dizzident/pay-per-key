@@ -93,13 +93,13 @@ describe('fee-amortised locked payments (needs a local test mint)', { skip: mint
   });
 
   it('rejects a proof locked to someone else', async () => {
-    const res = await buy(token(await lockWith(new P2PKBuilder().addLockPubkey(newSecpKey().pk).toOptions())));
+    const res = await buy(token(await lockWith(new P2PKBuilder().addLockPubkey(newSecpKey().pk).lockUntil(now() + 7200).addRefundPubkey(newSecpKey().pk).toOptions())));
     assert.equal(res.status, 400);
     assert.match(await res.text(), /not locked to this creator/);
   });
 
   it('rejects a lock that another key could also spend', async () => {
-    const res = await buy(token(await lockWith(new P2PKBuilder().addLockPubkey([creatorLock.pk, newSecpKey().pk]).toOptions())));
+    const res = await buy(token(await lockWith(new P2PKBuilder().addLockPubkey([creatorLock.pk, newSecpKey().pk]).lockUntil(now() + 7200).addRefundPubkey(newSecpKey().pk).toOptions())));
     assert.equal(res.status, 400);
     assert.match(await res.text(), /other spenders/);
   });

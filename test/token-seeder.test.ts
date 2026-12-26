@@ -197,7 +197,7 @@ describe('token-paid seeders (needs the test mint)', { skip: !up && `no mint at 
     }
 
     // A double spend: the same token in two requests at once. The mint lets one redemption through.
-    const both = await Promise.all([pay(url, good), pay(url, good)]);
+    const both = await Promise.all([pay(url, good), pay(segUrl(1), good)]);
     assert.deepEqual(both.map((r) => r.status).sort(), [200, 400], `statuses: ${both.map((r) => r.status)}`);
     for (const r of both) await r.arrayBuffer();
     // A replay of a token already redeemed.

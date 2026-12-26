@@ -3,7 +3,6 @@ import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import {
   P2PKBuilder,
   getEncodedToken,
-  parseP2PKSecret,
   verifyMintSignatures,
   type P2PKOptions,
   type Proof,
@@ -89,22 +88,85 @@ export function spendFromPurse(purse: PrepaidPurse, price: number): string | und
   return getEncodedToken({ mint: purse.mintUrl, unit: purse.unit, proofs: [proof!] });
 }
 
+/** The longest a locked payment may be locked for: our record of it is kept as long. */
+export const MAX_LOCK_SECONDS = 31 * 86_400;
+
+/** The lock of a locked payment. */
+export interface PlainLock {
+  /** The key it is locked to, and those that must sign with it. */
+  data: string;
+  others: string[];
+  locktime: number;
+}
+/** A compressed key that is a point on the curve, written as the mint compares it. */
+const isPoint = (k: unknown): k is string => {
+  if (typeof k !== 'string' || !/^0[23][0-9a-f]{64}$/.test(k)) return false;
+  try {
+    return !!secp256k1.Point.fromHex(k);
+  } catch {
+    return false;
+  }
+};
+
 /**
- * Are this lock's tags ones we can redeem with others, in one swap, and read
- * as the mint does? Each of the known ones once at most, and no SIG_ALL: the
- * mint takes a SIG_ALL proof only with others of the very same lock, so one
- * would hold up every payment redeemed with it until their senders could take
- * them back (review 55, H3).
+ * Read a payment's lock, or say why it is not one we take. Only the shape
+ * that prepayLocked and prepayAgent make: a payment is accepted without
+ * asking the mint, so whatever the mint would make something else of, or
+ * refuse for good, would be a key for nothing, and its sender could have the
+ * money back after the locktime (review 55 H3, and the review after it). So:
+ * the known fields and tags, each once, valid and different keys, all of them
+ * signing, one refund key, and no SIG_ALL (the mint takes that only with
+ * others of the very same lock). Other wallets' valid but different locks are
+ * turned away: they can pay with a token that is redeemed at once.
  */
-export function plainLock(tags: string[][] | undefined): string | undefined {
-  if (tags === undefined) return undefined;
-  if (!Array.isArray(tags) || !tags.every((t) => Array.isArray(t) && t.every((x) => typeof x === 'string'))) return 'malformed lock';
-  const names = tags.map((t) => t[0]!);
-  if (new Set(names).size !== names.length || names.some((n) => !['pubkeys', 'n_sigs', 'locktime', 'refund', 'n_sigs_refund', 'sigflag'].includes(n))) return 'lock with tags this service does not know';
-  const value = (name: string) => tags.find((t) => t[0] === name)?.[1];
-  if ((value('sigflag') ?? 'SIG_INPUTS') !== 'SIG_INPUTS') return 'lock must be SIG_INPUTS';
-  if (!/^[1-9]\d{0,11}$/.test(value('locktime') ?? '1')) return 'malformed locktime';
-  return undefined;
+export function readLock(secret: string): PlainLock | string {
+  let kind: unknown, d: { nonce?: unknown; data?: unknown; tags?: unknown };
+  try {
+    const x = JSON.parse(secret) as [unknown, typeof d];
+    if (!Array.isArray(x) || x.length !== 2) return 'not a P2PK proof';
+    [kind, d] = x;
+    // (Written in just one way: a field named twice, say, is not read one way here and another at the mint.)
+    if (kind !== 'P2PK' || !d || typeof d !== 'object') return 'not a P2PK proof';
+    if (JSON.stringify(x) !== secret) return 'malformed lock';
+  } catch {
+    return 'not a P2PK proof';
+  }
+  if (Object.keys(d).sort().join() !== 'data,nonce,tags' || typeof d.nonce !== 'string' || !/^[0-9a-f]{64}$/.test(d.nonce)) return 'malformed lock';
+  if (!Array.isArray(d.tags) || !d.tags.every((t) => Array.isArray(t) && t.length >= 2 && t.every((x) => typeof x === 'string'))) return 'malformed lock';
+  const tags = new Map((d.tags as string[][]).map((t) => [t[0]!, t.slice(1)]));
+  if (tags.size !== d.tags.length || [...tags.keys()].some((n) => !['pubkeys', 'n_sigs', 'locktime', 'refund', 'n_sigs_refund', 'sigflag'].includes(n))) return 'lock with tags this service does not know';
+  const one = (name: string, otherwise: string) => (tags.has(name) ? (tags.get(name)!.length === 1 ? tags.get(name)![0]! : undefined) : otherwise);
+  if (one('sigflag', 'SIG_INPUTS') !== 'SIG_INPUTS') return 'lock must be SIG_INPUTS';
+  // A locktime is required: the record of used secrets expires after it, so without one an
+  // old, redeemed proof would be accepted again once its record is pruned.
+  if (!tags.has('locktime')) return 'no refund locktime: pay online instead';
+  const locktime = one('locktime', '');
+  if (!locktime || !/^[1-9]\d{0,11}$/.test(locktime)) return 'malformed locktime';
+  if (Number(locktime) > Date.now() / 1000 + MAX_LOCK_SECONDS) return 'refund locktime too far ahead';
+  const [others, refund] = [tags.get('pubkeys') ?? [], tags.get('refund') ?? []];
+  const keys = [d.data, ...others];
+  if (!keys.every(isPoint) || new Set(keys.map((k) => (k as string).slice(2))).size !== keys.length) return 'malformed lock';
+  if (one('n_sigs', '1') !== String(keys.length)) return 'lock admits other spenders';
+  if (refund.length !== 1 || !isPoint(refund[0]) || one('n_sigs_refund', '1') !== '1') return 'malformed refund';
+  return { data: d.data as string, others, locktime: Number(locktime) };
+}
+
+/** When a locked proof can be taken back by its sender (Unix seconds); 0 if it says nothing of that. */
+export function lockExpiry(secret: string): number {
+  try {
+    const t = Number((JSON.parse(secret) as [string, { tags?: string[][] }])[1].tags?.find((x) => x[0] === 'locktime')?.[1]);
+    return Number.isFinite(t) && t > 0 ? t : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** What the sender added to a proof besides the ecash itself: not ours to hand on (the mint refuses a witness that is too long). */
+export function dropWitness(proofs: Proof[]): void {
+  for (const p of proofs as { witness?: unknown; p2pk_e?: unknown }[]) {
+    delete p.witness;
+    delete p.p2pk_e;
+  }
 }
 
 export type LockedCheck = { ok: true; amount: number } | { ok: false; reason: string };
@@ -117,30 +179,22 @@ export async function acceptLockedProofs(
 ): Promise<LockedCheck> {
   const now = Math.floor(Date.now() / 1000);
   const inThis = new Set<string>();
+  dropWitness(proofs);
   for (const p of proofs) {
     // Twice in one payment would count twice here; the mint would only take it once.
     if (opts.seen.has(p.secret) || inThis.has(p.secret)) return { ok: false, reason: 'proof already presented' };
     inThis.add(p.secret);
-    let kind: string, data: { data: string; tags?: string[][] };
-    try {
-      [kind, data] = parseP2PKSecret(p.secret) as [string, { data: string; tags?: string[][] }];
-    } catch {
-      return { ok: false, reason: 'not a P2PK proof' };
-    }
-    if (kind !== 'P2PK' || data.data !== opts.creatorPubkey) return { ok: false, reason: 'not locked to this creator' };
-    const odd = plainLock(data.tags);
-    if (odd) return { ok: false, reason: odd };
-    const tag = (name: string) => data.tags?.find((t) => t[0] === name)?.slice(1);
+    const lock = readLock(p.secret);
+    if (typeof lock === 'string') return { ok: false, reason: lock };
+    if (lock.data !== opts.creatorPubkey) return { ok: false, reason: 'not locked to this creator' };
     // Extra spending keys would let someone else redeem it before us.
-    if (tag('pubkeys')?.length || (tag('n_sigs') && tag('n_sigs')![0] !== '1')) return { ok: false, reason: 'lock admits other spenders' };
-    // A locktime is required: the record of used secrets expires after it, so without one an
-    // old, redeemed proof would be accepted again once its record is pruned.
-    const locktime = tag('locktime');
-    if (!locktime) return { ok: false, reason: 'no refund locktime: pay online instead' };
-    if (!(Number(locktime[0]) >= now + opts.minLockSeconds)) return { ok: false, reason: 'refund locktime too soon' };
+    if (lock.others.length) return { ok: false, reason: 'lock admits other spenders' };
+    if (!(lock.locktime >= now + opts.minLockSeconds)) return { ok: false, reason: 'refund locktime too soon' };
   }
   const { invalid } = await verifyMintSignatures(proofs, (id) => wallet.getKeyset(id), { require: true });
   if (invalid.length) return { ok: false, reason: 'missing or invalid DLEQ (not signed by the mint)' };
+  // Again, now that nothing is waited for before it is on record: the same proof may have been shown meanwhile.
+  if (proofs.some((p) => opts.seen.has(p.secret))) return { ok: false, reason: 'proof already presented' };
   for (const p of proofs) opts.seen.add(p.secret);
   return { ok: true, amount: proofs.reduce((s, p) => s + p.amount.toNumber(), 0) };
 }

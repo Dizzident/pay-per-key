@@ -1,7 +1,7 @@
 import { mayAsk, plainAddress, saysPrivate } from './address.ts';
 import { NO_CAPACITY, startCapacity, type NotTaken } from './capacity.ts';
 import { createServer, type Server } from 'node:http';
-import { mkdir, readFile, rm, writeFile, appendFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rm, writeFile, appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setMaxListeners } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -233,6 +233,17 @@ export async function startSeeder(o: SeederOptions) {
     log(`${o.name}: recovered ${recovered.reduce((t, p) => t + p.amount.toNumber(), 0)} ${unit} of earnings the mint had paid but we had not saved`);
   }
   let collecting: Promise<unknown> = Promise.resolve();
+  /** Earnings whose answer from the mint was lost: asked for again now and then, not only at the next start. */
+  const askAgain = () =>
+    (collecting = collecting
+      .then(async () => {
+        const found = await dw.askAgain(collector, new Set());
+        if (!found.length) return;
+        await vw.add(found);
+        dw.markSaved();
+        log(`${o.name}: recovered ${found.reduce((t, p) => t + p.amount.toNumber(), 0)} ${unit} of earnings whose answer from the mint was lost`);
+      })
+      .catch(() => undefined));
   const receiver = startChannelReceiver({
     db,
     wallet: collector,
@@ -315,6 +326,8 @@ export async function startSeeder(o: SeederOptions) {
    */
   const bought = new Map<string, { sha: string; left: number; until: number }>();
   const tokenHash = (token: string) => sha256(new TextEncoder().encode(token));
+  /** Tokens being redeemed now: the same one sent again meanwhile (its first request broke off) waits for the outcome. */
+  const redeeming = new Map<string, Promise<unknown>>();
   const repeatOf = (token: string, sha: string) => {
     const b = bought.get(tokenHash(token));
     if (!b || b.sha !== sha || b.left < 1 || Date.now() > b.until) return false;
@@ -874,6 +887,7 @@ export async function startSeeder(o: SeederOptions) {
     : () => undefined;
 
   async function tick() {
+    if (dw.unsure()) void askAgain();
     await storage?.tick();
     void announceStorage();
     if (repriceForDemand()) for (const v of seeded.values()) await publishOffer(v, now() + ttl).catch(() => undefined);
@@ -893,6 +907,28 @@ export async function startSeeder(o: SeederOptions) {
     demandBook.prune();
     for (const [sha, w] of wantSources) if (Date.now() - w.at > windowMs) wantSources.delete(sha);
   }
+  /**
+   * Files of videos held in an earlier run: those paid for ahead are taken up
+   * again from here (seed()); of the others nothing knows any more. Only
+   * files with a name such as this program gives them, and only before
+   * anything new is written.
+   */
+  async function sweep() {
+    const keep = new Set<string>();
+    for (const { manifest } of capacity.videos()) {
+      keep.add(manifest);
+      try {
+        const m = JSON.parse(await readFile(join(o.dir, manifest), 'utf8')) as SignedManifest;
+        const ok = verifyManifest(m);
+        if (ok.ok) for (let l = 0; l < levelCount(ok.manifest); l++) ok.manifest.segments.forEach((_, i) => keep.add(segmentAt(ok.manifest, l, i)!.cipherSha256));
+      } catch {
+        // not here yet, or a stream (its segments are fetched anew: the old ones are over)
+      }
+    }
+    for (const f of await readdir(o.dir, { withFileTypes: true })) if (f.isFile() && /^[0-9a-f]{64}$/.test(f.name) && !keep.has(f.name)) await rm(join(o.dir, f.name), { force: true });
+  }
+  await sweep().catch((e: Error) => log(`${o.name}: old files could not be removed: ${e.message}`));
+
   const timer = setInterval(work.job('housekeeping', tick), o.checkMs ?? 5_000);
   timer.unref();
 
@@ -949,6 +985,7 @@ export async function startSeeder(o: SeederOptions) {
         const header = req.headers['x-ppk-channel'];
         const cashu = req.headers['x-cashu'];
         const token = typeof header !== 'string' && typeof cashu === 'string' && cashu ? cashu : undefined;
+        if (token) await redeeming.get(tokenHash(token));
         // Paid for already, its answer lost: owed, busy or not (it counts against the capacity all the same).
         const repeat = !!token && repeatOf(token, sha);
         if ((typeof header === 'string' || token) && overCapacity() && !repeat) {
@@ -971,10 +1008,12 @@ export async function startSeeder(o: SeederOptions) {
         let retry = repeat;
         if (repeat) stats.repeats++;
         else if (token) {
-          const took = await takeToken(token);
+          const h = tokenHash(token);
+          const taking = takeToken(token).then((took) => ('error' in took || remember(token, sha), took));
+          if (!redeeming.has(h)) redeeming.set(h, taking.catch(() => undefined).finally(() => redeeming.delete(h)));
+          const took = await taking;
           if ('error' in took) return send(400, took.error);
           charge = took.charge;
-          remember(token, sha);
         } else {
           let paid = await receiver.pay(header as string, path, sha, charge);
           if (paid.error?.startsWith('balance must cover') && Date.now() < previous.until && previous.price < price) {

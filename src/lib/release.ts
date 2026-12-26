@@ -19,10 +19,11 @@
  *
  * Isomorphic: used by the agent (Node) and the player (browser).
  */
+import { textAtMost } from './read-limit.ts';
 import { split, combine } from 'shamir-secret-sharing';
-import { P2PKBuilder, getEncodedToken, parseP2PKSecret, verifyMintSignatures, type Proof, type Wallet } from '@cashu/cashu-ts';
+import { P2PKBuilder, getEncodedToken, verifyMintSignatures, type Proof, type Wallet } from '@cashu/cashu-ts';
 import { bytesToHex, hexToBytes } from './iso.ts';
-import { lockUntil, newSecpKey, plainLock, type LockingWallet } from './locked.ts';
+import { dropWitness, lockUntil, newSecpKey, readLock, type LockingWallet } from './locked.ts';
 
 export interface ReleaseAgentRef {
   /** Base URL of the agent's HTTP service. */
@@ -195,25 +196,15 @@ export async function checkSharePayment(
   const creatorPart: Proof[] = [];
   const fee: Proof[] = [];
   const inThis = new Set<string>();
+  dropWitness(proofs);
   for (const p of proofs) {
     if (o.seen.has(p.secret) || inThis.has(p.secret)) return { ok: false, reason: 'proof already presented' };
     inThis.add(p.secret);
-    let kind: string, data: { data: string; tags?: string[][] };
-    try {
-      [kind, data] = parseP2PKSecret(p.secret) as [string, { data: string; tags?: string[][] }];
-    } catch {
-      return { ok: false, reason: 'not a P2PK proof' };
-    }
-    if (kind !== 'P2PK') return { ok: false, reason: 'not a P2PK proof' };
-    const odd = plainLock(data.tags);
-    if (odd) return { ok: false, reason: odd };
-    const tag = (name: string) => data.tags?.find((x) => x[0] === name)?.slice(1);
-    const locktime = Number(tag('locktime')?.[0] ?? NaN);
-    if (!(locktime >= now + o.minLockSeconds)) return { ok: false, reason: 'refund locktime missing or too soon' };
-    const others = tag('pubkeys') ?? [];
-    const nSigs = Number(tag('n_sigs')?.[0] ?? 1);
-    if (data.data === o.terms.creatorPubkey && others.length === 1 && others[0] === o.agentPubkey && nSigs === 2) creatorPart.push(p);
-    else if (data.data === o.agentPubkey && others.length === 0 && nSigs === 1) fee.push(p);
+    const lock = readLock(p.secret);
+    if (typeof lock === 'string') return { ok: false, reason: lock };
+    if (!(lock.locktime >= now + o.minLockSeconds)) return { ok: false, reason: 'refund locktime missing or too soon' };
+    if (lock.data === o.terms.creatorPubkey && lock.others.length === 1 && lock.others[0] === o.agentPubkey) creatorPart.push(p);
+    else if (lock.data === o.agentPubkey && lock.others.length === 0) fee.push(p);
     else return { ok: false, reason: 'locked to the wrong keys' };
   }
   const sum = (ps: Proof[]) => ps.reduce((s, p) => s + p.amount.toNumber(), 0);
@@ -221,6 +212,8 @@ export async function checkSharePayment(
   if (sum(fee) < o.fee) return { ok: false, reason: `this agent's fee is ${o.fee} ${o.terms.unit}` };
   const { invalid } = await verifyMintSignatures(proofs, (id) => wallet.getKeyset(id), { require: true });
   if (invalid.length) return { ok: false, reason: 'missing or invalid DLEQ (not signed by the mint)' };
+  // Again, now that nothing is waited for before it is on record: the same proof may have been shown meanwhile.
+  if (proofs.some((p) => o.seen.has(p.secret))) return { ok: false, reason: 'proof already presented' };
   for (const p of proofs) o.seen.add(p.secret);
   return { ok: true, creatorPart, fee };
 }
@@ -272,7 +265,7 @@ export async function buyKeyFromAgents(b: ReleaseBuyer, index: number, verify: (
     let share: string | undefined;
     try {
       const res = await f(`${agent.url}/release/${b.author}/${t.contentId}/share/${index}`, { headers: { 'X-Cashu': token } });
-      if (res.ok) share = (await res.text()).trim();
+      if (res.ok) share = (await textAtMost(res, 4096)).trim();
       else b.bad.add(agent.pubkey);
     } catch {
       b.bad.add(agent.pubkey);

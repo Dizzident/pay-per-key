@@ -15,7 +15,9 @@
  * What no check can show: that two hosts are two people, or that a host that
  * passes will give a piece back (docs/BACKUPS.md).
  */
+import { said } from '../lib/read-limit.ts';
 import { createHash } from 'node:crypto';
+import { readAtMost } from '../lib/read-limit.ts';
 import { decode, encode } from '../lib/erasure.ts';
 import { maskPiece, newBackupSecret, newSalt, openRecord, padme, pieceKey, recordName, sealRecord } from '../lib/piece-keys.ts';
 import { CHUNK, chunkCount, merkleRoot, randomIndices, verifyProof, type ChunkProof } from '../lib/merkle.ts';
@@ -181,7 +183,7 @@ export function unbundle(data: Uint8Array, refs: BlobRef[]): Map<string, Uint8Ar
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 /** The longest a host may take over a piece: half a minute, and 50 KB/s. */
-const transferMs = (bytes: number) => 30_000 + Math.ceil(bytes / 50);
+export const transferMs = (bytes: number) => 30_000 + Math.ceil(bytes / 50);
 
 /** A response's body, given up as soon as it is longer than it may be. */
 const originOf = (url: string) => {
@@ -202,16 +204,7 @@ export async function hostIs(url: string, pubkey: string): Promise<boolean> {
   }
 }
 
-export async function readAtMost(res: Response, max: number): Promise<Uint8Array | undefined> {
-  const parts: Uint8Array[] = [];
-  let size = 0;
-  for await (const part of res.body ?? []) {
-    size += part.length;
-    if (size > max) return undefined; // (leaving the loop cancels the rest)
-    parts.push(part);
-  }
-  return new Uint8Array(Buffer.concat(parts));
-}
+export { readAtMost };
 
 /** A whole piece from a host, if its bytes are the ones named. */
 export async function fetchPiece(host: string, sha: string, size = 512 * 1024 * 1024): Promise<Uint8Array | undefined> {
@@ -656,7 +649,7 @@ export class BackupAgent {
     }
     try {
       const { res } = await this.o.payer.buy(p.host, `${p.host}/storage/${this.s.descriptor.pieces[p.index]!.sha256}/pay`, p.price, { capacity: p.price * 24, lifetime: 86_400 });
-      if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+      if (!res.ok) throw new Error(`${res.status} ${await said(res)}`);
       p.periodsPaid++;
       this.s.spent += p.price;
       return true;

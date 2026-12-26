@@ -6,7 +6,8 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateSecretKey } from 'nostr-tools/pure';
@@ -31,7 +32,7 @@ import {
 } from '../src/tube/identity.ts';
 import { KIND, RelayPool, parseVideo, pubkeyOf, sign, tagValue, videoEvent, type NostrEvent } from '../src/tube/nostr.ts';
 import { startRelay } from '../src/tube/relay.ts';
-import { identityOf, keyServerUrl, loadOrCreateCreator, publishProfile, recoveryFile, rotateCreator } from '../src/tube/publish.ts';
+import { creatorDir, identityOf, keyServerUrl, loadOrCreateCreator, publishProfile, recoveryFile, rotateCreator } from '../src/tube/publish.ts';
 import { relayWritePolicy, type SitePolicy } from '../src/tube/site.ts';
 
 const newSk = () => bytesToHex(generateSecretKey());
@@ -133,9 +134,13 @@ test('creators: one secret and a cold recovery key at creation; rotation re-anno
   policy.creators.allow = [A];
 
   await publishProfile(c, pool, ['http://mirror'], undefined, { mints: ['http://127.0.0.1:3338', 'http://127.0.0.1:3339'] });
+  // Its own video, as it is in its folder.
+  const made = JSON.stringify({ manifest: { title: 'Mandelbrot' } });
+  await mkdir(join(creatorDir(root, c.slug), 'public', 'd1'), { recursive: true });
+  await writeFile(join(creatorDir(root, c.slug), 'public', 'd1', 'manifest.json'), made);
   const video = (sk: string, d: string, title: string, keyServer = keyServerUrl(c)) =>
     sign(
-      videoEvent({ contentId: d, title, summary: '', hashtags: [], duration: 8, manifestSha256: 'ab'.repeat(32), manifestUrls: ['http://mirror/x.json'], thumbnailUrls: [], dim: '640x360', price: { amount: 1, unit: 'sat', perSeconds: 4 }, keyServer, mint: 'http://127.0.0.1:3338' }),
+      videoEvent({ contentId: d, title, summary: '', hashtags: [], duration: 8, manifestSha256: createHash('sha256').update(made).digest('hex'), manifestUrls: ['http://mirror/x.json'], thumbnailUrls: [], dim: '640x360', price: { amount: 1, unit: 'sat', perSeconds: 4 }, keyServer, mint: 'http://127.0.0.1:3338' }),
       sk,
     );
   for (const r of (await pool.publish(at(video(c.nostrSk, 'd1', 'Mandelbrot'), Math.floor(Date.now() / 1000) - 60, c.nostrSk))).values()) assert.ok(r.ok, r.message);

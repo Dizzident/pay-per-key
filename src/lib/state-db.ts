@@ -366,6 +366,8 @@ export function deterministicWallet(db: StateDb) {
   const lost = db.table<{ keysetId: string; start: number; count: number; at: number }>('counter-lost');
   /** Of those, the ones whose proofs are about to be saved. */
   const settled = new Set<string>();
+  /** When each of them is asked for again. */
+  const asked = new Map<string, { times: number; next: number }>();
   const counterSource: CounterSource = {
     // Each reservation is on disk before the wallet sends the outputs to the mint.
     reserve: async (keysetId: string, n: number): Promise<CounterRange> => {
@@ -441,6 +443,27 @@ export function deterministicWallet(db: StateDb) {
       const states = await wallet.checkProofsStates(fresh);
       return fresh.filter((_, i) => states[i]?.state === 'UNSPENT');
     },
+    /**
+     * Ask the mint for the outputs of swaps whose answers were lost, each
+     * again after a growing pause (or `all` now). The proofs found are to be
+     * stored and markSaved. Like any use of this wallet, one at a time.
+     */
+    async askAgain(wallet: Wallet, have: Set<string>, all = false): Promise<Proof[]> {
+      const found: Proof[] = [];
+      for (const [k, h] of lost.all()) {
+        const t = asked.get(k) ?? { times: 0, next: 0 };
+        if (settled.has(k) || (!all && Date.now() < t.next)) continue;
+        asked.set(k, { times: t.times + 1, next: Date.now() + Math.min(15_000 * 2 ** t.times, 3_600_000) });
+        const got = await this.recoverRange(wallet, have, h.keysetId, h.start, h.count).catch(() => undefined);
+        if (!got) continue; // (no answer: it stays on record)
+        found.push(...got);
+        if (got.length) settled.add(k);
+        else if (Date.now() - h.at > 86_400_000) (lost.delete(k), asked.delete(k)); // the mint never signed them, or they are ours already
+      }
+      return found;
+    },
+    /** Swaps whose outcome is not known yet. */
+    unsure: () => lost.size(),
     /** The next counter per keyset now (record it before an operation whose outputs may need restoring later). */
     counters: (): Record<string, number> => Object.fromEntries(next.all()),
     /**
@@ -451,16 +474,19 @@ export function deterministicWallet(db: StateDb) {
     async recover(wallet: Wallet, have: Set<string>, since?: Record<string, number>): Promise<Proof[]> {
       const found: Proof[] = [];
       if (!since) {
-        for (const [k, h] of lost.all()) {
-          const got = await this.recoverRange(wallet, have, h.keysetId, h.start, h.count);
-          found.push(...got);
-          if (got.length) settled.add(k);
-          else if (Date.now() - h.at > 86_400_000) lost.delete(k); // the mint never signed them, or they are ours already
-        }
-        have = new Set([...have, ...found.map((p) => p.secret)]);
+        // What the last run left unsaved goes on record as lost first: should the mint not answer now, saving later outputs does not pass over it.
+        db.atomic(() => {
+          for (const [keysetId, n] of next.all()) {
+            const from = saved.get(keysetId) ?? 0;
+            if (n <= from) continue;
+            lost.put(`${keysetId}:${from}`, { keysetId, start: from, count: n - from, at: Date.now() });
+            saved.put(keysetId, n);
+          }
+        });
+        return this.askAgain(wallet, have, true);
       }
       for (const [keysetId, n] of next.all()) {
-        const from = since ? (since[keysetId] ?? 0) : (saved.get(keysetId) ?? 0);
+        const from = since[keysetId] ?? 0;
         if (n <= from) continue;
         const { proofs } = await wallet.restore(from, n - from, { keysetId });
         const fresh = proofs.filter((p) => !have.has(p.secret));

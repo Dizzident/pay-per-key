@@ -8,6 +8,7 @@
  * it a running total, updated once per epoch (an hour by default), not which
  * video or when (keyserver.ts, referralEpochSec).
  */
+import { jsonAtMost } from '../lib/read-limit.ts';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { generateSecretKey } from 'nostr-tools/pure';
@@ -65,7 +66,7 @@ export async function claimCommission(c: Curator, keyServers: string[], wallet: 
       const url = `${ks.replace(/\/$/, '')}/referrals/claim`;
       const auth = sign({ kind: 27235, content: '', tags: [['u', url], ['method', 'POST'], ['payout', secpPublicKey(c.payoutSk)]] }, c.nostrSk);
       const res = await fetch(url, { method: 'POST', headers: { Authorization: `Nostr ${Buffer.from(JSON.stringify(auth)).toString('base64')}` } });
-      const r = (await res.json()) as { paid?: number; token?: string; owedMsat?: number; error?: string };
+      const r = await jsonAtMost<{ paid?: number; token?: string; owedMsat?: number; error?: string }>(res);
       if (r.error) throw new Error(r.error);
       owedMsat += r.owedMsat ?? 0;
       if (r.token) received += await wallet.receive(r.token, c.payoutSk);

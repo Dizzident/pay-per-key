@@ -21,7 +21,7 @@ import { mineSliced } from '../lib/pow.ts';
 import { checkOwnTicket, ownTicket, packTickets, ticketHeader, ticketPublic, ticketSecret, unpackTickets, type Ticket } from '../lib/tickets.ts';
 import type { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { authHeader } from '../lib/http-auth.ts';
-import { defaultGateway, fetchGatewayPins, pinScope, pinsFromTags, type OhttpClient, type PinnedKey } from '../lib/ohttp.ts';
+import { defaultGateway, fetchGatewayPins, pinScope, pinTags, pinsFromTags, type OhttpClient, type PinnedKey } from '../lib/ohttp.ts';
 import { powFor } from '../web/tube/pow-client.ts';
 import { mayAsk, plainAddress, saysPrivate } from './address.ts';
 import { readAtMost } from './backup.ts';
@@ -120,13 +120,13 @@ export async function ownVideos(creatorDir: string, sources: string[]): Promise<
   return out;
 }
 
-/** The live streams in a creator's folder: those on air, and for an hour after, to settle their count. */
+/** The live streams in a creator's folder: those on air, and the ended ones of a month, for the agent to settle those it has not (it may have been off as they ended). */
 export async function ownStreams(creatorDir: string, sources: string[]): Promise<RetainedVideo[]> {
   const out: RetainedVideo[] = [];
   for (const id of await readdir(join(creatorDir, 'public')).catch(() => [] as string[])) {
     const dir = join(creatorDir, 'public', id);
     const at = (await stat(join(dir, 'live.json')).catch(() => undefined))?.mtimeMs ?? 0;
-    if (at < Date.now() - 3_600_000) continue; // (written at each segment)
+    if (at < Date.now() - 30 * 86_400_000) continue; // (written at each segment)
     try {
       const raw = await readFile(join(dir, 'start.json'));
       const w = JSON.parse(await readFile(join(dir, 'live.json'), 'utf8')) as LiveWindow;
@@ -185,7 +185,8 @@ interface Seller {
   /** It said all that was paid for is used: its tickets must show it. */
   saysUsed?: boolean;
   /** Being paid: kept until its receipt is here, or the money is on its way back. */
-  order?: CapacityOrder & { cost: number; tries: number; at: number; row: string };
+  /** `taken`: the mint says its token is spent, so the seeder has it; `next`: when it is sent again; `unwanted`: the seeder was dropped meanwhile. */
+  order?: CapacityOrder & { cost: number; tries: number; at: number; row: string; taken?: boolean; next?: number; unwanted?: boolean };
   /** Orders refused in a row: asked again after ever longer. */
   refused?: number;
   /** Being tested now. */
@@ -217,6 +218,9 @@ interface VideoState {
   /** Sending it failed so many times: tried again after ever longer. */
   refusals?: number;
   sendAt?: number;
+  /** A stream: when it was first seen to be over, and that nothing is left to settle. */
+  overAt?: number;
+  settled?: boolean;
   /** What the records so far add up to. */
   sums?: Sums[];
   /** The chain signed with the creator's earlier key. */
@@ -470,6 +474,7 @@ export async function startRetainerAgent(o: {
 
   /** No longer endorsed, whatever is left of its capacity, and left alone for a while. */
   function drop(id: string, s: Seller, why: string) {
+    if (s.order) s.order.unwanted = true;
     if (s.retained) log(`${s.name ?? id.slice(0, 8)} dropped: ${why}`);
     // One that failed a new video it was asked for is asked for no other until it has served more viewers elsewhere.
     if (s.invited && s.delivered < Math.max(1, policy.minDelivered)) failedNew.put(id, deliveredBy(id), nowSec() + 365 * DAY);
@@ -507,14 +512,23 @@ export async function startRetainerAgent(o: {
     return x.id;
   };
 
-  /** Send an order, or send it again: the seeder takes the money of one id once. */
+  /**
+   * Send an order, or send it again: the seeder takes the money of one id
+   * once. Without an answer five times, or for a day, the money is asked
+   * back. If the seeder has it already, only its receipt is missing: the same
+   * order is then sent for a week, ever more rarely.
+   */
   async function place(s: Seller, id: string, save: () => void) {
     const x = s.order!;
-    x.tries++;
+    if ((x.next ?? 0) > nowSec()) return;
+    const age = nowSec() - x.at;
+    const { cost, tries: _t, at: _a, row: _row, taken: _k, next: _n, unwanted: _u, ...order } = x;
+    // (Not to an address that has not passed the tests; and not for one that was dropped meanwhile: that only wants its money back.)
+    const may = !s.moved && !x.unwanted && (x.taken || age <= DAY);
+    if (may) x.tries++;
+    const tries = x.tries;
     save();
-    const { cost, tries, at, row: _row, ...order } = x;
-    const old = nowSec() - at > DAY;
-    const res = old ? undefined : await post(`${s.url}/capacity`, JSON.stringify(order));
+    const res = may ? await post(`${s.url}/capacity`, JSON.stringify(order)) : undefined;
     if (res?.status === 200) {
       let ev: NostrEvent | undefined;
       try {
@@ -538,14 +552,27 @@ export async function startRetainerAgent(o: {
         return save();
       }
     }
-    if (!old && tries < 5 && (!res || res.status >= 500)) return; // the same order again at the next look
+    const refused = !!res && res.status < 500;
+    if (!refused && !x.unwanted && !x.taken && age <= DAY && (s.moved || tries < 5)) return; // the same order again at the next look
+    if (refused) x.unwanted = true; // (from here on only its money is asked back, should the mint not answer now)
     // Refused, or no receipt: the money back, if it was not taken.
-    log(`${s.name ?? id.slice(0, 8)} sold no capacity (${res ? res.status : 'no answer'})`);
-    giveUp(s, id, 'order');
-    save();
-    const back = await takeBack(x.id);
+    const back = await o.wallet.takeBack(x.token).catch(() => ({ unsure: '' }));
+    if (stopped || s.order !== x) return;
+    const who = s.name ?? id.slice(0, 8);
+    if ('back' in back) {
+      settle(x.row, cost - back.back);
+      log(`${who} sold no capacity (${res ? res.status : 'no answer'}): the money is back`);
+    } else if ('unsure' in back || (!refused && !x.unwanted && age <= 7 * DAY)) {
+      // The mint cannot tell, or the seeder has the money and may still give the receipt.
+      if ('spent' in back) x.taken = true;
+      if (!x.unwanted) x.next = nowSec() + Math.min(6 * 3600, 60 * 2 ** Math.min(10, Math.max(0, tries - 4)));
+      if (age <= 30 * DAY) return save();
+      log(`${who}: ${cost} ${o.wallet.unit} lost`);
+    } else log(`${who} sold no capacity (${res ? res.status : 'no answer'}): ${cost} ${o.wallet.unit} lost`);
+    s.order = undefined;
     s.refused = (s.refused ?? 0) + 1;
-    s.restUntil = nowSec() + (back === 'back' ? Math.min(600 * 2 ** (s.refused - 1), policy.restSec) : policy.restSec);
+    s.restUntil = Math.max(s.restUntil, nowSec() + ('back' in back ? Math.min(600 * 2 ** (s.refused - 1), policy.restSec) : policy.restSec));
+    save();
   }
 
   /** What a key of this video brings in, and so the most a segment may cost. */
@@ -734,6 +761,17 @@ export async function startRetainerAgent(o: {
     const ok = await Promise.all(xs.map((x) => mayAsk(x.url, local)));
     return xs.filter((_, i) => ok[i]);
   }
+  /**
+   * A video whose seeders all ran out unused: until when no other is tested
+   * or paid for it. Each further one waits twice as long, so that offers
+   * under ever new names do not live on a video nobody watches.
+   */
+  function quietUntil(st: VideoState): number {
+    const all = Object.values(st.sellers);
+    const unused = all.filter((s) => s.unused && nowSec() - s.unused < QUIET_DAYS * DAY && !usable(s)).map((s) => s.unused!);
+    const over = unused.length + all.filter(usable).length - policy.maxSeeders;
+    return unused.length && over >= 0 ? Math.max(...unused) + 14 * DAY * 2 ** Math.min(over, 5) : 0;
+  }
   /** Never bought from: its place may go to another. */
   const tried = (s: Seller) => !s.known && !s.order;
   const forget = (contentId: string, st: VideoState, id: string, sec: number) => {
@@ -766,7 +804,7 @@ export async function startRetainerAgent(o: {
         Object.assign(s, { recent: [], nextTest: 0, moved: !!(s.retained || s.order || s.bonus) });
         log(`${s.name ?? x.id.slice(0, 8)} has a new address: tested again`);
       }
-      Object.assign(s, { url: x.url, price: x.price, offerUntil: x.offerUntil, name: x.name, keys: x.keys });
+      Object.assign(s, { url: x.url, price: x.price, offerUntil: x.offerUntil, name: x.name, keys: x.keys ?? (x.url === s.url ? s.keys : undefined) });
     }
     // Places for new ones: held a day at most, freed by a failure, and given at random (first those trusted creators retain).
     for (const [id, s] of Object.entries(st.sellers)) {
@@ -794,6 +832,8 @@ export async function startRetainerAgent(o: {
     await Promise.all(
       Object.entries(st.sellers).map(async ([id, s]) => {
         if (s.busy || Date.now() / 1000 < s.nextTest || nowSec() < s.restUntil || (!s.retained && s.offerUntil <= nowSec())) return;
+        // (Tests are for buying: none are paid for where nothing will be bought for now.)
+        if (!usable(s) && ((s.unused && nowSec() - s.unused < QUIET_DAYS * DAY) || nowSec() < quietUntil(st))) return;
         s.busy = true;
         const t = await test(v, id, s, sk, mostFor(v)).finally(() => (s.busy = undefined));
         if (stopped || st.sellers[id] !== s) return;
@@ -827,7 +867,12 @@ export async function startRetainerAgent(o: {
     const over = !!v.live?.ended;
     await loadPast(v, st);
     await each(async (id, s) => {
-      if (s.moved) return;
+      if (s.moved) {
+        // Nothing signed goes to the new address yet; but its money does not wait for ever.
+        if (s.order) await place(s, id, save);
+        if (s.bonus && s.offerUntil < nowSec() - DAY) await takeBack(giveUp(s, id, 'bonus'));
+        return;
+      }
       if (s.order && over) return void (await takeBack(giveUp(s, id, 'order'))); // (nothing more is to be had for it)
       if (slow.has(id)) return; // it let another video of this round wait already
       const t0 = Date.now();
@@ -847,6 +892,9 @@ export async function startRetainerAgent(o: {
       });
       await record(v, st, sk, true);
       await publishList(v, st, sk);
+      // (For an hour: seeders may still show tickets of the last viewers.)
+      st.overAt ??= nowSec();
+      if (nowSec() - st.overAt > 3600 && !st.sending && !Object.values(st.sellers).some((s) => s.order || s.bonus || (s.loyal?.earned ?? 0) >= 1000) && ![...pending.all()].some(([k]) => k.startsWith(`${contentId}:`))) st.settled = true;
       return save();
     }
 
@@ -879,9 +927,12 @@ export async function startRetainerAgent(o: {
       if (places <= 0 || stopped) break;
       const r = s.retained;
       const enough = !!r && r.left > r.bought / 4 && r.until - nowSec() > 0.1 * (r.until - r.at);
-      places--;
+      // It ran out and no viewer used it: not bought again for long. Its place is free, but on a video nobody watches not at once (`quietUntil`).
+      if (!s.order && !usable(s) && s.unused && nowSec() - s.unused < QUIET_DAYS * DAY) continue;
+      if (!r && !s.order && nowSec() < quietUntil(st)) continue;
+      // (One that has the money, and is silent about the receipt, holds no place either.)
+      if (!s.order?.taken) places--;
       if (s.order || enough || (r && idle(s))) continue;
-      if (s.unused && nowSec() - s.unused < QUIET_DAYS * DAY) continue; // (it ran out and no viewer used it: not bought again for long)
       try {
         const did = slow.has(id) ? 'later' : await buyAhead(v, id, s, sk);
         if (did === 'later' && !usable(s)) places++;
@@ -1077,16 +1128,25 @@ export async function startRetainerAgent(o: {
   }
 
   async function publishList(v: RetainedVideo, st: VideoState, sk: Uint8Array) {
+    // One asked for its work elsewhere has made no offer for this video yet: its keys as its server gives them (as for the creator's mirrors).
+    await Promise.all(Object.values(st.sellers).map(async (s) => {
+      if (v.live?.ended || s.moved || !usable(s) || Object.keys(s.keys ?? {}).length) return;
+      const gateway = defaultGateway(new URL(s.url).origin);
+      const keys = await fetchGatewayPins(gateway).catch(() => undefined);
+      if (keys?.length) s.keys = { [gateway]: keys };
+    }));
     const retained = (v.live?.ended ? [] : Object.entries(st.sellers))
       .filter(([, s]) => !s.moved && s.retained && s.retained.left > 0 && s.retained.until > nowSec())
       .map(([seller, s]) => ({ seller, ...(s.name && { name: s.name }), url: s.url, since: s.retained!.since, receipt: s.retained!.receipt }));
     // (Of a stream it is paid when the stream is over.)
     const bonus = policy.bonusPct > 0 ? { pct: policy.bonusPct, days: v.live ? 0 : policy.bonusDays } : undefined;
-    const now = JSON.stringify(bonus && retained.length ? [retained, bonus] : retained);
-    if (now === (st.listed ?? '[]') && (nowSec() - st.listedAt < 6 * 3600 || !retained.length)) return;
+    // Their OHTTP keys, from their own offers: for a stream, a viewer's page reads no offers, and could not reach them otherwise.
+    const pins = retained.flatMap((r) => pinTags(r.url, st.sellers[r.seller]!.keys?.[defaultGateway(new URL(r.url).origin)] ?? []));
+    const now = JSON.stringify([retained, ...(bonus && retained.length ? [bonus] : []), pins.map((t) => t[2])]);
+    if (now === (st.listed ?? '[[],[]]') && (nowSec() - st.listedAt < 6 * 3600 || !retained.length)) return;
     // (Later than the last one, also within one second: a relay keeps the newer.)
     const at = Math.max(nowSec(), st.listedAt + 1);
-    const ev = await signed(retainerListTemplate({ contentId: v.manifest.contentId, manifestSha256: v.manifestSha256, ticketKey: ticketPublic(sk), retained, ...(bonus && { bonus }) }, !!v.live && !v.live.ended), at);
+    const ev = await signed(retainerListTemplate({ contentId: v.manifest.contentId, manifestSha256: v.manifestSha256, ticketKey: ticketPublic(sk), retained, ...(bonus && { bonus }) }, !!v.live && !v.live.ended, pins), at);
     if (await send(`list:${v.manifest.contentId}`, ev, 7 * DAY)) Object.assign(st, { listed: now, listedAt: at });
   }
 
@@ -1126,7 +1186,9 @@ export async function startRetainerAgent(o: {
     const endorsed = await endorsements();
     // (Streams first: their viewers are there now. Otherwise at random: when the budget is short, not always the same one goes without.)
     current = shuffled(await o.videos()).sort((a, b) => Number(!!b.live && !b.live.ended) - Number(!!a.live && !a.live.ended));
-    await forAll((v) => look(v, endorsed));
+    // Of the streams that are over, those with something to settle.
+    current = current.filter((v) => !v.live?.ended || (inMemory.has(v.manifest.contentId) && !inMemory.get(v.manifest.contentId)!.settled));
+    await forAll(async (v) => (v.live?.ended ? undefined : look(v, endorsed)));
     if (withTests) await tested();
     // Orders of videos that have left the folder: a day is time enough to be taken.
     for (const [contentId, st] of states()) {

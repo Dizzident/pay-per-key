@@ -113,6 +113,19 @@ export class SeederBook {
     this.write(d);
   }
 
+  /** A payment to it hangs (the mint says PENDING): counted as a loss from now on, since the page may be closed before it is settled. */
+  held() {
+    const d = this.read();
+    d.losses.push(Math.floor(this.now() / HOUR) * HOUR);
+    this.write(d);
+  }
+  /** That payment is settled: back again, or to be counted by `lost`. */
+  settled() {
+    const d = this.read();
+    d.losses.pop();
+    this.write(d);
+  }
+
   /** For the network page. */
   summary() {
     const d = this.read();

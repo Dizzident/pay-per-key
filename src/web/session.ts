@@ -71,6 +71,8 @@ const SEEDER_RATE_RELAYED_BPS = 500_000;
 const ASSUMED_BITRATE = 5_000_000;
 /** For asking again with a token already redeemed: long enough for the bytes, short enough not to hold the viewing's one token slot. */
 const SEEDER_REPEAT_MS = 30_000;
+/** How long a seeder still knows a token it redeemed (five minutes, seeder.ts), less some for the way. */
+const SEEDER_REMEMBERS_MS = 270_000;
 /** A take-back at the mint, and a question about a token's state (NUT-07). */
 const TAKE_BACK_MS = 30_000;
 /** What `timed` throws when the time is up (the work may still finish). */
@@ -168,6 +170,8 @@ export type SessionEvent =
   /** The free mirrors were busy: the app may tell seeders there is demand. */
   | { type: 'busy'; index: number }
   | { type: 'ledger' }
+  /** A request to the mint for this viewing, other than a payment (a key's token taken back). */
+  | { type: 'at-mint' }
   /** The sponsoring site declined (budget, policy); the viewer pays from here on. */
   | { type: 'sponsor-declined'; reason: string }
   /** Keys are being bought as shares from release agents (the creator's key server is unreachable, or the viewer prefers agents). */
@@ -734,6 +738,7 @@ export class KeySession {
     }
     if (this.ending) throw new ViewingEnded();
     const { token, cost, takeBack } = await this.wallet.pay(price);
+    const paidAt = Date.now();
     // From here the token is out, and every way this ends is accounted for (review-dec2 1): bytes that match, or the
     // token taken back, or the seeder blamed and never paid again in this viewing, or the token tried again later.
     let res: Response | undefined;
@@ -798,9 +803,17 @@ export class KeySession {
       this.seedFees += cost - price;
     }
     const pending = 'unsure' in tb && !!tb.pending;
-    if (pending) this.heldBy.add(seeder);
+    if (pending) (this.heldBy.add(seeder), this.opts.seederBook?.held());
+    // The whole line was down, say: once it is back and the mint says "spent", the seeder is asked again, while it still knows the token.
+    const askLate = async () => {
+      if (badBytes || this.ending || this.ciphers.has(`${level}:${index}`) || Date.now() - paidAt > SEEDER_REMEMBERS_MS) return false;
+      await ask(Math.min(this.paidLimitMs(index, level), SEEDER_REPEAT_MS));
+      if (!bytes || (await sha256Hex(bytes)) !== cipherSha256) return false;
+      this.ciphers.set(`${level}:${index}`, bytes);
+      return true;
+    };
     // `ours`: this take-back may have been carried out (its answer lost); one still under way is judged by its result.
-    if ('unsure' in tb) this.takeBackLater(takeBack, { cost, price, index, url, seeder, ours: !tb.idle && !underWay, held: pending, slow: slow && !this.lostTo.has(seeder) }, underWay);
+    if ('unsure' in tb) this.takeBackLater(takeBack, { cost, price, index, url, seeder, ours: !tb.idle && !underWay, held: pending, slow: slow && !this.lostTo.has(seeder) }, underWay, askLate);
     const money =
       'back' in tb
         ? `token taken back (${cost - tb.back} ${unit} in mint fees)`
@@ -837,7 +850,8 @@ export class KeySession {
 
   /**
    * A token that could not be taken back yet: counted as paid meanwhile, and
-   * tried again at 1 or 2, 10, 30, 60 and 120 s, then every 30 minutes while
+   * tried again at 1 or 2, 10, 30, 60 and 120 s (every 10 s for the first two
+   * minutes while the line is down), then every 30 minutes while
    * the page is open (first the take-back still under way, if any). Its
    * proofs live only in this page, so closing it first loses them (as a key
    * token's take-back does); with no room to write a take-back down, it
@@ -854,12 +868,16 @@ export class KeySession {
     takeBack: () => Promise<TakeBack>,
     t: { cost: number; price: number; index: number; url: string; seeder: string; ours: boolean; held: boolean; slow: boolean },
     underWay?: Promise<TakeBack>,
+    askLate?: () => Promise<boolean>,
   ) {
     const unit = this.manifest.unit;
     const tries = [t.held || t.ours ? 2_000 : 1_000, 10_000, 30_000, 60_000, 120_000];
     const stamp = (detail?: string) => this.opts.onEvent({ type: 'mirror', index: t.index, url: t.url, ok: false, paid: t.price, how: 'token', later: true, ...(detail && { detail }) });
-    const letGo = () => void (t.held && this.heldBy.delete(t.seeder), (t.held = false));
+    const letGo = () => void (t.held && (this.heldBy.delete(t.seeder), this.opts.seederBook?.settled()), (t.held = false));
     let noRoomSaid = false;
+    /** The mint could not even be asked: the line is down, perhaps for a minute only. Then every 10 s for the first two minutes. */
+    let silent = t.ours;
+    const since = Date.now();
     const settle = (r: TakeBack, k: number) => {
       if ('back' in r) {
         letGo();
@@ -874,6 +892,11 @@ export class KeySession {
       if ('spent' in r) {
         const wasHeld = t.held;
         letGo();
+        if (askLate) {
+          const ask = askLate;
+          askLate = undefined;
+          return void ask().then((got) => (got ? stamp('the line was down: the segment was asked for again with the same token, not paid twice') : settle(r, k)), () => settle(r, k));
+        }
         if (t.ours) return stamp(`the token was spent, perhaps by a take-back of ours whose answer was lost: "Take it back" may return it`);
         this.lostMoneyTo(t.seeder, !t.slow || wasHeld);
         // (Its time ran out, the first time: backed off already, not blamed, as when the mint answers at once. Round 5.
@@ -881,8 +904,9 @@ export class KeySession {
         if (t.slow && !wasHeld) return stamp(`the seeder redeemed the token after all, too slow to send what it was for (lost ${t.price} ${unit})`);
         return stamp(`the seeder redeemed the token after all (lost ${t.price} ${unit}); not paying it again in this viewing`);
       }
+      silent = !r.idle && !r.pending;
       if (!r.idle) t.ours = true;
-      if (r.pending && !t.held) this.heldBy.add(t.seeder), (t.held = true);
+      if (r.pending && !t.held) this.heldBy.add(t.seeder), this.opts.seederBook?.held(), (t.held = true);
       else if (!r.pending && r.idle && t.held) letGo(); // no longer in a payment: it may still come back
       if (r.noRoom && !noRoomSaid) {
         noRoomSaid = true;
@@ -898,7 +922,7 @@ export class KeySession {
           if (underWay) void underWay.then((late) => settle(late, k));
           else settle(r, k);
         },
-        tries[k] ?? 30 * 60_000,
+        Math.min(tries[k] ?? 30 * 60_000, silent && Date.now() - since < 120_000 ? 10_000 : Infinity),
       );
       (timer as { unref?: () => void }).unref?.();
     };
@@ -1239,21 +1263,51 @@ export class KeySession {
       }
       token = spendFromPurse(this.purse, price);
     }
-    const refund = token ? async () => false : undefined;
-    let reclaim = refund;
-    if (!token) {
-      const paid = await this.wallet.pay(price);
-      token = paid.token;
-      reclaim = paid.refund;
-    }
-    const res = await fetch(this.keyUrl(index), { headers: { 'X-Cashu': token, ...refHeaders, ...ticket.headers } });
-    if (res.status !== 200) {
-      const back = await reclaim!();
-      if (!back) this.spent += price;
-      return fail(`key server refused payment (${res.status}: ${await res.text()})`);
+    // (A locked proof cannot be taken back before its locktime: counted as spent.)
+    let cost = price;
+    let takeBack: (() => Promise<TakeBack>) | undefined;
+    if (!token) ({ token, cost, takeBack } = await this.wallet.pay(price));
+    let res: Response;
+    try {
+      res = await fetch(this.keyUrl(index), { headers: { 'X-Cashu': token, ...refHeaders, ...ticket.headers } });
+    } catch (e) {
+      // The line failed: perhaps the key server has the money, perhaps not. What it has not redeemed comes back; the rest is spent.
+      this.spent += price;
+      if (takeBack) await this.takeBackKeyToken(takeBack, price, cost);
+      return fail(`no answer from the key server to a payment (${(e as Error).message})`);
     }
     this.spent += price;
+    if (res.status !== 200) {
+      if (takeBack) await this.takeBackKeyToken(takeBack, price, cost);
+      return fail(`key server refused payment (${res.status}: ${await res.text()})`);
+    }
     return this.accept(index, res, price, cipher, t0, undefined, ticket.open);
+  }
+
+  /**
+   * Take back a token that bought no key; its price is counted as spent until
+   * it is here again. Tried again at growing intervals while the page is open
+   * (its proofs live only in this page). The key server is not sent the same
+   * token again: that it could answer only by keeping, for a while, a list of
+   * who bought what.
+   */
+  private async takeBackKeyToken(takeBack: () => Promise<TakeBack>, price: number, cost: number, k = 0): Promise<void> {
+    const { r, underWay } = await takeBackWithin(takeBack);
+    const settle = (tb: TakeBack) => this.keyTokenSettled(tb, takeBack, price, cost, k);
+    if (underWay) return void underWay.then(settle); // (still at the mint: judged by its own outcome)
+    settle(r);
+  }
+  private keyTokenSettled(tb: TakeBack, takeBack: () => Promise<TakeBack>, price: number, cost: number, k: number): void {
+    if ('spent' in tb) return;
+    if ('back' in tb) {
+      this.spent -= Math.min(price, price - (cost - tb.back));
+      return this.opts.onEvent({ type: 'ledger' });
+    }
+    const timer = setTimeout(() => {
+      this.opts.onEvent({ type: 'at-mint' });
+      void this.takeBackKeyToken(takeBack, price, cost, k + 1).catch(() => undefined);
+    }, [2_000, 10_000, 30_000, 60_000, 120_000][k] ?? 30 * 60_000);
+    (timer as { unref?: () => void }).unref?.();
   }
 
   /** Buy a key as shares from release agents, each share checked only as part of the whole (the manifest hash). */

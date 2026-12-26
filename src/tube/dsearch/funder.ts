@@ -10,6 +10,7 @@
  * (src/tube/endowment.ts, BACKUPS.md "Endowments"): they are ordinary pieces
  * with a public root. This prototype pays per period.
  */
+import { jsonAtMost, said } from '../../lib/read-limit.ts';
 import type { ChannelPayer } from '../../lib/channel-payer.ts';
 import { challengeHost, HOST_CHECK_WHY } from '../backup.ts';
 import type { NostrEvent } from '../nostr.ts';
@@ -38,13 +39,13 @@ export class IndexFunder {
     for (const i of packs) {
       const [sha, size, chunkRoot] = m.packs[i]!;
       const res = await fetch(`${node}/storage/${sha}`, { method: 'PUT', body: this.o.index.packs[i] as unknown as BodyInit });
-      if (!res.ok) throw new Error(`${node} refused pack ${i}: ${res.status} ${await res.text()}`);
-      const r = (await res.json()) as { root: string; size: number; price: number };
+      if (!res.ok) throw new Error(`${node} refused pack ${i}: ${res.status} ${await said(res)}`);
+      const r = await jsonAtMost<{ root: string; size: number; price: number }>(res);
       if (r.root !== chunkRoot || r.size !== size) throw new Error(`${node} did not store pack ${i} as sent`);
       this.placements.push({ node, pack: i, price: r.price, periodsPaid: 0, state: 'ok' });
     }
     const res = await fetch(`${node}/dsearch/serve`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ event: this.o.event, manifest: m }) });
-    if (!res.ok) throw new Error(`${node} would not serve the index: ${await res.text()}`);
+    if (!res.ok) throw new Error(`${node} would not serve the index: ${await said(res)}`);
   }
 
   /**
@@ -68,7 +69,7 @@ export class IndexFunder {
       if (res.ok) {
         p.periodsPaid++;
         this.spent += p.price;
-      } else this.o.log?.(`could not pay ${p.node}: ${res.status} ${await res.text()}`);
+      } else this.o.log?.(`could not pay ${p.node}: ${res.status} ${await said(res)}`);
     }
     return failed;
   }

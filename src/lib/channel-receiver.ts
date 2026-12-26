@@ -1,3 +1,4 @@
+import { jsonAtMost, said } from './read-limit.ts';
 import type { IncomingMessage } from 'node:http';
 import { deserializeProofs, serializeProofs, type Proof, type Wallet } from '@cashu/cashu-ts';
 import {
@@ -775,7 +776,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
           fetch(`${tower.url.replace(/\/$/, '')}/tower/${towerAcct}/${id}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body, signal: AbortSignal.timeout(10_000) });
         let res = await post();
         if (res.status === 402) {
-          const { fee } = (await res.json()) as { fee: number };
+          const { fee } = await jsonAtMost<{ fee: number }>(res);
           // A token kept from a round whose upload got no answer: used if the fee is the same, else taken back first.
           if (u.towerToken && u.towerToken.fee !== fee && !(await takeBackTowerToken(id, u))) continue;
           const most = tower.maxFee ?? 50;
@@ -801,7 +802,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
           } else await takeBackTowerToken(id, u);
         }
         if (!res.ok) {
-          o.log(`error: watchtower refused channel ${id.slice(0, 8)}: ${res.status} ${(await res.text()).slice(0, 200)}`);
+          o.log(`error: watchtower refused channel ${id.slice(0, 8)}: ${res.status} ${(await said(res)).slice(0, 200)}`);
           if (res.status === 409) towerSkipped.add(id);
           continue;
         }

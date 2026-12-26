@@ -10,6 +10,7 @@
  * the relay connections are a small client over the standard WebSocket so the
  * app can show exactly which relay said what.
  */
+import { jsonAtMost, said } from '../lib/read-limit.ts';
 import { finalizeEvent, getPublicKey, verifyEvent, type Event as NostrEvent, type EventTemplate } from 'nostr-tools/pure';
 import { hexToBytes } from '../lib/iso.ts';
 import { checkTerms, type ReleaseTerms } from '../lib/release.ts';
@@ -749,8 +750,8 @@ export async function uploadBlob(server: string, bytes: Uint8Array, type: string
     headers: { Authorization: blossomAuth(skHex, sha256, what), 'Content-Type': type, 'X-SHA-256': sha256 },
     body: bytes as BodyInit,
   });
-  if (!res.ok) throw new Error(`${server}: ${res.status} ${res.headers.get('X-Reason') ?? (await res.text())}`);
-  return (await res.json()) as BlobDescriptor;
+  if (!res.ok) throw new Error(`${server}: ${res.status} ${res.headers.get('X-Reason') ?? (await said(res))}`);
+  return await jsonAtMost<BlobDescriptor>(res);
 }
 
 // ------------------------------------------------------------------ paid seeding

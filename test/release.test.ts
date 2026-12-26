@@ -17,7 +17,7 @@ import { generateCreatorKeys } from '../src/lib/crypto.ts';
 import { packageContent } from '../src/lib/packager.ts';
 import { startSeeder as startFiles } from '../src/lib/seeder.ts';
 import { KeySession } from '../src/web/session.ts';
-import { collectFromAgents, startReleaseAgent } from '../src/tube/release-agent.ts';
+import { entrustShares, collectFromAgents, startReleaseAgent } from '../src/tube/release-agent.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
 
@@ -56,11 +56,11 @@ test('release agents: a key from 2 of 3 agents, none of which can keep the creat
   const ev = keyReleaseEvent(terms, bytesToHex(nostrSk));
   const shares = await splitKeys(keys, 3, 2);
   for (const [i, a] of agents.entries()) {
-    const r = await fetch(`${a.url}/release/${author}/${terms.contentId}`, { method: 'PUT', body: JSON.stringify({ terms: ev, shares: shares[i] }) });
+    const r = await entrustShares(a.url, ev, shares[i]!, bytesToHex(nostrSk));
     assert.equal(r.status, 200, await r.text());
   }
   const impostor = keyReleaseEvent(terms, bytesToHex(generateSecretKey()));
-  assert.equal((await fetch(`${agents[1]!.url}/release/${author}/${terms.contentId}`, { method: 'PUT', body: JSON.stringify({ terms: impostor, shares: shares[1] }) })).status, 400, 'nobody else can replace a creator’s shares');
+  assert.equal((await fetch(`${agents[1]!.url}/release/${author}/${terms.contentId}`, { method: 'PUT', body: JSON.stringify({ terms: impostor, shares: shares[1] }), headers: { Authorization: authHeader('PUT', `${agents[1]!.url}/release/${author}/${terms.contentId}`, bytesToHex(generateSecretKey())) } })).status, 401, 'nobody else can replace a creator’s shares');
   assert.equal(releaseKeyPrice(terms), 5, '2 × 2 for the creator, plus the two cheapest fees (0 and 1)');
 
   // ---- a viewer buys keys. Agent 0 is cheapest and lies: it costs one extra share, once.
@@ -162,7 +162,7 @@ test('release agents: an agent that does not answer (its clock cannot be read) i
   const terms: ReleaseTerms = { contentId: v.contentId, threshold: 2, sharePrice: 1, creatorPubkey: newSecpKey().pk, mint: MINT, unit: 'sat', agents: [down, ...agents.map((a) => ({ url: a.url, pubkey: a.pubkey, fee: 1 }))] };
   const shares = await splitKeys((JSON.parse(await readFile(join(v.privateDir, 'keys.json'), 'utf8')) as { keys: string[] }).keys, 3, 2);
   const ev = keyReleaseEvent(terms, bytesToHex(nostrSk));
-  for (const [i, a] of agents.entries()) assert.equal((await fetch(`${a.url}/release/${author}/${terms.contentId}`, { method: 'PUT', body: JSON.stringify({ terms: ev, shares: shares[i + 1] }) })).status, 200);
+  for (const [i, a] of agents.entries()) assert.equal((await entrustShares(a.url, ev, shares[i + 1]!, bytesToHex(nostrSk))).status, 200);
   const wallet = await ViewerWallet.open(MINT);
   await wallet.topUp(40);
   const start = wallet.balance;

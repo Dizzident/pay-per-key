@@ -27,7 +27,7 @@ import { RelayPool, keyReleaseEvent } from '../src/tube/nostr.ts';
 import { creatorDir, loadOrCreateCreator, publishProfile, publishVideo } from '../src/tube/publish.ts';
 import { startRelay } from '../src/tube/relay.ts';
 import { startSeeder } from '../src/tube/seeder.ts';
-import { startReleaseAgent } from '../src/tube/release-agent.ts';
+import { entrustShares, startReleaseAgent } from '../src/tube/release-agent.ts';
 import { analyse, device, learnKeysets, observe, skews, state, trueNow, type Device, type View } from './linkability-model.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
@@ -172,7 +172,7 @@ describe('linkability with release agents, two mints, and a sponsor (needs local
       const shares = await splitKeys(segKeys, 2, 2);
       const ev = keyReleaseEvent(t, bytesToHex(nostrSk));
       for (const [i, a] of agents.entries()) {
-        const r = await fetch(`${a.url}/release/${author}/${t.contentId}`, { method: 'PUT', body: JSON.stringify({ terms: ev, shares: shares[i] }) });
+        const r = await entrustShares(a.url, ev, shares[i]!, bytesToHex(nostrSk));
         assert.equal(r.status, 200, await r.text());
       }
       terms.set(v.contentId, { terms: t, author });

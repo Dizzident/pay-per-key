@@ -947,7 +947,7 @@ async function watch(pk: string, d: string, live = false) {
   const onEvent = (e: SessionEvent) => {
     if (e.type === 'channel' || (e.type === 'segment' && e.state === 'verified')) void giveAway?.arm();
     // A payment of this viewing (a key, a channel or a prepaid batch, a seeder's segment): in progress, paused or not.
-    if ((e.type === 'segment' && (e.state === 'paying' || e.state === 'verified')) || e.type === 'channel' || e.type === 'prepaid' || (e.type === 'mirror' && e.paid)) activity.active(viewingId);
+    if ((e.type === 'segment' && (e.state === 'paying' || e.state === 'verified')) || e.type === 'channel' || e.type === 'prepaid' || e.type === 'at-mint' || (e.type === 'mirror' && e.paid)) activity.active(viewingId);
     // Every key bought: settle now, a buffer's length before the video ends, not at its end. A tab closed while
     // the close is under way loses that channel's change (the give-away comes after the close has begun: review
     // C1), and the viewer is less likely to close it now than in the seconds after the end.

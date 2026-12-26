@@ -6,7 +6,8 @@ import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { P2PKBuilder, PaymentRequest, deserializeProofs, getDecodedToken, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { verifyEvent, type Event as NostrEvent } from 'nostr-tools/pure';
-import { acceptLockedProofs, secpPublicKey } from './locked.ts';
+import { acceptLockedProofs, lockExpiry, secpPublicKey } from './locked.ts';
+import { jsonAtMost } from './read-limit.ts';
 import { readBytes, startChannelReceiver } from './channel-receiver.ts';
 import { parsePaymentHeader } from './channel-wire.ts';
 import { StateDb } from './state-db.ts';
@@ -176,17 +177,6 @@ const CORS = {
   'Access-Control-Expose-Headers': 'X-Cashu, X-PPK-Channels, X-PPK-Commission-Credited, X-PPK-Ticket, Date',
 };
 
-/** A P2PK secret's locktime (unix seconds), or a week from now if it has none. */
-function lockExpiry(secret: string): number {
-  try {
-    const [, s] = JSON.parse(secret) as [string, { tags?: string[][] }];
-    const t = Number(s.tags?.find((x) => x[0] === 'locktime')?.[1]);
-    if (Number.isFinite(t) && t > 0) return t;
-  } catch {
-    /* not a P2PK secret */
-  }
-  return Math.floor(Date.now() / 1000) + 7 * 86_400;
-}
 
 /**
  * The creator's only online component. It never sees who the viewer is: it
@@ -353,6 +343,12 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     }
     const flushTimer = opts.locked ? setInterval(work.job('redeeming locked proofs', flush), opts.locked.flushMs ?? 30_000) : undefined;
     flushTimer?.unref();
+    // Swaps whose answers were lost: the mint is asked again, so that the money does not wait for the next start.
+    const lostTimer = setInterval(work.job('asking for lost answers', async () => {
+      for (const p of purses) await p.recoverLost();
+    }), 15_000);
+    lostTimer.unref();
+    started.push(() => clearInterval(lostTimer));
     started.push(() => flushTimer && clearInterval(flushTimer));
 
     // ---- what release agents sold for us
@@ -361,13 +357,19 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       if (!opts.releaseAgents || !opts.locked || !lockedPubkey) return;
       for (const url of opts.releaseAgents.urls()) {
         try {
-          const r = (await (await fetch(`${url}/release/owed/${lockedPubkey}`, { headers: { Authorization: authHeader('GET', `${url}/release/owed/${lockedPubkey}`, opts.locked.privkey) }, signal: AbortSignal.timeout(5000) })).json()) as { proofs: string[] };
-          const proofs = deserializeProofs(r.proofs).filter((p) => !collectedT.has(p.secret));
+          const r = await jsonAtMost<{ proofs: string[] }>(await fetch(`${url}/release/owed/${lockedPubkey}`, { headers: { Authorization: authHeader('GET', `${url}/release/owed/${lockedPubkey}`, opts.locked.privkey) }, signal: AbortSignal.timeout(30_000) }), 8 << 20);
+          // (At most 200 a time: the rest at the next round.)
+          const proofs = deserializeProofs(r.proofs).filter((p) => !collectedT.has(p.secret)).slice(0, 200);
           if (!proofs.length) continue;
-          const amount = await primary.redeem(proofs, [opts.locked.privkey, ...(opts.locked.retired ?? [])]);
-          db.atomic(() => proofs.forEach((p) => collectedT.put(p.secret, 1, lockExpiry(p.secret) + 86_400)));
+          const { amount, done, refused } = await primary.redeemEach(proofs, [opts.locked.privkey, ...(opts.locked.retired ?? [])]);
+          db.atomic(() => {
+            done.forEach((p) => collectedT.put(p.secret, 1, lockExpiry(p.secret) + 86_400));
+            // What the mint refuses by itself is asked for again tomorrow.
+            refused.forEach((p) => collectedT.put(p.secret, 1, Math.floor(Date.now() / 1000) + 86_400));
+          });
           stats.releaseCollected += amount;
-          log(`collected ${proofs.length} payments for key shares from release agent ${url}: +${amount} ${unit}`);
+          if (refused.length) log(`error: ${refused.length} payments from release agent ${url} were refused by the mint: tried again in a day`);
+          if (done.length) log(`collected ${done.length} payments for key shares from release agent ${url}: +${amount} ${unit}`);
         } catch (e) {
           log(`error: collecting from release agent ${url}: ${(e as Error).message}`);
         }

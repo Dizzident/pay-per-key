@@ -23,7 +23,7 @@ import { keyReleaseEvent, pubkeyOf } from '../src/tube/nostr.ts';
 import { readFile } from 'node:fs/promises';
 import { generateSecretKey as nostrSk, getPublicKey } from 'nostr-tools/pure';
 import { splitKeys, type ReleaseTerms } from '../src/lib/release.ts';
-import { startReleaseAgent } from '../src/tube/release-agent.ts';
+import { entrustShares, startReleaseAgent } from '../src/tube/release-agent.ts';
 import { KeySession } from '../src/web/session.ts';
 import { memoryStore } from './linkability-model.ts';
 
@@ -141,7 +141,7 @@ describe('review-dec2: channel fixes (needs the test mint)', { skip: !mintUp && 
       const shares = await splitKeys(segKeys, 3, 2);
       const ev = keyReleaseEvent(t, bytesToHex(sk));
       for (const [i, a] of agents.entries()) {
-        const r = await fetch(`${a.url}/release/${author}/${t.contentId}`, { method: 'PUT', body: JSON.stringify({ terms: ev, shares: shares[i + 1] }) });
+        const r = await entrustShares(a.url, ev, shares[i + 1]!, bytesToHex(sk));
         assert.equal(r.status, 200, await r.text());
       }
       const wallet = await ViewerWallet.open(MINT);
