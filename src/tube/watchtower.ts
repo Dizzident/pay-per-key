@@ -67,6 +67,9 @@ export const towerAccount = (accountSk: string) => bytesToHex(schnorr.getPublicK
 type Record_ = TowerUpload & { status: 'waiting' | 'submitted' | 'closed-by-owner' | 'failed'; detail?: string; at?: number; tries?: number; next?: number };
 /** A close that the mint has not decided is handed in again for so long after its time (the payer may not have asked for its money back). */
 const KEEP_TRYING_SEC = 7 * 86_400;
+/** An upload is kept until its time, for one fee: so large at most (some 300 outputs), and so far ahead (channels last a week by default). */
+const MAX_UPLOAD = 64 * 1024;
+const MAX_AHEAD_SEC = 31 * 86_400;
 
 export interface WatchtowerOptions {
   name: string;
@@ -112,23 +115,35 @@ export async function startWatchtower(o: WatchtowerOptions) {
   const work = new InFlight(log);
   const watched = db.table<Record_>('watched');
   const stats = { watching: 0, submitted: 0, closedByOwner: 0, failed: 0, earned: 0 };
-  const count = () => (stats.watching = watched.all().filter(([, r]) => r.status === 'waiting').length);
-  count();
+  /** What is still to be done, without the closes themselves: anyone can leave many here, and every look at what is due goes through all. */
+  const waiting = new Map<string, Pick<Record_, 'closeBy' | 'tries' | 'next'>>();
+  const keep = (key: string, r: Record_) => {
+    watched.put(key, r, r.closeBy + 30 * 86_400);
+    note(key, r);
+  };
+  const note = (key: string, r: Record_ | undefined) => {
+    if (r?.status === 'waiting') waiting.set(key, { closeBy: r.closeBy, tries: r.tries, next: r.next });
+    else waiting.delete(key);
+    stats.watching = waiting.size;
+  };
+  for (const key of watched.keys()) note(key, watched.get(key));
   /** The fees it earned. */
   const purse = await MintPurse.open(db.scoped('fees:'), o.mintUrl, { unit, primary: true, hooks: { log, stats: { mintRedemptions: 0, earned: 0, mintMoves: 0, moveFees: 0 } } });
 
-  /** The close in the keyset the mint uses now, if that is another: the signatures in it are of the amounts, not of the keyset. */
-  async function inKeysetNow(r: Record_): Promise<boolean> {
-    if (!(await purse.wallet.loadMint(true).then(() => true, () => false))) return false;
+  /** Puts the close in the keyset the mint uses now (the signatures in it are of the amounts, not of the keyset): was it in another? 'unknown' if the mint does not say which it uses. */
+  async function inKeysetNow(r: Record_): Promise<'changed' | 'same' | 'unknown'> {
+    if (!(await purse.wallet.loadMint(true).then(() => true, () => false))) return 'unknown';
     const id = purse.wallet.keysetId;
-    if ((r.swap.outputs as { id: string }[]).every((x) => x.id === id)) return false;
+    if ((r.swap.outputs as { id: string }[]).every((x) => x.id === id)) return 'same';
     r.swap = { ...r.swap, outputs: (r.swap.outputs as object[]).map((x) => ({ ...x, id })) };
-    return true;
+    return 'changed';
   }
   async function submit(key: string, r: Record_, again = false): Promise<void> {
     try {
       const res = await fetch(`${o.mintUrl.replace(/\/$/, '')}/v1/swap`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(r.swap), signal: AbortSignal.timeout(15_000) });
       const text = await res.text();
+      const keyset = !again && !res.ok && /"code":\s*1200[12]\b/.test(text) ? await inKeysetNow(r) : undefined;
+      if (keyset === 'changed') return await submit(key, r, true);
       if (res.ok) {
         Object.assign(r, { status: 'submitted', at: Date.now(), detail: 'the mint accepted the close' });
         stats.submitted++;
@@ -136,13 +151,11 @@ export async function startWatchtower(o: WatchtowerOptions) {
       } else if (res.status === 429) {
         limitedBy(o.mintUrl, Number(res.headers.get('retry-after') ?? 0) * 1000 || 0);
         r.detail = 'the mint limits how often it is asked'; // stays waiting, as the others do
-      } else if (!again && /"code":\s*1200[12]\b/.test(text) && (await inKeysetNow(r))) {
-        return await submit(key, r, true);
       } else if (/already spent|11001|spent/i.test(text)) {
         // The owner (or a payer's refund) got there first: nothing to do.
         Object.assign(r, { status: 'closed-by-owner', at: Date.now(), detail: text.slice(0, 200) });
         stats.closedByOwner++;
-      } else if (!final(res.status, text) && Date.now() / 1000 < r.closeBy + KEEP_TRYING_SEC) {
+      } else if ((keyset === 'unknown' || !final(res.status, text)) && Date.now() / 1000 < r.closeBy + KEEP_TRYING_SEC) {
         // A fault of the mint's, or of something in front of it, says nothing of this close.
         const tries = (r.tries ?? 0) + 1;
         Object.assign(r, { tries, next: Date.now() + Math.min(tries > 12 ? 3_600_000 : 300_000, 1000 * 2 ** Math.min(tries, 12)), detail: `${res.status} ${text.slice(0, 200)}` });
@@ -155,21 +168,35 @@ export async function startWatchtower(o: WatchtowerOptions) {
     } catch (e) {
       r.detail = `mint unreachable: ${(e as Error).message}`; // stays waiting: retried next tick
     }
-    watched.put(key, r, r.closeBy + 30 * 86_400);
-    count();
+    // (Its owner may have sent a later balance meanwhile: that one stays, unless this one is through.)
+    if (r.status === 'waiting' || r.status === 'failed') {
+      const now = watched.get(key);
+      if (now && now.balance > r.balance) return;
+    }
+    keep(key, r);
   }
 
-  const tick = async () => {
+  let pruned = Date.now();
+  /** One look at a time: a close is not handed in again while the mint is still at it. */
+  let looking: Promise<void> | undefined;
+  const tick = () => (looking ??= look().finally(() => (looking = undefined)));
+  const look = async () => {
     const now = Math.floor(Date.now() / 1000);
     // What must be closed soonest comes first. (Not asked at all while it limits us: that would keep its limit up.)
-    const due = watched.all().filter(([, r]) => r.status === 'waiting' && r.closeBy <= now && (r.next ?? 0) <= Date.now()).sort((a, b) => (a[1].tries ?? 0) - (b[1].tries ?? 0) || a[1].closeBy - b[1].closeBy);
-    for (const [key, r] of due) if (!restMs(o.mintUrl, true)) await submit(key, r);
+    const due = [...waiting].filter(([, r]) => r.closeBy <= now && (r.next ?? 0) <= Date.now()).sort((a, b) => (a[1].tries ?? 0) - (b[1].tries ?? 0) || a[1].closeBy - b[1].closeBy);
+    for (const [key] of due) {
+      if (restMs(o.mintUrl, true)) break;
+      const r = watched.get(key);
+      if (r?.status === 'waiting') await submit(key, r);
+      else note(key, r);
+    }
     if (!due.length) await purse.recoverLost();
+    if (Date.now() - pruned > 3_600_000) (watched.prune(), (pruned = Date.now()));
   };
   const timer = setInterval(work.job('submitting closes', tick), o.checkMs ?? 5000);
   timer.unref();
 
-  const body = (req: IncomingMessage) => readBody(req, 1_000_000);
+  const body = (req: IncomingMessage) => readBody(req, MAX_UPLOAD);
 
   const server = createServer(work.serve(async (req, res) => {
     const send = (status: number, v: unknown) => {
@@ -196,6 +223,7 @@ export async function startWatchtower(o: WatchtowerOptions) {
       }
       if (!Number.isSafeInteger(u.balance) || u.balance < 0 || !Number.isSafeInteger(u.closeBy) || !isSwap(u.swap) || typeof u.sig !== 'string')
         return send(400, { error: 'malformed upload' });
+      if (u.closeBy > Date.now() / 1000 + MAX_AHEAD_SEC) return send(400, { error: `a close is kept for ${MAX_AHEAD_SEC / 86_400} days at most` });
       let ok = false;
       try {
         ok = schnorr.verify(hexToBytes(u.sig), towerDigest(m[2]!, { balance: u.balance, closeBy: u.closeBy, swap: u.swap }), hexToBytes(m[1]!));
@@ -210,7 +238,7 @@ export async function startWatchtower(o: WatchtowerOptions) {
         if (typeof token !== 'string') return send(402, { error: `watching a channel costs ${o.fee} ${unit}`, fee: o.fee, unit, mint: o.mintUrl });
         // Closes that are due have the mint to themselves: anyone can send fees that are none, and use up what it allows us.
         const now = Math.floor(Date.now() / 1000);
-        if (restMs(o.mintUrl) || watched.all().some(([, r]) => r.status === 'waiting' && r.closeBy <= now && r.closeBy > now - 120 && !r.tries)) return send(503, { error: 'the mint is busy: send it again in a minute' });
+        if (restMs(o.mintUrl) || [...waiting.values()].some((r) => r.closeBy <= now && r.closeBy > now - 120 && !r.tries)) return send(503, { error: 'the mint is busy: send it again in a minute' });
         try {
           const meta = getTokenMetadata(token);
           if (meta.mint.replace(/\/$/, '') !== o.mintUrl.replace(/\/$/, '') || meta.unit !== unit) return send(400, { error: 'token from another mint or unit' });
@@ -221,8 +249,7 @@ export async function startWatchtower(o: WatchtowerOptions) {
           return send(400, { error: `payment failed: ${(e as Error).message}` });
         }
       }
-      watched.put(key, { ...u, status: 'waiting' }, u.closeBy + 30 * 86_400);
-      count();
+      keep(key, { balance: u.balance, closeBy: u.closeBy, swap: u.swap, sig: u.sig, status: 'waiting' });
       log(`${old ? 'updated' : 'watching'} channel ${m[2]!.slice(0, 12)}… for ${m[1]!.slice(0, 8)}…: balance ${u.balance}, will close at ${new Date(u.closeBy * 1000).toISOString()} unless its owner does`);
       return send(200, { ok: true, balance: u.balance, closeBy: u.closeBy });
     } catch (e) {

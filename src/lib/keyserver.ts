@@ -261,7 +261,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     const purseAt = (mint: string) => purses.find((p) => p.url === normalizeMint(mint));
     const seenT = db.table<1>('locked-seen');
     /** Commission owed per referring site (by Nostr pubkey), and the last payout (locked to the site, so safe to show again). */
-    const referrals = db.table<{ owedMsat: number; paid: number; lastPayout?: string; pendingMsat?: number; epoch?: number }>('referrals');
+    const referrals = db.table<{ owedMsat: number; paid: number; lastPayout?: string; payouts?: string[]; pendingMsat?: number; epoch?: number }>('referrals');
     const epochSec = opts.referralEpochSec ?? 3600;
     const epochNow = () => (epochSec > 0 ? Math.floor(Date.now() / 1000 / epochSec) : 0);
     /** A referrer's record with credits from finished epochs moved into what it can see and claim. */
@@ -658,8 +658,8 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       const owed = /^\/referrals\/([0-9a-f]{64})$/.exec(path);
       if (owed && req.method === 'GET') {
         // Only what was credited before the current epoch began (referralEpochSec).
-        const { owedMsat, paid, lastPayout } = referralNow(owed[1]!);
-        return send(200, JSON.stringify({ owedMsat, paid, ...(lastPayout ? { lastPayout } : {}) }), { 'Content-Type': 'application/json' });
+        const { owedMsat, paid, lastPayout, payouts } = referralNow(owed[1]!);
+        return send(200, JSON.stringify({ owedMsat, paid, ...(lastPayout ? { lastPayout, payouts: payouts ?? [lastPayout] } : {}) }), { 'Content-Type': 'application/json' });
       }
       // A stream's newest entries (docs/LIVE.md): each is signed, so this answer need not be trusted.
       const lw = /^\/live\/([0-9a-f]{32})$/.exec(path);
@@ -892,6 +892,8 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
               r.paid += sats;
               // The payout is kept with the debt: if this answer never reaches the
               // site, GET /referrals/<site> shows it again (only the site can spend it).
+              // The last few: a claim whose answer was cut off may be followed by others before the site looks.
+              r.payouts = [...(r.payouts ?? (r.lastPayout ? [r.lastPayout] : [])), t].slice(-5);
               r.lastPayout = t;
               referrals.put(site, r);
               owedMsat = r.owedMsat;

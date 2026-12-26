@@ -56,6 +56,17 @@ export async function tokenProofs(wallet: Wallet, token: string): Promise<Proof[
 /** The keys that check these proofs' signatures (a keyset gone inactive has none here until they are asked for). Only for known keysets (`tokenProofs`); if they cannot be had, the check that follows fails. */
 export const withKeysFor = (wallet: Wallet, proofs: Proof[]) => wallet.ensureOperableKeysets([...new Set(proofs.map((p) => p.id))]).catch(() => undefined);
 
+/** Reads the mint's keysets again if one of these is not known here (it may have come after this program's start), and the keys of all of them. */
+export async function knowKeysets(wallet: Wallet, proofs: Proof[], others: string[] = []): Promise<void> {
+  try {
+    wallet.getFeesForProofs(proofs);
+    for (const id of others) wallet.getKeyset(id);
+  } catch {
+    await newKeysets(wallet);
+  }
+  await withKeysFor(wallet, proofs);
+}
+
 /**
  * Did the mint refuse, so that it surely did nothing? Its own error codes say
  * so, and so does any other 4xx: it did not like what it was sent (a secret

@@ -36,7 +36,7 @@
  *   POST /auditor/review      a redirect proposal: 200 { signature } or 409 { refused }
  */
 import { aboutPayment, restMs } from '../lib/mint-manners.ts';
-import { newKeysets, withKeysFor, onceMintAnswers } from '../lib/keysets.ts';
+import { keysetRefused, knowKeysets, onceMintAnswers } from '../lib/keysets.ts';
 import { jsonAtMost, said } from '../lib/read-limit.ts';
 import { readBody } from '../lib/channel-receiver.ts';
 import { writeWhole } from '../lib/write-whole.ts';
@@ -131,6 +131,8 @@ interface Held {
   approved: string[];
   /** Proposals it signed, until their outcome is known. */
   signed: RedirectProposal[];
+  /** Moved pieces whose new host has not taken its payments yet. */
+  untold?: number[];
 }
 
 export interface AuditorOptions {
@@ -228,12 +230,7 @@ export class EndowmentAuditor implements Cosigner {
     for (const p of record.placements) if (!(await this.fine(p.url))) return `no address of a storage host: ${p.url}`;
     // Is there any money? Signed by the mint, and not all of it spent (else whoever sends records has this auditor work for nothing).
     const proofs = slots.flatMap((s) => s.proofs);
-    try {
-      this.o.wallet.getFeesForProofs(proofs);
-    } catch {
-      await newKeysets(this.o.wallet);
-    }
-    const { invalid } = await withKeysFor(this.o.wallet, proofs).then(() => verifyMintSignatures(proofs, (id) => this.o.wallet.getKeyset(id), { require: true }));
+    const { invalid } = await knowKeysets(this.o.wallet, proofs).then(() => verifyMintSignatures(proofs, (id) => this.o.wallet.getKeyset(id), { require: true }));
     if (invalid.length || !proofs.length) return 'missing or invalid DLEQ (not signed by the mint)';
     const left = (await this.o.wallet.checkProofsStates(proofs)).filter((s) => s.state === 'UNSPENT').length;
     if (!left) return 'these payments are all spent';
@@ -318,6 +315,11 @@ export class EndowmentAuditor implements Cosigner {
     if (!h) return { refused: 'unknown endowment' };
     const t = h.record.terms;
     if (p.piece !== undefined && p.sha !== h.record.descriptor.pieces[p.piece]?.sha256) return { refused: 'for another piece' };
+    try {
+      await knowKeysets(this.o.wallet, proposalInputs(p), p.outputs.map((x) => x.blindedMessage.id));
+    } catch {
+      return { refused: 'malformed proposal' };
+    }
     const bad = checkRedirect(this.o.wallet, t, p, { marginSec: this.margin(t) });
     if (bad) return { refused: bad };
     if (p.piece === undefined) return { refused: 'only a host’s payments are moved' };
@@ -357,6 +359,7 @@ export class EndowmentAuditor implements Cosigner {
         const got = i >= 0 ? await redirectedProofs(this.o.wallet, p).catch(() => undefined) : undefined;
         if (got) {
           h.slots[i] = slotToJSON({ ...slotFromJSON(h.slots[i]!), payee: p.to, proofs: got });
+          if (p.piece !== undefined) this.toHandOver(h, p.piece); // (whoever proposed it may have ended before it told the host)
           const cur = h.record.placements.find((x) => x.piece === p.piece);
           if (cur && cur.payee === p.from && p.toUrl) {
             cur.url = p.toUrl;
@@ -405,6 +408,88 @@ export class EndowmentAuditor implements Cosigner {
     return total;
   }
 
+  /** A piece's payments to `from` that can still be moved. */
+  private movable(h: Held, piece: number, from: string) {
+    const t = h.record.terms;
+    return h.slots.map(slotFromJSON).filter((s) => s.role === 'host' && s.piece === piece && s.payee === from && slotLocktime(t, s.period) - this.margin(t) > nowSec());
+  }
+
+  /** Moves these payments, each with enough signatures; one that fails is tried again at the next round (`tick`). How many were moved. */
+  private async movePayments(h: Held, piece: number, from: string, to: { url: string; payee: string }, peers: Cosigner[], reason: string): Promise<number> {
+    const t = h.record.terms;
+    const cur = h.record.placements.find((x) => x.piece === piece)!;
+    const move = async (s: Slot): Promise<Proof[] | undefined> => {
+      const p = proposeRedirect(this.o.wallet, t, s, to.payee, { reason, toUrl: to.url });
+      const sigs: string[] = [];
+      for (const c of [this as Cosigner, ...peers]) {
+        if (sigs.length >= t.threshold) break;
+        const r = await c.review(p).catch((e: Error) => ({ refused: e.message }));
+        if ('signature' in r) sigs.push(r.signature);
+        else this.log(`auditor ${c.pubkey.slice(2, 10)} refused to move period ${s.period}: ${r.refused}`);
+      }
+      return sigs.length < t.threshold ? undefined : submitRedirect(this.o.wallet, p, sigs);
+    };
+    let moved = 0;
+    for (const s of this.movable(h, piece, from)) {
+      let proofs: Proof[] | undefined;
+      try {
+        proofs = await move(s).catch(async (e) => {
+          // The mint has changed its keyset: it signed nothing, and wants outputs in the new one (which the others must sign anew).
+          if (!keysetRefused(e)) throw e;
+          await this.o.wallet.loadMint(true);
+          return move(s);
+        });
+      } catch (e) {
+        this.log(`period ${s.period} of piece ${piece} could not be moved yet: ${(e as Error).message}`);
+        if (restMs(this.o.wallet.mint.mintUrl) || !aboutPayment(e)) break; // (the mint is away or busy: so it is for the others)
+        continue;
+      }
+      if (!proofs) break;
+      const i = h.slots.findIndex((x) => slotFromJSON(x).proofs[0]!.secret === s.proofs[0]!.secret);
+      if (i >= 0) h.slots[i] = slotToJSON({ ...s, payee: to.payee, proofs });
+      cur.url = to.url;
+      cur.payee = to.payee;
+      delete h.silent?.[piece];
+      this.toHandOver(h, piece);
+      await this.save();
+      moved++;
+    }
+    return moved;
+  }
+
+  private toHandOver(h: Held, piece: number) {
+    h.untold = [...new Set([...(h.untold ?? []), piece])];
+  }
+
+  /** Tells the hosts of moved pieces of their payments, until each has taken them: they are locked to its key, and it drops a piece that it thinks unpaid. */
+  private async handOver(h: Held): Promise<void> {
+    const t = h.record.terms;
+    for (const piece of h.untold ?? []) {
+      const pl = h.record.placements.find((x) => x.piece === piece)!;
+      const slots = h.slots.filter((s) => s.role === 'host' && s.piece === piece && s.payee === pl.payee).map((s) => ({ period: s.period, proofs: s.proofs }));
+      if (slots.length) {
+        const r = await fetch(`${pl.url}/storage/${h.record.descriptor.pieces[piece]!.sha256}/endow`, { method: 'POST', body: JSON.stringify({ terms: t, slots }), signal: AbortSignal.timeout(60_000) }).catch(() => undefined);
+        if (!r?.ok) {
+          this.log(`${pl.url} did not take the moved payments (${r?.status} ${r && (await said(r))}): told again at the next round`);
+          continue;
+        }
+      }
+      h.untold = h.untold!.filter((x) => x !== piece);
+      await this.save();
+    }
+  }
+
+  /** As the lead: what an earlier move left undone, payments still locked to the host before and a new host not told of its own. */
+  private async finishMoves(peersOf: (r: EndowmentRecord) => Cosigner[]): Promise<void> {
+    for (const h of this.held.values()) {
+      for (const pl of h.record.placements) {
+        const before = new Set(h.slots.filter((s) => s.role === 'host' && s.piece === pl.piece && s.payee !== pl.payee).map((s) => s.payee));
+        for (const from of before) if (!restMs(this.o.wallet.mint.mintUrl)) await this.movePayments(h, pl.piece, from, { url: pl.url, payee: pl.payee }, peersOf(h.record), 'the rest of an earlier move');
+      }
+      await this.handOver(h);
+    }
+  }
+
   /**
    * As the lead: move a failed piece. Rebuild it from k others, place it on
    * the first candidate host whose price fits what is locked for each period
@@ -420,7 +505,7 @@ export class EndowmentAuditor implements Cosigner {
     const cur = h.record.placements.find((x) => x.piece === piece)!;
     const from = cur.payee;
     // The payments still movable: this piece's, to its current host, before their locktime.
-    const due = h.slots.map(slotFromJSON).filter((s) => s.role === 'host' && s.piece === piece && s.payee === from && slotLocktime(t, s.period) - this.margin(t) > nowSec());
+    const due = this.movable(h, piece, from);
     const shards: (Uint8Array | undefined)[] = Array(d.n).fill(undefined);
     let got = 0;
     for (const pl of h.record.placements) {
@@ -452,31 +537,9 @@ export class EndowmentAuditor implements Cosigner {
         this.log(`${url} wants ${need} ${t.unit} a period; ${net} is locked`);
         continue; // it drops the piece, unpaid, after its grace time
       }
-      const moved: { period: number; proofs: string[] }[] = [];
-      for (const s of due) {
-        const p = proposeRedirect(this.o.wallet, t, s, info.endowKey, { reason, toUrl: url });
-        const sigs: string[] = [];
-        for (const c of [this as Cosigner, ...peers]) {
-          if (sigs.length >= t.threshold) break;
-          const r = await c.review(p).catch((e: Error) => ({ refused: e.message }));
-          if ('signature' in r) sigs.push(r.signature);
-          else this.log(`auditor ${c.pubkey.slice(2, 10)} refused to move period ${s.period}: ${r.refused}`);
-        }
-        if (sigs.length < t.threshold) break;
-        const proofs = await submitRedirect(this.o.wallet, p, sigs);
-        moved.push({ period: s.period, proofs: serializeProofs(proofs) });
-        const i = h.slots.findIndex((x) => slotFromJSON(x).proofs[0]!.secret === s.proofs[0]!.secret);
-        if (i >= 0) h.slots[i] = slotToJSON({ ...s, payee: info.endowKey, proofs });
-        cur.url = url;
-        cur.payee = info.endowKey;
-        delete h.silent?.[piece];
-      }
+      const moved = await this.movePayments(h, piece, from, { url, payee: info.endowKey }, peers, reason);
       await this.sync();
-      if (due.length && !moved.length) return undefined;
-      if (moved.length) {
-        const r = await fetch(`${url}/storage/${d.pieces[piece]!.sha256}/endow`, { method: 'POST', body: JSON.stringify({ terms: t, slots: moved }) }).catch(() => undefined);
-        if (!r?.ok) this.log(`${url} did not take the moved payments (${r?.status} ${r && (await said(r))}); it can still fetch them from the mint`);
-      }
+      if (due.length && !moved) return undefined;
       if (cur.payee === from) {
         // Nothing was left to move: record the new host ourselves.
         cur.url = url;
@@ -484,7 +547,8 @@ export class EndowmentAuditor implements Cosigner {
       }
       d.pieces[piece]!.hosts = [url];
       await this.save();
-      this.log(`rebuilt piece ${piece} onto ${url}; moved ${moved.length} of its payments there (${reason})`);
+      await this.handOver(h);
+      this.log(`rebuilt piece ${piece} onto ${url}; moved ${moved} of its payments there (${reason})`);
       return url;
     }
     this.log(`no candidate host takes piece ${piece} at what is locked`);
@@ -498,12 +562,14 @@ export class EndowmentAuditor implements Cosigner {
   async tick(o: { lead?: boolean; peers?: (r: EndowmentRecord) => Cosigner[]; candidates?: () => Promise<string[]> } = {}) {
     await this.sync();
     await this.claimFees();
+    const peersOf = o.peers ?? ((r: EndowmentRecord) => httpPeers(r, this.pubkey));
+    if (o.lead) await this.finishMoves(peersOf).catch((e: Error) => this.log(`error: finishing earlier moves: ${e.message}`));
     const failed = await this.check();
     if (!o.lead) return failed;
     for (const f of failed) {
       const h = this.held.get(f.id)!;
       if (f.result === 'unreachable' && !this.silentLongEnough(h, f.piece)) continue;
-      const peers = o.peers?.(h.record) ?? httpPeers(h.record, this.pubkey);
+      const peers = peersOf(h.record);
       await this.replace(f.id, f.piece, (await o.candidates?.()) ?? [], peers, HOST_CHECK_WHY[f.result as Exclude<HostCheck, 'ok'>]).catch((e: Error) => this.log(`repair of piece ${f.piece} failed: ${e.message}`));
     }
     return failed;

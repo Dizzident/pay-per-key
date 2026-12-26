@@ -62,6 +62,7 @@ import * as nip44 from 'nostr-tools/nip44';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, hexToBytes } from './iso.ts';
+import { knowKeysets } from './keysets.ts';
 import { checkedProof, expectSignatures } from './spilman/channel.ts';
 import { restoreOwnOutputs, swapSaved } from './spilman/settle.ts';
 
@@ -458,6 +459,7 @@ export async function acceptSlots(wallet: Wallet, t: EndowmentTerms, payee: stri
   if (t.mint !== wallet.mint.mintUrl) return 'another mint';
   const secrets = slots.flatMap((s) => s.proofs.map((p) => p.secret));
   if (new Set(secrets).size !== secrets.length) return 'a proof is there twice';
+  await knowKeysets(wallet, slots.flatMap((s) => s.proofs));
   for (const s of slots) {
     if (!Number.isInteger(s.period) || s.period < 0 || s.period >= t.periods) return 'no such period';
     const bad = checkSlotProofs(t, s.period, payee, s.proofs, sha);
