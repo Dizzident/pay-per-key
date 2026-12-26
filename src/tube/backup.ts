@@ -640,7 +640,7 @@ export class BackupAgent {
     for (const v of this.s.vouchers ?? []) {
       if (v.state !== 'held' || !v.proofs || v.piece !== this.s.descriptor.pieces[p.index]!.sha256 || v.locktime < Date.now() / 1000 + 300) continue;
       const res = await fetch(`${p.host}/storage/${v.piece}/voucher`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ proofs: v.proofs }), signal: AbortSignal.timeout(30_000) }).catch(() => undefined);
-      if (!res) return false; // it may have it: the same one again next time
+      if (!res || res.status === 503) return false; // it may have it, or its mint is busy: the same one again next time
       if (!res.ok) break;
       v.state = 'paid';
       p.periodsPaid++;

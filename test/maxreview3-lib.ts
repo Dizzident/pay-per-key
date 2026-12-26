@@ -15,7 +15,7 @@ export type Answer = [status: number, body: string];
 export const FROM_A_PROXY = '<html>not now</html>';
 /** The test mint behind something that may answer in its place (`instead`), or change what it answered (`after`). */
 export async function front(clean: Cleanup) {
-  const s = { instead: undefined as ((path: string) => Answer | undefined) | undefined, after: undefined as ((path: string, status: number) => Answer | undefined) | undefined, swaps: 0, turnedAway: 0, open: 0 };
+  const s = { instead: undefined as ((path: string) => Answer | undefined) | undefined, after: undefined as ((path: string, status: number) => Answer | undefined | Promise<Answer | undefined>) | undefined, swaps: 0, turnedAway: 0, open: 0 };
   const h = await listen(async (req, res) => {
     s.open++;
     try {
@@ -27,7 +27,7 @@ export async function front(clean: Cleanup) {
       else {
         const r = await fetch(MINT + path, { method: req.method, headers: { 'Content-Type': 'application/json' }, ...(body.length && { body: body.toString() }) });
         const text = await r.text();
-        got = s.after?.(path, r.status) ?? [r.status, text];
+        got = (await s.after?.(path, r.status)) ?? [r.status, text];
       }
       res.writeHead(got[0], { 'Content-Type': got[1].startsWith('<') ? 'text/html' : 'application/json' }).end(got[1]);
     } finally {

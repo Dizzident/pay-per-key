@@ -1,11 +1,11 @@
-import { tokenProofs } from './keysets.ts';
+import { refusedByMint, tokenProofs } from './keysets.ts';
 import { signBlinded, ticketSecret } from './tickets.ts';
 import { AUTH_WINDOW, authHeader, httpAuth } from './http-auth.ts';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { appendFile, mkdir, readFile, readdir, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { P2PKBuilder, PaymentRequest, deserializeProofs, getDecodedToken, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
+import { HttpResponseError, NetworkError, P2PKBuilder, PaymentRequest, deserializeProofs, getDecodedToken, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { verifyEvent, type Event as NostrEvent } from 'nostr-tools/pure';
 import { acceptLockedProofs, lockExpiry, secpPublicKey } from './locked.ts';
 import { jsonAtMost } from './read-limit.ts';
@@ -244,7 +244,19 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     };
     const mintUrls = [...new Set([opts.mintUrl, ...(opts.mints ?? [])].map(normalizeMint))];
     const purses: MintPurse[] = [];
-    for (const [i, url] of mintUrls.entries()) purses.push(await MintPurse.open(db, url, { unit, primary: i === 0, hooks }));
+    /** Of several mints, those (not the first) that do not answer yet: a mint may be gone for good, and is not waited for. */
+    const away = new Set<string>();
+    const openOther = async (url: string) => {
+      const there = await fetch(`${url}/v1/info`, { signal: AbortSignal.timeout(10_000) }).then((r) => (void r.body?.cancel(), r.ok), () => false);
+      const p = there && (await MintPurse.open(db, url, { unit, primary: false, hooks, noWait: true }).catch((e) => {
+        if (refusedByMint(e) || !(e instanceof NetworkError || e instanceof HttpResponseError)) throw e;
+      }));
+      if (p) away.delete(url);
+      else if (!away.has(url)) (away.add(url), log(`error: the mint ${url} does not answer: its money is not taken until it does`));
+      return p || undefined;
+    };
+    purses.push(await MintPurse.open(db, mintUrls[0]!, { unit, primary: true, hooks }));
+    for (const p of await Promise.all(mintUrls.slice(1).map(openOther))) if (p) purses.push(p);
     const primary = purses[0]!;
     const purseAt = (mint: string) => purses.find((p) => p.url === normalizeMint(mint));
     const seenT = db.table<1>('locked-seen');
@@ -303,7 +315,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
         .catch(() => [] as PurseMoveResult[])
         .finally(() => (settling = undefined)));
     await settleMoves();
-    const movesTimer = purses.length > 1 ? setInterval(work.job('settling moves between mints', settleMoves), opts.settleMovesMs ?? 30_000) : undefined;
+    const movesTimer = mintUrls.length > 1 ? setInterval(work.job('settling moves between mints', settleMoves), opts.settleMovesMs ?? 30_000) : undefined;
     movesTimer?.unref();
     started.push(() => movesTimer && clearInterval(movesTimer));
 
@@ -311,7 +323,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     const hasRoom = (p: MintPurse, amount = 0) => opts.maxPerMint === undefined || p.held + amount <= opts.maxPerMint;
     /** Mints to offer a payer for `amount`: those with room, least held first (without a cap: all, primary first). */
     const offerMints = (amount: number) =>
-      opts.maxPerMint === undefined ? mintUrls : purses.filter((p) => hasRoom(p, amount)).sort((a, b) => a.held - b.held).map((p) => p.url);
+      opts.maxPerMint === undefined ? purses.map((p) => p.url) : purses.filter((p) => hasRoom(p, amount)).sort((a, b) => a.held - b.held).map((p) => p.url);
     let rebalancing: Promise<PurseMoveResult[]> | undefined;
     /** Move each full mint's excess (down to half the cap) to the mint holding least, over Lightning. */
     function rebalance(): Promise<PurseMoveResult[]> {
@@ -419,9 +431,10 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
      * keep the old names). Only the primary's channels are handed to the
      * watchtower, which closes at one mint.
      */
-    const receivers = new Map(
+    const receivers = new Map<string, ReturnType<typeof startChannelReceiver>>();
+    const takeChannelsAt = (p: MintPurse) =>
       opts.channels && channelSk
-        ? purses.map((p) => [
+        ? void receivers.set(
             p.url,
             startChannelReceiver({
               ...opts.channels!,
@@ -449,9 +462,22 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
                 log(`credited ${msat} msat (${ref.percent}%) to referring site ${ref.referrer.slice(0, 8)} on ${surplus} ${unit} closed beyond the keys sold`);
               },
             }),
-          ])
-        : [],
-    );
+          )
+        : undefined;
+    purses.forEach(takeChannelsAt);
+    const awayTimer = away.size
+      ? setInterval(work.job('looking for a mint that was away', async () => {
+          for (const url of away) {
+            const p = await openOther(url);
+            if (!p) continue;
+            log(`the mint ${url} answers: its money is taken from now on`);
+            takeChannelsAt(p);
+            purses.push(p);
+          }
+        }), 60_000)
+      : undefined;
+    awayTimer?.unref();
+    started.push(() => clearInterval(awayTimer));
     started.push(() => Promise.all([...receivers.values()].map((r) => r.stop())));
     const receiver = receivers.get(primary.url);
     /** Which mint each channel is at (channels opened before this table existed are the primary's). */
@@ -468,7 +494,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       if (path === '/channel/info' && req.method === 'GET') {
         const p = purseAt(query.get('mint') ?? primary.url);
         const r = p && receivers.get(p.url);
-        if (!p || !r) return send(404, JSON.stringify({ error: 'no channels at that mint', mints: mintUrls }), json), true;
+        if (!p || !r) return send(404, JSON.stringify({ error: 'no channels at that mint', mints: purses.map((p) => p.url) }), json), true;
         if (!hasRoom(p)) return send(404, JSON.stringify({ error: 'this key server holds its limit at that mint', mints: offerMints(1) }), json), true;
         return r.route(req, path, send);
       }
@@ -885,7 +911,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     const server = createServer(work.serve(handle, CORS));
     httpServer = server;
     const stopTimers = () => {
-      for (const t of [flushTimer, movesTimer, releaseTimer]) if (t) clearInterval(t);
+      for (const t of [flushTimer, movesTimer, releaseTimer, awayTimer]) if (t) clearInterval(t);
     };
     // Another key server took the lease (this one was taken for gone): stop serving and writing, at once.
     halt = () => {

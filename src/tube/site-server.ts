@@ -26,6 +26,8 @@ import { KIND, parseVideo, pubkeyOf, sign, tagValue, type VideoInfo } from './no
 import { startRelay } from './relay.ts';
 import { commissionTerms, judgeVideo, powExempt, relayWritePolicy, sitePow, sponsors, type SitePolicy } from './site.ts';
 import { onceMintAnswers } from '../lib/keysets.ts';
+import { restMs } from '../lib/mint-manners.ts';
+import { writeWhole } from '../lib/write-whole.ts';
 
 export interface ServerInfo {
   url: string;
@@ -276,8 +278,38 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
   }
 
   // ---- commission: collect what creators' key servers owe the site
-  async function claimCommission() {
+  /** Payouts handed to the site and not in its wallet yet, on disk: a key server pays once, and counts it as paid. */
+  const payoutsFile = join(o.dir, 'payouts.json');
+  type Payout = { from: string; token: string; at: number; tries: number; next: number };
+  let payouts: Payout[] = await readFile(payoutsFile, 'utf8').then((t) => JSON.parse(t) as Payout[], (e: NodeJS.ErrnoException) => {
+    if (e.code === 'ENOENT') return [];
+    throw e;
+  });
+  const savePayouts = async (next: Payout[]) => {
+    payouts = next;
+    await writeWhole(payoutsFile, JSON.stringify(next));
+  };
+  async function takePayouts(name: string) {
+    for (const p of payouts.filter((x) => x.next <= Date.now())) {
+      if (restMs(o.mint)) return;
+      const r = await wallet.takeBack(p.token, undefined, secrets.payoutSk);
+      if ('back' in r) {
+        money.commissionReceived += r.back;
+        log(`${name}: received ${r.back} sat commission from ${p.from}`);
+      } else if (!('spent' in r) && Date.now() - p.at < 7 * 86_400_000) {
+        log(`${name}: the commission from ${p.from} could not be received yet: ${r.unsure}`);
+        Object.assign(p, { tries: p.tries + 1, next: Date.now() + (restMs(o.mint) || Math.min(3_600_000, 10_000 * 2 ** p.tries)) });
+        await savePayouts(payouts);
+        continue;
+      } else log(`error: ${name}: the commission from ${p.from} is lost: ${'spent' in r ? 'its token was spent before' : r.unsure}`);
+      await savePayouts(payouts.filter((x) => x !== p));
+    }
+  }
+  let claimingNow: Promise<void> | undefined;
+  const claimCommission = () => (claimingNow ??= claimAll().catch((e: Error) => log(`error: commission: ${e.message}`)).finally(() => (claimingNow = undefined)));
+  async function claimAll() {
     const p = await policyNow();
+    await takePayouts(p.name);
     if (!p.commission?.percent || !relay) return;
     const keyServers = new Set(
       relay
@@ -287,6 +319,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
         .map((v) => v.keyServer),
     );
     for (const ks of keyServers) {
+      if (payouts.some((x) => x.from === ks)) continue; // (one at a time)
       try {
         const url = `${ks}/referrals/claim`;
         const auth = sign({ kind: 27235, content: '', tags: [['u', url], ['method', 'POST'], ['payout', secpPublicKey(secrets.payoutSk)]] }, secrets.nostrSk);
@@ -294,9 +327,8 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
         const r = await jsonAtMost<{ paid?: number; token?: string; owedMsat?: number; error?: string }>(res);
         money.commissionOwedMsat.set(ks, r.owedMsat ?? 0);
         if (r.token) {
-          const got = await wallet.receive(r.token, secrets.payoutSk);
-          money.commissionReceived += got;
-          log(`${p.name}: received ${got} sat commission from ${ks}`);
+          await savePayouts([...payouts, { from: ks, token: r.token, at: Date.now(), tries: 0, next: 0 }]);
+          await takePayouts(p.name);
         }
       } catch (e) {
         log(`${p.name}: commission claim from ${ks} failed: ${(e as Error).message}`);

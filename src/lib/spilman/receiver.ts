@@ -601,11 +601,11 @@ export class SpilmanReceiver {
       const spend = await checkFundingSpend(wallet.mint, rec.funding);
       if (spend.state !== 'spent') throw new SpilmanError('bad_restore', `the funding is ${spend.state}: not closed`);
       if (spend.inconsistent) throw new SpilmanError('bad_restore', 'the funding proofs report inconsistent rerandomization');
-      if (!spend.randomness) throw new SpilmanError('bad_restore', 'the funding was spent by an ordinary swap (a refund), not a rerandomized close');
+      if (!spend.randomness) throw new SpilmanError('refunded', 'the funding was spent by an ordinary swap (a refund), not a rerandomized close');
       randomness = spend.randomness;
     }
     const proofs = await discoverOutputs(wallet, ch, 'receiver', randomness);
-    if (!proofs.length) throw new SpilmanError('bad_restore', 'the mint has signed none of our outputs');
+    if (!proofs.length) throw new SpilmanError('refunded', 'the mint has signed none of our outputs');
     const found = new Set(proofs.map((p) => p.secret));
     const candidates = [...new Set([rec.close?.balance, ...balances, rec.balance].filter((b): b is number => b !== undefined))];
     const balance =
@@ -647,6 +647,15 @@ export class SpilmanReceiver {
   }
 
   /** Record that our commitment proofs are safely in our wallet (when collected some other way than sweep()). */
+  /** The payer took the funding back after the expiry (recoverClose: `refunded`): nothing is left to close. */
+  lost(channelId: string) {
+    const rec = this.record(channelId);
+    this.update(rec, () => {
+      rec.status = 'closed';
+      rec.swept = true;
+    });
+  }
+
   markSwept(channelId: string) {
     const rec = this.record(channelId);
     if (!rec.swept) this.update(rec, () => (rec.swept = true));

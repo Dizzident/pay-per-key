@@ -1,4 +1,5 @@
 import type { IncomingMessage } from 'node:http';
+import { aboutPayment, restMs } from '../lib/mint-manners.ts';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -385,6 +386,7 @@ export async function startStorage(o: StorageOptions) {
       } catch {
         return [400, 'not proofs of this mint'];
       }
+      if (restMs(wallet.mint.mintUrl)) return [503, 'the mint is busy: try again in some minutes'];
       // Kept before the claim, so that a lost answer can be fetched again (and that money is ours, whoever asks).
       const v = (seen[id] ??= {});
       v.outputs ??= claimOutputs(wallet, proofs).map((d) => OutputData.serialize(d));
@@ -393,11 +395,12 @@ export async function startStorage(o: StorageOptions) {
       try {
         got = await claimSlot(wallet, proofs, endowSk, v.outputs.map((d) => OutputData.deserialize(d)));
       } catch (err) {
+        if (restMs(wallet.mint.mintUrl)) return [503, 'the mint is busy: try again in some minutes'];
         got = await restoreClaim(wallet, v.outputs).catch(() => undefined);
         if (!got) {
           const state = await slotState(wallet, proofs).catch(() => 'unknown');
           o.log(`could not claim a voucher for piece ${c.sha256.slice(0, 8)}: ${(err as Error).message}`);
-          if (state === 'unknown') return [503, 'the mint does not answer: try again'];
+          if (state === 'unknown' || (state === 'unspent' && !aboutPayment(err))) return [503, 'the mint does not answer: try again'];
           delete seen[id];
           await save();
           return [400, state === 'unspent' ? 'the mint refused it' : 'already spent'];
@@ -465,6 +468,8 @@ export async function startStorage(o: StorageOptions) {
    * nothing else pays for it.
    */
   let claiming = false;
+  /** Payments that could not be claimed, and when they are tried again. */
+  const again = new WeakMap<HeldSlot, { times: number; next: number }>();
   /**
    * Is the money still there? Asked once a period of the slot each endowment
    * pays with next: one its auditors have moved pays for nothing, and the
@@ -499,7 +504,8 @@ export async function startStorage(o: StorageOptions) {
     try {
       for (const c of [...contracts.values()]) {
         for (const e of Object.values(c.endowments ?? {})) {
-          for (const x of e.slots.filter((y) => y.locktime < Date.now() / 1000 - 1)) {
+          for (const x of e.slots.filter((y) => y.locktime < Date.now() / 1000 - 1 && (again.get(y)?.next ?? 0) <= Date.now())) {
+            if (restMs(wallet.mint.mintUrl)) return; // (asking now would keep its limit up)
             const proofs = deserializeProofs(x.proofs);
             if (!x.outputs) {
               x.outputs = claimOutputs(wallet, proofs).map((d) => OutputData.serialize(d));
@@ -509,11 +515,15 @@ export async function startStorage(o: StorageOptions) {
             try {
               got = await claimSlot(wallet, proofs, endowSk, x.outputs.map((d) => OutputData.deserialize(d)));
             } catch (err) {
+              if (restMs(wallet.mint.mintUrl)) return;
               got = await restoreClaim(wallet, x.outputs).catch(() => undefined); // our earlier claim went through?
               if (!got) {
                 if ((await slotState(wallet, proofs).catch(() => 'unknown')) !== 'spent') {
                   o.log(`could not claim period ${x.period} of piece ${c.sha256.slice(0, 8)} yet: ${(err as Error).message}`);
-                  continue;
+                  const times = (again.get(x)?.times ?? 0) + 1;
+                  again.set(x, { times, next: Date.now() + Math.min(3_600_000, 15_000 * 2 ** times) });
+                  if (aboutPayment(err)) continue;
+                  return; // (the mint's fault: the others would fare no better now)
                 }
                 e.slots = e.slots.filter((y) => y !== x);
                 stats.endowRedirected++;
@@ -546,7 +556,9 @@ export async function startStorage(o: StorageOptions) {
     await claimDue();
     await dropMoved();
     for (const c of [...contracts.values()]) {
-      if (Date.now() - Math.max(c.lastPaid, paidUntil(c) * 1000) > o.periodSec * 1000 + graceFor(c)) {
+      // (A payment that is due and could not be claimed yet is ours: it goes with the piece, so the piece stays, a week at most.)
+      const late = Object.values(c.endowments ?? {}).some((e) => e.slots.some((x) => x.locktime < Date.now() / 1000 && x.locktime > Date.now() / 1000 - 7 * 86_400));
+      if (!late && Date.now() - Math.max(c.lastPaid, paidUntil(c) * 1000) > o.periodSec * 1000 + graceFor(c)) {
         stats.droppedUnpaid++;
         await drop(c, 'unpaid');
       }

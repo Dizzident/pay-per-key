@@ -35,6 +35,7 @@
  *   PUT  /auditor/endowment   a creator hands over { record, box } (box: slots sealed to this auditor)
  *   POST /auditor/review      a redirect proposal: 200 { signature } or 409 { refused }
  */
+import { aboutPayment, restMs } from '../lib/mint-manners.ts';
 import { newKeysets, withKeysFor, onceMintAnswers } from '../lib/keysets.ts';
 import { jsonAtMost, said } from '../lib/read-limit.ts';
 import { readBody } from '../lib/channel-receiver.ts';
@@ -370,11 +371,14 @@ export class EndowmentAuditor implements Cosigner {
     await this.save();
   }
 
+  /** Fees that could not be claimed, and when they are tried again. */
+  private readonly again = new WeakMap<object, { times: number; next: number }>();
   /** Claim our own fee for every period whose locktime has passed. Returns what was claimed. */
   async claimFees(): Promise<number> {
     let total = 0;
     for (const h of this.held.values()) {
-      for (const s of h.slots.filter((x) => x.payee === this.pubkey && slotLocktime(h.record.terms, x.period) < Date.now() / 1000 - 1)) {
+      for (const s of h.slots.filter((x) => x.payee === this.pubkey && slotLocktime(h.record.terms, x.period) < Date.now() / 1000 - 1 && (this.again.get(x)?.next ?? 0) <= Date.now())) {
+        if (restMs(this.o.wallet.mint.mintUrl)) return total; // (asking now would keep its limit up)
         const proofs = slotFromJSON(s).proofs;
         if (!s.outputs) {
           s.outputs = claimOutputs(this.o.wallet, proofs).map((x) => OutputData.serialize(x));
@@ -384,10 +388,14 @@ export class EndowmentAuditor implements Cosigner {
         try {
           got = await claimSlot(this.o.wallet, proofs, this.o.sk, s.outputs.map((x) => OutputData.deserialize(x)));
         } catch (e) {
+          if (restMs(this.o.wallet.mint.mintUrl)) return total;
           got = await restoreClaim(this.o.wallet, s.outputs).catch(() => undefined);
           if (!got && (await slotState(this.o.wallet, proofs).catch(() => 'unknown')) !== 'spent') {
             this.log(`could not claim the fee for period ${s.period} yet: ${(e as Error).message}`);
-            continue;
+            const times = (this.again.get(s)?.times ?? 0) + 1;
+            this.again.set(s, { times, next: Date.now() + Math.min(3_600_000, 15_000 * 2 ** times) });
+            if (aboutPayment(e)) continue;
+            return total; // (the mint's fault: the others would fare no better now)
           }
         }
         h.slots = h.slots.filter((x) => x !== s);

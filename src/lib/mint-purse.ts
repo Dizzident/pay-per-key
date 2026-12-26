@@ -102,17 +102,17 @@ export class MintPurse {
   }
 
   /** Open the purse for `mintUrl` in `db` (the primary mint keeps the unprefixed tables) and recover anything a crash left unsaved. */
-  static async open(db: StateDb, mintUrl: string, opts: { unit: string; primary: boolean; hooks: PurseHooks }): Promise<MintPurse> {
+  static async open(db: StateDb, mintUrl: string, opts: { unit: string; primary: boolean; hooks: PurseHooks; /** Fail at once if the mint does not answer, instead of waiting for it. */ noWait?: boolean }): Promise<MintPurse> {
     const url = normalizeMint(mintUrl);
     const sdb = opts.primary ? db : db.scoped(`mint:${mintId(url)}:`);
     const dw = deterministicWallet(sdb);
     const wallet = new Wallet(url, { unit: opts.unit, ...dw.options });
-    await onceMintAnswers(() => wallet.loadMint(), opts.hooks.log);
+    await (opts.noWait ? wallet.loadMint() : onceMintAnswers(() => wallet.loadMint(), opts.hooks.log));
     const p = new MintPurse(url, opts.unit, opts.primary, sdb, wallet, dw, opts.hooks);
     const recovered = await dw.recover(wallet, new Set(p.proofs.map((x) => x.secret)));
     if (dw.unsure() && !recovered.length) opts.hooks.log(`an earlier swap at ${url} may have been carried out without our hearing of it: the mint will be asked again`);
     if (recovered.length) {
-      p.commit([...p.proofs, ...recovered]);
+      await p.dropSpent(recovered); // (what that swap spent is still in the purse)
       opts.hooks.log(`recovered ${sum(recovered)} ${opts.unit} at ${url} the mint had paid us but we had not saved (NUT-09 restore)`);
     }
     return p;
@@ -155,12 +155,18 @@ export class MintPurse {
   /** Replace the purse, with `also` in the same transaction, and mark every reserved output saved. */
   private commit(proofs: Proof[], also?: () => void) {
     const next = [...new Map(proofs.map((p) => [p.secret, p])).values()]; // (each once, also when it was both answered and asked for)
-    this.db.atomic(() => {
-      for (const [k] of this.purseT.all()) this.purseT.delete(k);
-      serializeProofs(next).forEach((v, i) => this.purseT.put(next[i]!.secret, v));
-      also?.();
-      this.dw.markSaved();
-    });
+    try {
+      this.db.atomic(() => {
+        for (const [k] of this.purseT.all()) this.purseT.delete(k);
+        serializeProofs(next).forEach((v, i) => this.purseT.put(next[i]!.secret, v));
+        also?.();
+        this.dw.markSaved();
+      });
+    } catch (e) {
+      // Not written (the disk is full): held here until it can be, with the next change. A later one would mark these as saved.
+      if (!also) this.proofs = next;
+      throw e;
+    }
     this.proofs = next;
   }
 
@@ -254,7 +260,11 @@ export class MintPurse {
       const r = await this.swapEach(part, privkey, !last && this.stuck >= 3, (ps) => this.db.atomic(() => ps.forEach((p) => this.queueT.delete(p.secret))));
       amount += r.amount;
       odd ||= r.odd;
-      if (r.spent.length) this.db.atomic(() => r.spent.forEach((p) => this.queueT.delete(p.secret)));
+      try {
+        if (r.spent.length) this.db.atomic(() => r.spent.forEach((p) => this.queueT.delete(p.secret)));
+      } catch (e) {
+        this.hooks.log(`error: ${(e as Error).message}`); // (the next start finds them spent)
+      }
       r.done.forEach((p) => this.refused.delete(p.secret));
       if (r.error) this.hooks.log(`error: batch redemption at ${this.url} failed${r.spent.length ? ` (${r.spent.length} proofs already spent, dropped)` : ''}: ${r.error.message}`);
       for (const p of [...r.refused, ...r.alone]) {
@@ -319,9 +329,14 @@ export class MintPurse {
       const at = this.dw.counters();
       const got = await this.wallet.receive(small).catch(async (e) => {
         const found = await this.dw.afterFailure(this.wallet, at, e);
-        if (!found.length) throw e;
+        // Refused for proofs that an earlier swap spent, whose answer never came: they go, and the others are put together.
+        if (!found.length && !(await this.dropSpent())) throw e;
         return found;
       });
+      if (!got.length) {
+        await this.findLost(true);
+        continue;
+      }
       this.commit([...this.proofs.filter((p) => !small.includes(p)), ...got]);
       if (got.length >= small.length) return;
     }

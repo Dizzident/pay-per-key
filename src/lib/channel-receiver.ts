@@ -483,6 +483,13 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       out = unused ?? (await execute(id, cooperative, checked && !cooperative));
     } catch (e) {
       if (e instanceof SpilmanError && e.code === 'channel_blocked') noteBlocked(id);
+      if (e instanceof SpilmanError && e.code === 'refunded' && rec.params.expiry_timestamp <= Date.now() / 1000) {
+        u.closed = { channel_id: id, balance: 0, sender_signatures: [], executed: false };
+        rcv.lost(id); // persists the row, with u.closed
+        persist(id);
+        o.log(`ALERT: channel ${id.slice(0, 8)} ran out before it was closed, and its payer has taken the money back: ${rec.balance} ${o.unit} lost`);
+        return u.closed;
+      }
       throw e;
     }
     // Our outputs are still locked to our (blinded) keys: collecting them is a
@@ -588,6 +595,8 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
 
   const unclosed = () => Object.values(rcv.state.channels).filter((r) => r.status !== 'blocked' && !usage.get(r.channel_id)?.closed);
 
+  /** Channels past their end whose close keeps failing: asked for ever more rarely, an hour apart at most. */
+  const closeAgain = new Map<string, { times: number; next: number }>();
   async function closeExpiring() {
     const now = Math.floor(Date.now() / 1000);
     // While the mint limits how often it is asked, it is not: each try would keep the limit up, until all have expired.
@@ -612,7 +621,16 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     for (const rec of due) {
       if (rec.status === 'blocked') continue;
       if (restMs(o.mintUrl)) return;
-      await closeChannel(rec.channel_id, 'expiring', undefined, checked.has(rec.channel_id)).catch((e) => o.log(`error: closing ${rec.channel_id.slice(0, 8)}: ${(e as Error).message}`));
+      if ((closeAgain.get(rec.channel_id)?.next ?? 0) > Date.now()) continue;
+      await closeChannel(rec.channel_id, 'expiring', undefined, checked.has(rec.channel_id)).then(
+        () => closeAgain.delete(rec.channel_id),
+        (e: Error) => {
+          o.log(`error: closing ${rec.channel_id.slice(0, 8)}: ${e.message}`);
+          if (rec.params.expiry_timestamp > Date.now() / 1000) return;
+          const times = (closeAgain.get(rec.channel_id)?.times ?? 0) + 1;
+          closeAgain.set(rec.channel_id, { times, next: times < 3 ? 0 : Date.now() + Math.min(3_600_000, 15_000 * 2 ** times) });
+        },
+      );
     }
     // A watchtower fee token kept on a channel goes back before the channel's row does; one the mint could not take
     // back yet keeps its row (review round 3, finding 8: the row went with the token in it, unspent, held by nobody).

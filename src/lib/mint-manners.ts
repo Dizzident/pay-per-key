@@ -12,16 +12,25 @@ import { HttpResponseError, MintOperationError, NetworkError, RateLimitError, se
  */
 export const REST_MS = 61_000;
 const until = new Map<string, number>();
+/** Rests in a row that ended in another refusal. */
+const refusals = new Map<string, number>();
 const originOf = (url: string) => new URL(url).origin;
 // Every answer to any wallet in this program: they share its address.
 setGlobalRequestOptions({
   onResponseMeta: (m) => {
     if (m.status === 429) limitedBy(m.endpoint, m.retryAfterMs);
+    else if (m.status === 200 && /\/v1\/(swap|mint|melt)\b/.test(m.endpoint)) refusals.delete(originOf(m.endpoint));
   },
 });
 /** This mint said "too many requests" (to a request not made by one of our wallets, which are seen above). */
 export function limitedBy(mintUrl: string, retryAfterMs = 0): void {
-  until.set(originOf(mintUrl), Date.now() + Math.max(REST_MS, Math.min(retryAfterMs, 3_600_000)));
+  const [at, now] = [originOf(mintUrl), Date.now()];
+  // (Several asked at once and refused are one refusal.)
+  if ((until.get(at) ?? 0) <= now) refusals.set(at, (refusals.get(at) ?? 0) + 1);
+  // Refused again right after a rest: another program at this address asks too. Two that each rest a minute would keep
+  // each other out for ever, so the rest is then longer, up to three minutes, and never the same twice.
+  const rest = REST_MS * (1 + Math.random() * Math.min(2, (refusals.get(at) ?? 1) - 1));
+  until.set(at, Math.max(until.get(at) ?? 0, now + Math.max(rest, Math.min(retryAfterMs, 3_600_000))));
 }
 /** How long this mint is to be left alone still (0: not). */
 export const restMs = (mintUrl: string): number => Math.min(3_600_000, Math.max(0, (until.get(originOf(mintUrl)) ?? 0) - Date.now()));
@@ -41,15 +50,18 @@ export function mayAskMint(mintUrl: string, single = false): void {
 
 /** Time between rounds, once several running have brought nothing. */
 export const SPACED_MS = 119_000;
+/** Node's and SQLite's own errors: ENOSPC, ERR_SQLITE_ERROR. */
+const ourOwn = (e: unknown) => /^(ERR_|E[A-Z]+$)/.test(String((e as { code?: unknown } | undefined)?.code));
 /** A limit on how often the mint is asked, in its own words or ours. */
 const limited = (e: unknown) => e instanceof RateLimitError;
 /**
  * Does this say something of the payment itself? The mint's own codes do, and
  * what the wallet finds before it asks. Not code 0, which Nutshell answers to
  * any error of its own (a locked database), nor "pending", nor a 4xx without
- * a code, which may be from a proxy in front of the mint.
+ * a code, which may be from a proxy in front of the mint; nor a fault of this
+ * computer (its disk is full).
  */
-export const aboutPayment = (e: unknown): boolean => (e instanceof MintOperationError ? !!e.code && e.code !== 11002 && e.code !== 11004 : !(e instanceof HttpResponseError || e instanceof NetworkError));
+export const aboutPayment = (e: unknown): boolean => !ourOwn(e) && (e instanceof MintOperationError ? !!e.code && e.code !== 11002 && e.code !== 11004 : !(e instanceof HttpResponseError || e instanceof NetworkError));
 
 export interface Swapped {
   amount: number;

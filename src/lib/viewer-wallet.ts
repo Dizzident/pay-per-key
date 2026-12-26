@@ -1806,9 +1806,9 @@ export class ViewerWallet {
   }
 
   /** Take back a token this wallet made (`pay`), also one written down before a restart. */
-  async takeBack(token: string, proofs?: Proof[]): Promise<TakeBack> {
+  async takeBack(token: string, proofs?: Proof[], privkey?: string): Promise<TakeBack> {
     try {
-      return { back: await this.receive(token) };
+      return { back: await this.receive(token, privkey) };
     } catch (e) {
       const unsure = (e as Error).message;
       if (e instanceof StorageFull) return { unsure, idle: true, noRoom: true };
