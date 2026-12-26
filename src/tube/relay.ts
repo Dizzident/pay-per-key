@@ -17,10 +17,15 @@ const SLICE_MS = 10;
 const MAX_LONG = 20;
 /** The most tags of an event (what is honest has some dozens). */
 const MAX_TAGS = 4_000;
-/** The most that clients make this relay hold, in bytes, all together: then the one with the most goes. */
+/** The most that clients make this relay hold, in bytes, all together: then some go (`holds`). */
 const MAX_WAITING = 64_000_000;
-/** The most that waits to be passed on to those who asked for it, in bytes: then nothing new is taken for a while. */
+/**
+ * The most that waits to be passed on to those who asked for it, in bytes: then nothing large is taken for a while. What
+ * is small always is, or a few strangers would keep all others' events out; there is one of each client's at a time.
+ */
 const MAX_PASSING = 8_000_000;
+/** What is not worth counting, in bytes. */
+const SMALL = 16_000;
 /** The most that one client has waiting to be handled, in bytes: until then no more is read from it. */
 const MAX_QUEUE = 1_000_000;
 
@@ -36,6 +41,8 @@ interface Client {
   open: Map<string, { matches: ReturnType<typeof matcher>[]; bytes: number; out?: Map<string, { ev: NostrEvent; bytes: number }>; found: number }>;
   /** Who has the lowest comes next: the time (ms), put back by ten times what the last message took, 10 s at most. */
   turn: number;
+  /** When this relay last held little for it (ms), as far as was looked. */
+  light: number;
 }
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -253,9 +260,18 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
   /** What a client makes this relay hold: what it does not read, what waits to be handled, its questions with what is made of them, and what is found for it. */
   const weight = (c: Client) => c.ws.bufferedAmount + c.queued + [...c.open.values()].reduce((n, q) => n + 8 * q.bytes + q.found, 0);
   let added = 0;
+  /**
+   * More is held for clients. When it is too much, some are let go: first one that has a lot by itself, then by how much
+   * and for how long (by size alone, hundreds that each sit on a little would have every larger answer cut off).
+   */
   const holds = (bytes: number) => {
     if ((added += bytes) < MAX_WAITING / 8) return;
-    const all = [...clients].map((c) => ({ c, bytes: weight(c) })).sort((a, b) => b.bytes - a.bytes);
+    const now = performance.now();
+    const all = [...clients].map((c) => {
+      const bytes = weight(c);
+      if (bytes < SMALL) c.light = now;
+      return { c, bytes, alot: bytes > MAX_WAITING / 8 ? bytes : 0, held: bytes * (now - c.light) };
+    }).sort((a, b) => b.alot - a.alot || b.held - a.held);
     let sum = all.reduce((n, x) => n + x.bytes, 0);
     for (const { c, bytes } of all) {
       if (sum <= MAX_WAITING) break;
@@ -363,7 +379,7 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
 
   wss.on('connection', (ws, req) => {
     const conn = { remoteAddress: req.socket.remoteAddress, remotePort: req.socket.remotePort };
-    const c: Client = { ws, conn, queue: [], queued: 0, busy: false, open: new Map(), turn: performance.now() };
+    const c: Client = { ws, conn, queue: [], queued: 0, busy: false, open: new Map(), turn: performance.now(), light: performance.now() };
     clients.add(c);
     ws.on('close', () => {
       c.open.clear();
@@ -373,7 +389,11 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
     ws.on('error', () => ws.terminate());
     ws.on('message', (raw) => {
       const text = String(raw);
-      if (!c.queue.length) c.turn = Math.max(c.turn, performance.now());
+      if (!c.queue.length) {
+        const now = performance.now();
+        c.turn = Math.max(c.turn, now);
+        if (weight(c) < SMALL) c.light = now;
+      }
       c.queue.push(text);
       if ((c.queued += text.length + 100) > MAX_QUEUE) ws.pause();
       holds(text.length + 100);
@@ -392,7 +412,7 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
     if (msg[0] === 'EVENT') {
       const ev = msg[1] as NostrEvent;
       if (!isEvent(ev) || !verifyEvent(ev)) return send(c, ['OK', String((ev as NostrEvent | null)?.id ?? ''), false, 'invalid: bad signature or id']);
-      let reason = toPass > MAX_PASSING ? 'error: too much comes in just now: try again later' : (refused(ev) ?? tooCheap(ev) ?? unfit(ev));
+      let reason = toPass > MAX_PASSING && bytesOf(ev) > SMALL ? 'error: too much comes in just now: try again later' : (refused(ev) ?? tooCheap(ev) ?? unfit(ev));
       const taken = reason || isEphemeral(ev.kind) ? undefined : insert(ev);
       if (taken === FULL) reason = FULL;
       if (typeof taken === 'function')
