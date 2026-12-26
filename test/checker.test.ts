@@ -81,6 +81,24 @@ test('when this device is offline, hosts are not held to blame for it', { timeou
   assert.equal(await agent.check(true), 3, 'control: with the mint answering, it is the hosts');
 });
 
+test('a host that was silent for days is given nothing for a month, one that lost its piece never again', { timeout: 60_000 }, async (t) => {
+  const hosts = await realHosts(3);
+  let down = false;
+  const fronts = await Promise.all(hosts.map((h) => startFront(h.url, (r) => (down ? (r.res.destroy(), 'handled') : undefined))));
+  t.after(async () => {
+    for (const x of [...fronts, ...hosts]) await x.close();
+  });
+  const { agent } = await backUp(offersOf(hosts, 3600, fronts.map((f) => f.url)), { k: 2, n: 3, silentLimitMs: 0, online: async () => true });
+  await hosts[0]!.storage!.wipe();
+  assert.equal(await agent.check(true), 1);
+  down = true;
+  assert.equal(await agent.check(true), 2);
+  const free = () => agent.candidates(offersOf(hosts), MINT, 'sat', 1000).length;
+  assert.equal(free(), 0, 'control: none of the three now');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 31 * 86_400_000 });
+  assert.equal(free(), 2, 'the two that were only away');
+});
+
 test('a ceiling on the monthly cost: dearer hosts are not used', { timeout: 60_000 }, async (t) => {
   const hosts = await realHosts(3);
   t.after(async () => {

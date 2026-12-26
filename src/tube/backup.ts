@@ -133,11 +133,16 @@ interface Voucher {
   state: 'held' | 'paid' | 'back';
 }
 
+/** So long is a host that went silent not given a piece of this video. */
+const AWAY_MS = 30 * 86_400_000;
+
 interface State {
   descriptor: BackupDescriptor;
   placements: Placement[];
   /** Hosts that lost or faked a piece: never used again for this video. */
   banned: string[];
+  /** Hosts whose piece was given up because they were silent for days, and when: tried again after a month (AWAY_MS). */
+  away?: Record<string, number>;
   spent: number;
   checks: number;
   failedChecks: number;
@@ -522,7 +527,7 @@ export class BackupAgent {
    */
   candidates(offers: Candidate[], mint: string, unit: string, bytes: number): Candidate[] {
     const cap = this.o.maxMonthly === undefined ? Infinity : this.o.maxMonthly / this.s.descriptor.n;
-    const used = new Set([...this.s.placements.filter((p) => p.state === 'ok').map((p) => p.hostKey), ...this.s.banned]);
+    const used = new Set([...this.s.placements.filter((p) => p.state === 'ok').map((p) => p.hostKey), ...this.s.banned, ...Object.entries(this.s.away ?? {}).filter(([, at]) => Date.now() - at < AWAY_MS).map(([h]) => h)]);
     const best = new Map<string, { x: Candidate; cost: number }>();
     for (const x of offers) {
       if (x.mint !== mint || x.unit !== unit || x.maxBytes < bytes || used.has(x.host) || (isBid(x) && x.validUntil < now())) continue;
@@ -625,7 +630,7 @@ export class BackupAgent {
       this.s.failedChecks++;
       if (p.silentSince === undefined) this.o.ledger?.hosts.record(p.hostKey, false);
       p.silentSince ??= Date.now();
-      if (Date.now() - p.silentSince >= (this.o.silentLimitMs ?? 3 * Math.min(DAY, p.periodSec * 1000))) lost += this.markLost(p, HOST_CHECK_WHY.unreachable);
+      if (Date.now() - p.silentSince >= (this.o.silentLimitMs ?? 3 * Math.min(DAY, p.periodSec * 1000))) lost += this.markLost(p, HOST_CHECK_WHY.unreachable, true);
     }
     await this.save();
     await this.o.ledger?.save?.();
@@ -803,10 +808,12 @@ export class BackupAgent {
     return back;
   }
 
-  private markLost(p: Placement, why: string) {
+  private markLost(p: Placement, why: string, silent = false) {
     p.state = 'lost';
     p.why = why;
-    this.s.banned.push(p.hostKey);
+    // (An outage is no fraud: in a small market, a few of them over the years would leave no host to use.)
+    if (silent) (this.s.away ??= {})[p.hostKey] = Date.now();
+    else this.s.banned.push(p.hostKey);
     this.log(`piece ${p.index} on ${p.host} lost: ${why}`);
     return 1;
   }

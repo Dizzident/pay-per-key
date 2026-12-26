@@ -608,7 +608,10 @@ export async function startSearchNode(o: SearchNodeOptions) {
   }
   let payer: ChannelPayer | undefined;
   await announce();
-  const timer = setInterval(work.job('storage housekeeping', () => storage.tick()), 5_000);
+  const timer = setInterval(work.job('storage housekeeping', async () => {
+    if (dw.unsure()) await askAgain(); // (each after a growing pause)
+    await storage.tick();
+  }), 5_000);
   timer.unref();
   log(`${o.name}: search node on ${base}`);
 

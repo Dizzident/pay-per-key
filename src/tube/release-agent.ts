@@ -56,15 +56,19 @@ export interface ReleaseAgentOptions {
 // Date: viewers lock their prepaid proofs until an hour from the agent's clock (lib/release.ts, agentClock).
 const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-Cashu, Content-Type', 'Access-Control-Expose-Headers': 'X-PPK-Release, Date' };
 
-/** One fee of 1 (sat) keeps this much for good. */
+/** One fee of 1 (sat) keeps this much, for a year from the last fee: for good, some 16,000 sat would fill an agent for ever. */
 const KEEP_BYTES = 64 << 10;
+const KEEP_MS = 365 * 86_400_000;
 /** A video counts as this much at least (its row, and its place in memory). */
 const placeSize = (bytes: number) => Math.max(bytes, 16 << 10);
 interface Place {
   bytes: number;
   at: number;
   paid: number;
+  /** When it last earned a fee (not written down before 2026-12-26: `at` counts). */
+  last?: number;
 }
+const earned = (p: Place) => p.paid * KEEP_BYTES >= placeSize(p.bytes) && Date.now() - (p.last ?? p.at) < KEEP_MS;
 const originOf = (url: string | undefined): string | undefined => {
   try {
     return url && url.length <= 300 ? new URL(url).origin : undefined;
@@ -90,7 +94,7 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
    * For each video held: how long its row is, since when, and what the agent
    * has earned with it. Anyone may upload, free of charge, so when it is full
    * the oldest that have not earned their place (KEEP_BYTES for each sat) make
-   * room, and those that have stay. A creator that wants its place for sure buys
+   * room, and those that have stay for a year. A creator that wants its place for sure buys
    * a share or a few itself (`earnPlace`). In memory, so what is held is not read
    * for it, nor at the start.
    */
@@ -110,7 +114,7 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
     let after = heldBytes() + placeSize(bytes) - (places.has(id) ? placeSize(places.get(id)!.bytes) : 0);
     const go: string[] = [];
     if (after <= most) return go;
-    for (const [k, p] of [...places].filter(([k, p]) => k !== id && p.paid * KEEP_BYTES < placeSize(p.bytes)).sort((a, b) => a[1].at - b[1].at)) {
+    for (const [k, p] of [...places].filter(([k, p]) => k !== id && !earned(p)).sort((a, b) => a[1].at - b[1].at)) {
       go.push(k);
       if ((after -= placeSize(p.bytes)) <= most) return go;
     }
@@ -255,7 +259,7 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
       const bytes = Buffer.byteLength(JSON.stringify(row));
       const go = roomFor(id, bytes);
       if (!go) return send(507, 'no room for more shares');
-      const place: Place = { bytes, at: Date.now(), paid: places.get(id)?.paid ?? 0 };
+      const place: Place = { bytes, at: Date.now(), paid: places.get(id)?.paid ?? 0, last: places.get(id)?.last ?? places.get(id)?.at };
       db.atomic(() => {
         go.forEach((k) => (held.delete(k), placeT.delete(k)));
         held.put(id, row);
@@ -308,7 +312,11 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
     const cosigned = check.creatorPart.map((p) => signP2PKProof(p, o.sk));
     const id = `${m[1]}/${m[2]}`;
     const place = places.get(id);
-    if (place) place.paid += o.fee;
+    if (place) {
+      if (Date.now() - (place.last ?? place.at) >= KEEP_MS) place.paid = 0; // (its year is over: from the start again)
+      place.paid += o.fee;
+      place.last = Date.now();
+    }
     db.atomic(() => {
       serializeProofs(cosigned).forEach((v, i) => owed.put(cosigned[i]!.secret, { creator: h.terms.creatorPubkey, proof: v, origin: originOf(h.terms.agents[h.index]!.url) }, lockExpiry(cosigned[i]!.secret) + 86_400));
       serializeProofs(check.fee).forEach((v, i) => feeQueue.put(check.fee[i]!.secret, v));

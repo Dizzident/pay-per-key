@@ -1169,14 +1169,14 @@ export class ViewerWallet {
 
   /**
    * A program's wallet that offers spent ecash (left in its file by a crash, from before its operations were written
-   * down) would offer it again for ever: the mint is asked which is spent, and that goes. Not in a browser: it shows
-   * the mint which proofs are one wallet's.
+   * down) would offer it again for ever: the mint is asked which is spent, and that goes. Only of those it has just seen
+   * together: all at once would show it which proofs are one wallet's. (Not in a browser, whose tabs settle this themselves.)
    */
   private async dropSpent(e: unknown, inputs: Proof[]) {
     if (!isMintOperationError(e) || e.code !== 11001 || !this.store || this.fromWords || (this.store.entries && !this.store.entries.sole)) return;
-    const mine = new Set(this.proofs.map((p) => p.secret));
-    if (!inputs.some((p) => mine.has(p.secret))) return;
-    const asked = [...this.proofs];
+    const refused = new Set(inputs.map((p) => p.secret));
+    const asked = this.proofs.filter((p) => refused.has(p.secret));
+    if (!asked.length) return;
     const states = await this.wallet.checkProofsStates(asked).catch(() => []);
     const spent = new Set(asked.filter((_, i) => states[i]?.state === 'SPENT').map((p) => p.secret));
     if (!spent.size) return;

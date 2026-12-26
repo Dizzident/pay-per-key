@@ -82,7 +82,9 @@ export function effectivePrice(price: number, failure: number, repairCostPeriods
 
 /** A buyer's ledger of hosts it has checked, shared across all its backups. */
 export class HostLedger {
-  private constructor(private readonly records: Record<string, HostRecord>) {}
+  private constructor(private records: Record<string, HostRecord>) {}
+  /** What was seen since the last `saveTo`. */
+  private news: [host: string, passed: boolean, now: number][] = [];
 
   static from(json?: string | null): HostLedger {
     return new HostLedger(json ? (JSON.parse(json) as Record<string, HostRecord>) : {});
@@ -107,10 +109,27 @@ export class HostLedger {
     return checks >= min ? failures / checks : undefined;
   }
   record(host: string, passed: boolean, now = Math.floor(Date.now() / 1000)) {
+    this.news.push([host, passed, now]);
+    this.note(host, passed, now);
+  }
+  private note(host: string, passed: boolean, now: number) {
     const r = (this.records[host] ??= { checks: 0, failures: 0, firstSeen: now, lastSeen: now });
     r.checks++;
     if (!passed) r.failures++;
-    r.lastSeen = now;
+    r.lastSeen = Math.max(r.lastSeen, now);
+  }
+  /**
+   * Into a file that other programs keep too (a run for each video): what was
+   * seen since the last time is added to what the file has now. If it cannot
+   * be written, that is added the next time.
+   */
+  async saveTo(file: { load: () => Promise<string | null | undefined>; save: (json: string) => Promise<unknown> }) {
+    const there = await file.load();
+    const n = this.news.length;
+    if (there) this.records = JSON.parse(there) as Record<string, HostRecord>;
+    if (there) for (const x of this.news) this.note(...x);
+    await file.save(JSON.stringify(this.records));
+    this.news.splice(0, n);
   }
 }
 

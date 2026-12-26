@@ -109,7 +109,8 @@ Tests:
 - **A full agent lets go of what earned it nothing.** Uploads are free, so
   strangers can fill an agent. When it is full (`maxHeldBytes`, 1 GiB), the
   oldest videos make room that have not earned their place: 1 sat in fees for
-  each 64 KB, some 1,700 keys. Those that have stay for good. A creator can earn
+  each 64 KB, some 1,700 keys. Those that have stay for a year after
+  their last sale (for good, 16,384 sat would fill an agent for ever). A creator can earn
   its video's place at once by buying a share itself (`entrustKeys` with a
   `wallet`); its own part of that payment comes back to it.
 

@@ -353,6 +353,9 @@ export class RelayPool {
     return out;
   }
 
+  /** Ends each live subscription there is (close). */
+  private readonly following = new Set<() => void>();
+
   /**
    * Live subscription: `onEvent` gets every stored and new matching event
    * (signature-checked) until the returned function is called.
@@ -372,6 +375,7 @@ export class RelayPool {
       void this.connect(url).then(
         (ws) => {
           if (closed) return;
+          const since = Date.now();
           const sub = `s${++this.counter}`;
           let over = false;
           const ended = (ms: number) => {
@@ -381,7 +385,9 @@ export class RelayPool {
             offs.delete(url);
             again(ms);
           };
-          ws.addEventListener('close', () => ended(1000), { once: true });
+          // (A relay that takes each connection and drops it is asked ever less often, as one that takes none is.)
+          const broken = () => ended(Date.now() - since > 60_000 ? 1000 : pause);
+          ws.addEventListener('close', broken, { once: true });
           const off = this.listen(url, sub, (msg) => {
             if (msg[0] === 'CLOSED') return ended(30_000);
             if (msg[0] !== 'EVENT') return;
@@ -400,18 +406,21 @@ export class RelayPool {
           try {
             ws.send(JSON.stringify(['REQ', sub, ...filters]));
           } catch {
-            ended(1000); // (closed just now)
+            broken(); // (closed just now)
           }
         },
         () => again(pause),
       );
     };
-    for (const url of this.urls) follow(url, 1000);
-    return () => {
+    const stop = () => {
       closed = true;
       timers.forEach(clearTimeout);
       offs.forEach((f) => f());
+      this.following.delete(stop);
     };
+    this.following.add(stop);
+    for (const url of this.urls) follow(url, 1000);
+    return stop;
   }
 
   /** A new page begins (the app routes): nothing here; through OHTTP the page's poll starts again (nostr-ohttp.ts). */
@@ -423,6 +432,7 @@ export class RelayPool {
   }
 
   close() {
+    for (const stop of [...this.following]) stop();
     for (const p of this.sockets.values()) p.then((ws) => ws.close()).catch(() => {});
     this.sockets.clear();
   }

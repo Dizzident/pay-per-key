@@ -69,7 +69,8 @@ replaced when they fail.
    has the piece, or has been silent for three days (three periods, if they are
    shorter than a day). The agent makes the piece again from the creator's own
    copy, or from k others, and gives it to a host it has not used for this
-   video. A damaged own copy is made good from the hosts.
+   video. (One that was only silent may be used again after a month.) A damaged
+   own copy is made good from the hosts.
 7. **Restore.** The creator needs only their Nostr key: a record of the hosts,
    hashes and roots (kind 30066) is on the relays, encrypted for them, under a
    name that does not say which video it is for. It does show that they have a

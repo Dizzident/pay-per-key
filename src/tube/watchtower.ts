@@ -70,6 +70,8 @@ const KEEP_TRYING_SEC = 7 * 86_400;
 /** An upload is kept until its time, for one fee: so large at most (some 300 outputs), and so far ahead (channels last a week by default). */
 const MAX_UPLOAD = 64 * 1024;
 const MAX_AHEAD_SEC = 31 * 86_400;
+/** An upload counts as this much at least (its row, and its place in memory). */
+const MIN_COUNTED = 4 * 1024;
 
 export interface WatchtowerOptions {
   name: string;
@@ -81,6 +83,12 @@ export interface WatchtowerOptions {
   port?: number;
   host?: string;
   checkMs?: number;
+  /**
+   * The most it holds, in bytes (1 GiB unless said). When it is full, what is
+   * over goes first, then new channels are refused; one it watches is never
+   * let go, and may still be sent a later balance.
+   */
+  maxHeldBytes?: number;
   log?: (msg: string) => void;
 }
 
@@ -120,13 +128,33 @@ export async function startWatchtower(o: WatchtowerOptions) {
   const keep = (key: string, r: Record_) => {
     watched.put(key, r, r.closeBy + 30 * 86_400);
     note(key, r);
+    count(key);
+  };
+  /** What each takes, and all together. */
+  const sizes = new Map<string, number>();
+  let heldBytes = 0;
+  const count = (key: string) => {
+    const n = watched.bytes(key);
+    heldBytes += (n && Math.max(n, MIN_COUNTED)) - (sizes.get(key) ?? 0);
+    if (n) sizes.set(key, Math.max(n, MIN_COUNTED));
+    else sizes.delete(key);
+  };
+  const most = o.maxHeldBytes ?? 1 << 30;
+  /** Is there room for one more? Those that are over make it. */
+  const roomFor = (bytes: number): boolean => {
+    if (heldBytes + bytes <= most) return true;
+    db.atomic(() => {
+      for (const key of sizes.keys()) if (!waiting.has(key)) watched.delete(key);
+    });
+    for (const key of [...sizes.keys()]) if (!waiting.has(key)) count(key);
+    return heldBytes + bytes <= most;
   };
   const note = (key: string, r: Record_ | undefined) => {
     if (r?.status === 'waiting') waiting.set(key, { closeBy: r.closeBy, tries: r.tries, next: r.next });
     else waiting.delete(key);
     stats.watching = waiting.size;
   };
-  for (const key of watched.keys()) note(key, watched.get(key));
+  for (const key of watched.keys()) (note(key, watched.get(key)), count(key));
   /** The fees it earned. */
   const purse = await MintPurse.open(db.scoped('fees:'), o.mintUrl, { unit, primary: true, hooks: { log, stats: { mintRedemptions: 0, earned: 0, mintMoves: 0, moveFees: 0 } } });
 
@@ -191,7 +219,7 @@ export async function startWatchtower(o: WatchtowerOptions) {
       else note(key, r);
     }
     if (!due.length) await purse.recoverLost();
-    if (Date.now() - pruned > 3_600_000) (watched.prune(), (pruned = Date.now()));
+    if (Date.now() - pruned > 3_600_000) (watched.prune(), [...sizes.keys()].forEach(count), (pruned = Date.now()));
   };
   const timer = setInterval(work.job('submitting closes', tick), o.checkMs ?? 5000);
   timer.unref();
@@ -230,6 +258,9 @@ export async function startWatchtower(o: WatchtowerOptions) {
       } catch {}
       if (!ok) return send(403, { error: 'not signed by this account' });
       const old = watched.get(key);
+      const bytes = Math.max(Buffer.byteLength(JSON.stringify(u)), MIN_COUNTED);
+      // (Said before it is paid. Later balances of what is held may take it over its limit, but not without end: they can be larger than the first.)
+      if (old ? heldBytes - (sizes.get(key) ?? 0) + bytes > 2 * most : !roomFor(bytes)) return send(507, { error: 'no room for more channels' });
       if (old) {
         if (old.status !== 'waiting') return send(409, { error: `already ${old.status}` });
         if (u.balance <= old.balance) return send(409, { error: `holding a close at balance ${old.balance}` });

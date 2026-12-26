@@ -185,7 +185,7 @@ const opts = {
   payer, store, samples: 16, log: console.log, attested,
   ...(a['max-month'] && { maxMonthly: Number(a['max-month']) }),
   ...(!a['no-own-copy'] && { own: ownCopy }),
-  ledger: { hosts: ledger, save: () => writeWhole(ledgerFile, JSON.stringify(ledger)) },
+  ledger: { hosts: ledger, save: () => ledger.saveTo(fileStore(ledgerFile)) },
   publish: async (d: BackupDescriptor) => void (await pool.publish(backupEvent(d, creator.nostrSk, d.unique && secret))),
 };
 
