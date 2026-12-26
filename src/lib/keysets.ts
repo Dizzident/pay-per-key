@@ -3,7 +3,7 @@
  * reads them when it starts; here they are read again when a token names one
  * it does not know, and now and then before it tells others which it takes.
  */
-import { HttpResponseError, MintOperationError, type Proof, type Wallet } from '@cashu/cashu-ts';
+import { HttpResponseError, MintOperationError, NetworkError, type Proof, type Wallet } from '@cashu/cashu-ts';
 
 const read = new WeakMap<Wallet, { at: number; going?: Promise<boolean> }>();
 
@@ -62,3 +62,23 @@ export const withKeysFor = (wallet: Wallet, proofs: Proof[]) => wallet.ensureOpe
  * too long, say). Not "try later" (408, 425, 429), a 5xx, or no answer.
  */
 export const refusedByMint = (e: unknown): boolean => e instanceof MintOperationError || (e instanceof HttpResponseError && e.status >= 400 && e.status < 500 && ![408, 425, 429].includes(e.status));
+
+/**
+ * What a service needs of its mint before it can start (`what` changes
+ * nothing if it fails), asked for until the mint is there: after a power cut
+ * all start at once, and nobody should have to start this one again. Not if
+ * the mint refuses: then the address is wrong, or the unit.
+ */
+export async function onceMintAnswers<T>(what: () => Promise<T>, log: (m: string) => void): Promise<T> {
+  for (let i = 0; ; i++) {
+    try {
+      const got = await what();
+      if (i) log('the mint answers: starting');
+      return got;
+    } catch (e) {
+      if (refusedByMint(e) || !(e instanceof NetworkError || e instanceof HttpResponseError)) throw e;
+      if (i % 60 === 0) log(`waiting for the mint: ${(e as Error).message}`);
+      await new Promise((r) => setTimeout(r, Math.min(60_000, 1000 * 1.5 ** Math.min(i, 12))));
+    }
+  }
+}

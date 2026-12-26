@@ -11,7 +11,7 @@
  *   GET  /release/<author>/<contentId>/share/<i>        402 with the price; with X-Cashu: the share (hex)
  *   GET  /release/owed/<creatorPubkey>                  the creator's co-signed proofs, until they are spent or expire
  */
-import { inSwaps, onlyEcash, refusedByMint, tokenProofs } from '../lib/keysets.ts';
+import { inSwaps, onlyEcash, refusedByMint, tokenProofs, onceMintAnswers } from '../lib/keysets.ts';
 import { authHeader, httpAuth } from '../lib/http-auth.ts';
 import { readBody } from '../lib/channel-receiver.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -83,7 +83,7 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
   db.prune();
   const dw = deterministicWallet(db);
   const wallet = new Wallet(o.mintUrl, { unit, ...dw.options });
-  await wallet.loadMint();
+  await onceMintAnswers(() => wallet.loadMint(), log);
   const held = db.table<{ terms: ReleaseTerms; index: number; shares: string[]; at?: number }>('held');
   /**
    * For each video held: how long its row is, since when, and what the agent

@@ -25,6 +25,7 @@ import { ChannelPayer } from '../lib/channel-payer.ts';
 import { KIND, parseVideo, pubkeyOf, sign, tagValue, type VideoInfo } from './nostr.ts';
 import { startRelay } from './relay.ts';
 import { commissionTerms, judgeVideo, powExempt, relayWritePolicy, sitePow, sponsors, type SitePolicy } from './site.ts';
+import { onceMintAnswers } from '../lib/keysets.ts';
 
 export interface ServerInfo {
   url: string;
@@ -154,7 +155,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
   keysTimer.unref();
 
   // The site's wallet pays for sponsored viewing and receives commission.
-  const wallet = await ViewerWallet.open(o.mint, { store: fileStore(join(o.dir, 'wallet.json')) });
+  const wallet = await onceMintAnswers(() => ViewerWallet.open(o.mint, { store: fileStore(join(o.dir, 'wallet.json')) }), log);
   const money = { sponsoredSpent: 0, sponsoredKeys: 0, sponsoredByChannel: 0, sponsoredByDay: new Map<string, number>(), commissionReceived: 0, commissionOwedMsat: new Map<string, number>() };
   // Sponsored keys go through a payment channel to each creator where the key
   // server offers one: one swap to open, a signature per key, no fee per key.

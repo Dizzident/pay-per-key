@@ -35,7 +35,7 @@
  *   PUT  /auditor/endowment   a creator hands over { record, box } (box: slots sealed to this auditor)
  *   POST /auditor/review      a redirect proposal: 200 { signature } or 409 { refused }
  */
-import { newKeysets, withKeysFor } from '../lib/keysets.ts';
+import { newKeysets, withKeysFor, onceMintAnswers } from '../lib/keysets.ts';
 import { jsonAtMost, said } from '../lib/read-limit.ts';
 import { readBody } from '../lib/channel-receiver.ts';
 import { writeWhole } from '../lib/write-whole.ts';
@@ -542,7 +542,7 @@ export async function startAuditor(o: AuditorServerOptions) {
   const log = o.log ?? (() => {});
   await mkdir(o.dir, { recursive: true, mode: 0o700 });
   const wallet = new Wallet(o.mintUrl, { unit: o.unit ?? 'sat' });
-  await wallet.loadMint();
+  await onceMintAnswers(() => wallet.loadMint(), log);
   const local = o.local ?? saysPrivate(o.mintUrl);
   const file = join(o.dir, 'auditor.json');
   const ledgerFile = join(o.dir, 'hosts.json');

@@ -1,4 +1,5 @@
-import { refusedByMint, tokenProofs } from '../lib/keysets.ts';
+import { existsSync } from 'node:fs';
+import { refusedByMint, tokenProofs, onceMintAnswers } from '../lib/keysets.ts';
 import { httpAuth } from '../lib/http-auth.ts';
 import { mayAsk, plainAddress, saysPrivate } from './address.ts';
 import { NO_CAPACITY, startCapacity, type NotTaken } from './capacity.ts';
@@ -190,7 +191,7 @@ export async function startSeeder(o: SeederOptions) {
   const ttl = o.offerTtlSec ?? 300;
   await mkdir(o.dir, { recursive: true });
 
-  const vw = o.wallet ?? (await ViewerWallet.open(o.mintUrl, { unit }));
+  const vw = o.wallet ?? (await onceMintAnswers(() => ViewerWallet.open(o.mintUrl, { unit }), (m) => log(`${o.name}: ${m}`)));
   const payer = await ChannelPayer.load(vw);
   const myPubkey = pubkeyOf(o.nostrSk);
   const stats: SeederStats = {
@@ -218,6 +219,8 @@ export async function startSeeder(o: SeederOptions) {
     dropped: 0,
   };
 
+  /** Was this folder a seeder's before? */
+  const ownFolder = existsSync(join(o.dir, 'state.db'));
   const db = new StateDb(join(o.dir, 'state.db'), { groupCommitMs: 2 });
   // Channel earnings come in through a wallet with deterministic secrets, so
   // a crash between the mint's answer and saving them loses nothing.
@@ -230,7 +233,7 @@ export async function startSeeder(o: SeederOptions) {
   const before = lastRun.get('id');
   if (before) runs.put(before, dw.counters(), now() + 120 * 86_400);
   lastRun.put('id', run);
-  await collector.loadMint();
+  await onceMintAnswers(() => collector.loadMint(), (m) => log(`${o.name}: ${m}`));
   const recovered = await dw.recover(collector, new Set()).catch(() => []); // vw.add skips proofs it already holds
   if (recovered.length) {
     await vw.add(recovered);
@@ -780,7 +783,7 @@ export async function startSeeder(o: SeederOptions) {
    * one that got nothing is tried again after ever longer, up to a day: its
    * sources are addresses the buyer chose.
    */
-  const ordered = { now: 0, looking: 0, turn: new Map<string, number>(), failed: new Map<string, { times: number; until: number }>() };
+  const ordered = { now: 0, looking: 0, queue: [] as string[], turn: new Map<string, number>(), failed: new Map<string, { times: number; until: number }>() };
   function copyOrdered() {
     const all = capacity.videos();
     for (const m of [ordered.failed, ordered.turn, failing]) for (const k of m.keys()) if (!all.some((x) => x.manifest === k)) m.delete(k);
@@ -801,8 +804,11 @@ export async function startSeeder(o: SeederOptions) {
         seed(x.manifest, sources, false, true, async () => {
           if (here) return;
           here = true;
+          // (First come, first served; and one of the eight until it has its turn, since it has its manifest in memory.)
+          ordered.queue.push(x.manifest);
+          while ((ordered.now >= 2 || ordered.queue[0] !== x.manifest) && !work.stopping) await sleep(50);
+          ordered.queue.splice(ordered.queue.indexOf(x.manifest), 1);
           ordered.looking--;
-          while (ordered.now >= 2 && !work.stopping) await sleep(200);
           ordered.now++;
         }).finally(() => {
           if (here) ordered.now--;
@@ -821,8 +827,8 @@ export async function startSeeder(o: SeederOptions) {
     db, sk: o.nostrSk, unit, url: () => base, price: () => (Date.now() < previous.until ? Math.min(price, previous.price) : price), maxOwed: o.maxPrepaid ?? 100_000,
     room: (sha, owed) => {
       if (seeded.has(sha)) return seeded.get(sha)!.live?.ended ? 'this stream is over' : undefined;
-      // (Of those paid for and not here, one that no source had when it was looked for holds no place.)
-      const taken = new Set([...seeded.keys(), ...[...owed].filter((x) => !ordered.failed.has(x))]).size;
+      // (Of those paid for and not here, one that no source had, three times within a minute or so, holds no place.)
+      const taken = new Set([...seeded.keys(), ...[...owed].filter((x) => (ordered.failed.get(x)?.times ?? 0) < 3)]).size;
       return taken - evictable(true).length < (o.maxVideos ?? 20) ? undefined : 'no room for another video';
     },
     take: async (token, amount, begin) => {
@@ -959,7 +965,8 @@ export async function startSeeder(o: SeederOptions) {
     }
     for (const f of await readdir(o.dir, { withFileTypes: true })) if (f.isFile() && /^[0-9a-f]{64}$/.test(f.name) && !keep.has(f.name)) await rm(join(o.dir, f.name), { force: true });
   }
-  await sweep().catch((e: Error) => log(`${o.name}: old files could not be removed: ${e.message}`));
+  // (Not in a folder given to it for the first time: that may be somebody's mirror.)
+  if (ownFolder) await sweep().catch((e: Error) => log(`${o.name}: old files could not be removed: ${e.message}`));
 
   const timer = setInterval(work.job('housekeeping', tick), o.checkMs ?? 5_000);
   timer.unref();

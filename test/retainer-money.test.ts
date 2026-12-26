@@ -131,8 +131,8 @@ describe('an order, with an unsteady mint', { skip: noMint, timeout: 180_000 }, 
     clean.add(s.close);
     const cap = startCapacity({
       db, sk: newSk(), unit: 'sat', url: () => s.url, price: () => 1, maxOwed: 100, hold: () => undefined, log: () => undefined,
-      take: async (_token, _amount, begin) => (begin('mark'), tries++ ? { error: 'token already spent' } : { error: 'no answer', unsure: true, notSent: true }),
-      took: async () => true, // (another's payment came in there since)
+      take: async (_token, _amount, begin) => (begin(`mark ${tries}`), tries++ ? { error: 'token already spent' } : { error: 'no answer', unsure: true, notSent: true }),
+      took: async (mark) => mark === 'mark 0', // (another's payment came in there since; the second try's own swap was refused)
     });
     const me = newSk();
     const order = await orderOf(s.url, me, makeVideo(), 'x', 12);

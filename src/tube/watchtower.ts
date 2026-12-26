@@ -31,6 +31,7 @@ import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import { Wallet, getTokenMetadata } from '@cashu/cashu-ts';
 import { StateDb } from '../lib/state-db.ts';
 import { InFlight, endConnections } from '../lib/in-flight.ts';
+import { onceMintAnswers } from '../lib/keysets.ts';
 
 /**
  * A mint swap request, as POSTed to /v1/swap. The close of a rerandomized
@@ -89,7 +90,7 @@ export async function startWatchtower(o: WatchtowerOptions) {
   const work = new InFlight(log);
   const watched = db.table<Record_>('watched');
   const wallet = new Wallet(o.mintUrl, { unit });
-  await wallet.loadMint();
+  await onceMintAnswers(() => wallet.loadMint(), log);
   const stats = { watching: 0, submitted: 0, closedByOwner: 0, failed: 0, earned: 0 };
   const count = () => (stats.watching = watched.all().filter(([, r]) => r.status === 'waiting').length);
   count();

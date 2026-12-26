@@ -27,7 +27,7 @@
  * manifest; the node cannot add, drop or change an entry or a document
  * unnoticed, only refuse.
  */
-import { newKeysets, tokenProofs } from '../../lib/keysets.ts';
+import { newKeysets, tokenProofs, onceMintAnswers } from '../../lib/keysets.ts';
 import { said } from '../../lib/read-limit.ts';
 import { writeWhole } from '../../lib/write-whole.ts';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
@@ -159,11 +159,11 @@ export async function startSearchNode(o: SearchNodeOptions) {
   let holding = 0;
 
   // Ecash taken for answers, and the storage channels' earnings, both land here.
-  const purse = await ViewerWallet.open(o.mintUrl, { unit });
+  const purse = await onceMintAnswers(() => ViewerWallet.open(o.mintUrl, { unit }), (m) => log(`${o.name}: ${m}`));
   const db = new StateDb(join(o.dir, 'state.db'), { groupCommitMs: 2 });
   const dw = deterministicWallet(db);
   const collector = new Wallet(o.mintUrl, { unit, ...dw.options });
-  await collector.loadMint();
+  await onceMintAnswers(() => collector.loadMint(), (m) => log(`${o.name}: ${m}`));
   const receiver = startChannelReceiver({
     db, wallet: collector, mintUrl: o.mintUrl, unit, privkey: o.channelSk, stats, items: 'storage periods', maxLifetime: 86_400,
     log: (m) => log(`${o.name}: ${m}`),

@@ -425,10 +425,12 @@ export function deterministicWallet(db: StateDb) {
      * are on record and `recover` asks again (review 55, M4).
      */
     async afterFailure(wallet: Wallet, at: Record<string, number>, e: unknown): Promise<Proof[]> {
-      const code = refusedByMint(e) ? ((e as { code?: number }).code ?? 0) : undefined;
+      const { code: said, status } = (e ?? {}) as { code?: number; status?: number };
+      const code = refusedByMint(e) ? (said ?? (status === 400 ? 0 : -1)) : undefined;
       // Spent or signed already (11001, 11003): perhaps by this very request, sent before (cashu-ts sends it again when the
       // line fails). The mint can say so now. Pending (11002, 11004): not decided yet, like a lost answer.
-      const finished = code === 11001 || code === 11003;
+      // So with a 400 without a code: Nutshell answers that to any error, also to one after the swap.
+      const finished = code === 11001 || code === 11003 || code === 0;
       const holes = next.all().filter(([k, n]) => n > (at[k] ?? 0)).map(([keysetId, n]) => ({ keysetId, start: at[keysetId] ?? 0, count: n - (at[keysetId] ?? 0), at: Date.now() }));
       /** Nothing was signed for these: nothing to look for at the next start (unless something before them is still open). */
       const nothing = (h: (typeof holes)[number]) => (saved.get(h.keysetId) ?? 0) === h.start && saved.put(h.keysetId, h.start + h.count);

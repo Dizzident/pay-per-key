@@ -128,7 +128,8 @@ export function startCapacity(o: {
   /** Why there is no place for this order now, if so; `all`: counting those that are being paid. */
   function noPlace(manifest: string, segments: number, all: boolean): string | undefined {
     const others = all ? [...paying] : [];
-    if (owed() + others.reduce((n, x) => n + x.segments, 0) + segments > o.maxOwed) return `room for about ${roomShown()} more segments only`;
+    // (By the room that is shown to everyone: decided by the exact number, orders that cost nothing would find that out.)
+    if (others.reduce((n, x) => n + x.segments, 0) + segments > roomShown()) return `room for about ${roomShown()} more segments only`;
     const places = new Set([...videos().map((v) => v.manifest), ...others.map((p) => p.manifest)]);
     return places.has(manifest) ? undefined : o.room?.(manifest, places);
   }
@@ -155,7 +156,6 @@ export function startCapacity(o: {
     } catch {
       return no(503, 'the mint does not answer: send it again');
     }
-    const earlier = note.marks.length;
     const bad = await o.take(token, amount, (mark) => {
       note.marks.push(mark);
       taking.put(at, note, nowSec() + MAX_DAYS * DAY);
@@ -166,8 +166,9 @@ export function startCapacity(o: {
       taking.put(at, note, nowSec() + MAX_DAYS * DAY);
       return no(503, `${bad.error}: send it again`);
     }
-    // An earlier try may have reached the mint only now.
-    const [mine, unsure] = await (earlier ? took() : Promise.resolve(false)).then((x) => [x, false], () => [false, true]);
+    // An earlier try may have reached the mint only now; or this very one did, and the refusal answers its repetition (the
+    // wallet sends a swap again by itself).
+    const [mine, unsure] = await took().then((x) => [x, false], () => [false, true]);
     if (mine) return undefined;
     if (bad.unsure || unsure) return no(503, `${bad.error}: send it again`);
     taking.delete(at);
@@ -193,14 +194,14 @@ export function startCapacity(o: {
     // Its sources are looked up before a place is set aside. Those that may not be asked are left out: a mirror may be gone.
     const local = saysPrivate(o.url());
     const may = await Promise.all(x.sources.map((s) => askable(s, local)));
-    const sources = x.sources.filter((_, i) => may[i] === 'yes');
-    if (x.sources.length && !sources.length) return may.includes('unknown') ? no(503, 'no answer for the names of its sources: send it again') : no(400, 'no source this seeder will ask');
+    const sources = x.sources.filter((_, i) => may[i] !== 'no'); // (one whose name has no answer now is looked up again before it is asked)
+    if (x.sources.length && !may.includes('yes')) return may.includes('unknown') ? no(503, 'no answer for the names of its sources: send it again') : no(400, 'no source this seeder will ask');
     // Anyone can send an order with money that is none: one that needs the place of those being looked at waits for them.
     const end = Date.now() + WAIT_MS;
     for (let first = true; noPlace(x.manifestSha256, x.segments, true); first = false) {
       const no409 = noPlace(x.manifestSha256, x.segments, false);
       if (no409) return waiting.shift()?.(), no(409, no409);
-      if (Date.now() >= end) return no(503, 'others are being paid: send it again');
+      if (Date.now() >= end || (first && waiting.length >= 50)) return no(503, 'others are being paid: send it again');
       await new Promise<void>((r) => {
         const go = () => (clearTimeout(t), r());
         const t = setTimeout(() => (waiting.splice(waiting.indexOf(go), 1), r()), end - Date.now());

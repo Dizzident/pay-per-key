@@ -15,7 +15,7 @@
  * quote there. Every step is recorded before the mint is asked, so a crash
  * at any point is resumed by resumeMoves().
  */
-import { inSwaps, onlyEcash, refusedByMint } from './keysets.ts';
+import { inSwaps, onlyEcash, refusedByMint, onceMintAnswers } from './keysets.ts';
 import { randomBytes } from 'node:crypto';
 import { HttpResponseError, MeltQuoteState, MintOperationError, MintQuoteState, NetworkError, Wallet, deserializeProofs, getEncodedToken, serializeProofs, type P2PKOptions, type Proof } from '@cashu/cashu-ts';
 import { StateDb, deterministicWallet } from './state-db.ts';
@@ -109,7 +109,7 @@ export class MintPurse {
     const sdb = opts.primary ? db : db.scoped(`mint:${mintId(url)}:`);
     const dw = deterministicWallet(sdb);
     const wallet = new Wallet(url, { unit: opts.unit, ...dw.options });
-    await wallet.loadMint();
+    await onceMintAnswers(() => wallet.loadMint(), opts.hooks.log);
     const p = new MintPurse(url, opts.unit, opts.primary, sdb, wallet, dw, opts.hooks);
     const recovered = await dw.recover(wallet, new Set(p.proofs.map((x) => x.secret)));
     if (dw.unsure() && !recovered.length) opts.hooks.log(`an earlier swap at ${url} may have been carried out without our hearing of it: the mint will be asked again`);

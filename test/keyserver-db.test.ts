@@ -88,12 +88,13 @@ describe('one key server per state db (RS3; needs the test mint)', { skip: !mint
 
   it('(a) a start that fails after taking the lease (its mint down, its port taken) lets it go: the next start on that db is not refused (audit L1)', async () => {
     const file = join(root, 'l1', 'state.db');
-    // The mint unreachable at start: nothing listens on this port.
-    const dead = createServer();
+    // No mint at this address: it says so. (One that does not answer is waited for: test/mint-away.test.ts.)
+    const dead = createServer((_, res) => void res.writeHead(404).end());
     await new Promise<void>((r) => dead.listen(0, '127.0.0.1', r));
     const deadPort = (dead.address() as { port: number }).port;
-    await new Promise((r) => dead.close(r));
     await assert.rejects(startKeyServer({ outDir: root, mintUrl: `http://127.0.0.1:${deadPort}`, stateFile: file, ohttp: false }));
+    dead.closeAllConnections();
+    await new Promise((r) => dead.close(r));
     // The port taken: an error of the start, not an 'error' event nobody hears.
     const taken = createServer();
     await new Promise<void>((r) => taken.listen(0, '127.0.0.1', r));

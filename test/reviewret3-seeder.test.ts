@@ -128,18 +128,18 @@ describe('an honest buyer', { skip: noMint, timeout: 240_000 }, () => {
     const { root, pool, video } = await setup(clean);
     const mirror = await host([video]);
     clean.add(mirror.close);
-    const s = await seeder(root, pool);
+    const s = await seeder(root, pool, { checkMs: 5000 });
     clean.add(() => s.close());
-    const w = await wallet(120);
+    const w = await wallet(300);
     const before = w.balance;
     for (let i = 0; i < 20; i++) {
       const none = { ...video, manifestSha256: randomBytes(32).toString('hex') };
       assert.equal((await buyCapacity(s.url, newSk(), none, w, { segments: 1, sources: [mirror.url] })).status, 200, 'control: taken');
     }
     const cost = before - w.balance;
-    // (Time enough to find that none of them can be had.)
-    await sleep(3000);
-    const r = await buyCapacity(s.url, newSk(), video, w, { segments: 20, sources: [mirror.url] });
+    // (Time enough to find that none of them can be had: looked for three times in a minute, since a mirror may be starting again.)
+    let r = await buyCapacity(s.url, newSk(), video, w, { segments: 20, sources: [mirror.url] });
+    for (const end = Date.now() + 75_000; r.status === 409 && Date.now() < end; await sleep(8000)) r = await buyCapacity(s.url, newSk(), video, w, { segments: 20, sources: [mirror.url] });
     t.diagnostic(`after 20 orders that cost ${cost} sat in all, fees included: ${r.status} ${r.body.error ?? ''}; the seeder holds ${s.seeding().length} videos`);
     assert.equal(r.status, 200, 'a video that no source has holds a place for as long as was paid for: a day for each sat');
   });
