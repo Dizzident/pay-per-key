@@ -64,6 +64,9 @@ export const withKeysFor = (wallet: Wallet, proofs: Proof[]) => wallet.ensureOpe
  */
 export const refusedByMint = (e: unknown): boolean => e instanceof MintOperationError || (e instanceof HttpResponseError && e.status >= 400 && e.status < 500 && ![401, 403, 404, 408, 425, 429].includes(e.status));
 
+/** The mint does not answer, or with a fault of its own (Nutshell: code 0, for a locked database): worth another try later. */
+export const mintIsAway = (e: unknown): boolean => (e instanceof MintOperationError ? !e.code : (e instanceof NetworkError || e instanceof HttpResponseError) && !refusedByMint(e));
+
 /**
  * What a service needs of its mint before it can start (`what` changes
  * nothing if it fails), asked for until the mint is there: after a power cut
@@ -77,7 +80,7 @@ export async function onceMintAnswers<T>(what: () => Promise<T>, log: (m: string
       if (i) log('the mint answers: starting');
       return got;
     } catch (e) {
-      if (refusedByMint(e) || !(e instanceof NetworkError || e instanceof HttpResponseError)) throw e;
+      if (!mintIsAway(e)) throw e;
       if (i % 60 === 0) log(`waiting for the mint: ${(e as Error).message}`);
       await new Promise((r) => setTimeout(r, Math.min(60_000, 1000 * 1.5 ** Math.min(i, 12))));
     }

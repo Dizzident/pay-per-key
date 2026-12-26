@@ -281,14 +281,25 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
   /** Payouts handed to the site and not in its wallet yet, on disk: a key server pays once, and counts it as paid. */
   const payoutsFile = join(o.dir, 'payouts.json');
   type Payout = { from: string; token: string; at: number; tries: number; next: number };
-  let payouts: Payout[] = await readFile(payoutsFile, 'utf8').then((t) => JSON.parse(t) as Payout[], (e: NodeJS.ErrnoException) => {
-    if (e.code === 'ENOENT') return [];
+  /** `had`: the hash of the last payout that each key server handed over. */
+  const onDisk: { waiting: Payout[]; had: Record<string, string> } = await readFile(payoutsFile, 'utf8').then((t) => JSON.parse(t) as { waiting: Payout[]; had: Record<string, string> }, (e: NodeJS.ErrnoException) => {
+    if (e.code === 'ENOENT') return { waiting: [], had: {} };
     throw e;
   });
+  let payouts = onDisk.waiting;
   const savePayouts = async (next: Payout[]) => {
     payouts = next;
-    await writeWhole(payoutsFile, JSON.stringify(next));
+    await writeWhole(payoutsFile, JSON.stringify({ waiting: next, had: onDisk.had }));
   };
+  const tokenHash = (token: string) => sha256Hex(new TextEncoder().encode(token));
+  const keepPayout = async (from: string, token: string) => {
+    const had = tokenHash(token);
+    if (onDisk.had[from] === had) return;
+    onDisk.had[from] = had;
+    await savePayouts([...payouts, { from, token, at: Date.now(), tries: 0, next: 0 }]);
+  };
+  /** Key servers whose last claim is known to have been answered. For the others the last payout is asked for before the next takes its place. */
+  const answered = new Set<string>();
   async function takePayouts(name: string) {
     for (const p of payouts.filter((x) => x.next <= Date.now())) {
       if (restMs(o.mint)) return;
@@ -321,13 +332,22 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     for (const ks of keyServers) {
       if (payouts.some((x) => x.from === ks)) continue; // (one at a time)
       try {
+        if (!answered.has(ks)) {
+          const { lastPayout } = await jsonAtMost<{ lastPayout?: string }>(await fetch(`${ks}/referrals/${pubkey}`, { signal: AbortSignal.timeout(20_000) }));
+          if (typeof lastPayout === 'string') await keepPayout(ks, lastPayout);
+          await takePayouts(p.name);
+          if (payouts.some((x) => x.from === ks)) continue;
+        }
+        answered.delete(ks);
         const url = `${ks}/referrals/claim`;
         const auth = sign({ kind: 27235, content: '', tags: [['u', url], ['method', 'POST'], ['payout', secpPublicKey(secrets.payoutSk)]] }, secrets.nostrSk);
         const res = await fetch(url, { method: 'POST', headers: { Authorization: `Nostr ${Buffer.from(JSON.stringify(auth)).toString('base64')}` }, signal: AbortSignal.timeout(60_000) });
         const r = await jsonAtMost<{ paid?: number; token?: string; owedMsat?: number; error?: string }>(res);
         money.commissionOwedMsat.set(ks, r.owedMsat ?? 0);
+        if (res.ok && !r.token) answered.add(ks);
         if (r.token) {
-          await savePayouts([...payouts, { from: ks, token: r.token, at: Date.now(), tries: 0, next: 0 }]);
+          await keepPayout(ks, r.token);
+          answered.add(ks);
           await takePayouts(p.name);
         }
       } catch (e) {

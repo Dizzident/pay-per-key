@@ -1,11 +1,11 @@
-import { refusedByMint, tokenProofs } from './keysets.ts';
+import { mintIsAway, tokenProofs } from './keysets.ts';
 import { signBlinded, ticketSecret } from './tickets.ts';
 import { AUTH_WINDOW, authHeader, httpAuth } from './http-auth.ts';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { appendFile, mkdir, readFile, readdir, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { HttpResponseError, NetworkError, P2PKBuilder, PaymentRequest, deserializeProofs, getDecodedToken, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
+import { P2PKBuilder, PaymentRequest, deserializeProofs, getDecodedToken, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { verifyEvent, type Event as NostrEvent } from 'nostr-tools/pure';
 import { acceptLockedProofs, lockExpiry, secpPublicKey } from './locked.ts';
 import { jsonAtMost } from './read-limit.ts';
@@ -249,7 +249,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     const openOther = async (url: string) => {
       const there = await fetch(`${url}/v1/info`, { signal: AbortSignal.timeout(10_000) }).then((r) => (void r.body?.cancel(), r.ok), () => false);
       const p = there && (await MintPurse.open(db, url, { unit, primary: false, hooks, noWait: true }).catch((e) => {
-        if (refusedByMint(e) || !(e instanceof NetworkError || e instanceof HttpResponseError)) throw e;
+        if (!mintIsAway(e)) throw e;
       }));
       if (p) away.delete(url);
       else if (!away.has(url)) (away.add(url), log(`error: the mint ${url} does not answer: its money is not taken until it does`));

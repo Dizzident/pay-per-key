@@ -497,9 +497,10 @@ export class MintPurse {
       const q = await this.wallet.checkMintQuoteBolt11(r.mintQuote).catch(() => undefined);
       if (q?.state === MintQuoteState.PAID) break;
       if (q?.state === MintQuoteState.ISSUED) {
-        // Minted before a crash: the proofs were recovered at start-up.
+        // Minted, and the answer never came: a crash (recovered at start-up), or a line that failed (asked for now, or later: it is on record).
         return this.serial(async () => {
           if (moves.get(id)?.state === 'done') return false;
+          await this.findLost(true);
           r.state = 'done';
           this.db.atomic(() => moves.put(id, r));
           return true;
@@ -510,7 +511,12 @@ export class MintPurse {
     }
     return this.serial(async () => {
       if (moves.get(id)?.state === 'done') return Object.assign(r, moves.get(id)), false;
-      const minted = await this.wallet.mintProofsBolt11(r.amount, r.mintQuote);
+      const at = this.dw.counters();
+      const minted = await this.wallet.mintProofsBolt11(r.amount, r.mintQuote).catch(async (e: Error) => {
+        r.detail = e.message;
+        return this.dw.afterFailure(this.wallet, at, e);
+      });
+      if (!minted.length) return false; // (stays 'minting': settled later)
       r.state = 'done';
       this.commit([...this.proofs, ...minted], () => moves.put(id, r));
       return true;
