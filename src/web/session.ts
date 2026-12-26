@@ -890,13 +890,14 @@ export class KeySession {
         return;
       }
       if ('spent' in r) {
-        const wasHeld = t.held;
-        letGo();
         if (askLate) {
+          // (Until it has answered, it still counts as holding the money: not paid again meanwhile, and judged as such after.)
           const ask = askLate;
           askLate = undefined;
-          return void ask().then((got) => (got ? stamp('the line was down: the segment was asked for again with the same token, not paid twice') : settle(r, k)), () => settle(r, k));
+          return void ask().then((got) => (got ? (letGo(), stamp('the line was down: the segment was asked for again with the same token, not paid twice')) : settle(r, k)), () => settle(r, k));
         }
+        const wasHeld = t.held;
+        letGo();
         if (t.ours) return stamp(`the token was spent, perhaps by a take-back of ours whose answer was lost: "Take it back" may return it`);
         this.lostMoneyTo(t.seeder, !t.slow || wasHeld);
         // (Its time ran out, the first time: backed off already, not blamed, as when the mint answers at once. Round 5.

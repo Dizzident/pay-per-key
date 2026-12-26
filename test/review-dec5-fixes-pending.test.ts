@@ -63,7 +63,9 @@ it('a seeder that drips its bytes while it holds the token PENDING, then lets th
     await new Promise((r) => setTimeout(r, 31_000));
     assert.equal(told.length, 2, `(precondition) found spent: ${told.join(' | ')}`);
     await s.fetchCipher(1).catch(() => undefined);
-    assert.equal(tokens.length, 1, `paid ${tokens.length} times for nothing: ${told.join(' | ')}`);
+    // (Asked again once with the same token, in case only the line was down: that is not another payment.)
+    const paid = new Set(tokens).size;
+    assert.equal(paid, 1, `paid ${paid} times for nothing: ${told.join(' | ')}`);
   } finally {
     thief.closeAllConnections();
     await new Promise<void>((r) => thief.close(() => r()));
