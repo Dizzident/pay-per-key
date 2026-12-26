@@ -212,8 +212,19 @@ export async function startWatchtower(o: WatchtowerOptions) {
     const now = Math.floor(Date.now() / 1000);
     // What must be closed soonest comes first. (Not asked at all while it limits us: that would keep its limit up.)
     const due = [...waiting].filter(([, r]) => r.closeBy <= now && (r.next ?? 0) <= Date.now()).sort((a, b) => (a[1].tries ?? 0) - (b[1].tries ?? 0) || a[1].closeBy - b[1].closeBy);
+    // Nearly all have been closed by then, by their owners. One question tells which (a close spends all of a channel's
+    // funding or none of it): handed in, each would use up one of the few swaps that a mint may allow in a minute.
+    if (due.length && !restMs(o.mintUrl)) {
+      const asked = due.slice(0, 500).flatMap(([key]) => ((r) => (r?.status === 'waiting' ? [{ key, r }] : []))(watched.get(key)));
+      const states = await purse.wallet.checkProofsStates(asked.map(({ r }) => (r.swap.inputs as { secret: string }[])[0]!)).catch(() => []);
+      asked.forEach(({ key, r }, i) => {
+        if (states[i]?.state !== 'SPENT') return;
+        keep(key, { ...r, status: 'closed-by-owner', at: Date.now(), detail: 'its funding is spent, says the mint' });
+        stats.closedByOwner++;
+      });
+    }
     for (const [key] of due) {
-      if (restMs(o.mintUrl, true)) break;
+      if (restMs(o.mintUrl)) break;
       const r = watched.get(key);
       if (r?.status === 'waiting') await submit(key, r);
       else note(key, r);
