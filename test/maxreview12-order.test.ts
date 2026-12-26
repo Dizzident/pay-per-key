@@ -26,7 +26,8 @@ describe('a payer cannot use up the swaps of a mint that takes 20 a minute, and 
     await viewers(s, 15);
     const dear = await channels(s, 22, 4);
     // One Lightning payment that its payee neither takes nor refuses: an output of each close is spoken for.
-    await hold(dear.w, oneOfEach(dear.all).map(({ a, o }) => a.channel.blindedMessage(o)));
+    const end = await hold(dear.w, oneOfEach(dear.all).map(({ a, o }) => a.channel.blindedMessage(o)));
+    clean.add(async () => void (await end()));
     oneAddress(s.mint);
     c.at = END - 200_000;
     await pass(c, END, [s]);

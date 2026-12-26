@@ -961,9 +961,10 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
         return await send(400, JSON.stringify({ error: 'malformed request' }), json), true;
       }
       try {
-        const known = new Set(Object.keys(rcv.state.channels));
+        const before = usage.size;
         const rec = rcv.openChannel(body);
-        if (!known.has(rec.channel_id)) {
+        // (New, not asked for again: its row has just been written.)
+        if (usage.size > before) {
           o.stats.channelsOpened++;
           o.log(`opened channel ${rec.channel_id.slice(0, 8)}: up to ${rec.params.capacity} ${o.unit} until ${new Date(rec.params.expiry_timestamp * 1000).toISOString().slice(11, 19)}, checked offline`);
         }

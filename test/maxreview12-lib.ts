@@ -34,7 +34,7 @@ export const oneOfEach = (all: SpilmanSender[]) =>
     return { a, o: outs.find((x) => x.context === 'sender') ?? outs[0]! };
   });
 
-/** A BOLT 11 invoice of nobody's. The test mint pays none (FakeWallet): it reports what the description says, here a payment under way, as to an invoice whose payee neither takes nor refuses it ("hold invoice"). */
+/** A BOLT 11 invoice of nobody's. The test mint pays none (FakeWallet): it reports what the description says, here a payment under way, as to an invoice whose payee neither takes nor refuses it ("hold invoice"), and failed when the mint next looks, which it does when somebody asks for the quote. */
 function heldInvoice(sat: number): string {
   const LETTERS = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
   const enc = new TextEncoder();
@@ -44,7 +44,7 @@ function heldInvoice(sat: number): string {
   };
   const number = (v: number, len: number) => Array.from({ length: len }, (_, i) => Math.floor(v / 32 ** (len - 1 - i)) % 32);
   const tag = (t: string, ws: number[]) => [LETTERS.indexOf(t), ...number(ws.length, 2), ...ws];
-  const says = JSON.stringify({ pay_invoice_state: 'PENDING', check_payment_state: 'PENDING', pay_err: false, check_err: false });
+  const says = JSON.stringify({ pay_invoice_state: 'PENDING', check_payment_state: 'FAILED', pay_err: false, check_err: false });
   const prefix = `lnbc${sat * 10}n`;
   // (The mint's own clock: the test's may stand still.)
   const now = Math.floor((performance.timeOrigin + performance.now()) / 1000);
@@ -62,7 +62,7 @@ function heldInvoice(sat: number): string {
   sum ^= 1;
   return `${prefix}1${[...all, ...Array.from({ length: 6 }, (_, i) => (sum >>> (5 * (5 - i))) & 31)].map((w) => LETTERS[w]).join('')}`;
 }
-/** A Lightning payment that stays under way, with these as the outputs for its change (NUT-08): until it ends the mint has not signed them, and lets nobody else use them. */
+/** A Lightning payment that stays under way, with these as the outputs for its change (NUT-08): until it ends the mint has not signed them, and lets nobody else use them. Gives what ends it, unpaid: the payer has all back. */
 export async function hold(w: ViewerWallet, outputs: { amount: unknown; id: string; B_: string }[]) {
   const post = async (path: string, body: unknown) => {
     const r = await fetch(MINT + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -74,4 +74,5 @@ export async function hold(w: ViewerWallet, outputs: { amount: unknown; id: stri
   const inputs = getDecodedToken((await w.pay(q.amount + q.fee_reserve)).token, w.wallet.keyChain.getAllKeysetIds()).proofs;
   const paid = await post('/v1/melt/bolt11', { quote: q.quote, inputs: inputs.map((p) => ({ ...p, amount: Number(p.amount) })), outputs: outputs.map((o) => ({ amount: Number(o.amount), id: o.id, B_: o.B_ })) });
   assert.equal(paid.state, 'PENDING', 'control: the payment is under way');
+  return async () => ((await (await fetch(`${MINT}/v1/melt/quote/bolt11/${q.quote}`)).json()) as { state: string }).state;
 }

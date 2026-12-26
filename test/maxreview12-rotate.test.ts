@@ -7,7 +7,7 @@ import { describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { copyFile, cp, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { recoveryKeyFrom } from '../src/tube/creator-keys.ts';
+import { nostrKeyFromWords } from '../src/tube/creator-keys.ts';
 import { IDENTITY_KIND, resolveChain, validIn } from '../src/tube/identity.ts';
 import { KIND, matchFilter, newestVersions, pubkeyOf, sign, tagValue, type Filter, type NostrEvent, type RelayPool } from '../src/tube/nostr.ts';
 import { creatorDir, identityOf, loadOrCreateCreator, publishProfile, recoveryFile, rotateCreator, type Creator } from '../src/tube/publish.ts';
@@ -58,7 +58,7 @@ async function scene(t: TestContext) {
       assert.ok(events.some((e) => e.kind === KIND.profile && e.pubkey === chain.current), `${what}: the profile is announced under it`);
     }
     assert.notEqual(pubkeyOf(c.nostrSk), pubkeyOf(first.nostrSk), what);
-    assert.equal(recoveryKeyFrom(await words(r)).pubkey, tagValue(c.migration!, 'p'), `${what}: the words on disk are those of the next move`);
+    assert.equal(pubkeyOf(nostrKeyFromWords(await words(r))), tagValue(c.migration!, 'p'), `${what}: the words on disk are those of the next move`);
     assert.ok(!(await readdir(creatorDir(r, first.slug))).some((f) => f.startsWith('moving')), `${what}: the file with the words is gone`);
   };
   return { clean, root, first, at, line, words, creator, moves, whole };

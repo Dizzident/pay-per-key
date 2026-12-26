@@ -211,7 +211,7 @@ describe('Oblivious HTTP end to end (needs a local test mint)', { skip: mintUp ?
     const nostr = await startRelay({ name: 'R' });
     const pool = new RelayPool([nostr.url]);
     const mirror = await startBlossom({ name: 'Mirror', dir: join(root, 'mirror') });
-    const { creator } = await loadOrCreateCreator(root, 'OHTTP Test', '', 17461);
+    const { creator } = await loadOrCreateCreator(root, 'OHTTP Test', '', 17465);
     const ks = await startKeyServer({ outDir: creatorDir(root, creator.slug), mintUrl: MINT, port: creator.keyServerPort, locked: { privkey: creator.lockSk }, stateFile: ':memory:' });
     const mintGw = await startOhttpGateway({ targets: [MINT] });
     const relay = await startOhttpRelay();
