@@ -66,6 +66,7 @@ import {
   claimSlot,
   cosignRedirect,
   openSlots,
+  proposalDigest,
   proposalInputs,
   proposeRedirect,
   redirectedProofs,
@@ -341,8 +342,11 @@ export class EndowmentAuditor implements Cosigner {
       h.approved.push(move); // (the placement changes once the mint has moved a payment: others may refuse)
       this.log(`agreed: piece ${p.piece} moves to ${p.toUrl} (${HOST_CHECK_WHY[old]})`);
     }
-    h.signed.push(p);
-    await this.save();
+    // (The same one again, for one who has not had enough signatures yet: once is enough to remember it.)
+    if (!h.signed.some((x) => proposalDigest(x) === proposalDigest(p))) {
+      h.signed.push(p);
+      await this.save();
+    }
     return { signature: cosignRedirect(p, this.o.sk) };
   }
 
@@ -350,14 +354,20 @@ export class EndowmentAuditor implements Cosigner {
    * Bring our copies up to date with the mint: redirects we signed that went
    * through (their outputs, fetched by NUT-09, become the new payee's slot),
    * and payments that are over (claimed, or past their locktime by a period).
+   * One question to the mint for all of an endowment's open proposals, and
+   * (`rarely`) ever longer between two if nothing comes of them.
    */
-  async sync(): Promise<void> {
+  async sync(rarely = false): Promise<void> {
     for (const h of this.held.values()) {
       const t = h.record.terms;
-      for (const p of [...h.signed]) {
+      const asked = this.asked.get(h);
+      const wait = rarely && !!asked && asked.last === h.signed.at(-1) && asked.next > Date.now();
+      const open = wait ? [] : [...h.signed];
+      const states = open.length ? await this.o.wallet.checkProofsStates(open.map((p) => proposalInputs(p)[0]!)).catch(() => undefined) : [];
+      for (const [j, p] of open.entries()) {
         const first = proposalInputs(p)[0]!.secret;
         const i = h.slots.findIndex((s) => slotFromJSON(s).proofs[0]!.secret === first);
-        const got = i >= 0 ? await redirectedProofs(this.o.wallet, p).catch(() => undefined) : undefined;
+        const got = i >= 0 && states?.[j]?.state === 'SPENT' ? await redirectedProofs(this.o.wallet, p).catch(() => undefined) : undefined;
         if (got) {
           h.slots[i] = slotToJSON({ ...slotFromJSON(h.slots[i]!), payee: p.to, proofs: got });
           if (p.piece !== undefined) this.toHandOver(h, p.piece); // (whoever proposed it may have ended before it told the host)
@@ -370,11 +380,17 @@ export class EndowmentAuditor implements Cosigner {
         }
         if (got || i < 0 || nowSec() > slotLocktime(t, p.period)) h.signed = h.signed.filter((x) => x !== p);
       }
+      if (!wait) {
+        const last = h.signed.at(-1);
+        const times = last && asked?.last === last ? asked.times + 1 : 0;
+        this.asked.set(h, { last, times, next: Date.now() + Math.min(600_000, 5000 * 2 ** times) });
+      }
       h.slots = h.slots.filter((s) => s.payee === this.pubkey || nowSec() <= slotLocktime(t, s.period) + t.periodSec);
     }
     await this.save();
   }
 
+  private readonly asked = new WeakMap<Held, { last?: RedirectProposal; times: number; next: number }>();
   /** Fees that could not be claimed, and when they are tried again. */
   private readonly again = new WeakMap<object, { times: number; next: number }>();
   /** Claim our own fee for every period whose locktime has passed. Returns what was claimed. */
@@ -420,7 +436,8 @@ export class EndowmentAuditor implements Cosigner {
     const t = h.record.terms;
     const cur = h.record.placements.find((x) => x.piece === piece)!;
     const move = async (s: Slot): Promise<Proof[] | undefined> => {
-      const p = proposeRedirect(this.o.wallet, t, s, to.payee, { reason, toUrl: to.url });
+      // One proposal for each payment and host, however often it is offered: every one that is signed is kept and asked about.
+      const p = h.signed.find((x) => x.to === to.payee && x.toUrl === to.url && proposalInputs(x)[0]!.secret === s.proofs[0]!.secret) ?? proposeRedirect(this.o.wallet, t, s, to.payee, { reason, toUrl: to.url });
       const sigs: string[] = [];
       for (const c of [this as Cosigner, ...peers]) {
         if (sigs.length >= t.threshold) break;
@@ -438,6 +455,7 @@ export class EndowmentAuditor implements Cosigner {
           // The mint has changed its keyset: it signed nothing, and wants outputs in the new one (which the others must sign anew).
           if (!keysetRefused(e)) throw e;
           await this.o.wallet.loadMint(true);
+          h.signed = h.signed.filter((x) => proposalInputs(x)[0]!.secret !== s.proofs[0]!.secret);
           return move(s);
         });
       } catch (e) {
@@ -480,12 +498,20 @@ export class EndowmentAuditor implements Cosigner {
     }
   }
 
+  private readonly stalled = new Map<string, { times: number; next: number }>();
   /** As the lead: what an earlier move left undone, payments still locked to the host before and a new host not told of its own. */
   private async finishMoves(peersOf: (r: EndowmentRecord) => Cosigner[]): Promise<void> {
     for (const h of this.held.values()) {
       for (const pl of h.record.placements) {
         const before = new Set(h.slots.filter((s) => s.role === 'host' && s.piece === pl.piece && s.payee !== pl.payee).map((s) => s.payee));
-        for (const from of before) if (!restMs(this.o.wallet.mint.mintUrl)) await this.movePayments(h, pl.piece, from, { url: pl.url, payee: pl.payee }, peersOf(h.record), 'the rest of an earlier move');
+        for (const from of before) {
+          const key = `${h.record.terms.id}:${pl.piece}:${from}:${pl.payee}`;
+          const was = this.stalled.get(key) ?? { times: 0, next: 0 };
+          if (restMs(this.o.wallet.mint.mintUrl) || was.next > Date.now() || !this.movable(h, pl.piece, from).length) continue;
+          // (The others may be away for long, or refuse: asked ever more rarely, up to an hour apart.)
+          if (await this.movePayments(h, pl.piece, from, { url: pl.url, payee: pl.payee }, peersOf(h.record), 'the rest of an earlier move')) this.stalled.delete(key);
+          else this.stalled.set(key, { times: was.times + 1, next: Date.now() + Math.min(3_600_000, 5000 * 2 ** was.times) });
+        }
       }
       await this.handOver(h);
     }
@@ -561,7 +587,7 @@ export class EndowmentAuditor implements Cosigner {
    * lead, replace hosts that failed (or were silent for long enough).
    */
   async tick(o: { lead?: boolean; peers?: (r: EndowmentRecord) => Cosigner[]; candidates?: () => Promise<string[]> } = {}) {
-    await this.sync();
+    await this.sync(true);
     await this.claimFees();
     const peersOf = o.peers ?? ((r: EndowmentRecord) => httpPeers(r, this.pubkey));
     if (o.lead) await this.finishMoves(peersOf).catch((e: Error) => this.log(`error: finishing earlier moves: ${e.message}`));

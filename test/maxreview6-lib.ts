@@ -106,6 +106,9 @@ export async function endowed(clean: Cleanup, mintUrl: string, periods: number, 
     restartAuditors: async () => {
       for (const [i, a] of auditors.entries()) (await a.close(), (auditors[i] = await start(i, Number(new URL(a.url).port))));
     },
+    othersLeave: () => Promise.all(auditors.slice(1).map((x) => x.close())),
+    /** Proposals to move a payment that the first auditor has signed and still asks the mint about. */
+    signed: async () => (JSON.parse(await readFile(join(root, 'auditor-0', 'auditor.json'), 'utf8')) as { signed: unknown[] }[]).reduce((t, h) => t + h.signed.length, 0),
     round: () => auditors[0]!.auditor.tick({ lead: true, candidates: async () => [urls[3]!] }),
     now: async () => ({
       moved: auditors[0]!.auditor.endowments[0]!.placements.find((p) => p.piece === lost)!.url === urls[3]!,
