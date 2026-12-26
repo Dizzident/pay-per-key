@@ -23,6 +23,7 @@
  * requests (the site the viewer opened) and requests to the relay itself go
  * direct.
  */
+import { readAtMost } from './read-limit.ts';
 import { AEAD_AES_128_GCM, CipherSuite, KDF_HKDF_SHA256, KEM_DHKEM_X25519_HKDF_SHA256 } from 'hpke';
 import { KeyConfig, MediaType, OHTTPClient } from 'ohttp-ts';
 
@@ -203,7 +204,9 @@ export async function fetchGatewayPins(gateway: string, f: typeof fetch = direct
   const expiry = new Map((res.headers.get('ohttp-key-expires') ?? '').split(',').map((kv) => kv.trim().split('=').map(Number) as [number, number]));
   // Ours too: the one size every request to it must have (a Nostr gateway), pinned with the keys.
   const size = Number(res.headers.get('ohttp-request-size') ?? NaN);
-  return KeyConfig.parseMultiple(new Uint8Array(await res.arrayBuffer()))
+  const body = await readAtMost(res, 64 << 10);
+  if (!body) throw new Error(`${gateway}: no key configuration (too long)`);
+  return KeyConfig.parseMultiple(body)
     .map((k) => ({ ...pinOf(k, expiry.get(k.keyId) || now() + defaultDays * 86_400), ...(validRequestSize(size) ? { requestSize: size } : {}) }))
     .filter((p) => p.expires > now());
 }

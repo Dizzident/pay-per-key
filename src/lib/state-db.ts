@@ -33,6 +33,9 @@ export interface Table<T> {
   delete(key: string): void;
   all(): [string, T][];
   size(): number;
+  /** The keys alone, and how long one value is in the database: neither reads the values into memory. */
+  keys(): string[];
+  bytes(key: string): number;
   /** Remove this table's rows whose `expires` has passed; returns how many. */
   prune(now?: number): number;
   /**
@@ -77,7 +80,7 @@ export class StateDb {
   /** Process-wide counters (scripts/bench-keyserver.ts): commits that reached the disk, and time spent writing. */
   static readonly counters = { commits: 0, writeMs: 0 };
   private readonly db: DatabaseSync;
-  private readonly st: Record<'get' | 'put' | 'insertNew' | 'del' | 'all' | 'count' | 'prune' | 'pruneNs', StatementSync>;
+  private readonly st: Record<'get' | 'put' | 'insertNew' | 'del' | 'all' | 'keys' | 'bytes' | 'count' | 'prune' | 'pruneNs', StatementSync>;
 
   private readonly groupMs: number | undefined;
   private group = false;
@@ -108,6 +111,8 @@ export class StateDb {
       insertNew: this.db.prepare('INSERT INTO state (ns, k, v, expires) VALUES (?, ?, ?, ?) ON CONFLICT (ns, k) DO NOTHING'),
       del: this.db.prepare('DELETE FROM state WHERE ns = ? AND k = ?'),
       all: this.db.prepare('SELECT k, v FROM state WHERE ns = ? ORDER BY k'),
+      keys: this.db.prepare('SELECT k FROM state WHERE ns = ?'),
+      bytes: this.db.prepare('SELECT octet_length(v) AS n FROM state WHERE ns = ? AND k = ?'),
       count: this.db.prepare('SELECT count(*) AS n FROM state WHERE ns = ?'),
       prune: this.db.prepare('DELETE FROM state WHERE expires IS NOT NULL AND expires < ?'),
       pruneNs: this.db.prepare('DELETE FROM state WHERE ns = ? AND expires IS NOT NULL AND expires < ?'),
@@ -125,6 +130,8 @@ export class StateDb {
       put: (k, v, expires) => this.timed(() => st.put.run(ns, k, JSON.stringify(v), expires ?? null)),
       delete: (k) => this.timed(() => st.del.run(ns, k)),
       all: () => (st.all.all(ns) as { k: string; v: string }[]).map((r) => [r.k, JSON.parse(r.v) as T]),
+      keys: () => (st.keys.all(ns) as { k: string }[]).map((r) => r.k),
+      bytes: (k) => (st.bytes.get(ns, k) as { n: number } | undefined)?.n ?? 0,
       size: () => (st.count.get(ns) as { n: number }).n,
       prune: (now = Math.floor(Date.now() / 1000)) => {
         let n = 0;
@@ -363,7 +370,7 @@ export function deterministicWallet(db: StateDb) {
   const next = db.table<number>('counter-next');
   const saved = db.table<number>('counter-saved');
   /** Counters of swaps whose outcome is not known (their answer was lost), so that saving later ones does not pass over them. */
-  const lost = db.table<{ keysetId: string; start: number; count: number; at: number }>('counter-lost');
+  const lost = db.table<{ keysetId: string; start: number; count: number; at: number; joined?: boolean }>('counter-lost');
   /** Of those, the ones whose proofs are about to be saved. */
   const settled = new Set<string>();
   /** When each of them is asked for again. */
@@ -418,15 +425,34 @@ export function deterministicWallet(db: StateDb) {
      * are on record and `recover` asks again (review 55, M4).
      */
     async afterFailure(wallet: Wallet, at: Record<string, number>, e: unknown): Promise<Proof[]> {
-      if (refusedByMint(e)) return [];
+      const code = refusedByMint(e) ? ((e as { code?: number }).code ?? 0) : undefined;
+      // Spent or signed already (11001, 11003): perhaps by this very request, sent before (cashu-ts sends it again when the
+      // line fails). The mint can say so now. Pending (11002, 11004): not decided yet, like a lost answer.
+      const finished = code === 11001 || code === 11003;
       const holes = next.all().filter(([k, n]) => n > (at[k] ?? 0)).map(([keysetId, n]) => ({ keysetId, start: at[keysetId] ?? 0, count: n - (at[keysetId] ?? 0), at: Date.now() }));
+      /** Nothing was signed for these: nothing to look for at the next start (unless something before them is still open). */
+      const nothing = (h: (typeof holes)[number]) => (saved.get(h.keysetId) ?? 0) === h.start && saved.put(h.keysetId, h.start + h.count);
+      if (code !== undefined && !finished && code !== 11002 && code !== 11004) {
+        db.atomic(() => holes.forEach(nothing));
+        return [];
+      }
       const key = (h: (typeof holes)[number]) => `${h.keysetId}:${h.start}`;
-      db.atomic(() => holes.forEach((h) => lost.put(key(h), h)));
+      /** On record; joined to the one it touches, so that many failures cost the mint one question. True if it has a row of its own. */
+      const record = (h: (typeof holes)[number]) => {
+        const [k, x] = lost.all().find(([, x]) => x.keysetId === h.keysetId && x.start + x.count === h.start && x.count < 400) ?? [];
+        if (!k || !x) return lost.put(key(h), h), true;
+        lost.put(k, { ...x, count: x.count + h.count, at: h.at, joined: true });
+        asked.delete(k);
+        return false;
+      };
+      const own = new Set<string>();
+      if (!finished) db.atomic(() => holes.forEach((h) => record(h) && own.add(key(h))));
       const found: Proof[] = [];
       for (const h of holes) {
-        const got = await this.recoverRange(wallet, new Set(), h.keysetId, h.start, h.count).catch(() => [] as Proof[]);
-        if (got.length) settled.add(key(h));
-        found.push(...got);
+        const got = await this.recoverRange(wallet, new Set(), h.keysetId, h.start, h.count).catch(() => undefined);
+        if (finished) db.atomic(() => (got ? !got.length && nothing(h) : record(h)));
+        else if (got?.length && own.has(key(h))) settled.add(key(h));
+        found.push(...(got ?? []));
       }
       return found;
     },
@@ -445,19 +471,23 @@ export function deterministicWallet(db: StateDb) {
     },
     /**
      * Ask the mint for the outputs of swaps whose answers were lost, each
-     * again after a growing pause (or `all` now). The proofs found are to be
+     * again after a growing pause, three at most (or `all` now): someone may be waiting for this wallet. The proofs found are to be
      * stored and markSaved. Like any use of this wallet, one at a time.
      */
     async askAgain(wallet: Wallet, have: Set<string>, all = false): Promise<Proof[]> {
       const found: Proof[] = [];
+      let n = 0;
       for (const [k, h] of lost.all()) {
+        if (!all && n === 3) break;
         const t = asked.get(k) ?? { times: 0, next: 0 };
         if (settled.has(k) || (!all && Date.now() < t.next)) continue;
+        n++;
         asked.set(k, { times: t.times + 1, next: Date.now() + Math.min(15_000 * 2 ** t.times, 3_600_000) });
         const got = await this.recoverRange(wallet, have, h.keysetId, h.start, h.count).catch(() => undefined);
         if (!got) continue; // (no answer: it stays on record)
         found.push(...got);
-        if (got.length) settled.add(k);
+        // (Of several swaps in one row, some may be found later than others: it stays for its day.)
+        if (got.length && !h.joined) settled.add(k);
         else if (Date.now() - h.at > 86_400_000) (lost.delete(k), asked.delete(k)); // the mint never signed them, or they are ours already
       }
       return found;
@@ -483,11 +513,11 @@ export function deterministicWallet(db: StateDb) {
             saved.put(keysetId, n);
           }
           // (Ranges that touch are asked for together.)
-          let last: { keysetId: string; start: number; count: number; at: number } | undefined;
+          let last: { keysetId: string; start: number; count: number; at: number; joined?: boolean } | undefined;
           for (const [, h] of lost.all().sort(([, a], [, b]) => (a.keysetId < b.keysetId ? -1 : a.keysetId > b.keysetId ? 1 : a.start - b.start))) {
             if (last && last.keysetId === h.keysetId && h.start <= last.start + last.count && last.count < 400) {
               lost.delete(`${h.keysetId}:${h.start}`);
-              last = { ...last, count: Math.max(last.count, h.start + h.count - last.start), at: Math.max(last.at, h.at) };
+              last = { ...last, count: Math.max(last.count, h.start + h.count - last.start), at: Math.max(last.at, h.at), joined: true };
               lost.put(`${last.keysetId}:${last.start}`, last);
             } else last = h;
           }

@@ -8,10 +8,11 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { sha256Hex, type CreatorKeys } from '../lib/crypto.ts';
 import { secpPublicKey } from '../lib/locked.ts';
+import type { LockingWallet } from '../lib/locked.ts';
 import { splitKeys, type ReleaseTerms } from '../lib/release.ts';
 import { packageContent } from '../lib/packager.ts';
 import { KIND, RelayPool, keyReleaseEvent, newestVersions, parseVideo, pubkeyOf, sign, tagValue, tagValues, uploadBlob, videoEvent, type NostrEvent } from './nostr.ts';
-import { entrustShares } from './release-agent.ts';
+import { earnPlace, entrustShares } from './release-agent.ts';
 import { migrateEvent, migrationKeyEvent, nutzapInfoEvent, onBehalfOf } from './identity.ts';
 import { newCreatorSecret, newRecoveryKey, nostrKeyFromWords } from './creator-keys.ts';
 import { PIN_TAG, defaultGateway, fetchGatewayPins, pinScope, pinTags } from '../lib/ohttp.ts';
@@ -331,7 +332,7 @@ export async function publishVideo(c: Creator, o: PublishVideoOptions): Promise<
  */
 export async function entrustKeys(
   c: Creator,
-  o: { root: string; contentId: string; agents: { url: string }[]; threshold: number; sharePrice: number; mint: string; unit?: string; relays: RelayPool; log?: Log },
+  o: { root: string; contentId: string; agents: { url: string }[]; threshold: number; sharePrice: number; mint: string; unit?: string; relays: RelayPool; log?: Log; /** Pays for the video's place at each agent (`earnPlace`); without it, a full agent lets go of the video if nobody has bought from it. */ wallet?: LockingWallet },
 ): Promise<ReleaseTerms> {
   const log = o.log ?? (() => {});
   const { keys } = JSON.parse(await readFile(join(creatorDir(o.root, c.slug), 'private', o.contentId, 'keys.json'), 'utf8')) as { keys: string[] };
@@ -347,6 +348,7 @@ export async function entrustKeys(
   for (const [i, a] of agents.entries()) {
     const r = await entrustShares(a.url, ev, shares[i]!, c.nostrSk);
     if (!r.ok) throw new Error(`release agent ${a.url} refused the shares: ${await said(r)}`);
+    if (o.wallet) await earnPlace(o.wallet, terms, pubkeyOf(c.nostrSk), a, shares[i]!).catch((e: Error) => log(`error: no place earned at ${a.url}: ${e.message}`));
   }
   await o.relays.publish(ev);
   log(`${c.name}: keys of ${o.contentId.slice(0, 8)}… split among ${agents.length} release agents (any ${o.threshold} release a key)`);

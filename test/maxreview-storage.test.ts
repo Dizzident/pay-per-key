@@ -58,14 +58,14 @@ describe('an endowment at a storage host', { skip: noMint, timeout: 60_000 }, ()
     const clean = new Cleanup();
     t.after(clean.run);
     const h = await storageHost(clean, 3);
-    const pieces = [];
+    const pieces: Awaited<ReturnType<typeof h.upload>>[] = [];
     for (let i = 0; i < 5; i++) pieces.push(await h.upload());
     const unpaid = await h.upload();
     // Three periods of pay for one piece.
     const t0: Omit<EndowmentTerms, 'id'> = { creator: Buffer.from(schnorr.keygen().publicKey).toString('hex'), mint: MINT, unit: 'sat', auditors: [newSecpKey().pk], threshold: 1, start: now(), periodSec: 3, periods: 3, graceSec: 0 };
     const terms: EndowmentTerms = { ...t0, id: termsId(t0) };
     const amount = grossFor(pieces[0]!.price, h.mint.getKeyset().fee, 2);
-    const slots = await fundEndowment(await wallet(40), h.mint, terms, [0, 1, 2].map((period) => ({ period, payee: h.endowKey, role: 'host' as const, piece: 0, amount })));
+    const slots = await fundEndowment(await wallet(40), h.mint, terms, [0, 1, 2].map((period) => ({ period, payee: h.endowKey, role: 'host' as const, piece: 0, sha: pieces[0]!.sha, amount })));
     const body = JSON.stringify({ terms, slots: slots.map((s) => ({ period: s.period, proofs: serializeProofs(s.proofs) })) });
 
     assert.equal((await h.endow(pieces[0]!.sha, body)).status, 200, 'control: taken for the piece it is for');

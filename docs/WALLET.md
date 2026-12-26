@@ -153,3 +153,8 @@ queue, and a key server settles moves still in flight every 30 s
 - **The manifest fixes the accepted mints at publishing time.** A creator who
   adds a mint later can announce it (NIP-61 `kind:10019` lists the mints, and
   the publisher sends it), but the app does not read it yet.
+
+**Money on its way to a site.** The wallet keeps a copy of what it gives, without
+the site's name, until the site says that it has stored it, and takes it back
+otherwise. The site stores it first, says so, and redeems it after that. If the
+mint does not answer, it tries again within minutes and at the next visit.

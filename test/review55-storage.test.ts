@@ -120,7 +120,7 @@ test(`review55 S2: a piece is not kept for an endowment slot whose funder, as it
     const t0: Omit<EndowmentTerms, 'id'> = { creator, mint: MINT, unit: 'sat', auditors: [auditor.pk], threshold: 1, start: nowSec(), periodSec: 2, periods: 1, graceSec: how === 'ten years of grace' ? 10 * 365 * 86_400 : 3600 };
     const terms: EndowmentTerms = { ...t0, id: termsId(t0) };
     const amount = grossFor(squat.price, mint.getKeyset().fee, 2);
-    const [slot] = await fundEndowment(funder, mint, terms, [{ period: 0, payee: h.endowKey, role: 'host', piece: 0, amount }]);
+    const [slot] = await fundEndowment(funder, mint, terms, [{ period: 0, payee: h.endowKey, role: 'host', piece: 0, sha: squat.sha, amount }]);
     const r = await fetch(`${h.url}/storage/${squat.sha}/endow`, { method: 'POST', body: JSON.stringify({ terms, slots: [{ period: 0, proofs: serializeProofs(slot!.proofs) }] }) });
     if (how === 'ten years of grace') return void assert.equal(r.status, 400, 'such terms are refused');
     assert.equal(r.status, 200, `precondition: the host takes the slot (${await r.clone().text()})`);
@@ -148,7 +148,7 @@ test('review55 S3: an endowment slot that lists one proof twice is refused', { t
     const t0: Omit<EndowmentTerms, 'id'> = { creator, mint: MINT, unit: 'sat', auditors: [newSecpKey().pk], threshold: 1, start: nowSec(), periodSec: 2, periods: 1, graceSec: 0 };
     const terms: EndowmentTerms = { ...t0, id: termsId(t0) };
     // A single 1-sat proof: after the 1-sat input fee it is worth nothing to the host.
-    const [slot] = await fundEndowment(funder, mint, terms, [{ period: 0, payee: h.endowKey, role: 'host', piece: 0, amount: 1 }]);
+    const [slot] = await fundEndowment(funder, mint, terms, [{ period: 0, payee: h.endowKey, role: 'host', piece: 0, sha: piece.sha, amount: 1 }]);
     const p = slot!.proofs[0]!;
     const once = await fetch(`${h.url}/storage/${piece.sha}/endow`, { method: 'POST', body: JSON.stringify({ terms, slots: [{ period: 0, proofs: serializeProofs([p]) }] }) });
     assert.equal(once.status, 400, `control: the proof alone is refused as too little (${await once.clone().text()})`);

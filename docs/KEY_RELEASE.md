@@ -31,7 +31,8 @@ Tests:
 
    Viewers trust terms only from the video's own author. Agents store shares
    per (author, video), and take them only in a request the author signed over
-   its whole body, so nobody else can replace them. Older terms do not replace
+   its whole body and the agent's own address, so nobody else can replace them,
+   another agent included. Older terms do not replace
    newer ones. (Before 2026-12-26 the request was not signed: shares sent then
    should be entrusted again.)
 2. **Buying.** The viewer prepays each agent in one swap. Per share it pays:
@@ -105,6 +106,12 @@ Tests:
     more swaps per agent per batch.
 - **Agents are paid per share sold, not for holding shares.** An unpopular
   video's agents earn nothing; nothing makes them keep its shares.
+- **A full agent lets go of what earned it nothing.** Uploads are free, so
+  strangers can fill an agent. When it is full (`maxHeldBytes`, 1 GiB), the
+  oldest videos make room that have not earned their place: 1 sat in fees for
+  each 64 KB, some 1,700 keys. Those that have stay for good. A creator can earn
+  its video's place at once by buying a share itself (`entrustKeys` with a
+  `wallet`); its own part of that payment comes back to it.
 
 ## Checked
 

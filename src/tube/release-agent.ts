@@ -22,9 +22,9 @@ import { verifyEvent, type Event as NostrEvent } from 'nostr-tools/pure';
 import { StateDb, deterministicWallet } from '../lib/state-db.ts';
 import { InFlight, endConnections } from '../lib/in-flight.ts';
 import { createHash } from 'node:crypto';
-import { lockExpiry, secpPublicKey } from '../lib/locked.ts';
+import { lockExpiry, secpPublicKey, type LockingWallet } from '../lib/locked.ts';
 import { jsonAtMost } from '../lib/read-limit.ts';
-import { checkSharePayment, type ReleaseTerms } from '../lib/release.ts';
+import { checkSharePayment, payShare, prepayAgent, type ReleaseAgentRef, type ReleaseTerms } from '../lib/release.ts';
 import { parseKeyRelease } from './nostr.ts';
 import { attachOhttpGateway } from '../lib/ohttp-gateway.ts';
 
@@ -55,6 +55,22 @@ export interface ReleaseAgentOptions {
 // Date: viewers lock their prepaid proofs until an hour from the agent's clock (lib/release.ts, agentClock).
 const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-Cashu, Content-Type', 'Access-Control-Expose-Headers': 'X-PPK-Release, Date' };
 
+/** One fee of 1 (sat) keeps this much for good. */
+const KEEP_BYTES = 64 << 10;
+/** A video counts as this much at least (its row, and its place in memory). */
+const placeSize = (bytes: number) => Math.max(bytes, 16 << 10);
+interface Place {
+  bytes: number;
+  at: number;
+  paid: number;
+}
+const originOf = (url: string | undefined): string | undefined => {
+  try {
+    return url && url.length <= 300 ? new URL(url).origin : undefined;
+  } catch {
+    return undefined;
+  }
+};
 
 export async function startReleaseAgent(o: ReleaseAgentOptions) {
   const unit = o.unit ?? 'sat';
@@ -69,12 +85,40 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
   const wallet = new Wallet(o.mintUrl, { unit, ...dw.options });
   await wallet.loadMint();
   const held = db.table<{ terms: ReleaseTerms; index: number; shares: string[]; at?: number }>('held');
-  const sizeOf = (h?: { shares: string[] }) => h?.shares.reduce((t, s) => t + s.length, 1000) ?? 0;
-  let heldBytes = held.all().reduce((t, [, h]) => t + sizeOf(h), 0);
+  /**
+   * For each video held: how long its row is, since when, and what the agent
+   * has earned with it. Anyone may upload, free of charge, so when it is full
+   * the oldest that have not earned their place (KEEP_BYTES for each sat) make
+   * room, and those that have stay. A creator that wants its place for sure buys
+   * a share or a few itself (`earnPlace`). In memory, so what is held is not read
+   * for it, nor at the start.
+   */
+  const placeT = db.table<Place>('held-place');
+  const places = new Map<string, Place>(placeT.all());
+  for (const id of held.keys()) {
+    if (places.has(id)) continue;
+    // (Held since before this was kept: it stays.)
+    const p: Place = { bytes: held.bytes(id), at: Date.now(), paid: Math.ceil(placeSize(held.bytes(id)) / KEEP_BYTES) };
+    places.set(id, p);
+    placeT.put(id, p);
+  }
+  const heldBytes = () => [...places.values()].reduce((t, p) => t + placeSize(p.bytes), 0);
+  /** Those to let go so that `id` has room for `bytes`, or undefined if there is no room for it. */
+  const roomFor = (id: string, bytes: number): string[] | undefined => {
+    const most = o.maxHeldBytes ?? 1 << 30;
+    let after = heldBytes() + placeSize(bytes) - (places.has(id) ? placeSize(places.get(id)!.bytes) : 0);
+    const go: string[] = [];
+    if (after <= most) return go;
+    for (const [k, p] of [...places].filter(([k, p]) => k !== id && p.paid * KEEP_BYTES < placeSize(p.bytes)).sort((a, b) => a[1].at - b[1].at)) {
+      go.push(k);
+      if ((after -= placeSize(p.bytes)) <= most) return go;
+    }
+    return undefined;
+  };
   const seenT = db.table<1>('seen');
   const seen = { has: (s: string) => seenT.has(s), add: (s: string) => seenT.put(s, 1, lockExpiry(s) + 86_400) };
   /** Co-signed creator parts, by secret; kept until spent or past their locktime (then only the viewer can use them). */
-  const owed = db.table<{ creator: string; proof: string }>('owed');
+  const owed = db.table<{ creator: string; proof: string; /** The address the creator knows this agent by. */ origin?: string }>('owed');
   const feeQueue = db.table<string>('fee-queue');
   const purseT = db.table<string>('purse');
   const stats = { sharesSold: 0, rejected: 0, feesEarned: 0, owedNow: 0 };
@@ -182,21 +226,34 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
       } catch {
         return send(400, 'bad body');
       }
-      const t = verifyEvent(x.terms) ? parseKeyRelease(x.terms) : undefined;
+      const t = x?.terms && verifyEvent(x.terms) ? parseKeyRelease(x.terms) : undefined;
       if (!t || t.author !== up[1] || t.contentId !== up[2]) return send(400, 'terms must be a valid release event by this author for this video');
       if (t.mint.replace(/\/$/, '') !== o.mintUrl.replace(/\/$/, '') || t.unit !== unit) return send(400, `this agent takes ${unit} from ${o.mintUrl}`);
       const index = t.agents.findIndex((a) => a.pubkey === pubkey);
       if (index < 0) return send(400, 'these terms do not name this agent');
+      // Signed for this agent's address, as the terms have it: else another agent could pass its own upload on to us.
+      const origin = originOf(t.agents[index]!.url);
+      if (!origin || originOf(auth.tags.find((g) => g[0] === 'u')?.[1]) !== origin) return send(401, 'signed for another agent');
       if (t.agents[index]!.fee < o.fee) return send(400, `this agent's fee is ${o.fee} ${unit} a share`);
-      if (!Array.isArray(x.shares) || !x.shares.every((s) => /^[0-9a-f]{2,128}$/.test(s))) return send(400, 'bad shares');
-      const { author: _, ...terms } = t;
+      if (!Array.isArray(x.shares) || !x.shares.every((s) => typeof s === 'string' && /^[0-9a-f]{2,128}$/.test(s))) return send(400, 'bad shares');
+      // (Only what terms have: whatever else is in them would be kept with them.)
+      const terms: ReleaseTerms = { contentId: t.contentId, threshold: t.threshold, agents: t.agents.map((a) => ({ url: a.url, pubkey: a.pubkey, fee: a.fee })), sharePrice: t.sharePrice, creatorPubkey: t.creatorPubkey, mint: t.mint, unit: t.unit };
       const id = `${up[1]}/${up[2]}`;
       const before = held.get(id);
       if (before?.at !== undefined && x.terms.created_at < before.at) return send(409, 'newer terms are held for this video');
-      const bytes = heldBytes - sizeOf(before) + sizeOf(x);
-      if (bytes > (o.maxHeldBytes ?? 1 << 30)) return send(507, 'no room for more shares');
-      heldBytes = bytes;
-      held.put(id, { terms, index, shares: x.shares, at: x.terms.created_at });
+      const row = { terms, index, shares: x.shares, at: x.terms.created_at };
+      const bytes = Buffer.byteLength(JSON.stringify(row));
+      const go = roomFor(id, bytes);
+      if (!go) return send(507, 'no room for more shares');
+      const place: Place = { bytes, at: Date.now(), paid: places.get(id)?.paid ?? 0 };
+      db.atomic(() => {
+        go.forEach((k) => (held.delete(k), placeT.delete(k)));
+        held.put(id, row);
+        placeT.put(id, place);
+      });
+      go.forEach((k) => places.delete(k));
+      places.set(id, place);
+      if (go.length) log(`full: let go of ${go.length} videos that had earned nothing`);
       log(`holding share ${index + 1} of ${t.agents.length} for ${x.shares.length} keys of ${up[2].slice(0, 8)}… (any ${t.threshold} release a key)`);
       return json(200, { index, shares: x.shares.length });
     }
@@ -206,8 +263,13 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
       // (Each names a sale's time and the buyer's refund key: the creator's to see and nobody else's, review 55, L5.)
       const auth = httpAuth(req.headers.authorization, 'GET', path);
       if (typeof auth === 'string' || auth.pubkey !== owedM[1]!.slice(2)) return send(401, typeof auth === 'string' ? auth : 'not signed with that key');
-      const proofs = owed.all().filter(([, v]) => v.creator === owedM[1]).map(([, v]) => v.proof);
-      return json(200, { proofs });
+      const at = originOf(auth.tags.find((g) => g[0] === 'u')?.[1]);
+      const mine = owed.all().filter(([, v]) => v.creator === owedM[1]);
+      // (Signed for another agent, which passes it on to read what we sold.)
+      if (mine.length && !mine.some(([, v]) => !v.origin || v.origin === at)) return send(401, 'signed for another agent');
+      // A long list in parts, any of them: what the creator has redeemed is gone from it soon after, and nothing at the front holds up the rest.
+      const proofs = mine.filter(([, v]) => !v.origin || v.origin === at).map(([, v]) => [Math.random(), v.proof] as const).sort((a, b) => a[0] - b[0]).map(([, p]) => p);
+      return json(200, { proofs: proofs.slice(0, 2_000) });
     }
 
     const m = /^\/release\/([0-9a-f]{64})\/([0-9a-f]{32})\/share\/(\d+)$/.exec(path);
@@ -234,9 +296,13 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
     }
     // Our half of the creator's signatures, now: the creator can then redeem without us.
     const cosigned = check.creatorPart.map((p) => signP2PKProof(p, o.sk));
+    const id = `${m[1]}/${m[2]}`;
+    const place = places.get(id);
+    if (place) place.paid += o.fee;
     db.atomic(() => {
-      serializeProofs(cosigned).forEach((v, i) => owed.put(cosigned[i]!.secret, { creator: h.terms.creatorPubkey, proof: v }, lockExpiry(cosigned[i]!.secret) + 86_400));
+      serializeProofs(cosigned).forEach((v, i) => owed.put(cosigned[i]!.secret, { creator: h.terms.creatorPubkey, proof: v, origin: originOf(h.terms.agents[h.index]!.url) }, lockExpiry(cosigned[i]!.secret) + 86_400));
       serializeProofs(check.fee).forEach((v, i) => feeQueue.put(check.fee[i]!.secret, v));
+      if (place) placeT.put(id, place);
     });
     stats.sharesSold++;
     stats.owedNow = owed.size();
@@ -274,6 +340,24 @@ export function entrustShares(agentUrl: string, terms: NostrEvent, shares: strin
   const url = `${agentUrl}/release/${terms.pubkey}/${terms.tags.find((t) => t[0] === 'd')?.[1]}`;
   const body = JSON.stringify({ terms, shares });
   return fetch(url, { method: 'PUT', body, headers: { Authorization: authHeader('PUT', url, sk, [['payload', createHash('sha256').update(body).digest('hex')]]) }, signal: AbortSignal.timeout(60_000) });
+}
+
+/**
+ * The creator's side: earn a video its place at an agent, so that it stays
+ * also when strangers fill the agent up. By buying as many shares as that
+ * takes: the creator's part of each comes back to it, the fee is the price.
+ */
+export async function earnPlace(wallet: LockingWallet, terms: ReleaseTerms, author: string, agent: ReleaseAgentRef, shares: string[]): Promise<number> {
+  const n = agent.fee > 0 ? Math.ceil(placeSize(JSON.stringify({ terms, shares }).length + 1_000) / KEEP_BYTES / agent.fee) : 0;
+  if (!n) return 0;
+  const purse = await prepayAgent(wallet, terms, agent, n);
+  let bought = 0;
+  for (let i = 0; i < n; i++) {
+    const r = await fetch(`${agent.url}/release/${author}/${terms.contentId}/share/0`, { headers: { 'X-Cashu': payShare(purse, terms)! }, signal: AbortSignal.timeout(30_000) }).catch(() => undefined);
+    await r?.arrayBuffer().catch(() => undefined);
+    if (r?.ok) bought++;
+  }
+  return bought;
 }
 
 /**

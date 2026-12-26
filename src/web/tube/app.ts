@@ -19,7 +19,7 @@ import { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import { CHANGE_LATER, ChannelPayer } from '../../lib/channel-payer.ts';
 import { CHANNEL_SEGMENTS, KeySession, type SessionEvent } from '../session.ts';
 import { payingLoader } from '../paying-loader.ts';
-import { vaultRequest } from '../vault-client.ts';
+import { redeemAllKept, takeFromVault, vaultRequest } from '../vault-client.ts';
 import {
   KIND,
   PPK_TAG,
@@ -399,6 +399,9 @@ async function openWallet() {
     // Busy while it talks to the mint, as a top-up is, not only from when it ends (round 4, finding 11).
     const mints = tubeMints;
     void activity.during(() => mints.settleAll()).then(refreshBalance, () => undefined);
+    // Money from the external wallet that an earlier visit could not redeem.
+    const pocket = wallet;
+    if (Object.keys(localStorage).some((k) => k.startsWith('ppk-from-wallet:'))) void activity.during(() => redeemAllKept(pocket)).then(refreshBalance, () => undefined);
     // Change whose mint retires its keyset within a week (round 3): its own moment waits for a quiet one, which a
     // short visit never has; nothing else brings it back without tying it to this visit, so the viewer decides.
     const urgent = [...tubeMints.payers.values()].reduce((t, p) => t + p.changeUrgent, 0);
@@ -436,14 +439,12 @@ $('topup').addEventListener('click', async (e) => {
     // A request to the mint like a viewing's: no scheduled sweep or check next to it (viewing-activity.ts).
     await activity.during(async () => {
       if (vault) {
-        const r = await vaultRequest(vault, { type: 'allowance', amount: 50, purpose: `${site.name}: money to watch videos with (it can spend only this)` });
-        if (!r.ok || !r.token) throw new Error(r.ok ? 'no token' : r.error);
-        await wallet!.receive(r.token);
+        await takeFromVault(vault, { amount: 50, purpose: `${site.name}: money to watch videos with (it can spend only this)` }, wallet!, refreshBalance);
       } else await wallet!.topUp(100);
     });
   } catch (err) {
     // Paid, not received yet (PaidNotReceived): kept on this device, not failed; its message says so.
-    alertBar((err as Error).name === 'PaidNotReceived' ? (err as Error).message : `${vault ? 'Your wallet gave nothing' : 'Top-up failed'}: ${(err as Error).message}`);
+    alertBar((err as Error).name === 'PaidNotReceived' ? (err as Error).message : `${vault ? '' : 'Top-up failed: '}${(err as Error).message}`);
   } finally {
     btn.disabled = false;
     btn.textContent = topupLabel;

@@ -6,6 +6,7 @@ import { readBody, readBytes, type Send } from '../lib/channel-receiver.ts';
 import { CHUNK, merkleRoot, prove, type ChunkProof } from '../lib/merkle.ts';
 import { periodPrice } from '../lib/backup-math.ts';
 import { curvePrice, type SupplyCurve } from '../lib/market.ts';
+import { onlyEcash } from '../lib/keysets.ts';
 import { deserializeProofs, OutputData, serializeProofs, type Proof, type SerializedOutputData, type Wallet } from '@cashu/cashu-ts';
 import { acceptSlots, claimOutputs, claimSlot, restoreClaim, slotLocktime, slotState, type EndowmentTerms } from '../lib/endowment.ts';
 import { newSecpKey, secpPublicKey } from '../lib/locked.ts';
@@ -430,7 +431,7 @@ export async function startStorage(o: StorageOptions) {
     let slots: { period: number; proofs: Proof[] }[];
     try {
       body = JSON.parse(raw) as typeof body;
-      slots = body.slots.map((x) => ({ period: x.period, proofs: deserializeProofs(x.proofs) }));
+      slots = body.slots.map((x) => ({ period: x.period, proofs: onlyEcash(deserializeProofs(x.proofs)) }));
     } catch {
       return [400, 'expected {"terms": …, "slots": [{"period", "proofs"}]}'];
     }
@@ -440,7 +441,7 @@ export async function startStorage(o: StorageOptions) {
     if (!(t.start <= Date.now() / 1000 + o.periodSec + 60)) return [400, `an endowment must start within a period (${o.periodSec} s)`];
     if (!(t.graceSec <= Math.max(o.periodSec, grace / 1000))) return [400, `the grace time may be ${Math.max(o.periodSec, grace / 1000)} s at most`];
     const minNet = Math.ceil((c.price * t.periodSec) / o.periodSec);
-    const why = await acceptSlots(o.endowment.wallet, t, endowKey, slots, minNet).catch((e: Error) => e.message);
+    const why = await acceptSlots(o.endowment.wallet, t, endowKey, slots, minNet, c.sha256).catch((e: Error) => e.message);
     if (why) return [400, why];
     const held = (c.endowments ??= {});
     const e = (held[t.id] ??= { terms: t, slots: [] });
@@ -449,9 +450,7 @@ export async function startStorage(o: StorageOptions) {
     const secrets = (xs: { proofs: string[] }[]) => new Set(xs.flatMap((x) => deserializeProofs(x.proofs).map((p) => p.secret)));
     const isNew = (x: { proofs: Proof[] }) => x.proofs.every((p) => !secrets(e.slots).has(p.secret));
     for (const x of slots.filter(isNew)) if ((await slotState(o.endowment.wallet, x.proofs)) !== 'unspent') return [400, `period ${x.period} is already spent`];
-    // A payment names its host, not its piece: it keeps the first piece it is handed in for, and no other here. (Nothing is waited for from here on.)
-    const elsewhere = secrets([...contracts.values()].flatMap((x) => (x === c ? [] : Object.values(x.endowments ?? {}))).filter((x) => x.terms.id === t.id).flatMap((x) => x.slots));
-    if (slots.some((x) => x.proofs.some((p) => elsewhere.has(p.secret)))) return [409, 'these payments keep another piece here already'];
+    // (Each names the piece it is for, and these terms: acceptSlots. So it keeps this piece and no other. Nothing is waited for from here on.)
     const fresh = slots.filter(isNew);
     for (const x of fresh) e.slots.push({ period: x.period, locktime: slotLocktime(t, x.period), proofs: serializeProofs(x.proofs) });
     await save();

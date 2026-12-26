@@ -228,9 +228,11 @@ One operator runs 30% of all hosts and goes down as a whole in 5% of months:
 | 10 pieces, any 6 | 7.8e-2 | none in 100,000 |
 
 Spreading pieces across operators matters more than the choice of layout. The
-agent never gives two pieces to one host key. A host refuses a payment that
-it already holds for another piece, but two hosts that share a key cannot see
-that of each other. **It cannot tell when one
+agent never gives two pieces to one host key. An endowment's payment names
+its piece in the lock (since 2026-12-26; older ones are not taken any more), as
+a hash that shows the mint nothing. It cannot keep another piece, but two hosts
+that share a key and both hold the piece cannot see that the other was given
+the same payment. **It cannot tell when one
 operator runs many keys.** Spreading across networks, regions or known
 operators is the defence, and it is not built (GAPS D11).
 

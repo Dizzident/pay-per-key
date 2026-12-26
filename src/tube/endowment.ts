@@ -219,7 +219,9 @@ export class EndowmentAuditor implements Cosigner {
       const payee = s.role === 'host' ? record.placements.find((p) => p.piece === s.piece)?.payee : t.auditors.find((a) => a === s.payee);
       if (payee !== s.payee) return `period ${s.period}: paid to someone the record does not name`;
       if (s.role === 'host' && t.auditors.some((a) => a.slice(2) === s.payee.slice(2))) return 'a host is also an auditor';
-      const bad = checkSlotProofs(t, s.period, s.payee, s.proofs);
+      const sha = s.role === 'host' ? record.descriptor.pieces[s.piece!]?.sha256 : undefined;
+      if (s.sha !== sha) return `period ${s.period}: for a piece the record does not name`;
+      const bad = checkSlotProofs(t, s.period, s.payee, s.proofs, sha);
       if (bad) return `period ${s.period}: ${bad}`;
     }
     for (const p of record.placements) if (!(await this.fine(p.url))) return `no address of a storage host: ${p.url}`;
@@ -314,6 +316,7 @@ export class EndowmentAuditor implements Cosigner {
     const h = this.held.get(p.endowment);
     if (!h) return { refused: 'unknown endowment' };
     const t = h.record.terms;
+    if (p.piece !== undefined && p.sha !== h.record.descriptor.pieces[p.piece]?.sha256) return { refused: 'for another piece' };
     const bad = checkRedirect(this.o.wallet, t, p, { marginSec: this.margin(t) });
     if (bad) return { refused: bad };
     if (p.piece === undefined) return { refused: 'only a host’s payments are moved' };
@@ -663,7 +666,7 @@ export async function planEndowment(o: Omit<EndowOptions, 'funder'>): Promise<{ 
   const specs: SlotSpec[] = [];
   for (let period = 0; period < o.periods; period++) {
     // A host's price per its own period, scaled to the endowment's period; enough left after the fees.
-    for (const p of infos) specs.push({ period, payee: p.payee, role: 'host', piece: p.index, amount: grossFor(Math.ceil((p.price * o.periodSec) / p.periodSec), fee, swaps) });
+    for (const p of infos) specs.push({ period, payee: p.payee, role: 'host', piece: p.index, sha: o.descriptor.pieces[p.index]!.sha256, amount: grossFor(Math.ceil((p.price * o.periodSec) / p.periodSec), fee, swaps) });
     if ((o.auditorFee ?? 1) > 0) for (const a of o.auditors) specs.push({ period, payee: a.pubkey, role: 'auditor', amount: grossFor(o.auditorFee ?? 1, fee) });
   }
   const record: EndowmentRecord = {

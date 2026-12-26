@@ -11,6 +11,8 @@ import {
   budget,
   checkRedirect,
   checkSlotProofs,
+  checkSlotSecret,
+  slotLock,
   claimSlot,
   cosignRedirect,
   fundEndowment,
@@ -236,4 +238,35 @@ test('NUT-11 on this mint: the refund path counts n_sigs_refund, not n_sigs', as
   await assert.rejects(spendWith(wallet, two, [signDigest(swapDigest(two, o2), h1.sk)], o2), /signature/i, 'n_sigs_refund 2: one refund key is not enough');
   const d = swapDigest(two, o2);
   assert.equal((await spendWith(wallet, two, [signDigest(d, h1.sk), signDigest(d, h2.sk)], o2)).length, o2.length, 'both refund keys');
+});
+
+test('a host’s payment names its piece, and is read only as plainly as it was written', () => {
+  const payee = newSecpKey().pk;
+  const t: EndowmentTerms = { id: 'x'.repeat(64), creator: newSecpKey().pk.slice(2), mint: 'http://m', unit: 'sat', auditors: [newSecpKey().pk, newSecpKey().pk], threshold: 2, start: nowSec(), periodSec: 60, periods: 2, graceSec: 5 };
+  const [piece, other] = ['a'.repeat(64), 'b'.repeat(64)];
+  const secret = (sha?: string, terms = t) => {
+    const l = slotLock(terms, 0, payee, sha);
+    const { pubkey, requiredSignatures, locktime, refundKeys, additionalTags } = l as unknown as { pubkey: string[]; requiredSignatures: number; locktime: number; refundKeys: string[]; additionalTags?: string[][] };
+    return JSON.stringify(['P2PK', { nonce: 'c'.repeat(64), data: pubkey[0], tags: [['pubkeys', ...pubkey.slice(1)], ['n_sigs', String(requiredSignatures)], ['locktime', String(locktime)], ['refund', ...refundKeys], ['sigflag', 'SIG_ALL'], ...(additionalTags ?? [])] }]);
+  };
+  const s = secret(piece);
+  const check = (x: string, sha?: string, terms = t) => checkSlotSecret(terms, 0, payee, x, sha);
+  assert.equal(check(s, piece), undefined, 'its own piece');
+  assert.match(check(s, other) ?? '', /another piece/);
+  assert.match(check(s, piece, { ...t, id: 'y'.repeat(64) }) ?? '', /another piece/, 'nor under other terms');
+  assert.match(check(secret(), piece) ?? '', /does not say/, 'one that names none');
+  assert.match(check(s) ?? '', /unexpected tags/, 'an auditor’s fee names none');
+  assert.equal(check(secret()), undefined);
+  assert.ok(!s.includes(piece) && !s.includes(t.id), 'the mint, which reads the lock, does not learn which piece');
+  for (const [what, odd] of [
+    ['n_sigs 2.0', s.replace('["n_sigs","2"]', '["n_sigs","2.0"]')],
+    ['n_sigs_refund " 1 "', s.replace('["sigflag"', '["n_sigs_refund"," 1 "],["sigflag"')],
+    ['an empty nonce', s.replace('c'.repeat(64), '')],
+    ['a tag twice', s.replace('["sigflag"', '["n_sigs","9"],["sigflag"')],
+    ['a field more', s.replace('{"nonce"', '{"x":1,"nonce"')],
+    ['a space', s.replace(',', ', ')],
+  ] as const) {
+    assert.notEqual(odd, s, `control: ${what}`);
+    assert.match(check(odd, piece) ?? '', /malformed|not a P2PK proof/, what);
+  }
 });

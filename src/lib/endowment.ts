@@ -36,6 +36,11 @@
  *   under which all inputs of one swap must carry the same lock: one swap per
  *   slot (host × period).
  *
+ * A host's payment also names the piece it is for, in its lock (review of the
+ * max review's fixes): whoever knows the payments could else hand them in for
+ * a piece of their own. As a hash over the endowment's id too, which the mint
+ * does not know, so it does not learn which piece.
+ *
  * Isomorphic apart from the wallet it is given.
  */
 import {
@@ -86,6 +91,8 @@ export interface Slot {
   payee: string;
   role: 'host' | 'auditor';
   piece?: number;
+  /** sha256 of the piece a host is paid for. */
+  sha?: string;
   proofs: Proof[];
 }
 
@@ -94,6 +101,8 @@ export interface SlotSpec {
   payee: string;
   role: 'host' | 'auditor';
   piece?: number;
+  /** sha256 of that piece (a host takes no payment that does not name it). */
+  sha?: string;
   /** Gross amount locked (the payee nets this less the mint's input fee when it claims). */
   amount: number;
 }
@@ -118,9 +127,34 @@ export function checkTerms(t: EndowmentTerms): string | undefined {
 /** When period p's payment becomes the payee's: the end of the period plus the grace time. */
 export const slotLocktime = (t: EndowmentTerms, period: number) => t.start + (period + 1) * t.periodSec + t.graceSec;
 
-/** The lock on period p's payment to `payee`. */
-export function slotLock(t: EndowmentTerms, period: number, payee: string): P2PKOptions {
-  return new P2PKBuilder().addLockPubkey(t.auditors).requireLockSignatures(t.threshold).lockUntil(slotLocktime(t, period)).addRefundPubkey(payee).sigAll().toOptions();
+/** What a lock says of its piece: another value for each period and payee, so that they show the mint nothing in common. */
+const forPiece = (t: EndowmentTerms, period: number, payee: string, sha: string) =>
+  bytesToHex(sha256(new TextEncoder().encode(`ppk-endowment-piece-v1\n${t.id}\n${period}\n${payee.toLowerCase()}\n${sha}`)));
+
+/** The lock on period p's payment to `payee`, for the piece `sha` (none: an auditor's fee). */
+export function slotLock(t: EndowmentTerms, period: number, payee: string, sha?: string): P2PKOptions {
+  const b = new P2PKBuilder().addLockPubkey(t.auditors).requireLockSignatures(t.threshold).lockUntil(slotLocktime(t, period)).addRefundPubkey(payee).sigAll();
+  return (sha ? b.addTag('piece', forPiece(t, period, payee, sha)) : b).toOptions();
+}
+
+/**
+ * Written as the mint will surely read it, too: every field and tag once,
+ * numbers plain, keys in lower case. ("1.0" signatures are one to us, and a
+ * refusal for good at the mint: a piece kept for nothing.)
+ */
+function plainlyWritten(secret: string): boolean {
+  try {
+    const x = JSON.parse(secret) as [string, { nonce: string; data: string; tags: string[][] }];
+    if (x.length !== 2 || JSON.stringify(x) !== secret || Object.keys(x[1]).sort().join() !== 'data,nonce,tags') return false;
+    const { nonce, data, tags } = x[1];
+    const names = tags.map((g) => g[0]);
+    if (!/^[0-9a-f]{64}$/.test(nonce) || !KEY.test(data) || new Set(names).size !== names.length) return false;
+    return tags.every(([name, ...v]) =>
+      v.every((s) => typeof s === 'string') &&
+      (name === 'pubkeys' || name === 'refund' ? v.length > 0 && v.every((k) => KEY.test(k)) : v.length === 1 && (!['n_sigs', 'locktime', 'n_sigs_refund'].includes(name!) || /^[1-9][0-9]*$/.test(v[0]!))));
+  } catch {
+    return false;
+  }
 }
 
 /** A NUT-11 lock as the mint will read it. */
@@ -160,8 +194,8 @@ export function readLock(secret: string): LockView | undefined {
 
 const sameSet = (a: string[], b: string[]) => a.length === b.length && [...a].sort().join() === [...b].sort().join();
 
-/** Is this secret exactly period p's lock to `payee` under these terms? Returns what is wrong, or undefined. */
-export function checkSlotSecret(t: EndowmentTerms, period: number, payee: string, secret: string): string | undefined {
+/** Is this secret exactly period p's lock to `payee` (for the piece `sha`) under these terms? Returns what is wrong, or undefined. */
+export function checkSlotSecret(t: EndowmentTerms, period: number, payee: string, secret: string, sha?: string): string | undefined {
   const l = readLock(secret);
   if (!l) return 'not a P2PK proof';
   if (!sameSet(l.main, t.auditors)) return 'main path is not exactly the auditors';
@@ -169,14 +203,17 @@ export function checkSlotSecret(t: EndowmentTerms, period: number, payee: string
   if (l.locktime !== slotLocktime(t, period)) return `locktime is not the end of period ${period} plus grace`;
   if (!sameSet(l.refund, [payee.toLowerCase()]) || l.nSigsRefund !== 1) return 'refund path is not the payee alone';
   if (!l.sigAll) return 'not SIG_ALL (signatures would not bind the outputs)';
-  if (l.other.length) return `unexpected tags: ${l.other.join(', ')}`;
+  const other = l.other.filter((n) => !(sha && n === 'piece'));
+  if (other.length) return `unexpected tags: ${other.join(', ')}`;
+  if (!plainlyWritten(secret)) return 'malformed lock';
+  if (sha && !(JSON.parse(secret) as [string, { tags: string[][] }])[1].tags.some((x) => x[0] === 'piece' && x[1] === forPiece(t, period, payee, sha))) return 'made for another piece, or it does not say for which';
   return undefined;
 }
 
-export function checkSlotProofs(t: EndowmentTerms, period: number, payee: string, proofs: Proof[]): string | undefined {
+export function checkSlotProofs(t: EndowmentTerms, period: number, payee: string, proofs: Proof[], sha?: string): string | undefined {
   if (!proofs.length) return 'no proofs';
   for (const p of proofs) {
-    const why = checkSlotSecret(t, period, payee, p.secret);
+    const why = checkSlotSecret(t, period, payee, p.secret, sha);
     if (why) return why;
   }
   return undefined;
@@ -208,7 +245,7 @@ export function budget(specs: SlotSpec[], feePpk: number): EndowmentBudget {
 
 /** Outputs for every slot (P2PK-locked as `slotLock`), in order, each tagged with its slot. */
 export function slotOutputs(t: EndowmentTerms, keyset: HasKeysetKeys, specs: SlotSpec[]): { spec: SlotSpec; outputs: OutputData[] }[] {
-  return specs.map((spec) => ({ spec, outputs: OutputData.createP2PKData(slotLock(t, spec.period, spec.payee), spec.amount, keyset) }));
+  return specs.map((spec) => ({ spec, outputs: OutputData.createP2PKData(slotLock(t, spec.period, spec.payee, spec.sha), spec.amount, keyset) }));
 }
 
 /** A wallet that can swap part of its balance into outputs someone prepared (ViewerWallet.sendToOutputs). */
@@ -233,7 +270,7 @@ export async function fundEndowment(funder: Funder, wallet: Wallet, t: Endowment
   const planned = slotOutputs(t, keyset, specs);
   const bySecret = new Map<string, number>();
   planned.forEach((x, i) => x.outputs.forEach((o) => bySecret.set(new TextDecoder().decode(o.secret), i)));
-  const slots: Slot[] = planned.map(({ spec }) => ({ period: spec.period, payee: spec.payee, role: spec.role, ...(spec.piece !== undefined && { piece: spec.piece }), proofs: [] }));
+  const slots: Slot[] = planned.map(({ spec }) => ({ period: spec.period, payee: spec.payee, role: spec.role, ...(spec.piece !== undefined && { piece: spec.piece }), ...(spec.sha && { sha: spec.sha }), proofs: [] }));
   let batch: OutputData[] = [];
   const flush = async () => {
     if (!batch.length) return;
@@ -317,6 +354,8 @@ export interface RedirectProposal {
   endowment: string;
   period: number;
   piece?: number;
+  /** sha256 of that piece: named in the old locks and the new. */
+  sha?: string;
   from: string;
   to: string;
   /** The new payee's address (a storage host URL), for auditors to check it holds the piece. */
@@ -330,9 +369,9 @@ export function proposeRedirect(wallet: Wallet, t: EndowmentTerms, slot: Slot, t
   const total = slot.proofs.reduce((s, p) => s + p.amount.toNumber(), 0);
   const fee = wallet.getFeesForProofs(slot.proofs).toNumber();
   if (total <= fee) throw new Error('slot does not cover the fee to move it');
-  const outputs = OutputData.createP2PKData(slotLock(t, slot.period, to), total - fee, wallet.getKeyset());
+  const outputs = OutputData.createP2PKData(slotLock(t, slot.period, to, slot.sha), total - fee, wallet.getKeyset());
   return {
-    endowment: t.id, period: slot.period, ...(slot.piece !== undefined && { piece: slot.piece }), from: slot.payee, to, ...(o.toUrl && { toUrl: o.toUrl }), reason: o.reason,
+    endowment: t.id, period: slot.period, ...(slot.piece !== undefined && { piece: slot.piece }), ...(slot.sha && { sha: slot.sha }), from: slot.payee, to, ...(o.toUrl && { toUrl: o.toUrl }), reason: o.reason,
     inputs: serializeProofs(slot.proofs.map(strip)), outputs: outputs.map((x) => OutputData.serialize(x)),
   };
 }
@@ -370,13 +409,13 @@ export function checkRedirect(wallet: Wallet, t: EndowmentTerms, p: RedirectProp
       return /does not match its secret/.test((e as Error).message) ? 'an output is not what its secret says' : 'malformed output';
     }
   }
-  const bad = checkSlotProofs(t, p.period, p.from, inputs);
+  const bad = checkSlotProofs(t, p.period, p.from, inputs, p.sha);
   if (bad) return `inputs: ${bad}`;
   if (!outputs.length) return 'no outputs';
   for (const x of outputs) {
     const secret = new TextDecoder().decode(x.secret);
     if (blindMessage(x.secret, x.blindingFactor).B_.toHex(true) !== x.blindedMessage.B_) return 'an output is not what its secret says';
-    const why = checkSlotSecret(t, p.period, p.to, secret);
+    const why = checkSlotSecret(t, p.period, p.to, secret, p.sha);
     if (why) return `outputs: ${why}`;
     try {
       if (wallet.getKeyset(x.blindedMessage.id).unit !== t.unit) return 'an output is in another unit';
@@ -402,10 +441,10 @@ export async function redirectedProofs(wallet: Wallet, p: RedirectProposal): Pro
 }
 
 /**
- * A payee's offline check of slots handed to it: its lock for each period,
+ * A payee's offline check of slots handed to it for the piece `sha`: its lock for each period,
  * proofs the mint really signed (DLEQ), worth at least `minNet` once claimed.
  */
-export async function acceptSlots(wallet: Wallet, t: EndowmentTerms, payee: string, slots: { period: number; proofs: Proof[] }[], minNet: number): Promise<string | undefined> {
+export async function acceptSlots(wallet: Wallet, t: EndowmentTerms, payee: string, slots: { period: number; proofs: Proof[] }[], minNet: number, sha?: string): Promise<string | undefined> {
   const why = checkTerms(t);
   if (why) return why;
   if (t.mint !== wallet.mint.mintUrl) return 'another mint';
@@ -413,7 +452,7 @@ export async function acceptSlots(wallet: Wallet, t: EndowmentTerms, payee: stri
   if (new Set(secrets).size !== secrets.length) return 'a proof is there twice';
   for (const s of slots) {
     if (!Number.isInteger(s.period) || s.period < 0 || s.period >= t.periods) return 'no such period';
-    const bad = checkSlotProofs(t, s.period, payee, s.proofs);
+    const bad = checkSlotProofs(t, s.period, payee, s.proofs, sha);
     if (bad) return `period ${s.period}: ${bad}`;
     const total = s.proofs.reduce((x, p) => x + p.amount.toNumber(), 0);
     if (total - wallet.getFeesForProofs(s.proofs).toNumber() < minNet) return `period ${s.period} pays less than ${minNet} ${t.unit} after the fee`;
@@ -431,6 +470,7 @@ export interface SlotJSON {
   payee: string;
   role: 'host' | 'auditor';
   piece?: number;
+  sha?: string;
   proofs: string[];
 }
 export const slotToJSON = (s: Slot): SlotJSON => ({ ...s, proofs: serializeProofs(s.proofs.map(strip)) });

@@ -162,7 +162,9 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
   const SPONSOR_CHANNEL = { capacity: 200, lifetime: 6 * 3600 };
   const channelTimer = setInterval(() => void channels.refresh().then(() => channels.settle(undefined, { dueWithin: 600 })).catch(() => undefined), 30_000);
   channelTimer.unref();
-  const ensureFloat = async () => {
+  let filling: Promise<void> | undefined;
+  const ensureFloat = () => (filling ??= fill().finally(() => (filling = undefined)));
+  const fill = async () => {
     if ((await policyNow()).sponsor?.enabled && wallet.balance < SPONSOR_CHANNEL.capacity + 50) {
       await wallet.topUp(500); // test mint: the invoice settles itself
       log(`${policy.name}: topped up its sponsorship wallet to ${wallet.balance} sat`);
@@ -201,7 +203,6 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
 
   // ---- sponsorship: the site buys the key and hands it to the viewer
   const perViewer = new Map<string, { spent: number; since: number }>();
-  let sponsorQueue: Promise<unknown> = Promise.resolve();
   async function sponsor(body: { address?: string; index?: number }, ip: string) {
     const p = await policyNow();
     const v = body.address ? carriedVideo(body.address) : undefined;
@@ -218,14 +219,6 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     const window = pv && Date.now() - pv.since < 3_600_000 ? pv : { spent: 0, since: Date.now() };
     if (window.spent + seg.price > p.sponsor!.maxPerView) return { status: 402, body: { error: `${p.name} pays at most ${p.sponsor!.maxPerView} sat per viewing` } };
 
-    const keyUrl = `${m.keyServer}/content/${m.contentId}/key/${seg.index}`;
-    const challenge = await fetch(keyUrl, { signal: AbortSignal.timeout(15_000) });
-    const pr = decodePaymentRequest(challenge.headers.get('X-Cashu') ?? '');
-    const price = pr.amount?.toNumber() ?? NaN;
-    if (challenge.status !== 402 || !(price <= seg.price)) return { status: 502, body: { error: 'unexpected answer from the key server' } };
-    await ensureFloat();
-    const terms = commissionTerms(p, v);
-    const refHeaders: Record<string, string> = terms.percent > 0 ? { 'X-PPK-Referrer': pubkey, 'X-PPK-Commission': String(terms.percent) } : {};
     // Counted before it is paid: the key server is the creator's, who may take the money and answer anything, or nothing.
     // Only what really came back is taken off again.
     const count = (n: number) => {
@@ -234,21 +227,42 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
       money.sponsoredByDay.set(day, (money.sponsoredByDay.get(day) ?? 0) + n);
       money.sponsoredSpent += n;
     };
+    count(seg.price);
+    const keyUrl = `${m.keyServer}/content/${m.contentId}/key/${seg.index}`;
+    const challenge = await fetch(keyUrl, { signal: AbortSignal.timeout(15_000) }).catch(() => undefined);
+    if (!challenge) {
+      count(-seg.price);
+      return { status: 502, body: { error: 'the key server does not answer' } };
+    }
+    const pr = decodePaymentRequest(challenge.headers.get('X-Cashu') ?? '');
+    const price = pr.amount?.toNumber() ?? NaN;
+    if (challenge.status !== 402 || !(price <= seg.price)) {
+      count(-seg.price);
+      return { status: 502, body: { error: 'unexpected answer from the key server' } };
+    }
+    count(price - seg.price);
+    await ensureFloat().catch((e: Error) => (count(-price), Promise.reject(e)));
+    const terms = commissionTerms(p, v);
+    const refHeaders: Record<string, string> = terms.percent > 0 ? { 'X-PPK-Referrer': pubkey, 'X-PPK-Commission': String(terms.percent) } : {};
     let res: Response;
     if (challenge.headers.get('X-PPK-Channels')) {
-      count(price);
       const bought = await channels.buy(m.keyServer, keyUrl, price, SPONSOR_CHANNEL, refHeaders);
       res = bought.res;
       if (bought.opened) log(`${p.name}: opened a ${bought.opened.capacity} sat payment channel to ${m.keyServer} for sponsored keys`);
       if (res.status !== 200) return { status: 502, body: { error: `key server refused the site's channel payment (${res.status})` } };
       money.sponsoredByChannel++;
     } else {
-      const paid = await wallet.pay(price);
-      count(price);
+      const paid = await wallet.pay(price).catch((e: Error) => (count(-price), Promise.reject(e)));
       const answer = await fetch(keyUrl, { headers: { 'X-Cashu': paid.token, ...refHeaders }, signal: AbortSignal.timeout(60_000) }).catch(() => undefined);
       if (answer?.status !== 200) {
-        const r = await wallet.takeBack(paid.token).catch(() => undefined);
-        if (r && 'back' in r) count(-Math.min(r.back, price));
+        // (Not told by the mint yet whether it is spent: asked again later, else it is lost with nobody to notice.)
+        const back = async (waits: number[]): Promise<void> => {
+          const r = await wallet.takeBack(paid.token).catch(() => undefined);
+          if (r && 'back' in r) return count(-Math.min(r.back, price));
+          if (r && 'spent' in r) return;
+          if (waits.length) setTimeout(() => void back(waits.slice(1)), waits[0]).unref();
+        };
+        await back([10_000, 60_000, 600_000, 3_600_000]);
         return { status: 502, body: { error: `key server refused the site's payment (${answer?.status ?? 'no answer'})` } };
       }
       res = answer;
@@ -317,10 +331,8 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
       }
       if (path === '/api/sponsor' && req.method === 'POST') {
         const body = (await readJson(req)) as { address?: string; index?: number };
-        // One payment at a time: the site's wallet must not spend the same proofs twice.
-        const run = sponsorQueue.then(() => sponsor(body, req.socket.remoteAddress ?? ''));
-        sponsorQueue = run.catch(() => undefined);
-        const r = await run;
+        // (Not in a queue: a key server that does not answer would hold up all the others. The wallet and the channels keep their own order.)
+        const r = await sponsor(body, req.socket.remoteAddress ?? '');
         return json(r.status, r.body);
       }
       if (path === '/api/submissions') return json(200, submissions.slice(-100).reverse());
