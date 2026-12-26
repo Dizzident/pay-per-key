@@ -156,6 +156,7 @@ export function matcher(f: Filter): (ev: NostrEvent, values?: Map<string, Set<st
     if (kinds && !kinds.has(ev.kind)) return false;
     if (f.since !== undefined && ev.created_at < f.since) return false;
     if (f.until !== undefined && ev.created_at > f.until) return false;
+    if (tags.length > 4) of ??= valuesByName(ev); // (else thousands of names, each looked for among thousands of tags)
     if (!tags.every(([name, values]) => (of ? meet(values, of.get(name)) : ev.tags.some((t) => t[0] === name && values.has(t[1]!))))) return false;
     if (!words.length) return true;
     const text = searchableText(ev);

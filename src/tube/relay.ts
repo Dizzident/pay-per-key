@@ -12,10 +12,15 @@ import { checkPow } from '../lib/pow.ts';
  * it has open at a time.
  */
 const ASK = { filters: 32, search: 500, openFilters: 500, openBytes: 500_000, cpuMs: 1_000 };
+/** A question is worked on for so long at a time (ms); and so many that take longer are open to be gone on with, of all clients. */
+const SLICE_MS = 10;
+const MAX_LONG = 20;
 /** The most tags of an event (what is honest has some dozens). */
 const MAX_TAGS = 4_000;
 /** The most that clients make this relay hold, in bytes, all together: then the one with the most goes. */
 const MAX_WAITING = 64_000_000;
+/** The most that waits to be passed on to those who asked for it, in bytes: then nothing new is taken for a while. */
+const MAX_PASSING = 8_000_000;
 /** The most that one client has waiting to be handled, in bytes: until then no more is read from it. */
 const MAX_QUEUE = 1_000_000;
 
@@ -27,8 +32,8 @@ interface Client {
   queue: string[];
   queued: number;
   busy: boolean;
-  /** Its open questions, and how long each is. */
-  open: Map<string, { matches: ReturnType<typeof matcher>[]; bytes: number }>;
+  /** Its open questions, and how long each is; of one that is not answered yet: what is found so far, and how much that is (bytes). */
+  open: Map<string, { matches: ReturnType<typeof matcher>[]; bytes: number; out?: Map<string, { ev: NostrEvent; bytes: number }>; found: number }>;
   /** Who has the lowest comes next: the time (ms), put back by ten times what the last message took, 10 s at most. */
   turn: number;
 }
@@ -245,8 +250,8 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
   });
   const wss = new WebSocketServer({ server, maxPayload: 256 * 1024 });
 
-  /** What a client makes this relay hold: what it does not read, what waits to be handled, its questions with what is made of them. */
-  const weight = (c: Client) => c.ws.bufferedAmount + c.queued + 8 * [...c.open.values()].reduce((n, q) => n + q.bytes, 0);
+  /** What a client makes this relay hold: what it does not read, what waits to be handled, its questions with what is made of them, and what is found for it. */
+  const weight = (c: Client) => c.ws.bufferedAmount + c.queued + [...c.open.values()].reduce((n, q) => n + 8 * q.bytes + q.found, 0);
   let added = 0;
   const holds = (bytes: number) => {
     if ((added += bytes) < MAX_WAITING / 8) return;
@@ -266,38 +271,64 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
     holds(text.length);
   };
   const send = (c: Client, msg: unknown[]) => say(c, JSON.stringify(msg));
+  /** Part of the answer to a question that is worked on still. */
+  const found = (q: { out?: Map<string, { ev: NostrEvent; bytes: number }>; found: number }, ev: NostrEvent, bytes: number) => {
+    if (!q.out || q.out.has(ev.id)) return;
+    q.out.set(ev.id, { ev, bytes });
+    q.found += bytes;
+    holds(bytes);
+  };
 
   /** How long this relay has worked (ms) since it last let go. */
   let worked = 0;
   let turning = false;
+  /** Questions that take long (one of a client): how much each has had of this relay's time (ms), how it goes on, and how it ends unanswered. */
+  const long = new Map<Client, { had: number; goOn: () => void; stop: (why: string) => void }>();
+  /** Messages begun since one of these was gone on with. */
+  let begun = 0;
   /**
    * Clients take turns, message by message, and those who had most of its
-   * time lately come last. After work that took long the rest of the process
-   * (a whole site) has as much time: whatever strangers send, and however
-   * many, it is never held up for longer than one message takes.
+   * time lately come last. A question that takes long is worked on a little
+   * at a time, the one that has had least first, and at least one time in
+   * four: so nobody waits for what others ask, nor does the rest of the
+   * process (a whole site), whose turn comes after every 20 ms of work; after
+   * a message that took long all the same, it has as much time.
    */
   const turn = () => {
     turning = true;
     while (worked < 20) {
-      let c: Client | undefined;
-      for (const x of clients) if (x.queue.length && !x.busy && (!c || x.turn < c.turn)) c = x;
+      let next: Client | undefined;
+      for (const x of clients) if (x.queue.length && !x.busy && (!next || x.turn < next.turn)) next = x;
+      const waiting = [...long].sort(([, a], [, b]) => a.had - b.had);
+      if (waiting.length > MAX_LONG) {
+        waiting.at(-1)![1].stop('error: too much is asked of this relay just now: ask for less, or later');
+        continue;
+      }
+      const c = next && (begun < 3 || !waiting.length) ? next : waiting[0]?.[0];
       if (!c) return void (turning = false);
-      const client = c;
-      const text = c.queue.shift()!;
-      c.queued -= text.length + 100;
-      if (c.ws.isPaused && c.queued < MAX_QUEUE / 2) c.ws.resume();
-      c.busy = true;
       const from = performance.now();
-      // (An error here would end the process, and with it all else that runs in it: a whole site. Review 55, M6.)
-      void handle(c, text)
-        .catch((e: Error) => (log(`${opts.name}: ${e.message}`), send(client, ['NOTICE', 'error: could not handle that message'])))
-        .finally(() => {
-          client.busy = false;
-          if (!client.queue.length && client.ws.readyState === client.ws.CLOSED) clients.delete(client);
-          if (!turning) turn();
-        });
+      if (c !== next) {
+        begun = 0;
+        long.get(c)!.goOn();
+      } else {
+        begun++;
+        const text = c.queue.shift()!;
+        c.queued -= text.length + 100;
+        if (c.ws.isPaused && c.queued < MAX_QUEUE / 2) c.ws.resume();
+        c.busy = true;
+        // (An error here would end the process, and with it all else that runs in it: a whole site. Review 55, M6.)
+        void handle(c, text)
+          .catch((e: Error) => (log(`${opts.name}: ${e.message}`), send(c, ['NOTICE', 'error: could not handle that message'])))
+          .finally(() => {
+            c.busy = false;
+            if (!c.queue.length && c.ws.readyState === c.ws.CLOSED) clients.delete(c);
+            if (!turning) turn();
+          });
+      }
       const now = performance.now();
       worked += now - from;
+      const q = long.get(c);
+      if (q) q.had += now - from;
       c.turn = Math.min(Math.max(c.turn, now) + 10 * (now - from), now + 10_000);
     }
     const rest = worked > 50 ? worked : 0;
@@ -305,18 +336,29 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
     setTimeout(turn, rest);
   };
 
-  /** To all who asked for such events (a part of them at a time, if they are many). */
-  const pass = async (ev: NostrEvent) => {
-    const [text, values] = [JSON.stringify(ev), valuesByName(ev)];
-    let from = performance.now();
-    for (const c of [...clients]) {
-      for (const [id, q] of c.open) if (q.matches.some((m) => m(ev, values))) say(c, `["EVENT",${JSON.stringify(id)},${text}]`);
-      const took = performance.now() - from;
-      if (took < 20) continue;
-      await sleep(took);
-      from = performance.now();
-    }
-    worked += performance.now() - from;
+  /** How long events have been passed on (ms) since that last let go. */
+  let passed = 0;
+  let passing = Promise.resolve();
+  /** How much waits to be passed on (bytes). */
+  let toPass = 0;
+  /** To all who asked for such events: one event after the other, however many come at once, and after some of the work the rest of the process has as much time. */
+  const pass = (ev: NostrEvent) => {
+    const bytes = bytesOf(ev);
+    toPass += bytes;
+    return (passing = passing.then(async () => {
+      const [text, values] = [JSON.stringify(ev), valuesByName(ev)];
+      for (const c of [...clients]) {
+        const from = performance.now();
+        for (const [id, q] of c.open)
+          if (!q.matches.some((m) => m(ev, values))) continue;
+          else if (q.out) found(q, ev, bytes);
+          else say(c, `["EVENT",${JSON.stringify(id)},${text}]`);
+        if ((passed += performance.now() - from) < 20) continue;
+        const rest = passed;
+        passed = 0;
+        await sleep(rest);
+      }
+    }).catch((e: Error) => log(`${opts.name}: an event was not passed on to all: ${e.message}`)).finally(() => (toPass -= bytes)));
   };
 
   wss.on('connection', (ws, req) => {
@@ -325,6 +367,7 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
     clients.add(c);
     ws.on('close', () => {
       c.open.clear();
+      long.get(c)?.stop('');
       if (!c.queue.length) clients.delete(c); // (what it sent before it went is handled still)
     });
     ws.on('error', () => ws.terminate());
@@ -349,7 +392,7 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
     if (msg[0] === 'EVENT') {
       const ev = msg[1] as NostrEvent;
       if (!isEvent(ev) || !verifyEvent(ev)) return send(c, ['OK', String((ev as NostrEvent | null)?.id ?? ''), false, 'invalid: bad signature or id']);
-      let reason = refused(ev) ?? tooCheap(ev) ?? unfit(ev);
+      let reason = toPass > MAX_PASSING ? 'error: too much comes in just now: try again later' : (refused(ev) ?? tooCheap(ev) ?? unfit(ev));
       const taken = reason || isEphemeral(ev.kind) ? undefined : insert(ev);
       if (taken === FULL) reason = FULL;
       if (typeof taken === 'function')
@@ -371,14 +414,37 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
       send(c, ['OK', ev.id, true, '']);
       await pass(ev);
     } else if (msg[0] === 'REQ' && typeof msg[1] === 'string') {
-      if (c.ws.readyState === c.ws.OPEN) answer(c, msg[1], msg.slice(2) as Filter[], text.length);
+      if (c.ws.readyState !== c.ws.OPEN) return;
+      const id = msg[1];
+      const work = answer(c, id, msg.slice(2) as Filter[], text.length);
+      if (work.next().done) return;
+      // It takes long: gone on with in its turn.
+      await new Promise<void>((done, failed) => {
+        const goOn = () => {
+          try {
+            if (!work.next().done) return;
+            done();
+          } catch (e) {
+            failed(e as Error);
+          }
+          long.delete(c);
+        };
+        const stop = (why: string) => {
+          long.delete(c);
+          c.open.delete(id);
+          send(c, ['CLOSED', id, why]);
+          done();
+        };
+        long.set(c, { had: 0, goOn, stop });
+      });
     } else if (msg[0] === 'CLOSE' && typeof msg[1] === 'string') {
       c.open.delete(msg[1]);
     } else {
       send(c, ['NOTICE', `unsupported message ${String(msg[0]).slice(0, 64)}`]);
     }
   };
-  const answer = (c: Client, id: string, filters: Filter[], bytes: number): void => {
+  /** The answer to a question, SLICE_MS of work at a time. */
+  function* answer(c: Client, id: string, filters: Filter[], bytes: number): Generator<void, void> {
     const closed = (why: string) => (c.open.delete(id), send(c, ['CLOSED', id.slice(0, 64), why]));
     if (id.length > 64 || !filters.every(isFilter)) return closed('invalid: malformed filter');
     if (filters.length > ASK.filters || filters.some((f) => (f.search?.length ?? 0) > ASK.search)) return closed(`invalid: at most ${ASK.filters} filters, and ${ASK.search} characters to search for`);
@@ -386,37 +452,52 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
     const open = [...c.open.values()];
     if (open.reduce((n, q) => n + q.matches.length, filters.length) > ASK.openFilters || open.reduce((n, q) => n + q.bytes, bytes) > ASK.openBytes) return closed('rate-limited: too much asked at a time: close what is answered');
     const matches = filters.map(matcher);
-    const out = new Map<string, NostrEvent>();
+    const out = new Map<string, { ev: NostrEvent; bytes: number }>();
+    // From now on what comes is part of the answer. (What is searched for is answered from what is held, not looked for in each event that comes.)
+    const question: NonNullable<ReturnType<Client['open']['get']>> = { matches: matches.filter((_, i) => !filters[i]!.search), bytes, out, found: 0 };
+    c.open.set(id, question);
+    holds(8 * bytes);
     const judged = new Map<string, boolean>();
-    const cpu = process.cpuUsage();
-    let look = performance.now() + 100;
+    let [from, cpu, used, n] = [performance.now(), process.cpuUsage(), 0, 0];
+    /** (Looking at the clock costs more than looking at a small event.) */
+    const enough = (ev: NostrEvent) => (n += 1 + (ev.tags.length >> 3) + (ev.content.length >> 10)) >= 64 && ((n = 0), performance.now() - from > SLICE_MS);
+    /** (By what this process has worked, not by the clock: the computer may have other things to do.) */
+    const tooMuch = () => {
+      const { user, system } = process.cpuUsage(cpu);
+      return (used += user + system) > ASK.cpuMs * 1000;
+    };
+    const again = () => void ([from, cpu] = [performance.now(), process.cpuUsage()]);
     byTime ??= [...store.values()].sort((a, b) => a.created_at - b.created_at);
     for (const [i, m] of matches.entries()) {
       const { since = -Infinity, until, limit = 500 } = filters[i]!;
-      let left = Math.min(limit, 500);
-      for (let at = until === undefined ? byTime.length : upTo(until); at-- > 0 && left > 0; ) {
+      const those = new Set<string>();
+      for (let at = until === undefined ? byTime.length : upTo(until); at-- > 0 && those.size < Math.min(limit, 500); ) {
         const ev = byTime[at]!;
         if (ev.created_at < since) break;
-        // (By what this process has worked, not by the clock: the computer may have other things to do.)
-        if (!(at & 63) && performance.now() > look) {
-          const { user, system } = process.cpuUsage(cpu);
-          if (user + system > ASK.cpuMs * 1000) return closed('error: that takes too long here: ask for less');
-          look = performance.now() + 100;
+        if (m(ev)) {
+          if (!judged.has(ev.id)) judged.set(ev.id, !refused(ev));
+          if (judged.get(ev.id)) found(question, ev, placeOf.get(ev.id)!.bytes), those.add(ev.id);
         }
-        if (!m(ev)) continue;
-        if (!judged.has(ev.id)) judged.set(ev.id, !refused(ev));
-        if (judged.get(ev.id)) out.set(ev.id, ev), left--;
+        if (!enough(ev)) continue;
+        if (tooMuch()) return closed('error: that takes too long here: ask for less');
+        yield;
+        again();
+        // Where it was, among what is held now; if that event has gone, at the end of its second (what is found already does not count twice).
+        const end = upTo(ev.created_at);
+        at = byTime.lastIndexOf(ev, end - 1);
+        if (at < 0) at = end;
       }
     }
-    // (What is searched for is answered from what is held, not looked for in each event that comes.)
-    c.open.set(id, { matches: matches.filter((_, i) => !filters[i]!.search), bytes });
-    holds(8 * bytes);
-    for (const ev of out.values()) {
-      if (c.ws.readyState !== c.ws.OPEN) return;
-      send(c, ['EVENT', id, ev]);
+    for (const x of out.values()) {
+      question.found -= x.bytes;
+      send(c, ['EVENT', id, x.ev]);
+      if (!enough(x.ev)) continue;
+      yield;
+      again();
     }
+    question.out = undefined;
     send(c, ['EOSE', id]);
-  };
+  }
 
   await new Promise<void>((r) => server.listen(opts.port ?? 0, opts.host ?? '127.0.0.1', r));
   const addr = server.address() as { port: number };
