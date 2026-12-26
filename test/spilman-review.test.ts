@@ -142,6 +142,25 @@ describe('NUT-XX review findings against a live mint', { skip: up ? false : `no 
     await assert.rejects(charlie.close(alice.channelId, charlieWallet), code('channel_blocked'), 'no doomed swap is sent');
   });
 
+  it('1a2. while the mint is at work on a close of ours, the channel is not taken for blocked', async () => {
+    const alice = await funded(50);
+    const charlie = new SpilmanReceiver(charlieSk, policy());
+    charlie.receive({ open: alice.openMessage(), payment: await alice.pay(20) });
+    await presign(alice, 20); // (stands for what a mint shows that signs first and marks the inputs spent after)
+    const mint = charlieWallet.mint as unknown as { check: (...a: unknown[]) => Promise<{ states: { state: string }[] }> };
+    const real = mint.check.bind(mint);
+    mint.check = async (...a) => ({ states: (await real(...a)).states.map((s) => ({ ...s, state: 'PENDING' })) });
+    try {
+      assert.equal(await charlie.checkCommitment(alice.channelId, charlieWallet), 'clean', 'not decided yet');
+    } finally {
+      mint.check = real;
+    }
+    const rec = charlie.state.channels[alice.channelId]!;
+    assert.equal(rec.status, 'open', 'given up for good, it would never be closed');
+    assert.equal(rec.checked, undefined, 'nor does it count as checked');
+    assert.equal(await charlie.checkCommitment(alice.channelId, charlieWallet), 'blocked', 'control: it is, once the funding is not in use');
+  });
+
   it('1b. past maxUnverifiedIncrease a payment is checked first, and refused if blocked', async () => {
     const alice = await funded(50);
     const charlie = new SpilmanReceiver(charlieSk, policy({ outputCheck: { maxUnverifiedIncrease: 5 } }));

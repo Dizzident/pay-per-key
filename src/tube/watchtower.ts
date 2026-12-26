@@ -124,7 +124,7 @@ export async function startWatchtower(o: WatchtowerOptions) {
   const watched = db.table<Record_>('watched');
   const stats = { watching: 0, submitted: 0, closedByOwner: 0, failed: 0, earned: 0 };
   /** What is still to be done, without the closes themselves: anyone can leave many here, and every look at what is due goes through all. */
-  const waiting = new Map<string, Pick<Record_, 'closeBy' | 'tries' | 'next'>>();
+  const waiting = new Map<string, Pick<Record_, 'balance' | 'closeBy' | 'tries' | 'next'>>();
   const keep = (key: string, r: Record_) => {
     watched.put(key, r, r.closeBy + 30 * 86_400);
     note(key, r);
@@ -150,7 +150,7 @@ export async function startWatchtower(o: WatchtowerOptions) {
     return heldBytes + bytes <= most;
   };
   const note = (key: string, r: Record_ | undefined) => {
-    if (r?.status === 'waiting') waiting.set(key, { closeBy: r.closeBy, tries: r.tries, next: r.next });
+    if (r?.status === 'waiting') waiting.set(key, { balance: r.balance, closeBy: r.closeBy, tries: r.tries, next: r.next });
     else waiting.delete(key);
     stats.watching = waiting.size;
   };
@@ -210,8 +210,8 @@ export async function startWatchtower(o: WatchtowerOptions) {
   const tick = () => (looking ??= look().finally(() => (looking = undefined)));
   const look = async () => {
     const now = Math.floor(Date.now() / 1000);
-    // What must be closed soonest comes first. (Not asked at all while it limits us: that would keep its limit up.)
-    const due = [...waiting].filter(([, r]) => r.closeBy <= now && (r.next ?? 0) <= Date.now()).sort((a, b) => (a[1].tries ?? 0) - (b[1].tries ?? 0) || a[1].closeBy - b[1].closeBy);
+    // The most valuable first, if there is no time for all; before them those not refused yet. (Not asked at all while the mint limits us: that would keep its limit up.)
+    const due = [...waiting].filter(([, r]) => r.closeBy <= now && (r.next ?? 0) <= Date.now()).sort((a, b) => (a[1].tries ?? 0) - (b[1].tries ?? 0) || b[1].balance - a[1].balance || a[1].closeBy - b[1].closeBy);
     // Nearly all have been closed by then, by their owners. One question tells which (a close spends all of a channel's
     // funding or none of it): handed in, each would use up one of the few swaps that a mint may allow in a minute.
     if (due.length && !restMs(o.mintUrl)) {

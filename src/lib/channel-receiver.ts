@@ -2,7 +2,7 @@ import { keepFor, limitsUs, mayAskMint, restMs, takesMore } from './mint-manners
 import { newKeysets } from './keysets.ts';
 import { jsonAtMost, said } from './read-limit.ts';
 import type { IncomingMessage } from 'node:http';
-import { deserializeProofs, serializeProofs, type Proof, type Wallet } from '@cashu/cashu-ts';
+import { MintOperationError, deserializeProofs, serializeProofs, type Proof, type Wallet } from '@cashu/cashu-ts';
 import {
   SpilmanError,
   SpilmanReceiver,
@@ -27,6 +27,9 @@ import type { StateDb } from './state-db.ts';
 import { signTowerUpload, towerAccount } from '../tube/watchtower.ts';
 import { useLibsecp256k1 } from './native-secp.ts';
 import { InFlight } from './in-flight.ts';
+
+/** Did the mint itself say no (with this code)? */
+const refusedAs = (e: unknown, code?: number) => e instanceof MintOperationError && (code === undefined ? !!e.code : e.code === code);
 
 /** How long an exact retry of a channel payment (the latest one, repeated) is served the same item free. */
 const RETRY_MS = 120_000;
@@ -334,6 +337,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       // No payment is taken this close to expiry (or within the close margin, if shorter).
       closeMarginSec: Math.min(closeMargin, 30),
       maxCapacity: o.maxCapacity ?? 1_000_000,
+      maximumAmountForOneOutput: 0, // as offered below
       maxProofs: o.maxProofs ?? Math.min(o.wallet.getMintInfo().maxArrayLength, 1000) - 10,
       // The first payment is checked after its item goes out (see pay()).
       outputCheck: { maxUnverifiedIncrease: o.maxUnverifiedIncrease, deferFirst: true },
@@ -403,7 +407,11 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       if (e instanceof SpilmanError && !['channel_closed', 'funding_spent', 'bad_randomness'].includes(e.code)) throw e;
       const rec = record(id)!;
       const states = await o.wallet.checkProofsStates(rec.funding).catch(() => []);
-      if (!states.length || !states.every((st) => st.state === 'SPENT')) throw e;
+      if (!states.length || !states.every((st) => st.state === 'SPENT')) {
+        // (An output of it is signed: since the check, that is.)
+        if (refusedAs(e, 11003) && (await rcv.checkCommitment(id, o.wallet, rec.close?.balance).catch(() => undefined)) === 'blocked') throw new SpilmanError('channel_blocked', 'channel blocked: the mint already signed an output of its close');
+        throw e;
+      }
       const tower = usage.get(id)?.towerBalance;
       const { proofs: all, balance } = await rcv.recoverClose(id, o.wallet, tower === undefined ? [] : [tower]);
       // Our outputs, unless we already swept them into our wallet before the
@@ -602,9 +610,24 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
 
   const unclosed = () => Object.values(rcv.state.channels).filter((r) => r.status !== 'blocked' && !usage.get(r.channel_id)?.closed);
 
+  /** What was bought on it: what is lost if it is not closed. (A payer can sign for more, and take that back as it is closed.) */
+  const used = (rec: ReceiverChannelRecord) => usage.get(rec.channel_id)?.consumed ?? 0;
+  const byWorth = (a: ReceiverChannelRecord, b: ReceiverChannelRecord) => used(b) - used(a) || b.balance - a.balance;
+  /** Closes that failed. `refused`: how often the mint said no to it; the others, of channels past their end: these are asked for ever more rarely, an hour apart at most. */
+  const closeAgain = new Map<string, { refused: number; times: number; next: number }>();
+  const refused = (rec: ReceiverChannelRecord) => closeAgain.get(rec.channel_id)?.refused ?? 0;
+  function closeFailed(rec: ReceiverChannelRecord, e: Error, why = '') {
+    o.log(`error: closing ${rec.channel_id.slice(0, 8)}${why}: ${e.message}`);
+    const was = closeAgain.get(rec.channel_id) ?? { refused: 0, times: 0, next: 0 };
+    const times = was.times + Number(rec.params.expiry_timestamp <= Date.now() / 1000);
+    closeAgain.set(rec.channel_id, { refused: was.refused + Number(refusedAs(e)), times, next: times < 3 ? 0 : Date.now() + Math.min(3_600_000, 15_000 * 2 ** times) });
+  }
+
   /**
    * Those of these channels that are to be closed now, the most valuable first: if there is no time for all, the
    * others are lost (their payers take all of it back), and a payer may let cheap ones end just before its dear one.
+   * One that the mint has refused comes after them: its payer can see to it that it is refused again and again (with an
+   * output of it held by a Lightning payment that does not end), and each try is one of the few swaps that it takes.
    * Nutshell takes 20 swaps a minute from an address unless told otherwise, and an address may have several programs.
    * So two closes a minute are counted on, and five in the last minutes: each channel gets the latest of these places
    * before its end that is still free, those in use and the most valuable first, and is due when that place comes, or
@@ -629,7 +652,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
         return place;
       };
       let early = false;
-      for (const rec of live.filter((r) => r.signature).sort((a, b) => done(a) - done(b) || b.balance - a.balance)) {
+      for (const rec of live.filter((r) => r.signature).sort((a, b) => done(a) - done(b) || byWorth(a, b))) {
         const place = freeUpTo(4 + Math.max(0, Math.floor((left(rec) - closeMargin) / 30)));
         if (place < 0) due.add(rec);
         else places.set(place, rec), next.set(place, place - 1);
@@ -638,11 +661,9 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       for (const [place, rec] of places) if (place === 0 || (early && !limitsUs(o.mintUrl) && place < 21)) due.add(rec);
     }
     // (One closed already, whose outputs we have not taken in yet, can wait.)
-    return [...due].sort((a, b) => Number(a.status === 'closed') - Number(b.status === 'closed') || b.balance - a.balance);
+    return [...due].sort((a, b) => Number(a.status === 'closed') - Number(b.status === 'closed') || refused(a) - refused(b) || byWorth(a, b));
   }
 
-  /** Channels past their end whose close keeps failing: asked for ever more rarely, an hour apart at most. */
-  const closeAgain = new Map<string, { times: number; next: number }>();
   let afterRest: ReturnType<typeof setTimeout> | undefined;
   async function closeExpiring() {
     const now = Math.floor(Date.now() / 1000);
@@ -671,8 +692,9 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     due.push(...past.filter((rec) => !gone.has(rec.channel_id)), ...past.filter((rec) => gone.has(rec.channel_id)).slice(0, 1), ...open.filter((rec) => left(rec) <= 0 && !rec.signature));
     // The pre-close checks of all due channels in one go (instead of one mint request per close).
     const checked = new Set<string>();
-    const toCheck = due.filter((r) => !gone.has(r.channel_id) && r.status === 'open' && r.signature && !isRerandomized(r)).map((r) => r.channel_id);
-    if (toCheck.length) {
+    const check = async (recs: ReceiverChannelRecord[]) => {
+      const toCheck = recs.filter((r) => !gone.has(r.channel_id) && r.status === 'open' && r.signature && !isRerandomized(r)).map((r) => r.channel_id);
+      if (!toCheck.length) return;
       const res = await rcv.checkCommitments(o.wallet, toCheck.map((channelId) => ({ channelId }))).catch((e: Error) => {
         o.log(`error: checking ${toCheck.length} expiring channels at the mint: ${e.message}`);
         return new Map<string, string>();
@@ -681,29 +703,29 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
         if (r === 'blocked') noteBlocked(id);
         else checked.add(id); // clean, or spent (the close then recovers)
       }
-    }
-    for (const rec of due) {
+    };
+    await check(due);
+    for (const [i, rec] of due.entries()) {
       if (rec.status === 'blocked') continue;
       if (restMs(o.mintUrl)) return;
       if ((closeAgain.get(rec.channel_id)?.next ?? 0) > Date.now()) continue;
       await closeChannel(rec.channel_id, 'expiring', undefined, checked.has(rec.channel_id), false, false, gone.has(rec.channel_id)).then(
         () => closeAgain.delete(rec.channel_id),
-        (e: Error) => {
-          o.log(`error: closing ${rec.channel_id.slice(0, 8)}: ${e.message}`);
-          if (rec.params.expiry_timestamp > Date.now() / 1000) return;
-          const times = (closeAgain.get(rec.channel_id)?.times ?? 0) + 1;
-          closeAgain.set(rec.channel_id, { times, next: times < 3 ? 0 : Date.now() + Math.min(3_600_000, 15_000 * 2 ** times) });
+        async (e: Error) => {
+          closeFailed(rec, e);
+          // Its payer blocked it since the check: all of its other channels at the same time, perhaps.
+          if (record(rec.channel_id)?.status === 'blocked') await check(due.slice(i + 1));
         },
       );
     }
     // And what payers asked to have closed when the mint did not take it: some at each look, until one fails again.
     const asked = live.filter((rec) => usage.get(rec.channel_id)?.payerAsked && !due.includes(rec));
     const from = uniform(0, Math.max(0, asked.length - 1));
-    for (const rec of [...asked.slice(from), ...asked.slice(0, from)].slice(0, 5)) {
+    for (const rec of [...asked.slice(from), ...asked.slice(0, from)].sort((a, b) => refused(a) - refused(b)).slice(0, 5)) {
       if (restMs(o.mintUrl)) break;
-      const e = await closeChannel(rec.channel_id, 'asked by the payer', undefined, undefined, true).then(() => undefined, (err: Error) => err);
+      const e = await closeChannel(rec.channel_id, 'asked by the payer', undefined, undefined, true).then(() => void closeAgain.delete(rec.channel_id), (err: Error) => err);
       if (!e) continue;
-      o.log(`error: closing ${rec.channel_id.slice(0, 8)}, as its payer asked: ${e.message}`);
+      closeFailed(rec, e, ', as its payer asked');
       break;
     }
     // A watchtower fee token kept on a channel goes back before the channel's row does; one the mint could not take
@@ -712,6 +734,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     for (const id of rcv.prune(undefined, (id) => !!usage.get(id)?.towerToken)) {
       usage.delete(id);
       table?.delete(id);
+      closeAgain.delete(id);
     }
   }
   const timer = setInterval(work.job('closing expiring channels', closeExpiring), o.checkMs ?? 30_000);

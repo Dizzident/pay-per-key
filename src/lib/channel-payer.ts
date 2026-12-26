@@ -651,6 +651,8 @@ export class ChannelPayer {
     // keyset few wallets use would mark its change wherever it is spent.
     const own = w.wallet.keysetId;
     if (offer.keyset_id !== own && !offer.keyset_ids?.includes(own)) throw new ChannelRefused(`the key server does not take channels in this wallet's keyset (${own.slice(0, 10)}…)`);
+    // (A limit on one output makes many small proofs of a channel: more fees for the mint, and seconds of work here.)
+    if (offer.maximum_amount_for_one_output !== 0) throw new ChannelRefused('the key server wants its channels in small proofs, which cost more: paying per key');
     const keyset = keysetInfoFromWallet(w.wallet, own);
     if (offer.keyset_id === own && keyset.input_fee_ppk !== offer.input_fee_ppk) throw new Error('the key server quotes a different fee than the mint');
     const commitmentMode = chooseCommitmentMode(this.opts.commitmentMode ?? 'auto', keyset.rerandomize === true, offer);
@@ -671,13 +673,13 @@ export class ChannelPayer {
           capacity,
           expiry_timestamp: now + Math.min(Math.max(want.lifetime, offer.min_lifetime), offer.max_lifetime),
           setup_timestamp: now,
-          maximum_amount_for_one_output: offer.maximum_amount_for_one_output,
+          maximum_amount_for_one_output: 0,
           commitmentMode,
         },
         { persist: () => this.save() },
       );
-    // The receiver's limits are the same for every viewer: a smaller maximum, or a limit on one output's
-    // amount (which can raise the funding), may leave this wallet short after all; it pays per key then.
+    // The receiver's limits are the same for every viewer: a smaller maximum may leave this wallet short after all
+    // (more channels, more fees); it pays per key then.
     const sender = await create(Math.min(wanted, offer.max_capacity));
     // The first channel of a viewing opens only if the wallet can fund every channel it may need (review R9).
     const first = want.scope === undefined || !this.channels.some((c) => c.scope === want.scope && c.keyServer === keyServer);

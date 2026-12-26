@@ -53,6 +53,11 @@ export interface ReceiverPolicy {
    * DEFAULT_MAX_PROOFS; set it below the mint's `max_array_length`.
    */
   maxProofs?: number;
+  /**
+   * The one `maximum_amount_for_one_output` taken: what the offer says. Unset, the sender chooses it, and with a small
+   * one a channel of a few hundred sat is as many proofs, each of them milliseconds of work here, before any is real.
+   */
+  maximumAmountForOneOutput?: number;
   /** `funding_token_amount` may be at most this many times the minimum for the capacity (default 2). */
   maxFundingFactor?: number;
   /**
@@ -242,6 +247,8 @@ export class SpilmanReceiver {
     if (p.receiver_pubkey !== this.pubkey) throw new SpilmanError('not_for_us', 'channel is for another receiver');
     const keyset = this.trustedKeyset(p);
     const pol = this.policy;
+    if (pol.maximumAmountForOneOutput !== undefined && p.maximum_amount_for_one_output !== pol.maximumAmountForOneOutput)
+      throw new SpilmanError('bad_params', `maximum_amount_for_one_output must be ${pol.maximumAmountForOneOutput}, as offered`);
     if (p.commitment_mode === 'rerandomized' && !keyset.rerandomize)
       throw new SpilmanError('unsupported_mode', 'rerandomized channel on a mint that does not advertise rerandomized swaps (NUT-03 nuts["3"].rerandomize)');
     if (p.commitment_mode !== 'rerandomized' && pol.requireRerandomized) throw new SpilmanError('mode_required', 'only rerandomized channels are accepted');
@@ -272,14 +279,15 @@ export class SpilmanReceiver {
     const ch = new SpilmanChannel(p, deriveChannelSecret(this.secretKey, p.sender_pubkey), keyset);
     const existing = this.s.channels[ch.channelId];
     if (existing && existing.status !== 'open') throw new SpilmanError('replay', 'channel already closed');
+    if (existing) {
+      // Asked again (the answer was lost, say): its funding was checked when it was opened, and is only compared.
+      const given = new Map(open.funding.map((f) => [f?.secret, f?.C]));
+      if (existing.funding.some((f) => given.get(f.secret) !== f.C)) throw new SpilmanError('replay', 'channel already open with other funding');
+      return existing;
+    }
     if (ch.stage1.refund === ch.stage1.sender) throw new SpilmanError('bad_funding', 'refund key equals data key');
     const funding = ch.verifyFunding(open.funding, keyset).map(proofToJSON);
 
-    if (existing) {
-      const same = existing.funding.length === funding.length && existing.funding.every((f, i) => f.secret === funding[i]!.secret && f.C === funding[i]!.C);
-      if (!same) throw new SpilmanError('replay', 'channel already open with other funding');
-      return existing;
-    }
     const rec: ReceiverChannelRecord = { channel_id: ch.channelId, params: p, funding, balance: 0, signature: null, status: 'open' };
     this.opts.persist?.(rec);
     this.s.channels[ch.channelId] = rec;
@@ -328,8 +336,9 @@ export class SpilmanReceiver {
    * none, recorded as checked. `spent`: some are, and the funding is spent:
    * someone closed the channel (we did and lost the answer, or a watchtower
    * did); recover with recoverClose(). `blocked`: some are and the funding is
-   * not spent: nobody can close at this balance. An open channel is then
-   * marked blocked and takes no more payments. A rerandomized channel cannot
+   * not spent: nobody can close at this balance. A channel that is open, or
+   * whose close was refused, is then marked blocked and takes no more
+   * payments. A rerandomized channel cannot
    * be blocked this way: only the funding state is checked (`spent` or
    * `clean`).
    */
@@ -370,8 +379,10 @@ export class SpilmanReceiver {
         if (rec.status === 'open' && (rec.checked === undefined || b > rec.checked)) this.update(rec, () => (rec.checked = b));
         r = 'clean';
       } else if (spent(t)) r = 'spent';
+      // (In use: only a close of ours can do that, which takes both signatures. Not decided, so neither given up nor recorded as checked.)
+      else if (rec.funding.some((f) => state.get(proofY(f.secret)) === 'PENDING')) r = 'clean';
       else {
-        if (rec.status === 'open')
+        if (rec.status === 'open' || rec.status === 'closing')
           this.update(rec, () => {
             rec.status = 'blocked';
             rec.blocked = { at: Math.floor(Date.now() / 1000), balance: b, signed: t.signed };
