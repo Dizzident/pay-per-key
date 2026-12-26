@@ -25,7 +25,7 @@ export async function rotatingMint() {
   const old = real.keysets.find((k) => k.unit === 'sat')!;
   const final_expiry = 4_102_444_800;
   const next = { ...old, final_expiry, id: deriveKeysetId(old.keys, { unit: 'sat', input_fee_ppk: old.input_fee_ppk, expiry: final_expiry, versionByte: 1 }) };
-  const s = { rotated: false, refused: 0, instead: undefined as ((path: string) => Answer | undefined) | undefined, asked: {} as Record<string, number>, old: old.id, next: next.id };
+  const s = { rotated: false, refused: 0, instead: undefined as ((path: string) => Answer | undefined) | undefined, /** What reaches the program of an answer the mint has given. */ answered: undefined as ((path: string, status: number) => Answer | undefined) | undefined, asked: {} as Record<string, number>, old: old.id, next: next.id };
   const h = await listen(async (req, res) => {
     const body = (await bodyOf(req)).toString();
     const path = req.url ?? '/';
@@ -44,6 +44,8 @@ export async function rotatingMint() {
     if (s.rotated && outputs.some((o) => o.id === old.id)) return s.refused++, json(400, { detail: 'keyset is inactive', code: 12002 });
     const r = await fetch(MINT + path, { method: req.method, headers: { 'Content-Type': 'application/json' }, ...(body && { body: body.replaceAll(next.id, old.id) }) });
     const text = await r.text();
+    const lost = s.answered?.(path, r.status);
+    if (lost) return answer(...lost);
     answer(r.status, body.includes(next.id) && outputs.length ? text.replaceAll(old.id, next.id) : text);
   });
   return Object.assign(s, { url: h.url, close: h.close });
@@ -107,6 +109,9 @@ export async function endowed(clean: Cleanup, mintUrl: string, periods: number, 
       for (const [i, a] of auditors.entries()) (await a.close(), (auditors[i] = await start(i, Number(new URL(a.url).port))));
     },
     othersLeave: () => Promise.all(auditors.slice(1).map((x) => x.close())),
+    othersReturn: async () => {
+      for (const i of [1, 2]) auditors[i] = await start(i, Number(new URL(auditors[i]!.url).port));
+    },
     /** Proposals to move a payment that the first auditor has signed and still asks the mint about. */
     signed: async () => (JSON.parse(await readFile(join(root, 'auditor-0', 'auditor.json'), 'utf8')) as { signed: unknown[] }[]).reduce((t, h) => t + h.signed.length, 0),
     round: () => auditors[0]!.auditor.tick({ lead: true, candidates: async () => [urls[3]!] }),

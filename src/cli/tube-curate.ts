@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
-import { fileStore } from '../lib/file-store.ts';
+import { fileWallet } from '../lib/file-store.ts';
 import { KIND, PPK_TAG, RelayPool, parseVideo, type VideoInfo } from '../tube/nostr.ts';
 import { latestLists } from '../tube/curation.ts';
 import { claimCommission, curatorPubkey, loadOrCreateCurator, publishList } from '../tube/curator.ts';
@@ -42,7 +42,7 @@ if (a.claim) {
   const lists = latestLists((await pool.query([{ kinds: [KIND.videoCuration], authors: [curatorPubkey(curator)] }])).events);
   const named = new Set(lists.flatMap((l) => l.videos));
   const keyServers = all.filter((v) => named.has(v.address)).map((v) => v.keyServer);
-  const wallet = await ViewerWallet.open(network.mint, { store: fileStore(join(a.root!, 'curators', `${curator.slug}.wallet.json`)) });
+  const wallet = await ViewerWallet.open(network.mint, { store: await fileWallet(join(a.root!, 'curators', `${curator.slug}.wallet.json`)) });
   const r = await claimCommission(curator, keyServers, wallet);
   console.log(`${curator.name}: received ${r.received} sat from ${new Set(keyServers).size} key server(s); ${r.owedMsat} msat still owed (below 1 sat, or not yet visible: key servers show commission once per epoch); wallet ${wallet.balance} sat`);
   for (const e of r.errors) console.log(`  ${e}`);

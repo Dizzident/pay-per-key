@@ -15,7 +15,7 @@ import { extname, join, normalize, resolve, sep } from 'node:path';
 import { decodePaymentRequest } from '@cashu/cashu-ts';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex, sha256Hex } from '../lib/iso.ts';
-import { fileStore } from '../lib/file-store.ts';
+import { fileStore, fileWallet } from '../lib/file-store.ts';
 import { newSecpKey, secpPublicKey } from '../lib/locked.ts';
 import { verifyManifest, type Manifest, type SignedManifest } from '../lib/manifest.ts';
 import { defaultGateway, fetchGatewayPins, type PinnedKey } from '../lib/ohttp.ts';
@@ -157,7 +157,8 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
   keysTimer.unref();
 
   // The site's wallet pays for sponsored viewing and receives commission.
-  const wallet = await onceMintAnswers(() => ViewerWallet.open(o.mint, { store: fileStore(join(o.dir, 'wallet.json')) }), log);
+  const walletStore = await fileWallet(join(o.dir, 'wallet.json'));
+  const wallet = await onceMintAnswers(() => ViewerWallet.open(o.mint, { store: walletStore }), log);
   const money = { sponsoredSpent: 0, sponsoredKeys: 0, sponsoredByChannel: 0, sponsoredByDay: new Map<string, number>(), commissionReceived: 0, commissionOwedMsat: new Map<string, number>() };
   // Sponsored keys go through a payment channel to each creator where the key
   // server offers one: one swap to open, a signature per key, no fee per key.
@@ -418,6 +419,9 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
       clearInterval(keysTimer);
       await relay?.close();
       await new Promise<void>((r) => server.close(() => r()));
+      // (A payment under way ends first, unless the mint takes too long: it is written down, and the next start settles it.)
+      await Promise.race([Promise.resolve(claimingNow).then(() => wallet.idle()), new Promise((r) => setTimeout(r, 10_000).unref())]);
+      walletStore.close();
     },
   };
 }

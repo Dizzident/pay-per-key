@@ -43,7 +43,7 @@ import { judgeVideo, type SitePolicy } from '../tube/site.ts';
 import { startSearchNode } from '../tube/dsearch/node.ts';
 import { startIndexPublisher } from '../tube/dsearch/publisher.ts';
 import { ChannelPayer } from '../lib/channel-payer.ts';
-import { fileStore } from '../lib/file-store.ts';
+import { fileStore, fileWallet } from '../lib/file-store.ts';
 import { onceMintAnswers } from '../lib/keysets.ts';
 
 const { values: a } = parseArgs({
@@ -379,7 +379,8 @@ if (searchNodes.length) {
   const dir = join(root, 'sites', 'commons', 'search-index');
   await mkdir(dir, { recursive: true });
   const site = sites.find((s) => s.spec.id === 'commons')!;
-  const wallet = await onceMintAnswers(() => ViewerWallet.open(mint, { store: fileStore(join(dir, 'wallet.json')) }), console.log);
+  const store = await fileWallet(join(dir, 'wallet.json'));
+  const wallet = await onceMintAnswers(() => ViewerWallet.open(mint, { store }), console.log);
   if (wallet.balance < 100) await wallet.topUp(200);
   // (Its rules as they are now: the site's owner may edit the file.)
   let policy = JSON.parse(await readFile(site.policyFile, 'utf8')) as SitePolicy;
@@ -419,8 +420,8 @@ for (const [i, name] of hostNames.entries()) {
   const idFile = join(dir, 'identity.json');
   const id = (await readFile(idFile, 'utf8').then((t) => JSON.parse(t) as { nostrSk: string; channelSk: string }, () => undefined)) ?? { nostrSk: bytesToHex(generateSecretKey()), channelSk: newSecpKey().sk };
   await writeFile(idFile, JSON.stringify(id), { mode: 0o600 });
-  const walletFile = join(dir, 'wallet.json');
-  const wallet = await onceMintAnswers(() => ViewerWallet.open(mint, { store: { load: () => readFile(walletFile, 'utf8').catch(() => null), save: (d) => writeWhole(walletFile, d) } }), console.log);
+  const store = await fileWallet(join(dir, 'wallet.json'));
+  const wallet = await onceMintAnswers(() => ViewerWallet.open(mint, { store }), console.log);
   if (i < 2 && wallet.balance < 20) await wallet.topUp(50); // working capital, to buy copies from other seeders
   seeders.push(
     await startSeeder({
@@ -442,7 +443,8 @@ const testVia = ohttp && new OhttpClient({ relay: ohttp.relay, gateways: ohttp.g
 if (a.retain)
   for (const c of await listCreators(root)) {
     const dir = creatorDir(root, c.slug);
-    const wallet = await onceMintAnswers(() => ViewerWallet.open(mint, { store: fileStore(join(dir, 'private', 'retainer-wallet.json')) }), console.log);
+    const store = await fileWallet(join(dir, 'private', 'retainer-wallet.json'));
+    const wallet = await onceMintAnswers(() => ViewerWallet.open(mint, { store }), console.log);
     if (wallet.balance < 100) await wallet.topUp(300);
     // What the creator asks of a seeder. Quick here; edit it while this runs.
     const policyFile = join(dir, 'retainers.json');

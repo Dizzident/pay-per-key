@@ -130,6 +130,14 @@ export interface Entries {
    * lock next sees it, however old its copy of the entries (audit B4, F3).
    */
   finished?: { add(id: string): Promise<void>; has(id: string): Promise<boolean> };
+  /**
+   * One program's alone (lib/file-store.ts, fileWallet): nobody is there to
+   * press "Take it back", and no other tab may be at work, so what is found
+   * unfinished is settled with the mint at once, and again until it answers.
+   */
+  sole?: boolean;
+  /** Several writes as one: all of them, or none. */
+  together?<T>(fn: () => T): T;
 }
 
 /** Let an operation's lock go once every tab can tell that it is finished (Entries.finished). If that cannot be written, as before it. */
@@ -748,8 +756,8 @@ export class ViewerWallet {
       };
       for (const [id, rec] of readOps(e)) {
         for (const s of [...rec.inputs, ...ownSecrets(rec)]) aside.add(s);
-        const held = await ifFree(OP_LOCK + id.slice(2), async () => leftBehind(id)).catch(() => undefined);
-        const left = held === undefined ? (now - rec.at > ORPHAN_AFTER ? leftBehind(id) : undefined) : held.ran ? held.value : undefined;
+        const held = e.sole ? undefined : await ifFree(OP_LOCK + id.slice(2), async () => leftBehind(id)).catch(() => undefined);
+        const left = e.sole ? leftBehind(id) : held === undefined ? (now - rec.at > ORPHAN_AFTER ? leftBehind(id) : undefined) : held.ran ? held.value : undefined;
         if (!left) continue;
         interrupted.set(id, { rec: left, inputs: deserializeProofs(list).filter((p) => left.inputs.includes(p.secret)) });
       }
@@ -775,6 +783,7 @@ export class ViewerWallet {
       );
       for (const [id, x] of interrupted) w.interrupted.set(id, x);
       w.fromWords = opts.walletOptions?.bip39seed !== undefined;
+      if (e.sole) await w.serial(async () => undefined); // (settles what was left: settleLeft)
       return w;
     }
     const w = new ViewerWallet(wallet, mintUrl, unit, deserializeProofs(list), opts.store, pending);
@@ -813,7 +822,19 @@ export class ViewerWallet {
    * Returns the value back.
    */
   takeBackInterrupted(): Promise<number> {
-    return this.serial(async () => {
+    return this.serial(() => this.settleInterrupted());
+  }
+  /** In a program's own store (Entries.sole): what is unfinished is settled before the next change, ever more rarely while the mint does not answer. */
+  private async settleLeft() {
+    if (!this.store?.entries?.sole || !this.interrupted.size || Date.now() < this.leftNext) return;
+    await this.settleInterrupted().catch(() => 0);
+    this.leftTries = this.interrupted.size ? this.leftTries + 1 : 0;
+    this.leftNext = this.interrupted.size ? Date.now() + Math.min(300_000, 2000 * 2 ** this.leftTries) : 0;
+  }
+  private leftTries = 0;
+  private leftNext = 0;
+  /** (Within `serial`.) */
+  private async settleInterrupted(): Promise<number> {
       const e = this.store?.entries;
       if (!e) return 0;
       let back = 0;
@@ -845,9 +866,9 @@ export class ViewerWallet {
         };
         const free = await ifFree(OP_LOCK + id.slice(2), () => settle().catch(tell)).catch(() => undefined);
         if (free === undefined) await settle().catch(tell); // no Web Locks: a day old already
+        if (e.sole && this.interrupted.has(id)) break; // (the mint does not answer: nor would it for the others)
       }
       return back;
-    });
   }
 
   /** Value held aside in Lightning payments the mint has not settled or failed yet (see settlePending). */
@@ -981,6 +1002,9 @@ export class ViewerWallet {
   private leaveOp(op: string | undefined, inputs: Proof[]) {
     if (!op) return;
     if (this.unwritten.has(op)) this.scheduleRetry();
+    const e = this.store?.entries;
+    const rec = e?.sole ? readOps(e).get(opEntry(op)) : undefined;
+    if (rec) this.interrupted.set(opEntry(op), { rec, inputs });
     const gone = new Set(inputs.map((p) => p.secret));
     this.proofs = this.proofs.filter((p) => !gone.has(p.secret));
     for (const s of gone) this.baseProofs.delete(s);
@@ -1114,11 +1138,31 @@ export class ViewerWallet {
     const r = await this.atMint(preview.inputs, preview.keepOutputs ?? [], preview.sendOutputs ?? [], async () => {
       const done = await this.wallet.completeSwap(preview, privkey);
       return { own: done.keep.filter((p) => !unused.has(p.secret)), others: done.send };
+    }).catch(async (e) => {
+      await this.dropSpent(e, preview.inputs);
+      throw e;
     });
     const spent = new Set(preview.inputs.map((p) => p.secret));
     this.proofs = [...this.proofs.filter((p) => !spent.has(p.secret)), ...r.own];
     await this.finish(r.op);
     return r;
+  }
+
+  /**
+   * A program's wallet that offers spent ecash (left in its file by a crash, from before its operations were written
+   * down) would offer it again for ever: the mint is asked which is spent, and that goes. Not in a browser: it shows
+   * the mint which proofs are one wallet's.
+   */
+  private async dropSpent(e: unknown, inputs: Proof[]) {
+    if (!isMintOperationError(e) || e.code !== 11001 || !this.store || this.fromWords || (this.store.entries && !this.store.entries.sole)) return;
+    const mine = new Set(this.proofs.map((p) => p.secret));
+    if (!inputs.some((p) => mine.has(p.secret))) return;
+    const asked = [...this.proofs];
+    const states = await this.wallet.checkProofsStates(asked).catch(() => []);
+    const spent = new Set(asked.filter((_, i) => states[i]?.state === 'SPENT').map((p) => p.secret));
+    if (!spent.size) return;
+    this.proofs = this.proofs.filter((p) => !spent.has(p.secret));
+    await this.persist();
   }
 
   /** An exact match among the proofs, offline (no swap: what cashu-ts's send tries first), or undefined. */
@@ -1268,6 +1312,13 @@ export class ViewerWallet {
   }
 
   private queue: Promise<unknown> = Promise.resolve();
+  /** Once no change is queued or under way (a program that ends waits for it, then closes its store). */
+  async idle(): Promise<void> {
+    for (let q = this.queue; ; q = this.queue) {
+      await q;
+      if (q === this.queue) return;
+    }
+  }
   /**
    * Run wallet changes one at a time. Each change reads the proof list, waits
    * for the mint, then writes it back: two at once could restore proofs the
@@ -1275,8 +1326,9 @@ export class ViewerWallet {
    * Each starts from the store as it is now (see sync).
    */
   private serial<T>(fn: () => Promise<T>): Promise<T> {
-    const p = this.queue.then(() => {
+    const p = this.queue.then(async () => {
       this.sync();
+      await this.settleLeft();
       return fn();
     });
     this.queue = p.catch(() => undefined);
@@ -1319,6 +1371,9 @@ export class ViewerWallet {
   }
 
   private saveEntries(e: Entries) {
+    return e.together ? e.together(() => this.writeEntries(e)) : this.writeEntries(e);
+  }
+  private writeEntries(e: Entries) {
     const mine = new Set(this.proofs.map((p) => p.secret));
     const myMelts = new Set(this.pendingMelts.map((m) => m.quote));
     const added = this.proofs.filter((p) => !this.baseProofs.has(p.secret));

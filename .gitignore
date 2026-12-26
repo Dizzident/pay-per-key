@@ -1,6 +1,7 @@
 node_modules/
 out/
 *.wallet.json
+*.wallet.json.db*
 earnings*.json
 .env
 player/app.js*

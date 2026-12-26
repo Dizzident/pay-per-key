@@ -28,6 +28,7 @@ import { BackupAgent, backupEvent, keysFrom, parseBackup, pieceBytesFor, releasa
 import { backupSecret, recordName } from '../lib/piece-keys.ts';
 import { HostLedger, type HostRecord } from '../lib/market.ts';
 import { Wallet } from '@cashu/cashu-ts';
+import { fileWallet } from '../lib/file-store.ts';
 import { continueEndowment, endowBackup, planEndowment, type Endowed, type EndowmentDraft } from '../tube/endowment.ts';
 
 const { values: a } = parseArgs({
@@ -114,8 +115,9 @@ if (a.restore) {
 
 const fileStore = (f: string) => ({ load: () => readFile(f, 'utf8').catch(() => null), save: (d: string) => writeWhole(f, d) });
 await mkdir(join(dir, 'backups'), { recursive: true });
-const wallet = await ViewerWallet.open(network.mint, { store: fileStore(join(dir, 'backup-wallet.json')) });
-if (wallet.balance < 100) await wallet.topUp(200); // test mint: the invoice pays itself
+// (--status only looks, and may do so while another run keeps watch: that one has the wallet.)
+const wallet = await ViewerWallet.open(network.mint, a.status ? {} : { store: await fileWallet(join(dir, 'backup-wallet.json')) });
+if (!a.status && wallet.balance < 100) await wallet.topUp(200); // test mint: the invoice pays itself
 // A run ends long before a change sweep's later moment (10 min to 12 h), and its timers do not keep it alive: swept at the close.
 const payer = await ChannelPayer.load(wallet, fileStore(join(dir, 'backup-channels.json')), { changeDelaySec: [0, 0] });
 const store = fileStore(join(dir, 'backups', `${video.manifestSha256}.json`));
