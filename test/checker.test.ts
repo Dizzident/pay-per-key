@@ -103,6 +103,7 @@ test('left to two checkers: hosts are checked and paid while the creator is away
   const { agent, wallet, blobs } = await backUp(offersOf(hosts, PERIOD), { k: 2, n: 3, store: { load: async () => saved, save: async (s) => void (saved = s) } });
   const secret = (JSON.parse(saved) as { secret: string }).secret;
   const before = wallet.balance;
+  assert.equal(await agent.check(), 0, 'the first period: paid at once');
   const { locked } = await agent.leave({ checkers: checkers.map((c) => c.url), periods: 5 });
   assert.ok(before - wallet.balance >= locked && locked >= 3 * 5, `${locked} sat locked`);
   await assert.rejects(agent.leave({ checkers: [checkers[0]!.url], periods: 1 }), /already left/);

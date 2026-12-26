@@ -6,11 +6,10 @@ is worth building? This is a first-principles look at Phases 9 and 11
 ([BACKUPS.md](BACKUPS.md), [MARKET.md](MARKET.md), GAPS D10 to D13) at commit
 31176c8. Nothing in the app was changed for it.
 
-> **Since then (2026-12-25)** the attacks below were fixed, apart from the three
+> **Since then (2026-12-25)** the attacks below were fixed, apart from the two
 > named here. Each is now a test that passes only while the attack fails:
 > `test/backup-attacks.test.ts`, `test/unique-pieces.test.ts`,
-> `test/endowment-attacks.test.ts`. **Still open:** junk uploads, which fill a
-> host for free and raise its price; floods of checks, which cost a host more than the
+> `test/endowment-attacks.test.ts`. **Still open:** floods of checks, which cost a host more than the
 > asker; and one operator behind many host keys, who
 > must now store every piece but can still delete them all. How it works today is
 > in [BACKUPS.md](BACKUPS.md). The rest of this page describes the code before the

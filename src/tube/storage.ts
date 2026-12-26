@@ -121,8 +121,39 @@ export async function startStorage(o: StorageOptions) {
   const save = () => writeFile(stateFile, JSON.stringify([...contracts.values()]));
   const capacity = o.capacityBytes ?? 16 * maxBytes;
   const curve: SupplyCurve = { floor: o.pricePerGBMonth, ceiling: Math.max(o.pricePerGBMonth, o.ceilingPerGBMonth ?? o.pricePerGBMonth) };
+  /** Paid for, at least once or by an endowment. What nobody has paid for costs nothing to upload, so it says nothing about demand and gives way when space is needed. */
+  const paidFor = (c: Contract) => c.periodsPaid > 0 || paidUntil(c) * 1000 > Date.now();
+  const sold = () => [...contracts.values()].reduce((t, c) => t + (paidFor(c) ? c.size : 0), 0);
+  /** Pieces a payment is being taken for right now: not to be deleted under it. */
+  const paying = new Map<string, number>();
+  async function whilePaying<T>(sha: string, run: () => Promise<T>): Promise<T> {
+    paying.set(sha, (paying.get(sha) ?? 0) + 1);
+    try {
+      return await run();
+    } finally {
+      const n = paying.get(sha)! - 1;
+      if (n) paying.set(sha, n);
+      else paying.delete(sha);
+    }
+  }
+  /** Bytes of uploads being written. */
+  let incoming = 0;
+  /** Room for `bytes` more, if need be by deleting pieces nobody has paid for, oldest first. */
+  async function makeRoom(bytes: number): Promise<boolean> {
+    const free = () => capacity - stats.bytes - incoming;
+    if (free() >= bytes) return true;
+    const idle = [...contracts.values()].filter((c) => !paidFor(c) && !paying.has(c.sha256)).sort((a, b) => a.created - b.created);
+    if (free() + idle.reduce((t, c) => t + c.size, 0) < bytes) return false;
+    for (const c of idle) {
+      if (free() >= bytes) break;
+      if (contracts.get(c.sha256) !== c || paidFor(c) || paying.has(c.sha256)) continue;
+      stats.droppedUnpaid++;
+      await drop(c, 'never paid for, and the space is needed');
+    }
+    return free() >= bytes;
+  }
   /** List price now, or as it would be with `extra` more bytes stored (what a new piece pays). Rounded to 0.1. */
-  const listPrice = (extra = 0) => Math.round(curvePrice(curve, (stats.bytes + extra) / capacity) * 10) / 10;
+  const listPrice = (extra = 0) => Math.round(curvePrice(curve, (sold() + extra) / capacity) * 10) / 10;
   /** Quotes this host has made (by bid event id): honoured for one piece each until they expire. */
   const bids = new Map<string, { price: number; maxBytes: number; validUntil: number }>();
   const refresh = () => {
@@ -143,7 +174,7 @@ export async function startStorage(o: StorageOptions) {
 
   async function route(req: IncomingMessage, path: string, send: Send): Promise<boolean> {
     if (path === '/storage/info' && req.method === 'GET') {
-      send(200, JSON.stringify({ pricePerGBMonth: listPrice(), floor: curve.floor, ceiling: curve.ceiling, utilisation: stats.bytes / capacity, capacityBytes: capacity, unit: o.unit, mint: o.mintUrl, periodSec: o.periodSec, graceSec: grace / 1000, maxBytes, chunkSize: CHUNK, minimumPerPeriod: 1, channels: '/channel/info', ...(endowKey && { endowKey }) }), json);
+      send(200, JSON.stringify({ pricePerGBMonth: listPrice(), floor: curve.floor, ceiling: curve.ceiling, utilisation: sold() / capacity, capacityBytes: capacity, unit: o.unit, mint: o.mintUrl, periodSec: o.periodSec, graceSec: grace / 1000, maxBytes, chunkSize: CHUNK, minimumPerPeriod: 1, channels: '/channel/info', ...(endowKey && { endowKey }) }), json);
       return true;
     }
     const m = /^\/storage\/([0-9a-f]{64})(\/challenge|\/pay|\/voucher|\/status|\/endow)?$/.exec(path);
@@ -165,7 +196,7 @@ export async function startStorage(o: StorageOptions) {
         return true;
       }
       if (!c) {
-        if (stats.bytes + bytes.length > capacity) {
+        if (!(await makeRoom(bytes.length))) {
           send(507, 'storage full');
           return true;
         }
@@ -182,7 +213,12 @@ export async function startStorage(o: StorageOptions) {
           bids.delete(bidId);
           perGBMonth = b.price;
         }
-        await writeFile(join(dir, sha), bytes);
+        incoming += bytes.length;
+        try {
+          await writeFile(join(dir, sha), bytes);
+        } finally {
+          incoming -= bytes.length;
+        }
         const now = Date.now();
         contracts.set(sha, { sha256: sha, size: bytes.length, root: merkleRoot(bytes), price: periodPrice(bytes.length, perGBMonth, o.periodSec), perGBMonth, created: now, lastPaid: now, periodsPaid: 0, earned: 0, challenges: 0 });
         refresh();
@@ -198,7 +234,8 @@ export async function startStorage(o: StorageOptions) {
       return true;
     }
     if (m[2] === '/endow' && req.method === 'POST') {
-      send(...(await endow(c, await readBody(req, 8 << 20))));
+      const body = await readBody(req, 8 << 20);
+      send(...(await whilePaying(sha, () => endow(c, body))));
       return true;
     }
     if (m[2] === '/voucher' && req.method === 'POST') {
@@ -211,7 +248,7 @@ export async function startStorage(o: StorageOptions) {
       }
       // (Two checkers may hand in the same one at once.)
       const id = `${sha}:${proofs.map((p) => p.secret).sort().join()}`;
-      const turn = claims.get(id) ?? takeVoucher(c, proofs).finally(() => claims.delete(id));
+      const turn = claims.get(id) ?? whilePaying(sha, () => takeVoucher(c, proofs)).finally(() => claims.delete(id));
       claims.set(id, turn);
       send(...(await turn));
       return true;
@@ -256,20 +293,23 @@ export async function startStorage(o: StorageOptions) {
         send(402, `payment required: ${c.price} ${o.unit} per period`, { 'X-PPK-Channels': '/channel/info', 'X-PPK-Price': `${c.price} ${o.unit}` });
         return true;
       }
-      const err = await o.pay(header, path, `${sha}/${c.periodsPaid + 1}`, c.price);
+      const err = await whilePaying(sha, async () => {
+        const why = await o.pay(header, path, `${sha}/${c.periodsPaid + 1}`, c.price);
+        if (!why && header !== c.lastHeader) {
+          // (An exact retry of the last payment is acknowledged again, not counted twice.)
+          c.lastHeader = header;
+          c.periodsPaid++;
+          c.earned += c.price;
+          c.lastPaid = Date.now();
+          stats.periodsPaid++;
+          stats.earned += c.price;
+          await save();
+        }
+        return why;
+      });
       if (err) {
         send(400, err);
         return true;
-      }
-      if (header !== c.lastHeader) {
-        // (An exact retry of the last payment is acknowledged again, not counted twice.)
-        c.lastHeader = header;
-        c.periodsPaid++;
-        c.earned += c.price;
-        c.lastPaid = Date.now();
-        stats.periodsPaid++;
-        stats.earned += c.price;
-        await save();
       }
       send(200, JSON.stringify({ periodsPaid: c.periodsPaid }), json);
       return true;
@@ -283,7 +323,7 @@ export async function startStorage(o: StorageOptions) {
    * lower. The caller signs and publishes it, then registers its id.
    */
   function quote(pieceBytes: number, maxPrice?: number): number | undefined {
-    if (pieceBytes > maxBytes || stats.bytes + pieceBytes > capacity) return undefined;
+    if (pieceBytes > maxBytes || sold() + pieceBytes > capacity) return undefined;
     const price = listPrice(pieceBytes);
     return maxPrice !== undefined && price > maxPrice ? undefined : price;
   }

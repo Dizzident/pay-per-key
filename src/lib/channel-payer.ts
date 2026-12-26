@@ -336,13 +336,32 @@ export class ChannelPayer {
    * Channel state changes run one at a time (two payments must not sign from
    * the same old balance). Each starts from the store as it is now (see sync).
    */
-  private serial<T>(fn: () => Promise<T>): Promise<T> {
-    const p = this.queue.then(() => {
+  private serial<T>(fn: () => Promise<T>, overtake = false): Promise<T> {
+    const p = this.queue.then(async () => {
+      if (!overtake) await this.collected();
       this.sync();
       return fn();
     });
     this.queue = p.catch(() => undefined);
     return p;
+  }
+
+  /**
+   * Channels the receiver closed whose change is being collected beside the
+   * queue: a slow mint must not hold up a payment on another, open channel,
+   * which needs no mint at all. Payments overtake it; everything else waits
+   * for it, so nothing else touches such a channel meanwhile.
+   */
+  private collecting = new Map<string, Promise<unknown>>();
+  private async collected() {
+    while (this.collecting.size) await Promise.all(this.collecting.values());
+  }
+  private async collectAside(keyServer: string, id: string) {
+    await this.serial(async () => {
+      if (this.collecting.has(id)) return;
+      this.collecting.set(id, this.settleNow(keyServer, { collect: id }).catch(() => undefined).finally(() => this.collecting.delete(id)));
+    }, true);
+    await this.collecting.get(id);
   }
 
   /**
@@ -378,7 +397,7 @@ export class ChannelPayer {
     for (const c of [...this.channels]) {
       const id = c.channel_id;
       const was = this.base.get(id);
-      if (was === undefined) continue; // not written yet
+      if (was === undefined || this.collecting.has(id)) continue; // not written yet, or being collected (collectAside)
       const now = stored(id);
       if (now === null) {
         this.drop(c);
@@ -605,7 +624,7 @@ export class ChannelPayer {
    */
   pay(keyServer: string, price: number, want: ChannelWant, path?: string): Promise<{ header: string; channelId: string; opened?: { capacity: number }; undo: () => Promise<void> }> {
     if (want.scope !== undefined && this.ended.has(want.scope)) return Promise.reject(new ViewingEnded());
-    return this.serial(() => this.payNow(keyServer, price, want, path));
+    return this.serial(() => this.payNow(keyServer, price, want, path), true);
   }
 
   /** Define, fund and announce a new channel to `keyServer`. */
@@ -736,7 +755,7 @@ export class ChannelPayer {
         // Only if nothing was signed on top of it since.
         if (st.balance === balance && st.used === spentAfter) Object.assign(st, before);
         await this.save();
-      });
+      }, true);
     return { header, channelId: s.channel_id, opened, undo };
   }
 
@@ -819,7 +838,7 @@ export class ChannelPayer {
       // all: the viewing's settle tries again.
       if (closedUnder !== undefined) {
         const id = closedUnder;
-        const collect = this.serial(() => this.settleNow(keyServer, { collect: id })).catch(() => undefined);
+        const collect = this.collectAside(keyServer, id).catch(() => undefined);
         await Promise.race([collect, new Promise((r) => setTimeout(r, COLLECT_WAIT_MS))]);
       }
       return { res, opened };
@@ -1440,6 +1459,7 @@ export class ChannelPayer {
    * swept at its own moment (changeDelaySec), not in `returned`.
    */
   private async settleNow(keyServer?: string, opts: { dueWithin?: number; except?: string; scope?: string; includeScoped?: boolean; only?: string; collect?: string; openOnly?: boolean; now?: boolean } = {}): Promise<{ closed: number; returned: number; peers: string[]; later: number }> {
+    if (opts.collect === undefined) await this.collected();
     let closed = 0;
     let later = 0;
     const peers: string[] = []; // whose channels were closed, for the viewer's log

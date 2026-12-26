@@ -2,7 +2,7 @@
  * Attacks on paid backups (docs/BACKUPS_INVESTIGATION.md, 2026-12-25). Each test
  * runs one against the project's own agent, hosts and payments, and ends with
  * what a creator would expect of the design (`expected`). All failed when
- * written; one, marked `todo`, still does. When one fails, the assertions
+ * written; all of them fail now. When one fails, the assertions
  * marked "because" must hold too: they show that it fails for the reason
  * given and not some other.
  *
@@ -431,7 +431,7 @@ test('control: an honest host with one bad chunk on disk fails its next check, w
   assert.equal(await challengeHost(h!.url, { sha256: sha, root: put.root, size: put.size }), 'failed');
 });
 
-test('uploads are free for a period and more: junk fills a competitor and triples its price', { timeout: 60_000, todo: 'FAILS: unpaid bytes count as sold' }, async (t) => {
+test('uploads are free, but junk neither fills a host nor moves its price', { timeout: 60_000 }, async (t) => {
   const [h] = await realHosts(1, { price: 10, ceiling: 30, capacityBytes: 4_000_000 });
   t.after(() => h!.close());
   const price = async () => ((await (await fetch(`${h!.url}/storage/info`)).json()) as { pricePerGBMonth: number }).pricePerGBMonth;

@@ -121,6 +121,20 @@ export interface Entries {
   get(id: string): string | null;
   set(id: string, data: string): void;
   remove(id: string): void;
+  /**
+   * Operations finished lately, by id: in a store whose reads and writes are
+   * ordered over all tabs (IndexedDB), as those above are not (another
+   * renderer's copy may be behind by any time). Written once an operation's
+   * outcome is stored and before its lock is let go, so whoever holds the
+   * lock next sees it, however old its copy of the entries (audit B4, F3).
+   */
+  finished?: { add(id: string): Promise<void>; has(id: string): Promise<boolean> };
+}
+
+/** Let an operation's lock go once every tab can tell that it is finished (Entries.finished). If that cannot be written, as before it. */
+function letGo(e: Entries | undefined, id: string, release: (() => void) | undefined): Promise<void> {
+  if (!e?.finished) return Promise.resolve(release?.());
+  return e.finished.add(id).catch(() => undefined).then(() => release?.());
 }
 
 /** A writer's changes applied to what is stored now: the data to write, and what to note once it is written. */
@@ -474,6 +488,8 @@ async function settleOp(wallet: Wallet, e: Entries, id: string, fromWords = fals
   const raw = e.get(id);
   const room = roomEntry(id.slice(2));
   if (raw === null) return undefined;
+  // Finished by another tab, whose writes have not reached this one's copy yet: nothing left to settle, nor to write.
+  if (await e.finished?.has(id.slice(2)).catch(() => false)) return undefined;
   const rec = JSON.parse(raw) as OpRecord;
   // A top-up's quote (recorded since round 7; a record from before has none). Its state word is read before the
   // restore (round 9, E2): Nutshell commits a top-up's signatures before the quote reads ISSUED, so ISSUED read first
@@ -802,6 +818,7 @@ export class ViewerWallet {
       for (const [id, { inputs }] of [...this.interrupted]) {
         const settle = async () => {
           const r = await settleOp(this.wallet, e, id, this.fromWords);
+          if (r && !('again' in r)) await letGo(e, id.slice(2), undefined);
           if (r && 'again' in r) {
             // A paid quote whose outputs never can be signed by its request: signed by another (D2), claimed now on
             // random outputs (E1); or on a keyset rotated out, claimed on the mint's keyset now (F1). Under a new record,
@@ -948,7 +965,7 @@ export class ViewerWallet {
     } catch {
       /* left: the next load finds that the mint signed nothing */
     }
-    this.ops.get(op)?.release?.();
+    void letGo(this.store?.entries, op, this.ops.get(op)?.release);
     this.ops.delete(op);
   }
 
@@ -1341,7 +1358,7 @@ export class ViewerWallet {
     this.baseProofs = mine;
     this.baseMelts = myMelts;
     for (const id of done) {
-      this.ops.get(id)?.release?.();
+      void letGo(e, id, this.ops.get(id)?.release);
       this.ops.delete(id);
     }
     this.done.clear();
@@ -1691,17 +1708,19 @@ export class ViewerWallet {
   restoreFromWords(counters: CounterSource): Promise<number> {
     if (!this.fromWords) return Promise.reject(new Error('this wallet has no words'));
     return this.serial(async () => {
-      const { unspent, signed } = await scanSeed(this.wallet, counters, this.unit);
+      const { unspent, signed, spent } = await scanSeed(this.wallet, counters, this.unit);
       // Set aside by records, stored or kept in this tab only (as at load: ownSecrets).
       const e = this.store?.entries;
       const recs = [...(e ? readOps(e).values() : []), ...[...this.unwritten.values()].map((json) => JSON.parse(json) as OpRecord)];
       const aside = new Set(recs.flatMap((rec) => [...rec.inputs, ...ownSecrets(rec)]));
       // Neither taken out nor put in: what a record sets aside is its take-back's, both ways (round 12, H1). Proofs held
       // in this tab (no room) for a record are its operation's result: taken out here, the save would end that
-      // operation with nothing left to write, and its record would go with them.
+      // operation with nothing left to write, and its record would go with them. Unless the mint shows them spent (I1: by
+      // another copy of the words): then there is nothing left of it, and it ends.
+      const goes = (s: string) => signed.has(s) && (!aside.has(s) || spent.has(s));
       const before = new Set([...this.proofs, ...this.held].map((p) => p.secret));
-      this.proofs = this.proofs.filter((p) => !signed.has(p.secret) || aside.has(p.secret));
-      this.held = this.held.filter((p) => !signed.has(p.secret) || aside.has(p.secret));
+      this.proofs = this.proofs.filter((p) => !goes(p.secret));
+      this.held = this.held.filter((p) => !goes(p.secret));
       const have = new Set([...this.proofs, ...this.held].map((p) => p.secret));
       const add = unspent.filter((p) => !have.has(p.secret) && !aside.has(p.secret));
       this.proofs.push(...add);

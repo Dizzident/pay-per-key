@@ -267,4 +267,11 @@ What payment amounts and coin denominations show the mint and the key server, in
 - ✅ Optional checkers for a creator who is away, with pay locked to each host.
 - ✅ Tests: ten attacks of `test/backup-attacks.test.ts` now fail; `test/checker.test.ts`, `test/unique-pieces.test.ts`.
 - ✅ Endowment auditors: records signed by the creator, and a silent host loses its pay only after auditors have seen a long silence themselves.
-- **Left:** free junk uploads, piece keys at release agents, rarer payments by default, pieces spread by network.
+- **Left:** piece keys at release agents, rarer payments by default, pieces spread by network.
+
+## Phase 16: Lost downloads, and the open tests ✅ COMPLETED (2026-12-25)
+- ✅ A paid segment whose answer is lost is asked for again with the same token (SEEDING.md, "Asking again").
+- ✅ Junk uploads neither fill a storage host nor move its price.
+- ✅ A key paid on an open channel no longer waits for a slow mint to collect another channel's change (`ChannelPayer.collectAside`).
+- ✅ Wallet: finished operations are noted in IndexedDB, so a tab with an old copy of storage cannot take one back again (audit B4, F3); "Restore from words" drops what the mint shows spent (I1).
+- **Still `todo`, on purpose:** H2 (two devices with the same words: nothing tells whose proofs are whose, and choosing could lose money); a tab closed while its channel closes loses the change (keeping it would link viewings); a channel's close shows the mint something of how much was watched; two flaws of the Spilman channel draft itself (NUTs PR #463).

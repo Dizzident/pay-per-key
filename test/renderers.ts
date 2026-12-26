@@ -14,6 +14,8 @@ export type Msg = [key: string, value: string | null];
 export class Origin {
   readonly shared = new Map<string, string>();
   readonly tabs: Tab[] = [];
+  /** IndexedDB's: one for all tabs, in order. */
+  readonly finished = new Set<string>();
   /** A new tab: its copy is what the browser holds now. */
   tab(): Tab {
     const t = new Tab(this);
@@ -29,6 +31,8 @@ export class Origin {
 export class Tab {
   readonly copy: Map<string, string>;
   readonly inbox: Msg[] = [];
+  /** Without IndexedDB (or with it failing), as before Entries.finished. */
+  noFinished = false;
   constructor(private readonly origin: Origin) {
     this.copy = new Map(origin.shared);
   }
@@ -55,6 +59,7 @@ export class Tab {
         get: (id) => this.get(prefix + id),
         set: (id, d) => this.write(prefix + id, d),
         remove: (id) => this.write(prefix + id, null),
+        ...(!this.noFinished && { finished: { add: async (id) => void this.origin.finished.add(prefix + id), has: async (id) => this.origin.finished.has(prefix + id) } }),
       },
     };
   }

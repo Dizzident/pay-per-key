@@ -500,8 +500,11 @@ For the example (three copies, 299 sat a year, `endowmentCost` in
   calculator's one-time price (GAPS D10).
 - **Sybils and correlated hosts** (above). No storage network we looked at can
   prove that two hosts are two people.
-- **Free uploads.** A piece is kept for a period before anyone pays, so junk can
-  fill a host and raise its price (`test/backup-attacks.test.ts`, `todo`).
+- **Uploads are free, and give way.** A piece nobody has paid for does not count
+  as sold, so it does not move the price, and the oldest such pieces are deleted
+  when a new one needs the space. The agent pays the first period at its first
+  look, right after uploading. Someone who sends a host's whole capacity in those
+  few seconds can still push a new piece out; the agent then places it again.
 - **Endowments need plain pieces,** as auditors must rebuild them, so hosts can
   share or fetch those. Endowing a unique backup is refused.
 - **Hosts see the agent's address** unless it runs through an OHTTP relay,

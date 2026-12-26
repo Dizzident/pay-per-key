@@ -544,7 +544,8 @@ export class BackupAgent {
         this.log(`${host.url} offered ${most} per ${host.periodSec} s at most and then asked ${r.price} per ${r.periodSec} s: not used`);
         return false;
       }
-      const at = Date.now();
+      // The first period is paid at the next look, which is due now: hosts keep nothing long that nobody has paid for.
+      const at = Date.now() - r.periodSec * 1000;
       this.s.placements = this.s.placements.filter((p) => p.index !== index);
       this.s.placements.push({ index, host: host.url, hostKey: host.host, price: r.price, periodSec: r.periodSec, lastCheck: at, lastPaid: at, state: 'ok', periodsPaid: 0 });
       pieces[index] = piece;

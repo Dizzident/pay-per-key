@@ -97,6 +97,7 @@ test('storage market: bids, prices that follow utilisation, reputation, moving t
   });
   const used = agent.report.pieces.map((p) => p.host);
   assert.deepEqual(used.sort(), hosts.slice(0, 6).map((h) => h.url).sort(), 'the six best quotes (all unknown, so cheapest first)');
+  assert.equal(await agent.check(), 0, 'the first period: paid at once (what nobody has paid for does not count as sold)');
   const info = await (await fetch(`${hosts[0]!.url}/storage/info`)).json() as { pricePerGBMonth: number; utilisation: number };
   assert.ok(info.utilisation > 0.2 && info.pricePerGBMonth > 8000, `a host that took a piece asks more now (${info.pricePerGBMonth} at ${(info.utilisation * 100).toFixed(0)}% full)`);
   await new Promise((r) => setTimeout(r, 800)); // the next tick re-announces
@@ -104,7 +105,7 @@ test('storage market: bids, prices that follow utilisation, reputation, moving t
   assert.equal(offer0?.pricePerGBMonth, info.pricePerGBMonth, 'and says so on the relays');
 
   // ---- 2. Checks build a record of each host.
-  for (let i = 0; i < 3; i++) await agent.check(true);
+  for (let i = 0; i < 2; i++) await agent.check(true);
   assert.equal(ledger.get(hosts[0]!.pubkey)?.checks, 3);
   assert.equal(ledger.get(hosts[0]!.pubkey)?.failures, 0);
 

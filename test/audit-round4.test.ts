@@ -456,7 +456,7 @@ describe('audit: round 4 check (needs the test mint)', { skip: !mintUp && `no mi
       }
     });
 
-    it('B4: a second "Take it back", in another renderer, landing as the first lets the lock go, neither asks the mint again nor writes back what the first took back and spent (another page writing to storage meanwhile)', { timeout: 600_000, todo: 'open until op records move to IndexedDB: next round' }, async () => {
+    it('B4: a second "Take it back", in another renderer, landing as the first lets the lock go, neither asks the mint again nor writes back what the first took back and spent (another page writing to storage meanwhile)', { timeout: 600_000 }, async () => {
       const funder = await ViewerWallet.open(MINT);
       await funder.topUp(800);
       const ctx = await browser.newContext();

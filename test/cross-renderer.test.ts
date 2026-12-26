@@ -241,6 +241,7 @@ describe('two renderers, one lock manager (audit round 3, A3 and take-backs; nee
     o.settle();
     const tB = o.tab();
     const tC = o.tab();
+    tC.noFinished = true; // (a browser whose IndexedDB fails: with it, C knows that B is done and writes nothing)
     const full = { on: true };
     const b = await ViewerWallet.open(MINT, { store: tB.store(KEY) });
     const c = await ViewerWallet.open(MINT, { store: fullFor(tC, full) });

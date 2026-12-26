@@ -193,7 +193,7 @@ describe('audit: round 9 check, the vault (needs the test mint)', { skip: !mintU
 });
 
 describe('audit: round 9 check, two vault windows (needs the test mint)', { skip: !mintUp && `no mint at ${MINT}` }, () => {
-  it('F3: a vault window whose copy of storage is behind does not take back, as its own, the other copy\'s proofs', { timeout: 60_000, todo: 'B4 with C1: open until op records move to IndexedDB (marked todo by team-lead, round 10)' }, async () => {
+  it('F3: a vault window whose copy of storage is behind does not take back, as its own, the other copy\'s proofs', { timeout: 60_000 }, async () => {
     const words = newMnemonic();
     const one = await ViewerWallet.open(MINT, { store: new Quota().store(), walletOptions: seedOptions(words, kvCounters(kv(), 'vault:counter:')) });
     await one.topUp(100);

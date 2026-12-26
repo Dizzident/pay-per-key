@@ -1,5 +1,44 @@
 import type { ProofStore } from '../lib/viewer-wallet.ts';
 
+/** How long a finished operation is remembered: far longer than a write takes to reach another tab. */
+const FINISHED_MS = 10 * 60_000;
+let db: Promise<IDBDatabase> | undefined;
+const finishedDb = () =>
+  (db ??= new Promise<IDBDatabase>((done, fail) => {
+    const r = indexedDB.open('ppk-finished', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('ops');
+    r.onsuccess = () => done(r.result);
+    r.onerror = r.onblocked = () => fail(r.error ?? new Error('blocked'));
+  }).catch((e) => ((db = undefined), Promise.reject(e))));
+async function inFinished<T>(mode: IDBTransactionMode, run: (s: IDBObjectStore) => IDBRequest<T> | void): Promise<T | undefined> {
+  const d = await finishedDb();
+  return new Promise((done, fail) => {
+    const t = d.transaction('ops', mode);
+    const r = run(t.objectStore('ops'));
+    t.oncomplete = () => done(r?.result);
+    t.onerror = t.onabort = () => fail(t.error);
+  });
+}
+/** The old ones go: at every operation, and whenever the site is opened. */
+function prune(s: IDBObjectStore) {
+  const c = s.openCursor();
+  c.onsuccess = () => {
+    if (!c.result) return;
+    if (!(Date.now() - (c.result.value as number) < FINISHED_MS)) c.result.delete();
+    c.result.continue();
+  };
+}
+/** Entries.finished, for the store `key`: in IndexedDB, whose transactions the browser orders over all tabs. */
+const finished = (key: string) => ({
+  add: async (id: string) => {
+    await inFinished('readwrite', (s) => {
+      s.put(Date.now(), `${key}#${id}`);
+      prune(s);
+    });
+  },
+  has: async (id: string) => (await inFinished<unknown>('readonly', (s) => s.get(`${key}#${id}`))) !== undefined,
+});
+
 /**
  * A wallet's proofs, or a ChannelPayer's channels, in localStorage, shared by
  * the app's tabs (ProofStore). Each item is a key of its own, `<key>#<id>`:
@@ -21,6 +60,7 @@ import type { ProofStore } from '../lib/viewer-wallet.ts';
  */
 export function localStore(key: string): ProofStore {
   const prefix = `${key}#`;
+  if (typeof indexedDB !== 'undefined') void inFinished('readwrite', prune).catch(() => undefined);
   return {
     load: async () => localStorage.getItem(key),
     save: async (data) => (data ? localStorage.setItem(key, data) : localStorage.removeItem(key)),
@@ -38,6 +78,7 @@ export function localStore(key: string): ProofStore {
       get: (id) => localStorage.getItem(prefix + id),
       set: (id, data) => localStorage.setItem(prefix + id, data),
       remove: (id) => localStorage.removeItem(prefix + id),
+      ...(typeof indexedDB !== 'undefined' && { finished: finished(key) }),
     },
   };
 }

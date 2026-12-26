@@ -183,7 +183,7 @@ The last row is the limit: an attacker who pays the work still gets copies made.
 - It then redeems the token at the mint (a swap) before it serves. The mint refuses a token that is spent already, so a replay, the same token sent twice at once, and a double spend each get 400. The swap goes through the same deterministic wallet as channel earnings, so a crash between the mint's answer and saving loses nothing.
 - If the mint's answer to that swap is lost (a timeout, a dropped connection), the swap may still have gone through, and then the viewer can no longer take the token back. So before refusing, the seeder asks the mint for that swap's outputs (NUT-09 restore, only its own counter range). If they were signed, it has been paid and serves (since 2026-12-24). A mint with NUT-19 (the test mint has it) makes cashu-ts retry the swap and answer from its cache anyway; this covers a mint without it, or retries that run out.
 - Over capacity, it answers 503 before looking at the token. A segment it does not hold gets 404. Neither redeems the token, so the viewer can take it back.
-- **It keeps nothing of a token:** no list of tokens or proofs seen, no log line, only two counts (`tokenPayments`, `tokensRefused` in `/stats`). The test looks for each redeemed token's secrets, Ys and signatures in every file the seeder wrote, and finds none.
+- **It writes nothing of a token down:** no list of tokens or proofs seen, no log line, only counts (`tokenPayments`, `tokensRefused`, `repeats` in `/stats`). In memory, for five minutes, it keeps a hash of each token beside the segment it bought ([Asking again](#asking-again)). The test looks for each redeemed token's secrets, Ys and signatures in every file the seeder wrote, and finds none.
 
 **The viewer** (`src/web/session.ts`, `seedTokens`), in `online` mode only:
 - A segment no free source can serve is bought from a seeder. First comes the free check: its 402 says what to pay, and 503 or 404 says busy or not held yet, so no token is made in vain.
@@ -377,12 +377,23 @@ One seeder in its own process, 32 viewers at once, on a busy machine (load avera
 
 Tokens were redeemed one mint swap at a time. Those waiting are now redeemed together (at most 64 tokens or 256 proofs a swap). If the mint refuses the lot, each is tried alone, so a bad token costs the others time and no money (`test/seeder-batch.test.ts`: 24 tokens took 24 swaps before, at most 6 now). The mint already saw this seeder redeem each token, so it learns nothing more. At one segment every 4 seconds, 71 a second is about 280 viewers. Not measured: a real network link, disks slower than NVMe, and OHTTP in front.
 
+## Asking again
+
+A segment is paid for, and its answer never arrives: a dropped connection, a tunnel, a relay that restarts. Until 2026-12-25 the price was lost and the seeder blamed. Now:
+
+1. The viewer first tries to take the token back, as before. If that works, nothing was lost, and the token is never sent twice.
+2. If the mint says the token is spent, the viewer sends the **same token** once more, for the same segment (30 s at most). It costs nothing: that money is gone already.
+3. The seeder knows the token by its hash and serves the segment again, busy or not: twice at most, for five minutes, and only that segment. It counts no second sale.
+4. No luck: the seeder is judged by its first answer, as before.
+
+It is not asked again if it sent wrong bytes, or was sending the right ones too slowly. The seeder learns nothing new: only whoever sent the token has it. Tests: `test/token-retry.test.ts`.
+
 ## Limits
 
 - **Demand can still be faked, at a price.** Wanted notes need proof of work and only sales keep a copy ([Fake demand](#fake-demand)), so a flood without work moves nothing. Someone who pays the work (cheap on a GPU) can still make each seeder copy a video once per strike period, and seeders still lose that copy's bandwidth (or the upstream price, if they bought it from another seeder). An attacker who also runs a seeder could sell those copies to honest seeders; the strike and the `maxUnproven` cap bound it, not prevent it.
   - **Not built:** relays rate-limiting ephemeral events; seeders checking for themselves that the free mirrors named in a note really answer busy.
 - **Seeders see which addresses fetch which ciphertext,** like any mirror. A seeder's channel links one viewer's purchases from it. Addresses are now hidden: viewers reach seeders through the Oblivious HTTP relay (TUBE.md, "Network privacy"), so a seeder sees purchases, not who makes them. The channel's linking is inherent; spreading over seeders limits it. A token links nothing, but it shows the mint which seeder a viewing bought from ([above](#what-it-links-testlinkabilitytestts)), so token-paid seeders are opt-in.
-- **A token whose answer is lost is lost.** A seeder that redeemed a token and whose answer to the viewer never arrived has been paid. The viewer tries to take the token back, finds it spent, and loses the price, as with a key server in `online` mode. That seeder is then not paid again in the viewing, as if it had kept the token. A channel payment repeated after a lost answer gets its segment again; a token has no such retry. A seeder could keep recent tokens in memory to serve an exact repeat, which links nothing new; not built.
+- **A token whose answer is lost twice is lost.** See [Asking again](#asking-again). A seeder that restarts in between has forgotten what the token bought.
 - **Many bad seeders cost each viewing two prices.** Offers are free to post, so one party can post many. Each viewing pays at most two seeders that serve nothing (the price and fees of one segment each); then its segments wait for free mirrors. The budget bounds the rest, fees included.
 - **Key tokens' fees are still outside `spent`.** As before, `spent` counts a key at its price; the ledger's total, from the wallet, includes every fee.
 - **Bad tokens cost the seeder mint requests.** A replayed or double-spent token is refused by the mint, so each one costs the seeder a swap attempt, as at the key server.

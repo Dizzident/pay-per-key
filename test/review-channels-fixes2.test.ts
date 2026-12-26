@@ -99,7 +99,7 @@ describe('D1: after a channel is closed under the viewing, the next key waits on
     await rm(root, { recursive: true, force: true });
   });
 
-  it('a key paid on the new, open channel is not held back by the mint', { timeout: 90_000, todo: "liveness, not money or privacy: the collection runs on the payer's one queue; the fix (the queue held for record updates only, not network calls) is its own round (team-lead, at the merge)" }, async () => {
+  it('a key paid on the new, open channel is not held back by the mint', { timeout: 90_000 }, async () => {
     const wallet = await ViewerWallet.open(mint.url);
     await wallet.topUp(80);
     const payer = await ChannelPayer.load(wallet, memoryStore());
