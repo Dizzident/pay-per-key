@@ -291,4 +291,5 @@ What payment amounts and coin denominations show the mint and the key server, in
 - ✅ Seeders for brand-new videos, chosen for their work on the creator's others.
 - ✅ Loyalty bonus for a long good run.
 - ✅ Retained seeders for live streams.
+- ✅ A hostile review (40 findings, all fixed, 2026-12-26): tickets made out to one seeder, orders checked before payment, an agent that believes less.
 - **Left:** storage hosts; time stamps for the records.
