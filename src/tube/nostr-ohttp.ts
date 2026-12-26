@@ -54,6 +54,7 @@
  * signature, and that it matches a filter asked), so it can withhold events,
  * as any relay can, but cannot forge or inject them.
  */
+import { noEndSlashes } from '../lib/end-slashes.ts';
 import { verifiedSymbol, verifyEvent } from 'nostr-tools/pure';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { RelayPool, authorsOf, lookupOf, matchFilter, newestVersions, type Filter, type NostrEvent, type QueryOptions, type QueryResult } from './nostr.ts';
@@ -140,7 +141,7 @@ export const relayWsUrl = (http: string) => http.replace(/^http(s?):/i, 'ws$1:')
 export function relayKey(url: string): string {
   try {
     const u = new URL(relayHttpUrl(url));
-    return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, '')}${u.search}`;
+    return `${u.protocol}//${u.host}${noEndSlashes(u.pathname)}${u.search}`;
   } catch {
     return '';
   }

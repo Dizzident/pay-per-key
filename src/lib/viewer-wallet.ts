@@ -1,3 +1,4 @@
+import { noEndSlashes } from './end-slashes.ts';
 import {
   Amount,
   HttpResponseError,
@@ -477,7 +478,7 @@ const CASHU_TS_FETCH: RequestInit = { cache: 'no-store', credentials: 'omit', re
  * tell the two apart (audit round 7 check, a nit; round 8 check, a nit).
  */
 async function quoteState(wallet: Wallet, quote: string): Promise<string | undefined> {
-  const res = await fetch(`${wallet.mint.mintUrl.replace(/\/+$/, '')}/v1/mint/quote/bolt11/${encodeURIComponent(quote)}`, { headers: CASHU_TS_GET_HEADERS, ...CASHU_TS_FETCH });
+  const res = await fetch(`${noEndSlashes(wallet.mint.mintUrl)}/v1/mint/quote/bolt11/${encodeURIComponent(quote)}`, { headers: CASHU_TS_GET_HEADERS, ...CASHU_TS_FETCH });
   if (!res.ok) return undefined;
   const q = (await res.json()) as { quote?: unknown; state?: unknown };
   return q.quote === quote && typeof q.state === 'string' ? q.state : undefined;

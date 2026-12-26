@@ -1,3 +1,4 @@
+import { noEndSlashes } from '../lib/end-slashes.ts';
 import { existsSync } from 'node:fs';
 import { pendingAtMint, refusedByMint, tokenProofs, onceMintAnswers } from '../lib/keysets.ts';
 import { Resting, restMs } from '../lib/mint-manners.ts';
@@ -474,7 +475,7 @@ export async function startSeeder(o: SeederOptions) {
     let fee: number;
     try {
       const meta = getTokenMetadata(token);
-      if (meta.mint.replace(/\/+$/, '') !== o.mintUrl.replace(/\/+$/, '')) return refuse(`token from another mint (this seeder takes ${o.mintUrl})`);
+      if (noEndSlashes(meta.mint) !== noEndSlashes(o.mintUrl)) return refuse(`token from another mint (this seeder takes ${o.mintUrl})`);
       if ((meta.unit ?? 'sat') !== unit) return refuse(`token in another unit (this seeder takes ${unit})`);
       proofs = await tokenProofs(collector, token);
       fee = collector.getFeesForProofs(proofs).toNumber();

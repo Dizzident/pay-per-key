@@ -8,11 +8,12 @@
  *
  * Isomorphic: the browser app uses it too.
  */
+import { noEndSlashes } from './end-slashes.ts';
 import { ViewerWallet, type InvoicePayment, type ProofStore } from './viewer-wallet.ts';
 import { sha256Hex } from './iso.ts';
 
 /** NUT-00 URL normalisation, as mints are compared everywhere: no trailing slash. */
-export const normalizeMint = (url: string) => url.trim().replace(/\/+$/, '');
+export const normalizeMint = (url: string) => noEndSlashes(url.trim());
 /** A short, stable name for a mint (table prefixes, logs): the first 12 hex of sha256 of its normalised URL. */
 export const mintId = (url: string) => sha256Hex(normalizeMint(url)).slice(0, 12);
 

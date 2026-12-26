@@ -514,7 +514,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
         }
         const p = purseAt(mint);
         const r = p && receivers.get(p.url);
-        if (!p || !r) return send(400, JSON.stringify({ error: `this key server does not take ${mint}` }), json), true;
+        if (!p || !r) return send(400, JSON.stringify({ error: `this key server does not take ${mint.slice(0, 200)}` }), json), true;
         if (!hasRoom(p, 1)) return send(400, JSON.stringify({ error: `this key server holds its limit at ${mint}; open at one of ${offerMints(1).join(', ')}` }), json), true;
         // The receiver reads the body itself: hand it the bytes again.
         const again = Object.assign(Readable.from([raw]), { method: req.method, headers: req.headers, url: req.url }) as unknown as IncomingMessage;

@@ -27,6 +27,7 @@
  * the conflict appeared (trust on first use). See docs/TUBE.md for the
  * trade-offs.
  */
+import { MAX_NAME, noEndSlashes } from '../lib/end-slashes.ts';
 import { schnorr } from '@noble/curves/secp256k1.js';
 import { bytesToHex, hexToBytes } from '../lib/iso.ts';
 import { KIND, sign, tagValue, tagValues, type Filter, type NostrEvent } from './nostr.ts';
@@ -109,7 +110,7 @@ export function parseNutzapInfo(ev: NostrEvent): { mints: { url: string; units: 
   // NIP-61: senders prefix "02" to an x-only key; accept the key either way.
   const p2pkPubkey = pk && HEX64.test(pk) ? `02${pk}` : pk && /^0[23][0-9a-f]{64}$/.test(pk) ? pk : undefined;
   return {
-    mints: ev.tags.filter((t) => t[0] === 'mint' && /^https?:\/\//.test(t[1] ?? '')).map((t) => ({ url: t[1]!.replace(/\/+$/, ''), units: t.slice(2) })),
+    mints: ev.tags.filter((t) => t[0] === 'mint' && (t[1]?.length ?? 0) <= MAX_NAME && /^https?:\/\//.test(t[1] ?? '')).map((t) => ({ url: noEndSlashes(t[1]!), units: t.slice(2) })),
     p2pkPubkey,
     relays: tagValues(ev, 'relay'),
   };

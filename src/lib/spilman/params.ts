@@ -2,6 +2,7 @@
  * Channel parameters, the channel secret and the `channel_id`
  * (NUT-XX "Channel parameters, `channel_id` and the channel secret").
  */
+import { MAX_NAME, noEndSlashes } from '../end-slashes.ts';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -71,7 +72,7 @@ export function keysetVersion(id: string): 1 | 2 | undefined {
 }
 
 /** NUT-00 mint URL normalisation as the draft requires it: trailing `/` removed, nothing else. */
-export const normalizeMint = (url: string) => url.replace(/\/+$/, '');
+export const normalizeMint = (url: string) => noEndSlashes(url);
 
 const isU64 = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
 
@@ -94,7 +95,7 @@ export function parseChannelParams(x: unknown): ChannelParams {
     if (m === 'rerandomized') rerandomized = true;
     else if (m !== 'ordinary') bad('commitment_mode must be omitted, "ordinary" or "rerandomized"');
   }
-  const str = (k: string) => (typeof o[k] === 'string' && (o[k] as string).length > 0 ? (o[k] as string) : bad(`${k} must be a non-empty string`));
+  const str = (k: string) => (typeof o[k] === 'string' && (o[k] as string).length > 0 && (o[k] as string).length <= MAX_NAME ? (o[k] as string) : bad(`${k} must be a string of 1 to ${MAX_NAME} characters`));
   const num = (k: string) => (isU64(o[k]) ? (o[k] as number) : bad(`${k} must be a non-negative safe integer`));
   const pub = (k: string) => {
     const v = str(k).toLowerCase();

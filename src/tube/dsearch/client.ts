@@ -24,6 +24,7 @@
  * manifest: a node can refuse, but not add, drop, alter or reorder results
  * unnoticed. A node caught is flagged and the request goes to another.
  */
+import { noEndSlashes } from '../../lib/end-slashes.ts';
 import { verifyEvent } from 'nostr-tools/pure';
 import type { NostrEvent } from '../nostr.ts';
 import type { TakeBack } from '../../lib/viewer-wallet.ts';
@@ -135,7 +136,7 @@ export const KEPT_TOKENS = 2;
 /** A token paid with, and how to take it back. */
 type Paid = { token: string; price: number; takeBack: () => Promise<TakeBack> };
 
-const sameMint = (a: string, b: string) => a.trim().replace(/\/+$/, '') === b.trim().replace(/\/+$/, '');
+const sameMint = (a: string, b: string) => noEndSlashes(a.trim()) === noEndSlashes(b.trim());
 
 export interface ClientOptions {
   /** The index to search: the newest commitment from a publisher the viewer (or site) trusts. */

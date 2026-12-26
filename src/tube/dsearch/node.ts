@@ -27,6 +27,7 @@
  * manifest; the node cannot add, drop or change an entry or a document
  * unnoticed, only refuse.
  */
+import { noEndSlashes } from '../../lib/end-slashes.ts';
 import { newKeysets, tokenProofs, onceMintAnswers } from '../../lib/keysets.ts';
 import { said } from '../../lib/read-limit.ts';
 import { readRecord } from '../../lib/file-store.ts';
@@ -380,7 +381,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
     let proofs;
     try {
       const meta = getTokenMetadata(token);
-      if (meta.mint.replace(/\/+$/, '') !== o.mintUrl.replace(/\/+$/, '') || meta.unit !== unit) return (stats.refused++, [400, 'token from another mint or unit']);
+      if (noEndSlashes(meta.mint) !== noEndSlashes(o.mintUrl) || meta.unit !== unit) return (stats.refused++, [400, 'token from another mint or unit']);
       proofs = await tokenProofs(purse.wallet, token);
     } catch {
       stats.refused++;
