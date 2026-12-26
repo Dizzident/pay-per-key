@@ -193,7 +193,8 @@ describe('the agent’s choice of seeders', { skip: noMint, timeout: 300_000 }, 
     });
     const put = () => c.pool.publish(offer(sk, c.video, m.url, { price }));
     await put();
-    const agent = await c.agent({ ...DEFAULT_POLICY, budgetPerDay: 2000, testEverySec: 1e6, minTests: 1 }, { sats: 2000 });
+    // (Tested all the time: larger purchases need a test for tickets since the last. What the tests use is no gain.)
+    const agent = await c.agent({ ...DEFAULT_POLICY, budgetPerDay: 2000, testEverySec: 0.001, minTests: 1 }, { sats: 2000 });
     const earned = () => m.orders.reduce((x, o) => x + o.segments * o.price, 0);
     const sold = () => m.orders.reduce((x, o) => x + o.segments, 0);
     const useMost = () => {
@@ -202,13 +203,14 @@ describe('the agent’s choice of seeders', { skip: noMint, timeout: 300_000 }, 
     };
     for (let i = 0; i < 12; i++) await agent.tick(), useMost();
     const [k1, e1] = [keys, earned()];
+    const t1 = new Set(m.got).size;
     price = 1;
     await sleep(1100);
     await put();
     await agent.tick();
     // It goes on until one purchase is large enough, and then leaves.
     for (let i = 0; i < 8 && m.orders.at(-1)!.segments < 200; i++) useMost(), await agent.tick();
-    const gain = earned() - 2 * keys;
+    const gain = earned() - 2 * keys - (t1 + new Set(m.got).size); // (a test's segment was worth 2 sat before, 1 since)
     t.diagnostic(`at 2 sat: ${k1} keys bought for ${2 * k1}, ${e1} earned; then at 1 sat: orders of ${m.orders.filter((o) => o.price === 1).map((o) => o.segments).join(', ')} segments; in all ${earned()} sat earned for ${2 * keys} paid`);
     assert.ok(m.orders.at(-1)!.segments >= 200, 'control: it got that far');
     assert.ok(gain <= 40 + 10, `it leaves with ${gain} sat (a first purchase is 40): each of its own deliveries at 2 sat left the creator nothing, and is reckoned at today’s price as if it had left 1`);

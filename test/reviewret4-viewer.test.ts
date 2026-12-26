@@ -60,7 +60,7 @@ async function theatre(clean: Cleanup, segments: number) {
     here.watched = false;
     return seen;
   };
-  return { ...c, v, watch, here, later: (sec: number) => void (ahead += sec * 1000), at: new Map(v.manifest.segments.map((x, i) => [`/${x.cipherSha256}`, i])) };
+  return { ...c, v, watch, here, time: () => ahead, later: (sec: number) => void (ahead += sec * 1000), at: new Map(v.manifest.segments.map((x, i) => [`/${x.cipherSha256}`, i])) };
 }
 
 describe('a seeder that serves the creator’s tests and nobody who watches from the start', { skip: noMint, timeout: 300_000 }, () => {
@@ -79,7 +79,7 @@ describe('a seeder that serves the creator’s tests and nobody who watches from
       first: (req, res) => {
         const [i, ticket] = [c.at.get(req.url ?? ''), req.headers['x-ppk-ticket']];
         if (i === undefined || typeof ticket !== 'string') return false;
-        const began = Date.now() - i * 4000; // when it began to watch, if at the beginning
+        const began = c.time() - i * 4000; // when it began to watch, if at the beginning
         if (i === 0) tests.push(began), seen.tests++;
         if (tests.some((x) => Math.abs(x - began) < 25_000)) return seen.served++, false;
         let viewer = viewers.find((x) => x.left > 0 && Math.abs(x.began - began) < 6000);

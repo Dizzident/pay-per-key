@@ -358,14 +358,32 @@ export class RelayPool {
    * (signature-checked) until the returned function is called.
    */
   subscribe(filters: Filter[], onEvent: (ev: NostrEvent, relay: string) => void): () => void {
-    const offs: (() => void)[] = [];
+    const offs = new Map<string, () => void>();
+    const timers = new Set<ReturnType<typeof setTimeout>>();
     let closed = false;
-    for (const url of this.urls) {
+    /** Asked for again when the line breaks, or could not be made: a relay is started again now and then, and nobody looks after this program. */
+    const follow = (url: string, pause: number) => {
+      const again = (ms: number) => {
+        if (closed) return;
+        const t = setTimeout(() => (timers.delete(t), follow(url, Math.min(60_000, ms * 2))), ms * (0.5 + Math.random()));
+        (t as { unref?: () => void }).unref?.();
+        timers.add(t);
+      };
       void this.connect(url).then(
         (ws) => {
           if (closed) return;
           const sub = `s${++this.counter}`;
+          let over = false;
+          const ended = (ms: number) => {
+            if (over) return;
+            over = true;
+            offs.get(url)?.();
+            offs.delete(url);
+            again(ms);
+          };
+          ws.addEventListener('close', () => ended(1000), { once: true });
           const off = this.listen(url, sub, (msg) => {
+            if (msg[0] === 'CLOSED') return ended(30_000);
             if (msg[0] !== 'EVENT') return;
             const ev = msg[2] as NostrEvent;
             if (isEvent(ev) && filters.some((f) => matchFilter(f, ev)) && verifyEvent(ev)) {
@@ -373,19 +391,25 @@ export class RelayPool {
               onEvent(ev, url);
             }
           });
-          ws.send(JSON.stringify(['REQ', sub, ...filters]));
-          offs.push(() => {
+          offs.set(url, () => {
             off();
             try {
               ws.send(JSON.stringify(['CLOSE', sub]));
             } catch {}
           });
+          try {
+            ws.send(JSON.stringify(['REQ', sub, ...filters]));
+          } catch {
+            ended(1000); // (closed just now)
+          }
         },
-        () => undefined,
+        () => again(pause),
       );
-    }
+    };
+    for (const url of this.urls) follow(url, 1000);
     return () => {
       closed = true;
+      timers.forEach(clearTimeout);
       offs.forEach((f) => f());
     };
   }

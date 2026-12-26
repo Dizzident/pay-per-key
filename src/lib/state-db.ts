@@ -172,14 +172,26 @@ export class StateDb {
       if (r.pid !== process.pid) return pidAlive(r.pid);
       return heldHere.get(r.id)?.() ?? false;
     };
+    /** The row as first seen, and since when by this process's own clock: numbers of processes are given again after a start of the machine, and its clock may be behind. */
+    let same: { row: string; since: number } | undefined;
     for (let tries = 0; ; tries++) {
       try {
         const held = this.atomic(() => {
           const r = t.get(name);
-          if (r && r.id !== id && live(r)) return r;
+          if (r && r.id !== id && live(r) && !(same?.row === JSON.stringify(r) && performance.now() - same.since > ttl * 1000)) return r;
           t.put(name, me());
           return undefined;
         });
+        if (held && held.host === hostname() && held.pid !== process.pid) {
+          // Seen to be renewed: it runs. Not for as long as a lease is good for: nobody has it.
+          const row = JSON.stringify(held);
+          same ??= { row, since: performance.now() };
+          if (same.row === row) {
+            tries = 0;
+            await new Promise((r) => setTimeout(r, 250));
+            continue;
+          }
+        }
         if (held) throw new LeaseHeld(`another holder has the lease "${name}" on ${this.path} (process ${held.pid} on ${held.host}, renewed ${Math.floor(Date.now() / 1000) - held.renewed} s ago)`);
         break;
       } catch (e) {

@@ -9,7 +9,7 @@ A creator buys capacity from seeders ahead: so many segments of a video, paid no
 The creator sets a policy and a budget. An agent does the rest, for each video, over and over:
 
 1. **Find** the seeders that offer the video.
-2. **Test** them at random moments, through the OHTTP relay. A test of a retained seeder is a short viewing: two to five segments in a row (now and then more) at playing pace, for tickets like a viewer's: half of them from the second segment, for which a viewer who starts at the beginning has its first ticket, the others from a random place. A test of a stream asks for its newest segments as they appear, as the page does. "Busy" is asked again after two seconds, and fails the test after three in a row, as a viewer's page does. Tests have a clock of their own, so nothing the agent signs announces one, or shows that none is coming.
+2. **Test** them at random moments, through the OHTTP relay. A test of a retained seeder is a short viewing: two to five segments in a row (now and then more) at playing pace, for tickets like a viewer's: half of them from the second segment, for which a viewer who starts at the beginning has its first ticket, the others from a random place. A test of a stream asks for its newest segments as they appear, as the page does, and waits as long as a segment lasts (4 seconds at least). "Busy" is asked again after two seconds, and fails the test after three in a row, as a viewer's page does. Tests have a clock of their own, so nothing the agent signs announces one, or shows that none is coming.
 3. **Buy capacity** from the best that meet the policy, with one payment for a number of segments. The seeder signs a receipt.
 4. **Endorse:** publish the signed list of retained seeders, receipts included.
 5. **Count** what they deliver, by the tickets viewers gave them.
@@ -30,7 +30,10 @@ Offers are free to post and names cost nothing, so:
 - **An outage of the way there is nobody's failure:** the agent checks the OHTTP relay with a request to the creator's own key server, or without a relay whether it reaches anybody at all. Neither is "no capacity left" if the seeder's tickets show that it is true; until they are read, that seeder is off the list and holds no place, and every three hours without them count as a failed test.
 - **A seeder that took an order's money and gave no receipt** is off the list, and the same order is sent again for a week, ever more rarely. One that only refuses an order is asked again later, and tested meanwhile as long as it is listed.
 - **A receipt must be exactly a receipt:** known fields, 2 KB at most, since the list carries it to every viewer.
-- **One that goes away** (no offer, no answer) is off the list at once. It is back, with all it was paid for, as soon as it passes a test. After a day it is dropped.
+- **One that goes away** (its list of tickets cannot be read, while this machine reaches somebody else; its offers do not matter) is off the list at once. It is back, with all it was paid for, as soon as that list can be read and it passes a test. Until then its tests count neither for nor against it: it may be going through its files. After a day it is dropped.
+- **While its list can be read, every failed test counts,** also when it has let its offer run out.
+- **One that was tested rarely, because no viewer used it, is tested as often as the others as soon as viewers come.**
+- **It is paid no more than the first purchase at a time** until it has passed a test for tickets since the last one. A test that falls due when all is used waits for the next purchase, and comes at a random moment of its use.
 - **One that is dropped again** without a delivery in between is left alone twice as long each time, a month at most.
 - **Private addresses are not asked,** unless all of the creator's own relays are on one (a test network).
 - **One agent at a time** works on a folder: a second one is refused.
@@ -39,9 +42,9 @@ Offers are free to post and names cost nothing, so:
 
 It should run for months with nobody looking:
 
-- An order is as large as the budget and the wallet allow that day. A bonus larger than that is paid in parts. Bonuses that are due are paid before anything is bought, and sent again for a week if the seeder is away.
+- An order is as large as the budget and the wallet allow that day. A bonus larger than that is paid in parts. Bonuses that are due are paid before anything is bought, from at most a third of a day's budget, and sent again for a week if the seeder is away.
 - **Every service started while its mint is away waits for it,** and starts when it answers.
-- An outage of the mint, the relays or the seeder is waited for, not held against anyone.
+- An outage of the mint, the relays or the seeder is waited for, not held against anyone. Seeders ask a relay again when the line to it breaks.
 - Streams that ended while the agent was off are settled when it runs again, for a month.
 - **Its log says, once a day, when it can do nothing:** the wallet is empty, no mirror takes its files of tickets, or its tests do not get through. Nothing fills its wallet by itself.
 - Services read the mint's keysets again when a token names a new one, so a mint that changes its keys stops nobody.

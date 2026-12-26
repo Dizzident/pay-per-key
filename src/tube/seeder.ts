@@ -5,7 +5,7 @@ import { httpAuth } from '../lib/http-auth.ts';
 import { mayAsk, plainAddress, saysPrivate } from './address.ts';
 import { NO_CAPACITY, startCapacity, type NotTaken } from './capacity.ts';
 import { createServer, type Server } from 'node:http';
-import { mkdir, readFile, readdir, rm, writeFile, appendFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile, appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setMaxListeners } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -222,8 +222,6 @@ export async function startSeeder(o: SeederOptions) {
     dropped: 0,
   };
 
-  /** Was this folder a seeder's before? */
-  const ownFolder = existsSync(join(o.dir, 'state.db'));
   const db = new StateDb(join(o.dir, 'state.db'), { groupCommitMs: 2 });
   // Channel earnings come in through a wallet with deterministic secrets, so
   // a crash between the mint's answer and saving them loses nothing.
@@ -293,6 +291,12 @@ export async function startSeeder(o: SeederOptions) {
   const seeded = new Map<string, Seeded>(); // manifest sha -> video
   /** blob sha -> the manifests here that list it: anyone may sign a manifest that lists another's segments. */
   const blobOwner = new Map<string, Set<string>>();
+  /** Files this program wrote, by name (written down before each is made): the folder may hold others', a mirror's say. */
+  const wrote = db.table<1>('files');
+  const put = async (sha: string, bytes: Uint8Array) => {
+    if (!wrote.has(sha) && !existsSync(join(o.dir, sha))) wrote.put(sha, 1);
+    await writeFile(join(o.dir, sha), bytes);
+  };
   const own = (blob: string, manifest: string) => {
     if (!blobOwner.has(blob)) blobOwner.set(blob, new Set());
     blobOwner.get(blob)!.add(manifest);
@@ -303,7 +307,9 @@ export async function startSeeder(o: SeederOptions) {
     of?.delete(manifest);
     if (of?.size) return;
     blobOwner.delete(blob);
+    if (!wrote.has(blob)) return;
     await rm(join(o.dir, blob), { force: true });
+    wrote.delete(blob);
   };
   const demandBook = new DemandBook({ threshold, windowMs, minPow: o.wantPow ?? 18 });
   const wantSources = new Map<string, { sources: Set<string>; at: number }>(); // manifest sha -> where notes said to fetch it
@@ -631,7 +637,7 @@ export async function startSeeder(o: SeederOptions) {
       void work.track(followLive(v, check.value, () => capacity.videos().find((x) => x.manifest === sha)?.sources ?? (typeof sources === 'function' ? sources() : sources))).catch((e: Error) => log(`${o.name}: "${v.title}": ${e.message}`)).finally(() => void (v.live!.over ??= Date.now()));
     };
     const v: Seeded = { manifestSha256: sha, title: check.value.title, blobs: new Set([sha]), bytes: raw.length, since: Date.now(), lastUseful: Date.now(), sales: 0, earned: 0, offeredUntil: 0, onDemand: false, lastSale: 0, live: { held: [], follow } };
-    await writeFile(join(o.dir, sha), raw);
+    await put(sha, raw);
     seeded.set(sha, v);
     own(sha, sha);
     log(`${o.name}: following "${v.title}", live`);
@@ -683,7 +689,7 @@ export async function startSeeder(o: SeederOptions) {
         const bytes = await fetchBlob(sha, sources, { deadline: Date.now() + Math.max(5000, start.segmentSeconds * 2000), budget: { left: 0 }, manifestSha: v.manifestSha256, segments: 0, ordered: true }).catch(() => undefined);
         if (!bytes) continue;
         if (!going()) return;
-        await writeFile(join(o.dir, sha), bytes);
+        await put(sha, bytes);
         own(sha, v.manifestSha256);
         v.blobs.add(sha);
         v.bytes += bytes.length;
@@ -702,7 +708,7 @@ export async function startSeeder(o: SeederOptions) {
         else log(`${o.name}: "${v.title}": end record rejected: ${end.reason}`);
       }
       // (Always a pause: a key server that keeps saying there is more is not asked without end.)
-      const rest = total !== Infinity && newest >= began ? 500 : Math.max(500, start.segmentSeconds * 250, Math.min(300_000, (Date.now() - newest) / 20));
+      const rest = total !== Infinity && newest >= began ? 500 : Math.max(500, Math.min(1000, start.segmentSeconds * 250), Math.min(300_000, (Date.now() - newest) / 20));
       await sleep(Math.max(100, rest - (Date.now() - began)), undefined, { signal: following.signal }).catch(() => undefined);
     }
     if (going()) log(`${o.name}: "${v.title}" is over`);
@@ -744,7 +750,7 @@ export async function startSeeder(o: SeederOptions) {
       if (!v) {
         await makeRoom(freeOnly);
         v = { manifestSha256: manifestSha, title: m.title, blobs: new Set([manifestSha]), bytes: raw.length, since: Date.now(), lastUseful: Date.now(), sales: 0, earned: 0, offeredUntil: 0, onDemand, lastSale: 0, partial: true };
-        await writeFile(join(o.dir, manifestSha), raw);
+        await put(manifestSha, raw);
         // Like torrent pieces: sell each segment as soon as we have it (viewers
         // ask for a segment we lack get a 404 and try the next source).
         seeded.set(manifestSha, v);
@@ -760,7 +766,7 @@ export async function startSeeder(o: SeederOptions) {
         const here = await onDisk(s.cipherSha256);
         const bytes = here ?? (await fetchBlob(s.cipherSha256, sources, ctx));
         if (!seeded.has(manifestSha)) return; // dropped meanwhile
-        if (!here) await writeFile(join(o.dir, s.cipherSha256), bytes);
+        if (!here) await put(s.cipherSha256, bytes);
         v.blobs.add(s.cipherSha256);
         own(s.cipherSha256, manifestSha);
         v.bytes += bytes.length;
@@ -976,10 +982,9 @@ export async function startSeeder(o: SeederOptions) {
         // not here yet, or a stream (its segments are fetched anew: the old ones are over)
       }
     }
-    for (const f of await readdir(o.dir, { withFileTypes: true })) if (f.isFile() && /^[0-9a-f]{64}$/.test(f.name) && !keep.has(f.name)) await rm(join(o.dir, f.name), { force: true });
+    for (const f of wrote.keys()) if (!keep.has(f)) await rm(join(o.dir, f), { force: true }), wrote.delete(f);
   }
-  // (Not in a folder given to it for the first time: that may be somebody's mirror.)
-  if (ownFolder) await sweep().catch((e: Error) => log(`${o.name}: old files could not be removed: ${e.message}`));
+  await sweep().catch((e: Error) => log(`${o.name}: old files could not be removed: ${e.message}`));
 
   const timer = setInterval(work.job('housekeeping', tick), o.checkMs ?? 5_000);
   timer.unref();
