@@ -73,7 +73,7 @@ Caveats:
 
 ## 3. Redeeming every payment at the mint doesn't scale
 
-Nutshell's default rate limit is **20 transactions per minute per IP**. With 4 s segments, one viewer causes 15 redemptions a minute at the creator's key server. With default settings, a creator could therefore serve **about one concurrent viewer** before hitting HTTP 429. We had to switch the limit off (`MINT_RATE_LIMIT=FALSE`) to take the measurements.
+Nutshell's default rate limit is **20 transactions per minute per IP**. With 4 s segments, one viewer causes 15 redemptions a minute at the creator's key server. With default settings, a creator could therefore not even serve **one viewer** for long before hitting HTTP 429 (each further try, also a refused one, starts the minute anew). We had to switch the limit off (`MINT_RATE_LIMIT=FALSE`) to take the measurements.
 
 Two ways around it:
 - Accept tokens **P2PK-locked to the creator**. Only the creator can spend them, so the creator can verify them offline (DLEQ proof + lock + a local list of spent secrets) and redeem them in batches. **Implemented in Phase 2:** mint operations fell from 2 per segment to 2 per batch.

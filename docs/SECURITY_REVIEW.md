@@ -121,7 +121,7 @@ The key server is the creator's online component. It is listed apart from the cr
 
 - **Trusted with:**
   - its Nostr key and its commission payout key, in plaintext in `site.json` (src/tube/site-server.ts:69-78);
-  - a wallet and channels in `wallet.json` and `channels.json` (src/tube/site-server.ts:123, :127);
+  - a wallet and channels in `wallet.json.db` (in `wallet.json` until 2026-12-26; back up both) and `channels.json` (src/tube/site-server.ts:123, :127);
   - its curation policy.
 - **Can do if malicious:**
   - Apply a different curation policy than it publishes (GAPS T3, docs/GAPS.md:34).
@@ -277,11 +277,11 @@ Nothing in this table is encrypted at rest. File modes are listed where the code
 | **Release-agent shares** | agent `state.db`, table `held` (src/tube/release-agent.ts:65, :151) | none | each agent | `threshold` leaked shares give the keys. |
 | Release-agent key, co-signed parts | `identity.json` (src/cli/tube-demo.ts:95-97, mode 0600); tables `owed`, `fee-queue`, `purse`, `seen` (src/tube/release-agent.ts:66-71) | file mode 0600; DB none | agent | Fees are bearer value. |
 | **Site payout key and Nostr key** | `sites/<id>/site.json` (src/tube/site-server.ts:69-78) | mode 0600 | site | Leak: the attacker can claim the site's commission, locked to its own key. |
-| Site wallet and channels | `wallet.json`, `channels.json` (src/tube/site-server.ts:123, :127; src/lib/file-store.ts:11) | mode 0600 | site | Sponsorship float. |
+| Site wallet and channels | `wallet.json.db`, `channels.json` (src/tube/site-server.ts:123, :127; src/lib/file-store.ts:11) | mode 0600 | site | Sponsorship float. |
 | **Endowment auditor key** | `key.json` in the auditor dir (src/cli/tube-auditor.ts:26-30); dir mode 0700 (:27) | mode 0600 | auditor | `threshold` leaked keys let an attacker take unclaimed host pay. |
 | Auditor held slots, ledger | auditor store file (src/tube/endowment.ts:456), ledger file (:519) | mode 0600 for the store; none set for the ledger | auditor | Slots are locked; leaking them gives no money. |
 | **Storage host endowment key and slots** | `endowment-key.json` (src/tube/storage.ts:100-105, mode 0600); slots in `contracts.json` (:94, :113, no mode set) | as stated | host | The key claims each period. |
-| Seeder keys and wallet | `seeders/seeder-N/identity.json`, `wallet.json` (src/cli/tube-demo.ts:261-265, mode 0600); `state.db` with a NUT-13 seed (src/tube/seeder.ts:171-177) | as stated | seeder | Earnings. |
+| Seeder keys and wallet | `seeders/seeder-N/identity.json`, `wallet.json.db` (src/cli/tube-demo.ts:261-265, mode 0600); `state.db` with a NUT-13 seed (src/tube/seeder.ts:171-177) | as stated | seeder | Earnings. |
 | **Multi-mint viewer purses** | one `ViewerWallet` per mint, each in its own store (src/lib/multi-mint.ts; src/web/tube/resilience.ts:37); pending melts are saved with the proofs (src/lib/viewer-wallet.ts:59-62, :87-90) | none | viewer | In-flight melts held aside. A browser wallet without NUT-13 cannot recover melt change after a crash (src/lib/viewer-wallet.ts:180-184; test/regtest.test.ts:108). |
 
 ---

@@ -20,7 +20,7 @@ Read [docs/CONCEPT.md](docs/CONCEPT.md) for the idea, [docs/FINDINGS.md](docs/FI
 ## Results so far
 
 - The full flow works with standard parts: HLS AES-128, Cashu NUT-24/18/11/12/14, ffmpeg.
-- **Mint fees and rate limits are the real obstacles to micropayments, not cryptography.** Paying online for each segment cost 2.67 sat per 1-sat key, and a creator on default mint settings could serve about one viewer.
+- **Mint fees and rate limits are the real obstacles to micropayments, not cryptography.** Paying online for each segment cost 2.67 sat per 1-sat key, and at a mint with default settings a creator could not serve even one viewer that way: a viewer needs some 900 swaps an hour, and a service that asks steadily gets 20 and is then shut out. Payment channels and locked payments are what makes it work.
 - **Prepaid locked proofs fix both:** 1.07 sat per key, 2 mint operations per clip instead of 30, and about 8 ms per segment.
 - **The key can be released atomically by the payment itself** (hash-locks): the viewer gets the key from the mint even if the creator goes silent.
 - **Payment channels take the mint off the per-key path:**
