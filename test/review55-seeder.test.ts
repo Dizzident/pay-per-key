@@ -70,11 +70,12 @@ test('review55 D1: one wanted note makes a seeder read an unbounded body from an
   try {
     // One note, 19 bits of work (weight 2, the default threshold): a second or two of one CPU core.
     const sha = randomBytes(32).toString('hex');
-    await s.pool.publish(wantEvent(sha, [`${src.url}/any/path/the/author/likes?x=`], newSk(), 19));
+    await s.pool.publish(wantEvent(sha, [`${src.url}/any/path/the/author/likes?x=`, `${src.url}/plain`], newSk(), 19));
     for (let i = 0; i < 60 && !(src.sent.closed || src.sent.bytes >= total); i++) await sleep(250);
     await sleep(1_000);
     assert.ok(src.seen.length > 0, 'precondition: the seeder fetched from the address the note named');
     console.log(`# the seeder asked: ${src.seen.join(', ')}`);
+    assert.ok(!src.seen.some((x) => x.includes('?')), 'an address with a query is not asked: whoever wrote the note would choose the whole request');
     const mib = (src.sent.bytes / 1048576).toFixed(0);
     assert.ok(src.sent.bytes <= 16 << 20, `a manifest is a few KB, yet the seeder took ${mib} MiB from a source an anonymous note named (all of it into memory: res.arrayBuffer(), no limit)`);
   } finally {
