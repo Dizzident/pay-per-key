@@ -26,7 +26,6 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
-import { createServer as netServer } from 'node:net';
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -52,15 +51,6 @@ const browserThere = await access(BROWSER).then(() => true, () => false);
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const listen = (s: Server) => new Promise<string>((r) => s.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${(s.address() as { port: number }).port}`)));
 const sum = (ps: Proof[]) => ps.reduce((t, p) => t + p.amount.toNumber(), 0);
-/** A port nothing listens on: a mint that is down. */
-const deadPort = () =>
-  new Promise<number>((r) => {
-    const s = netServer();
-    s.listen(0, '127.0.0.1', () => {
-      const port = (s.address() as { port: number }).port;
-      s.close(() => r(port));
-    });
-  });
 
 /** localStorage as a browser has it, for code that uses it in Node (one tab's view; tabs of one process share it). */
 class MemoryStorage {
@@ -86,16 +76,20 @@ class MemoryStorage {
 }
 
 describe('audit: final re-audit of integrate (needs the test mint)', { skip: !mintUp && `no mint at ${MINT}` }, () => {
-  it('L1: a key server whose start failed (its mint was down) does not keep the state db from the next start, once the mint is back', async () => {
+  it('L1: a key server whose start failed (its mint refused it) does not keep the state db from the next start', async () => {
     const root = await mkdtemp(join(tmpdir(), 'ppk-audit-final-lease-'));
     const stateFile = join(root, 'private', 'state.db');
     try {
-      // The creator's key server starts while its mint is unreachable (a restart during a mint outage): it fails.
-      const first = await startKeyServer({ outDir: root, mintUrl: `http://127.0.0.1:${await deadPort()}`, stateFile }).then(
+      // The creator's key server starts, and its mint refuses it: the start fails. (A mint that is away is waited for: test/mint-away.test.ts.)
+      const no = createServer((_, res) => void res.writeHead(400).end());
+      const refusing = await listen(no);
+      const first = await startKeyServer({ outDir: root, mintUrl: refusing, stateFile }).then(
         async (ks) => (await ks.close(), 'started'),
         (e: Error) => `failed: ${e.message.slice(0, 40)}`,
       );
-      assert.match(first, /^failed/, 'precondition: the start fails while the mint is down');
+      assert.match(first, /^failed/, 'precondition: the start fails');
+      no.closeAllConnections();
+      no.close();
       // The mint is back. The same process tries again, as src/cli/tube-demo.ts does every 5 seconds,
       // and again after the lease's 30 seconds would have run out had it not been renewed.
       const again = async () =>
