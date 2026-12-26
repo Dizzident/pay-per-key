@@ -226,6 +226,9 @@ const ORPHAN_AFTER = 86_400;
 const RETRY_FIRST_MS = 5_000;
 const RETRY_MAX_MS = 60_000;
 
+/** Another program has this wallet now (lib/file-store.ts, fileWallet): nothing more is written or paid from here. */
+export class WalletTaken extends Error {}
+
 /**
  * There was no room on the device to write a payment down before it went
  * to the mint (audit Q2): the mint was not asked, nothing was spent.
@@ -958,6 +961,7 @@ export class ViewerWallet {
       wrote = true;
       if (room) e.set(roomEntry(id), room);
     } catch (err) {
+      if (err instanceof WalletTaken) throw (release?.(), err);
       const free = `Free some room (closing other tabs of the site does not help; clearing other data of the site does). (${(err as Error).message})`;
       // A top-up's first claim: the invoice is paid already, so stopping here would protect nothing and forget the
       // quote. It goes on (round 8), and its record is kept (round 9, E3): in storage without its room if the record

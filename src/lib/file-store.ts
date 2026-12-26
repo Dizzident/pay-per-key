@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { StateDb } from './state-db.ts';
 import { writeWhole } from './write-whole.ts';
-import type { ProofStore } from './viewer-wallet.ts';
+import { WalletTaken, type ProofStore } from './viewer-wallet.ts';
 
 /** Node proof store: a JSON file readable only by its owner. */
 export const fileStore = (path: string): ProofStore => ({
@@ -32,7 +32,7 @@ export async function fileWallet(path: string): Promise<ProofStore & { close(): 
   const t = db.table<string>('wallet');
   let closed = false;
   const ours = () => {
-    if (!closed && !lease.held()) throw new Error(`another program has taken over the wallet ${path} while this one was paused`);
+    if (!closed && !lease.held()) throw new WalletTaken(`another program has taken over the wallet ${path} while this one was paused`);
   };
   return {
     ...fileStore(path),

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileWallet } from '../src/lib/file-store.ts';
 import { StateDb } from '../src/lib/state-db.ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
-import { Cleanup, noMint, sleep, until } from './reviewret-lib.ts';
+import { Cleanup, MINT, noMint, sleep, until } from './reviewret-lib.ts';
 import { dirFor, front, FROM_A_PROXY, type Answer } from './maxreview3-lib.ts';
 
 describe('a program’s wallet, after an answer of the mint was lost', { skip: noMint, timeout: 60_000 }, () => {
@@ -43,6 +43,8 @@ describe('a program that was paused so long that another took its wallet over', 
     const channels = paused.beside(join(dir, 'channels.json'));
     paused.entries!.set('x:1', 'before');
     await channels.save('["before"]');
+    const w = await ViewerWallet.open(MINT, { store: paused });
+    await w.topUp(64);
     // What another finds after 30 s: a lease that was not renewed.
     const db = new StateDb(`${path}.db`);
     const row = db.table<{ renewed: number }>('lease');
@@ -53,6 +55,7 @@ describe('a program that was paused so long that another took its wallet over', 
     other.entries!.set('x:1', 'after');
     await other.beside(join(dir, 'channels.json')).save('["after"]');
     // It goes on.
+    await assert.rejects(w.pay(3), /taken over/, 'it says why, not that the disk is full');
     await assert.rejects(async () => channels.save('["before"]'), /taken over/);
     assert.throws(() => paused.entries!.set('x:1', 'before'), /taken over/);
     assert.throws(() => paused.entries!.together!(() => paused.entries!.remove('x:1')), /taken over/);
