@@ -12,11 +12,17 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const REPO = resolve(import.meta.dirname, '..');
 const TSX = join(REPO, 'node_modules', '.bin', 'tsx');
+/** How `npm run tube:live` starts the program (package.json), with tsx found from anywhere. */
+const LAUNCH = (JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')) as { scripts: Record<string, string> }).scripts['tube:live']!
+  .replace(/ src\/cli\/.*/, '')
+  .replace(/^tsx$/, TSX)
+  .replace(/--import tsx$/, `--import ${join(REPO, 'node_modules/tsx/dist/loader.mjs')}`);
 const python = spawnSync('python3', ['-c', 'import pty'], { stdio: 'ignore' }).status === 0;
 const ffmpeg = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0;
 
@@ -33,6 +39,8 @@ endOnSignals(async () => { await live.stop(); await new Promise((r) => setTimeou
 // ----
 await live.firstSegment;
 console.log('READY');
+// BUSY: the process is at work for a quarter of a second at a time, as on a loaded computer.
+if (process.env.BUSY) setInterval(() => { const t = Date.now(); while (Date.now() - t < 250); }, 300);
 await live.done;
 await new Promise((r) => setTimeout(r, 2500));
 console.log('ENDED');
@@ -91,7 +99,7 @@ except ChildProcessError: pass
 sys.stdout.write(out.decode(errors='replace'))
 `;
 
-async function run(action: 'ctrl-c' | 'ctrl-c-then-close') {
+async function run(action: 'ctrl-c' | 'ctrl-c-then-close', busy = false) {
   const dir = await mkdtemp(join(tmpdir(), 'ppk-review3-sig-'));
   try {
     const root = join(dir, 'out');
@@ -100,8 +108,8 @@ async function run(action: 'ctrl-c' | 'ctrl-c-then-close') {
     await mkdir(tmp);
     await writeFile(join(dir, 'child.mts'), CHILD);
     await writeFile(join(dir, 'driver.py'), DRIVER);
-    await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'sig', private: true, type: 'module', scripts: { live: `${TSX} child.mts ${root}` } }));
-    const r = spawnSync('python3', ['-I', join(dir, 'driver.py'), action, dir, 'npm', 'run', 'live'], { env: { ...process.env, TMPDIR: tmp }, encoding: 'utf8', timeout: 90_000 });
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'sig', private: true, type: 'module', scripts: { live: `${LAUNCH} child.mts ${root}` } }));
+    const r = spawnSync('python3', ['-I', join(dir, 'driver.py'), action, dir, 'npm', 'run', 'live'], { env: { ...process.env, TMPDIR: tmp, ...(busy ? { BUSY: '1' } : {}) }, encoding: 'utf8', timeout: 90_000 });
     const ids = await readdir(join(root, 'public')).catch(() => [] as string[]);
     const window = ids[0] ? JSON.parse(await readFile(join(root, 'public', ids[0], 'live.json'), 'utf8')) : undefined;
     const announced = await readFile(join(root, 'announced-ended'), 'utf8').then(() => true, () => false);
@@ -121,4 +129,12 @@ test('Ctrl-C, then the window closed 1.2 s later: the stream still ends, announc
   const r = await run('ctrl-c-then-close');
   assert.ok(r.entries > 0, `the stream started: ${r.out.slice(-400)}`);
   assert.ok(r.end && r.announced, `the hangup after Ctrl-C quit at once: end record ${r.end ? 'written' : 'missing'}, ended announcement ${r.announced ? 'sent' : 'never sent'}`);
+});
+
+// The tsx command kills its program 60 ms after a Ctrl-C it has not acknowledged: a stream that was busy at that
+// moment got no end record (2026-12-25). So package.json starts the programs with node itself.
+test('Ctrl-C while the process is busy: the stream still ends with its end record', { skip: !python || !ffmpeg, timeout: 120_000 }, async () => {
+  const r = await run('ctrl-c', true);
+  assert.ok(r.end, `no end record (${r.entries} entries shown): ${r.out.slice(-400)}`);
+  assert.ok(r.announced, 'the ended announcement went out');
 });

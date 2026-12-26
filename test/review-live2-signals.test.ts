@@ -19,11 +19,17 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const REPO = resolve(import.meta.dirname, '..');
 const TSX = join(REPO, 'node_modules', '.bin', 'tsx');
+/** How `npm run tube:live` starts the program (package.json), with tsx found from anywhere. */
+const LAUNCH = (JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')) as { scripts: Record<string, string> }).scripts['tube:live']!
+  .replace(/ src\/cli\/.*/, '')
+  .replace(/^tsx$/, TSX)
+  .replace(/--import tsx$/, `--import ${join(REPO, 'node_modules/tsx/dist/loader.mjs')}`);
 const python = spawnSync('python3', ['-c', 'import pty'], { stdio: 'ignore' }).status === 0;
 const ffmpeg = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0;
 
@@ -95,7 +101,7 @@ async function run(action: 'ctrl-c' | 'hangup') {
     await mkdir(tmp);
     await writeFile(join(dir, 'child.mts'), CHILD);
     await writeFile(join(dir, 'driver.py'), DRIVER);
-    await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'sig', private: true, type: 'module', scripts: { live: `${TSX} child.mts ${root}` } }));
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'sig', private: true, type: 'module', scripts: { live: `${LAUNCH} child.mts ${root}` } }));
     const r = spawnSync('python3', ['-I', join(dir, 'driver.py'), action, dir, 'npm', 'run', 'live'], { env: { ...process.env, TMPDIR: tmp }, encoding: 'utf8', timeout: 90_000 });
     const ids = await readdir(join(root, 'public')).catch(() => [] as string[]);
     const window = ids[0] ? JSON.parse(await readFile(join(root, 'public', ids[0], 'live.json'), 'utf8')) : undefined;
