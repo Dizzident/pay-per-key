@@ -35,6 +35,7 @@
  *   PUT  /auditor/endowment   a creator hands over { record, box } (box: slots sealed to this auditor)
  *   POST /auditor/review      a redirect proposal: 200 { signature } or 409 { refused }
  */
+import { newKeysets, withKeysFor } from '../lib/keysets.ts';
 import { jsonAtMost, said } from '../lib/read-limit.ts';
 import { readBody } from '../lib/channel-receiver.ts';
 import { writeWhole } from '../lib/write-whole.ts';
@@ -224,7 +225,12 @@ export class EndowmentAuditor implements Cosigner {
     for (const p of record.placements) if (!(await this.fine(p.url))) return `no address of a storage host: ${p.url}`;
     // Is there any money? Signed by the mint, and not all of it spent (else whoever sends records has this auditor work for nothing).
     const proofs = slots.flatMap((s) => s.proofs);
-    const { invalid } = await verifyMintSignatures(proofs, (id) => this.o.wallet.getKeyset(id), { require: true });
+    try {
+      this.o.wallet.getFeesForProofs(proofs);
+    } catch {
+      await newKeysets(this.o.wallet);
+    }
+    const { invalid } = await withKeysFor(this.o.wallet, proofs).then(() => verifyMintSignatures(proofs, (id) => this.o.wallet.getKeyset(id), { require: true }));
     if (invalid.length || !proofs.length) return 'missing or invalid DLEQ (not signed by the mint)';
     const left = (await this.o.wallet.checkProofsStates(proofs)).filter((s) => s.state === 'UNSPENT').length;
     if (!left) return 'these payments are all spent';

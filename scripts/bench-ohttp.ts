@@ -172,7 +172,7 @@ if (!isMainThread) {
     });
   });
   const relayUrl = `http://127.0.0.1:${relayPort}`;
-  const relayProc = spawn(process.execPath, [...process.execArgv, fileURLToPath(new URL('../src/cli/ohttp-relay.ts', import.meta.url)), '--port', String(relayPort), '--hop-delay-ms', a.hop!], { stdio: 'ignore' });
+  const relayProc = spawn(process.execPath, [...process.execArgv, fileURLToPath(new URL('../src/cli/ohttp-relay.ts', import.meta.url)), '--open-stats', '--port', String(relayPort), '--hop-delay-ms', a.hop!], { stdio: 'ignore' });
   process.on('exit', () => relayProc.kill());
   for (let i = 0; i < 100 && !(await fetch(`${relayUrl}/stats`).then((r) => r.ok, () => false)); i++) await new Promise((r) => setTimeout(r, 100));
   if (relayProc.exitCode !== null) throw new Error('the relay did not start');

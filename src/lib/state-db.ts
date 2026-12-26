@@ -18,7 +18,7 @@
  * (scripts/bench-keyserver.ts, docs/PERFORMANCE.md): a flush per key cost
  * 0.85 ms; grouped, the flush stops mattering.
  */
-import { MintOperationError } from '@cashu/cashu-ts';
+import { refusedByMint } from './keysets.ts';
 import { chmodSync, closeSync, existsSync, openSync } from 'node:fs';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
@@ -418,7 +418,7 @@ export function deterministicWallet(db: StateDb) {
      * are on record and `recover` asks again (review 55, M4).
      */
     async afterFailure(wallet: Wallet, at: Record<string, number>, e: unknown): Promise<Proof[]> {
-      if (e instanceof MintOperationError) return [];
+      if (refusedByMint(e)) return [];
       const holes = next.all().filter(([k, n]) => n > (at[k] ?? 0)).map(([keysetId, n]) => ({ keysetId, start: at[keysetId] ?? 0, count: n - (at[keysetId] ?? 0), at: Date.now() }));
       const key = (h: (typeof holes)[number]) => `${h.keysetId}:${h.start}`;
       db.atomic(() => holes.forEach((h) => lost.put(key(h), h)));
@@ -481,6 +481,15 @@ export function deterministicWallet(db: StateDb) {
             if (n <= from) continue;
             lost.put(`${keysetId}:${from}`, { keysetId, start: from, count: n - from, at: Date.now() });
             saved.put(keysetId, n);
+          }
+          // (Ranges that touch are asked for together.)
+          let last: { keysetId: string; start: number; count: number; at: number } | undefined;
+          for (const [, h] of lost.all().sort(([, a], [, b]) => (a.keysetId < b.keysetId ? -1 : a.keysetId > b.keysetId ? 1 : a.start - b.start))) {
+            if (last && last.keysetId === h.keysetId && h.start <= last.start + last.count && last.count < 400) {
+              lost.delete(`${h.keysetId}:${h.start}`);
+              last = { ...last, count: Math.max(last.count, h.start + h.count - last.start), at: Math.max(last.at, h.at) };
+              lost.put(`${last.keysetId}:${last.start}`, last);
+            } else last = h;
           }
         });
         return this.askAgain(wallet, have, true);

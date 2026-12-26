@@ -1,3 +1,4 @@
+import { tokenProofs } from './keysets.ts';
 import { signBlinded, ticketSecret } from './tickets.ts';
 import { AUTH_WINDOW, authHeader, httpAuth } from './http-auth.ts';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -703,7 +704,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
         }
         const unlockedRequest = new PaymentRequest(undefined, request.id, seg.price, unit, [at.url], undefined, true);
         try {
-          const decoded = at.wallet.decodeToken(token);
+          const decoded = { proofs: await tokenProofs(at.wallet, token) };
           const allLocked = decoded.proofs.length > 0 && decoded.proofs.every((p) => p.secret.startsWith('["P2PK"'));
           if (opts.locked && lockedPubkey && allLocked) {
             // Offline path: no mint call now; the proof is only spendable by us.
@@ -729,7 +730,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
             }
             // Online path: redeeming now is what makes the payment final and makes
             // a replayed or double-spent token fail.
-            const amount = await at.redeem(decoded);
+            const amount = await at.redeem(token);
             stats.keysSold++;
             log(`sold key ${m[1]!.slice(0, 8)}…/${index} for ${amount} ${unit}${at.primary ? '' : ` at ${at.url}`}`);
             afterIncome();

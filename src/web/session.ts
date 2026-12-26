@@ -1099,7 +1099,8 @@ export class KeySession {
           note(false, `${res.status} ${res.headers.get('X-Reason') ?? ''}`.trim(), res.status === 503);
           if (res.status === 503 || res.status === 404) busy = true;
           // The creator paid it for just this. Three times in a row, and its tickets are better asked for at another.
-          const row = res.status === 503 ? (this.busyRow.get(seeder) ?? 0) + 1 : 0;
+          // ("Not here" counts the same: it was to hold all of it. Of a stream, its newest segment may be a moment away: half.)
+          const row = (this.busyRow.get(seeder) ?? 0) + (res.status === 404 && this.opts.live ? 0.5 : 1);
           this.busyRow.set(seeder, row);
           if (row >= 3) this.badSeeders.add(seeder);
           if (res.status !== 400) mine.push(t); // not taken

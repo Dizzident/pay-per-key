@@ -6,10 +6,9 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import dns from 'node:dns/promises';
+import { names } from '../src/tube/address.ts';
 import { existsSync } from 'node:fs';
 import { copyFile, mkdir, writeFile } from 'node:fs/promises';
-import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { bls12_381 as bls } from '@noble/curves/bls12-381.js';
 import { startKeyServer } from '../src/lib/keyserver.ts';
@@ -399,15 +398,14 @@ describe('the agent’s rounds', { skip: noMint, timeout: 300_000 }, () => {
     const url = 'wss://relay.example';
     const pool = { urls: [url], query: (...a: Parameters<RelayPool['query']>) => c.pool.query(...a), publish: async (...a: Parameters<RelayPool['publish']>) => new Map([[url, [...(await c.pool.publish(...a)).values()][0]!]]) } as unknown as RelayPool;
     // The name server of slow.example takes the question and does not answer: the system gives up after 10 seconds or so. Here: 200 ms.
-    const real = dns.lookup;
+    const real = names.lookup;
     const asked: string[] = [];
-    dns.lookup = (async (host: string) => {
+    names.lookup = (async (host: string) => {
       asked.push(host);
       await sleep(200);
       throw Object.assign(new Error('timed out'), { code: 'EAI_AGAIN' });
-    }) as unknown as typeof dns.lookup;
-    syncBuiltinESMExports();
-    clean.add(() => ((dns.lookup = real), syncBuiltinESMExports()));
+    });
+    clean.add(() => void (names.lookup = real));
     for (let i = 0; i < 40; i++) await c.pool.publish(offer(newSk(), c.video, `http://s${i}.slow.example`));
     const agent = await c.agent({}, { relays: pool });
     const ms: number[] = [];

@@ -10,7 +10,7 @@
  *                                       what clients check their pinned keys
  *                                       against (key consistency), never a key
  *                                       they use on trust
- *   GET  /stats                         totals: requests, bytes, CPU
+ *   GET  /stats                         that it is up; with `openStats`, totals: requests, bytes, CPU
  *
  * It must be run by someone other than the gateways' operators: a relay that
  * is also the gateway sees the address and the request together.
@@ -41,6 +41,8 @@ export interface RelayOptions {
   host?: string;
   /** Gateways it will forward to (default: any http(s) URL whose path is GATEWAY_PATH). */
   allowGateway?: (url: URL) => boolean;
+  /** Show everyone the exact counts in /stats (a benchmark, a test): read often, they say when somebody uses this relay. */
+  openStats?: boolean;
   /** How long a gateway's key configuration is cached (default 10 minutes). */
   keysTtlMs?: number;
   /** The local address to connect to gateways from (a relay run beside a search node: the node's own, so gateways can tell which relay brought a request). */
@@ -113,7 +115,7 @@ export async function startOhttpRelay(o: RelayOptions = {}): Promise<{ server: S
     try {
       const url = new URL(req.url ?? '/', 'http://x');
       if (req.method === 'OPTIONS') return void res.writeHead(204, CORS).end();
-      if (url.pathname === '/stats') return void res.writeHead(200, { ...CORS, 'Content-Type': 'application/json' }).end(JSON.stringify(stats()));
+      if (url.pathname === '/stats') return void res.writeHead(200, { ...CORS, 'Content-Type': 'application/json' }).end(JSON.stringify(o.openStats ? stats() : { ok: true }));
       const gateway = allowed(url.searchParams.get('gateway'));
       if (url.pathname === '/keys' && req.method === 'GET') {
         if (!gateway) return fail(400, 'not a gateway this relay serves');

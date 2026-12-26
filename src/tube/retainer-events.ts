@@ -30,10 +30,14 @@ export interface Receipt {
   until: number;
 }
 export const receiptEvent = (r: Receipt, sk: string) => sign({ kind: KIND.capacityReceipt, content: JSON.stringify(r), tags: [['p', r.creator], ['x', r.manifestSha256]] }, sk);
+/** The fields of a receipt, and no others: each creator's list carries it to every viewer, so it must not be of any size. */
+const RECEIPT = ['id', 'contentId', 'manifestSha256', 'creator', 'segments', 'price', 'unit', 'until'];
 export function parseReceipt(ev: NostrEvent): (Receipt & { seller: string }) | undefined {
   try {
     if (ev.kind !== KIND.capacityReceipt || !verifyEvent(ev)) return undefined;
+    if (JSON.stringify(ev).length > 2048) return undefined;
     const r = JSON.parse(ev.content) as Receipt;
+    if (Object.keys(r).some((k) => !RECEIPT.includes(k)) || [r.id, r.contentId, r.manifestSha256, r.creator, r.unit].some((x) => typeof x !== 'string')) return undefined;
     if (!HEX64.test(r.manifestSha256) || !HEX64.test(r.creator) || !count(r.segments) || !(r.price >= 0) || !count(r.until)) return undefined;
     return { ...r, seller: ev.pubkey };
   } catch {

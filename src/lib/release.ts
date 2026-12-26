@@ -19,6 +19,7 @@
  *
  * Isomorphic: used by the agent (Node) and the player (browser).
  */
+import { withKeysFor } from './keysets.ts';
 import { textAtMost } from './read-limit.ts';
 import { split, combine } from 'shamir-secret-sharing';
 import { P2PKBuilder, getEncodedToken, verifyMintSignatures, type Proof, type Wallet } from '@cashu/cashu-ts';
@@ -210,6 +211,7 @@ export async function checkSharePayment(
   const sum = (ps: Proof[]) => ps.reduce((s, p) => s + p.amount.toNumber(), 0);
   if (sum(creatorPart) < o.terms.sharePrice) return { ok: false, reason: `the creator's part must be ${o.terms.sharePrice} ${o.terms.unit}, locked to the creator and this agent` };
   if (sum(fee) < o.fee) return { ok: false, reason: `this agent's fee is ${o.fee} ${o.terms.unit}` };
+  await withKeysFor(wallet, proofs);
   const { invalid } = await verifyMintSignatures(proofs, (id) => wallet.getKeyset(id), { require: true });
   if (invalid.length) return { ok: false, reason: 'missing or invalid DLEQ (not signed by the mint)' };
   // Again, now that nothing is waited for before it is on record: the same proof may have been shown meanwhile.

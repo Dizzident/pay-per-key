@@ -27,6 +27,7 @@
  * manifest; the node cannot add, drop or change an entry or a document
  * unnoticed, only refuse.
  */
+import { tokenProofs } from '../../lib/keysets.ts';
 import { said } from '../../lib/read-limit.ts';
 import { writeWhole } from '../../lib/write-whole.ts';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
@@ -324,11 +325,11 @@ export async function startSearchNode(o: SearchNodeOptions) {
    * fee for taking it in), at our mint and unit, redeemed at the mint before
    * anything is answered, so a token already spent is refused.
    */
-  /** Whether a token decodes, as takePayment decodes it (nothing asked of the mint). */
-  function decodes(token: string): boolean {
+  /** Whether a token decodes, as takePayment decodes it (the mint is asked for its keysets at most). */
+  async function decodes(token: string): Promise<boolean> {
     try {
       getTokenMetadata(token);
-      purse.wallet.decodeToken(token);
+      await tokenProofs(purse.wallet, token);
       return true;
     } catch {
       return false;
@@ -347,7 +348,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
     try {
       const meta = getTokenMetadata(token);
       if (meta.mint.replace(/\/+$/, '') !== o.mintUrl.replace(/\/+$/, '') || meta.unit !== unit) return (stats.refused++, [400, 'token from another mint or unit']);
-      proofs = purse.wallet.decodeToken(token).proofs;
+      proofs = await tokenProofs(purse.wallet, token);
     } catch {
       stats.refused++;
       return [400, 'malformed token'];
@@ -463,7 +464,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
       const token = req.headers['x-cashu'];
       if (o.prices.lookup > 0) {
         if (typeof token !== 'string' || !token) return send(...(await takePayment(req, o.prices.lookup))!);
-        if (!decodes(token)) {
+        if (!(await decodes(token))) {
           stats.refused++;
           return send(400, 'malformed token');
         }

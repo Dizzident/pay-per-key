@@ -1,3 +1,4 @@
+import { newKeysets } from './keysets.ts';
 import { jsonAtMost, said } from './read-limit.ts';
 import type { IncomingMessage } from 'node:http';
 import { deserializeProofs, serializeProofs, type Proof, type Wallet } from '@cashu/cashu-ts';
@@ -824,6 +825,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
   async function route(req: IncomingMessage, path: string, send: (s: number, b: string, h?: Record<string, string>) => void | Promise<void>): Promise<boolean> {
     const json = { 'Content-Type': 'application/json' };
     if (path === '/channel/info' && req.method === 'GET') {
+      void newKeysets(o.wallet, 600_000); // (a mint changes its keysets now and then)
       // (Never cached: its `now` is the payer's setup time.)
       return await send(200, JSON.stringify(offer()), { ...json, 'Cache-Control': 'no-store' }), true;
     }

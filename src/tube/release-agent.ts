@@ -11,12 +11,13 @@
  *   GET  /release/<author>/<contentId>/share/<i>        402 with the price; with X-Cashu: the share (hex)
  *   GET  /release/owed/<creatorPubkey>                  the creator's co-signed proofs, until they are spent or expire
  */
+import { tokenProofs } from '../lib/keysets.ts';
 import { authHeader, httpAuth } from '../lib/http-auth.ts';
 import { readBody } from '../lib/channel-receiver.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { MintOperationError, Wallet, deserializeProofs, getDecodedToken, serializeProofs, signP2PKProof, type Proof } from '@cashu/cashu-ts';
+import { MintOperationError, Wallet, deserializeProofs, getTokenMetadata, serializeProofs, signP2PKProof, type Proof } from '@cashu/cashu-ts';
 import { verifyEvent, type Event as NostrEvent } from 'nostr-tools/pure';
 import { StateDb, deterministicWallet } from '../lib/state-db.ts';
 import { InFlight, endConnections } from '../lib/in-flight.ts';
@@ -213,9 +214,9 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
     if (typeof token !== 'string') return json(402, { error: 'payment required', ...price }, { 'X-PPK-Release': JSON.stringify(price) });
     let proofs: Proof[];
     try {
-      const d = getDecodedToken(token, (await wallet.keyChain.getKeysets()).map((k) => k.id));
+      const d = getTokenMetadata(token);
       if (d.mint.replace(/\/$/, '') !== o.mintUrl.replace(/\/$/, '') || (d.unit ?? 'sat') !== unit) return send(400, 'token from another mint or unit');
-      proofs = d.proofs;
+      proofs = await tokenProofs(wallet, token);
     } catch {
       stats.rejected++;
       return send(400, 'malformed token');

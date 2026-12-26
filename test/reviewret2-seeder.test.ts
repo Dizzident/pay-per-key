@@ -7,8 +7,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import dns from 'node:dns/promises';
-import { syncBuiltinESMExports } from 'node:module';
+import { names } from '../src/tube/address.ts';
 import { getEncodedToken } from '@cashu/cashu-ts';
 import { canonicalJson } from '../src/lib/canonical.ts';
 import { generateCreatorKeys, signEd25519 } from '../src/lib/crypto.ts';
@@ -215,11 +214,10 @@ describe('an order that is refused', { timeout: 60_000 }, () => {
     const at = await listen((req, res) => capacity.route(req, '/capacity', new URLSearchParams(), (status, body) => void res.writeHead(status).end(body)));
     clean.add(at.close);
     // The buyer's own name server is in no hurry. (Here 200 ms a name; a system waits 5 to 30 s.)
-    const real = dns.lookup;
+    const real = names.lookup;
     const asked: string[] = [];
-    dns.lookup = (async (name: string) => (asked.push(name), await sleep(200), [{ address: '8.8.8.8', family: 4 }])) as unknown as typeof dns.lookup;
-    syncBuiltinESMExports();
-    clean.add(() => ((dns.lookup = real), syncBuiltinESMExports()));
+    names.lookup = (async (name: string) => (asked.push(name), await sleep(200), ['8.8.8.8']));
+    clean.add(() => void (names.lookup = real));
     const body = JSON.stringify({ id: randomBytes(16).toString('hex'), seller: pubkeyOf(sk), contentId: 'aa'.repeat(16), manifestSha256: 'cd'.repeat(32), sources: Array.from({ length: 8 }, (_, i) => `https://m${i}.slow.example`), ticketKey: 'ab'.repeat(96), segments: 1, price: 0, until: now() + 86_400, token: 'none' });
     const t0 = performance.now();
     const res = await fetch(at.url, { method: 'POST', headers: { Authorization: authHeader('POST', 'https://seeder.example/capacity', newSk(), [['payload', sha(body)]]) }, body });

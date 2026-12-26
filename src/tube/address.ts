@@ -8,7 +8,7 @@
  * gets through. Behind a firewall that matters to you, keep such services
  * closed to this machine.)
  */
-import { lookup } from 'node:dns/promises';
+import { Resolver } from 'node:dns/promises';
 import { BlockList, isIP } from 'node:net';
 
 const inside = new BlockList();
@@ -39,42 +39,65 @@ export function plainAddress(url: string): boolean {
   }
 }
 
-/** Longest wait for a name, and how long one that nobody answered for is left alone. */
+/** Longest wait for a name; how long an answer is good for, and how long a name with none is left alone. */
 const NAME_MS = 3_000;
-const NAME_REST_MS = 600_000;
-/** Look-ups at once: the system does them on a few threads that file reads need too, and one cannot be called off. */
-const AT_ONCE = 2;
-const dead = new Map<string, number>(); // name -> until
-const asking = new Set<Promise<unknown>>();
+const GOOD_MS = 300_000;
+const NONE_MS = 600_000;
+const SILENT_MS = 60_000;
+/** Look-ups at once. One known already is not looked up, so names that nobody answers for hold up new ones only. */
+const AT_ONCE = 64;
+const known = new Map<string, { ips?: string[]; until: number }>(); // (no `ips`: nobody answered)
+const asking = new Map<string, Promise<string[] | undefined>>();
 
-/** The addresses of a name; none if there is no answer in time. */
-async function addresses(host: string): Promise<string[]> {
-  if ((dead.get(host) ?? 0) > Date.now()) return [];
+/**
+ * Asks the name servers itself: the system's own look-ups share a few threads
+ * with file reads, and cannot be called off. None: there is no such name;
+ * undefined: no answer. (An object, so that tests can put another in its place.)
+ */
+export const names = {
+  async lookup(host: string): Promise<string[] | undefined> {
+    const r = new Resolver({ timeout: NAME_MS / 2, tries: 2 });
+    const none = (e: { code?: string }) => {
+      if (e.code === 'ENOTFOUND' || e.code === 'ENODATA') return [] as string[];
+      throw e;
+    };
+    const got = await Promise.allSettled([r.resolve4(host).catch(none), r.resolve6(host).catch(none)]);
+    const ips = got.flatMap((x) => (x.status === 'fulfilled' ? x.value : []));
+    return ips.length || got.every((x) => x.status === 'fulfilled') ? ips : undefined;
+  },
+};
+
+/** The addresses of a name; undefined if there is no answer in time. */
+async function addresses(host: string): Promise<string[] | undefined> {
+  const had = known.get(host);
+  if (had && had.until > Date.now()) return had.ips;
   const end = Date.now() + NAME_MS;
   const patience = () => new Promise<undefined>((r) => setTimeout(r, Math.max(0, end - Date.now()), undefined).unref());
-  while (asking.size >= AT_ONCE) {
-    await Promise.race([...asking, patience()]);
-    if (Date.now() >= end) return []; // (never asked: it may be a good one)
+  while (!asking.has(host) && asking.size >= AT_ONCE) {
+    await Promise.race([...asking.values(), patience()]);
+    if (Date.now() >= end) return undefined; // (never asked: it may be a good one)
   }
-  const ask = lookup(host, { all: true }).then((a) => a.map((x) => x.address), () => [] as string[]);
-  asking.add(ask);
-  void ask.finally(() => asking.delete(ask));
-  const got = (await Promise.race([ask, patience()])) ?? [];
-  dead.delete(host);
-  if (!got.length) {
-    if (dead.size >= 10_000) dead.delete(dead.keys().next().value!);
-    dead.set(host, Date.now() + NAME_REST_MS);
+  let ask = asking.get(host);
+  if (!ask) {
+    ask = names.lookup(host).catch(() => undefined);
+    asking.set(host, ask);
+    void Promise.race([ask, patience()]).finally(() => asking.delete(host));
   }
-  return got;
+  const ips = await Promise.race([ask, patience()]);
+  known.delete(host);
+  if (known.size >= 10_000) known.delete(known.keys().next().value!);
+  known.set(host, { ips, until: Date.now() + (ips?.length ? GOOD_MS : ips ? NONE_MS : SILENT_MS) });
+  return ips;
 }
 
-/** May this program send requests there? `local`: this is a test network on one machine, where all addresses are private. */
-export async function mayAsk(url: string, local: boolean): Promise<boolean> {
-  if (!plainAddress(url)) return false;
-  if (local) return true;
-  if (saysPrivate(url)) return false;
+/** May this program send requests there? 'unknown': its name got no answer just now. `local`: this is a test network on one machine, where all addresses are private. */
+export async function askable(url: string, local: boolean): Promise<'yes' | 'no' | 'unknown'> {
+  if (!plainAddress(url)) return 'no';
+  if (local) return 'yes';
+  if (saysPrivate(url)) return 'no';
   const host = new URL(url).hostname.replace(/^\[|\]$/g, '');
-  if (isIP(host)) return true;
+  if (isIP(host)) return 'yes';
   const ips = await addresses(host);
-  return ips.length > 0 && !ips.some(isInside);
+  return !ips ? 'unknown' : ips.length > 0 && !ips.some(isInside) ? 'yes' : 'no';
 }
+export const mayAsk = async (url: string, local: boolean): Promise<boolean> => (await askable(url, local)) === 'yes';

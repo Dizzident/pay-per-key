@@ -201,7 +201,7 @@ describe('token-paid seeders (needs the test mint)', { skip: !up && `no mint at 
     assert.deepEqual(both.map((r) => r.status).sort(), [200, 400], `statuses: ${both.map((r) => r.status)}`);
     for (const r of both) await r.arrayBuffer();
     // A replay of a token already redeemed.
-    const r5 = await pay(segUrl(1), good);
+    const r5 = await pay(segUrl(2), good);
     assert.equal(r5.status, 400);
     assert.match(await r5.text(), /rejected/);
     assert.equal(seeder.stats.segmentsSold - sold, 1, 'one sale in all');

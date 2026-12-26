@@ -10,7 +10,7 @@ import { readBody } from '../lib/channel-receiver.ts';
 import { httpAuth } from '../lib/http-auth.ts';
 import type { StateDb } from '../lib/state-db.ts';
 import { checkTicket, parseTicket, ticketKeyId, type Ticket } from '../lib/tickets.ts';
-import { mayAsk, plainAddress, saysPrivate } from './address.ts';
+import { askable, plainAddress, saysPrivate } from './address.ts';
 import { pubkeyOf, type NostrEvent } from './nostr.ts';
 import { receiptEvent, type Receipt } from './retainer-events.ts';
 
@@ -58,6 +58,8 @@ const PAGE = 2000;
 /** Longest a seeder promises to hold a video for one payment. */
 const MAX_DAYS = 90;
 const DAY = 86_400;
+/** Longest wait of an order for those before it. */
+const WAIT_MS = 20_000;
 type Answer = { status: number; body: string; headers?: Record<string, string> };
 /** Money on its way in: for which order (a hash of its token and amount), and where each try to take it began. */
 interface Taking {
@@ -100,6 +102,8 @@ export function startCapacity(o: {
   const held = new Map<string, Map<string, Holding>>();
   /** Orders whose money is being taken: their place is theirs already. */
   const paying = new Set<{ manifest: string; segments: number }>();
+  /** Orders that find room only if some of those are not paid after all: they wait, first come, first served. */
+  const waiting: (() => void)[] = [];
   const put = (manifest: string, creator: string, h: Holding) => {
     if (!held.has(manifest)) held.set(manifest, new Map());
     held.get(manifest)!.set(creator, h);
@@ -116,9 +120,18 @@ export function startCapacity(o: {
   const owed = () => {
     let n = 0;
     for (const m of held.values()) for (const h of m.values()) if (live(h)) n += h.left;
-    for (const x of paying) n += x.segments;
     return n;
   };
+  /** What is shown of the room left, in large steps: it changes with each segment served, and read often, would say when. */
+  const step = Math.max(1, Math.floor(o.maxOwed / 50));
+  const roomShown = () => Math.floor(Math.max(0, o.maxOwed - owed()) / step) * step;
+  /** Why there is no place for this order now, if so; `all`: counting those that are being paid. */
+  function noPlace(manifest: string, segments: number, all: boolean): string | undefined {
+    const others = all ? [...paying] : [];
+    if (owed() + others.reduce((n, x) => n + x.segments, 0) + segments > o.maxOwed) return `room for about ${roomShown()} more segments only`;
+    const places = new Set([...videos().map((v) => v.manifest), ...others.map((p) => p.manifest)]);
+    return places.has(manifest) ? undefined : o.room?.(manifest, places);
+  }
   const served = (manifest: string, key: string) => counts.get(`${manifest}:${key}`) ?? 0;
 
   /**
@@ -173,29 +186,44 @@ export function startCapacity(o: {
     if (x.until < nowSec() + 60 || days > MAX_DAYS) return no(400, `until: at most ${MAX_DAYS} days ahead`);
     // (Holding a video costs something too: a segment or two would otherwise keep a place for three months.)
     if (x.segments * x.price < Math.ceil(days)) return no(400, `at least 1 ${o.unit} for each day`);
-    if (owed() + x.segments > o.maxOwed) return no(409, `room for ${Math.max(0, o.maxOwed - owed())} more segments only`);
-    const places = new Set([...videos().map((v) => v.manifest), ...[...paying].map((p) => p.manifest)]);
-    const full = places.has(x.manifestSha256) ? undefined : o.room?.(x.manifestSha256, places);
-    if (full) return no(409, full);
     const other = held.get(x.manifestSha256)?.get(creator);
     if (live(other) && other.ticketKey !== x.ticketKey) return no(409, 'you hold capacity here under another ticket key');
+    const full = noPlace(x.manifestSha256, x.segments, false);
+    if (full) return no(409, full);
+    // Its sources are looked up before a place is set aside. Those that may not be asked are left out: a mirror may be gone.
+    const local = saysPrivate(o.url());
+    const may = await Promise.all(x.sources.map((s) => askable(s, local)));
+    const sources = x.sources.filter((_, i) => may[i] === 'yes');
+    if (x.sources.length && !sources.length) return may.includes('unknown') ? no(503, 'no answer for the names of its sources: send it again') : no(400, 'no source this seeder will ask');
+    // Anyone can send an order with money that is none: one that needs the place of those being looked at waits for them.
+    const end = Date.now() + WAIT_MS;
+    for (let first = true; noPlace(x.manifestSha256, x.segments, true); first = false) {
+      const no409 = noPlace(x.manifestSha256, x.segments, false);
+      if (no409) return waiting.shift()?.(), no(409, no409);
+      if (Date.now() >= end) return no(503, 'others are being paid: send it again');
+      await new Promise<void>((r) => {
+        const go = () => (clearTimeout(t), r());
+        const t = setTimeout(() => (waiting.splice(waiting.indexOf(go), 1), r()), end - Date.now());
+        if (first) waiting.push(go);
+        else waiting.unshift(go);
+      });
+    }
     const place = { manifest: x.manifestSha256, segments: x.segments };
     paying.add(place);
+    waiting.shift()?.(); // (there may be room for the next one too)
     try {
-      // (Names are looked up last: an order that is refused for anything else costs none.)
-      const local = saysPrivate(o.url());
-      if ((await Promise.all(x.sources.map((s) => mayAsk(s, local)))).includes(false)) return no(400, 'a source this seeder will not ask');
       const bad = await takeOnce(at, x.token, x.segments * x.price);
       if (bad) return bad;
     } finally {
       paying.delete(place);
+      waiting.shift()?.();
     }
     const receipt: Receipt = { id: x.id, contentId: x.contentId, manifestSha256: x.manifestSha256, creator, segments: x.segments, price: x.price, unit: o.unit, until: x.until };
     const ev = receiptEvent(receipt, o.sk);
     const h = held.get(x.manifestSha256)?.get(creator);
     o.db.atomic(() => {
       // What is left of an earlier payment is kept if that has not run out.
-      put(x.manifestSha256, creator, { contentId: x.contentId, creator, ticketKey: x.ticketKey, key, sources: x.sources, left: (live(h) ? h.left : 0) + x.segments, until: Math.max(live(h) ? h.until : 0, x.until) });
+      put(x.manifestSha256, creator, { contentId: x.contentId, creator, ticketKey: x.ticketKey, key, sources, left: (live(h) ? h.left : 0) + x.segments, until: Math.max(live(h) ? h.until : 0, x.until) });
       receipts.put(at, ev, x.until + 7 * DAY);
       taking.delete(at);
     });
@@ -218,15 +246,16 @@ export function startCapacity(o: {
 
   /**
    * Videos owed to creators, and where to get them: what most is owed of
-   * comes first, and so do the sources of whoever is owed most, one of each
-   * buyer in turn. (Anyone can order for 1 sat, with sources that are no good.)
+   * comes first, and so do all the sources of whoever is owed most; then one
+   * of each other buyer in turn. (Anyone can order for 1 sat, with sources
+   * that are no good.)
    */
   function videos() {
     return [...held.keys()]
       .flatMap((manifest) => {
         const hs = holdingsOf(manifest).map(([, h]) => h).sort((a, b) => b.left - a.left);
         if (!hs.length) return [];
-        const sources = Array.from({ length: 8 }, (_, i) => hs.map((h) => h.sources[i]).filter((s) => s !== undefined)).flat();
+        const sources = [...hs[0]!.sources, ...Array.from({ length: 8 }, (_, i) => hs.slice(1).map((h) => h.sources[i]).filter((s) => s !== undefined)).flat()];
         return [{ manifest, left: hs.reduce((n, h) => n + h.left, 0), sources: [...new Set(sources)].slice(0, 32) }];
       })
       .sort((a, b) => b.left - a.left);
@@ -272,7 +301,7 @@ export function startCapacity(o: {
       const json = { 'Content-Type': 'application/json' };
       const ours = (origin: string) => origin === new URL(o.url()).origin;
       const err = (s: number, error: string) => send(s, JSON.stringify({ error }), json);
-      if (path === '/capacity' && req.method === 'GET') return send(200, JSON.stringify({ seller: me, price: o.price(), unit: o.unit, room: Math.max(0, o.maxOwed - owed()) }), json);
+      if (path === '/capacity' && req.method === 'GET') return send(200, JSON.stringify({ seller: me, price: o.price(), unit: o.unit, room: roomShown() }), json);
       if ((path === '/capacity' || path === '/capacity/bonus') && req.method === 'POST') {
         const auth = httpAuth(req.headers.authorization, 'POST', path, ours);
         if (typeof auth === 'string') return err(401, auth);
@@ -296,10 +325,11 @@ export function startCapacity(o: {
         if (x.seller !== me) return err(403, 'this order is for another seeder');
         if (path === '/capacity/bonus') {
           const b = x as unknown as BonusPayment;
-          if (!/^[0-9a-f]{32}$/.test(b.id) || !/^[0-9a-f]{32}$/.test(b.contentId) || !Number.isSafeInteger(b.amount) || b.amount < 1 || typeof b.token !== 'string') return err(400, 'malformed payment');
+          if (typeof b.id !== 'string' || typeof b.contentId !== 'string' || !/^[0-9a-f]{32}$/.test(b.id) || !/^[0-9a-f]{32}$/.test(b.contentId) || !Number.isSafeInteger(b.amount) || b.amount < 1 || typeof b.token !== 'string') return err(400, 'malformed payment');
           return inTurn(() => takeBonus(auth.pubkey, b));
         }
         const good =
+          [x.id, x.contentId, x.manifestSha256, x.ticketKey].every((s) => typeof s === 'string') &&
           /^[0-9a-f]{32}$/.test(x.id) && /^[0-9a-f]{32}$/.test(x.contentId) && /^[0-9a-f]{64}$/.test(x.manifestSha256) && /^[0-9a-f]{192}$/.test(x.ticketKey) &&
           Number.isSafeInteger(x.segments) && x.segments > 0 && Number.isSafeInteger(x.price) && x.price >= 0 && Number.isSafeInteger(x.until) && typeof x.token === 'string' &&
           Array.isArray(x.sources) && x.sources.length <= 8 && x.sources.every((s) => typeof s === 'string' && plainAddress(s));

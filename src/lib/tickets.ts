@@ -71,7 +71,7 @@ export const signBlinded = (blinded: string, sk: Uint8Array) => received(blinded
 
 export function checkTicket(t: Ticket, publicKey: string, at: TicketFor): boolean {
   try {
-    if (!/^[0-9a-f]{64}$/.test(t.nonce) || !/^[0-9a-f]{96}$/.test(t.sig)) return false;
+    if (typeof t.nonce !== 'string' || typeof t.sig !== 'string' || !/^[0-9a-f]{64}$/.test(t.nonce) || !/^[0-9a-f]{96}$/.test(t.sig)) return false;
     const pk = bls.G2.Point.fromHex(publicKey);
     pk.assertValidity();
     return !pk.is0() && S.verify(received(t.sig), point(at, t.nonce), pk);
@@ -81,7 +81,7 @@ export function checkTicket(t: Ticket, publicKey: string, at: TicketFor): boolea
 }
 /** The same for the creator, who has the secret: about four times as fast. */
 export function checkOwnTicket(t: Ticket, sk: Uint8Array, at: TicketFor): boolean {
-  return /^[0-9a-f]{64}$/.test(t.nonce) && point(at, t.nonce).multiply(Fr.fromBytes(sk)).toHex(true) === t.sig;
+  return typeof t.nonce === 'string' && typeof t.sig === 'string' && /^[0-9a-f]{64}$/.test(t.nonce) && point(at, t.nonce).multiply(Fr.fromBytes(sk)).toHex(true) === t.sig;
 }
 /** A ticket the creator makes for itself, to test a seeder as a viewer would. */
 export const ownTicket = (sk: Uint8Array, at: TicketFor, nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(32)))): Ticket => {

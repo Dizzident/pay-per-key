@@ -1,3 +1,4 @@
+import { withKeysFor } from './keysets.ts';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import {
@@ -191,6 +192,7 @@ export async function acceptLockedProofs(
     if (lock.others.length) return { ok: false, reason: 'lock admits other spenders' };
     if (!(lock.locktime >= now + opts.minLockSeconds)) return { ok: false, reason: 'refund locktime too soon' };
   }
+  await withKeysFor(wallet, proofs);
   const { invalid } = await verifyMintSignatures(proofs, (id) => wallet.getKeyset(id), { require: true });
   if (invalid.length) return { ok: false, reason: 'missing or invalid DLEQ (not signed by the mint)' };
   // Again, now that nothing is waited for before it is on record: the same proof may have been shown meanwhile.
