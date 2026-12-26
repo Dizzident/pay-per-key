@@ -43,7 +43,7 @@ import { judgeVideo, type SitePolicy } from '../tube/site.ts';
 import { startSearchNode } from '../tube/dsearch/node.ts';
 import { startIndexPublisher } from '../tube/dsearch/publisher.ts';
 import { ChannelPayer } from '../lib/channel-payer.ts';
-import { fileStore, fileWallet } from '../lib/file-store.ts';
+import { fileWallet } from '../lib/file-store.ts';
 import { onceMintAnswers } from '../lib/keysets.ts';
 
 const { values: a } = parseArgs({
