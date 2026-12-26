@@ -52,12 +52,12 @@ export class Resting extends RateLimitError {
     this.name = 'Resting';
   }
 }
-/** Payments that wait come first when the rest is over; a single one, which anyone can send, some seconds later. */
+/** `urgent`: a channel about to end, whoever asked for its close (what is kept for closings never stands in their way). Payments that wait come first when the rest is over; a single one, which anyone can send, some seconds later. */
 export function mayAskMint(mintUrl: string, single = false, urgent = false): void {
   const ms = restMs(mintUrl, urgent);
   if (ms) throw new Resting(ms);
-  if (single && limitsUs(mintUrl) && (kept.get(originOf(mintUrl)) ?? 0) > Date.now()) throw new Resting(kept.get(originOf(mintUrl))! - Date.now());
-  if (single && Date.now() - (until.get(originOf(mintUrl)) ?? 0) < 3000) throw new Resting(3000);
+  if (single && !urgent && limitsUs(mintUrl) && (kept.get(originOf(mintUrl)) ?? 0) > Date.now()) throw new Resting(kept.get(originOf(mintUrl))! - Date.now());
+  if (single && !urgent && Date.now() - (until.get(originOf(mintUrl)) ?? 0) < 3000) throw new Resting(3000);
 }
 
 /** Time between rounds, once several running have brought nothing. */
