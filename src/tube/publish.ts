@@ -3,7 +3,7 @@ import { said } from '../lib/read-limit.ts';
 import { readRecord } from '../lib/file-store.ts';
 import { keyFile } from '../lib/key-file.ts';
 import { backupSecret } from '../lib/piece-keys.ts';
-import { syncFolder, writeWhole } from '../lib/write-whole.ts';
+import { syncFolder, writeFirst, writeWhole } from '../lib/write-whole.ts';
 import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import type { ContentTerms } from '../lib/keyserver.ts';
 import { HLS_BLOB_TYPE, blossomPlaylists } from '../lib/blossom-hls.ts';
@@ -462,8 +462,14 @@ export async function rotateCreator(
     return { creator: c, successor: oldPub, reannounced: 0, recoveryWords: begun.recovery.words };
   }
   let move: Move | undefined = begun;
+  if (move && o.asOf !== undefined && o.asOf !== move.asOf)
+    throw new Error(`a move was begun before, and the old key counts until ${new Date(move.asOf * 1000).toISOString()} (${move.asOf}): that cannot be changed any more, since relays may have it. To go on with that move, run this again without a time (--as-of)`);
   if (move) log(`${c.name}: going on with the move to a new key that was begun before (as of ${new Date(move.asOf * 1000).toISOString()})`);
   else {
+    const now = Math.floor(Date.now() / 1000);
+    const asOf = o.asOf ?? now;
+    // (It is said once and for all, and readers take one that is no time, or still to come, for "now".)
+    if (!Number.isSafeInteger(asOf) || asOf <= 0 || asOf > now) throw new Error(`the time from which the old key counts for nothing (--as-of) must be in unix seconds, and not to come: it is ${now} now. Nothing was begun`);
     const recoverySk = /^[0-9a-f]{64}$/.test(recoveryWordsOrSk) ? recoveryWordsOrSk : nostrKeyFromWords(recoveryWordsOrSk);
     if (c.migration && c.migration.tags.find((t) => t[0] === 'p')?.[1] !== pubkeyOf(recoverySk)) throw new Error('that is not the recovery key this creator committed to');
     const asked = await o.relays.query([{ kinds: [IDENTITY_KIND.migrate], authors: [pubkeyOf(recoverySk)] }]);
@@ -471,7 +477,6 @@ export async function rotateCreator(
     const [known] = asked.events;
     if (known && !o.anyway)
       throw new Error(`the relays know of a move from this key already, to ${tagValue(known, 'p')?.slice(0, 8)}…: with a second one viewers would follow neither. Is creator.json an older copy? Then put back the newest. (If someone else has the recovery words: --anyway)`);
-    const asOf = o.asOf ?? Math.floor(Date.now() / 1000);
     const secret = newCreatorSecret();
     const recovery = newRecoveryKey();
     const migration = migrateEvent(recoverySk, secret.nostrSk, { asOf, message: o.message });
@@ -488,7 +493,13 @@ export async function rotateCreator(
       retired: [...(c.retired ?? []), { pubkey: oldPub, at: asOf }],
     };
     move = { from: oldPub, asOf, next, migration, recovery: { words: recovery.words, pubkey: recovery.pubkey } };
-    await writeWhole(moveFile(root, c.slug), JSON.stringify(move, null, 2));
+    // (Two runs at once would make two moves. The other may even be through by now, and its file gone.)
+    if (!(await writeFirst(moveFile(root, c.slug), JSON.stringify(move, null, 2)))) throw new Error('another run of this has just begun a move: let it end. Nothing was begun here (--status says how far it is)');
+    const kept = await readRecord<Creator>(join(creatorDir(root, c.slug), 'creator.json'));
+    if (kept && pubkeyOf(kept.nostrSk) !== oldPub) {
+      await rm(moveFile(root, c.slug), { force: true });
+      throw new Error('another run of this has just moved this creator to a new key. Nothing was begun here');
+    }
     await syncFolder(creatorDir(root, c.slug));
   }
   const { asOf, next, migration, recovery } = move;

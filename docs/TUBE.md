@@ -237,6 +237,8 @@ site's invitations and per-video decisions all name the creator's key.
   command is interrupted, run it again: it goes on with the same key (two
   different successors would make the chain contested). While no relay can be
   reached it begins nothing, as it could not see whether there was a move before.
+  Of two runs at once, one begins nothing. `--as-of` is a past time in unix
+  seconds (a date is refused); once a move has begun, that time is fixed.
   Every later publishing sends the `kind:261` again, for relays that were away.
   `--status` says what is unfinished and which key each relay follows, and
   `--announce` tells them again. `moving.json` is removed once the new key is in
