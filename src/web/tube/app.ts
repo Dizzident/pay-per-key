@@ -1071,7 +1071,7 @@ async function watch(pk: string, d: string, live = false) {
           const t = hist.sellers.get(x.seller);
           return h('div', { class: 'small' }, `${x.name ?? short(npubEncode(x.seller), 14)}: ${t ? `${t.delivered} segment${t.delivered === 1 ? '' : 's'} delivered for viewers’ tickets, passed ${t.passed} of ${t.tests} secret tests` : 'no record yet'}`);
         }),
-        h('div', { class: hist.complete ? 'muted small' : 'small bad' }, hist.complete ? `${hist.records.length} signed records, unbroken${hist.first ? ` since number ${hist.first} (the sums before that are the creator's word here: relays send only the newest)` : ''}. The creator counts; each delivery is backed by a ticket anyone can check.` : `The record does not add up: ${hist.problems.join('; ')}.`),
+        h('div', { class: hist.complete ? 'muted small' : 'small bad' }, hist.complete ? `${hist.records.length} signed record${hist.records.length === 1 ? '' : 's'}, unbroken${hist.first ? ` since number ${hist.first} (the sums before that are the creator's word here: relays send only the newest)` : ''}. The creator counts; each delivery is backed by a ticket anyone can check.` : `The record does not add up: ${hist.problems.join('; ')}.`),
       );
     }).catch(() => undefined);
   };

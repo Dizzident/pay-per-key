@@ -194,7 +194,7 @@ test('a key server caps what one mint holds: refuses, or moves the excess', asyn
   for (let i = 0; i < 3; i++) assert.equal((await fetch(keyUrl(i), { headers: { 'X-Cashu': (await wb.pay(1)).token } })).status, 200);
   const refused = await fetch(keyUrl(3), { headers: { 'X-Cashu': (await wb.pay(1)).token } });
   assert.equal(refused.status, 400);
-  assert.match(await refused.text(), /holds its limit at .*3339.*pay at .*3338/);
+  assert.match(await refused.text(), new RegExp(`holds its limit at .*3339.*pay at ${A}`));
   const pr = decodePaymentRequest((await fetch(keyUrl(3))).headers.get('X-Cashu')!);
   assert.deepEqual(pr.mints, [A], 'the 402 now offers only the mint with room');
   await ks.close();
