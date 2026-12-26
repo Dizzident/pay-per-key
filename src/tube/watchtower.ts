@@ -117,7 +117,15 @@ export async function startWatchtower(o: WatchtowerOptions) {
   /** The fees it earned. */
   const purse = await MintPurse.open(db.scoped('fees:'), o.mintUrl, { unit, primary: true, hooks: { log, stats: { mintRedemptions: 0, earned: 0, mintMoves: 0, moveFees: 0 } } });
 
-  async function submit(key: string, r: Record_) {
+  /** The close in the keyset the mint uses now, if that is another: the signatures in it are of the amounts, not of the keyset. */
+  async function inKeysetNow(r: Record_): Promise<boolean> {
+    if (!(await purse.wallet.loadMint(true).then(() => true, () => false))) return false;
+    const id = purse.wallet.keysetId;
+    if ((r.swap.outputs as { id: string }[]).every((x) => x.id === id)) return false;
+    r.swap = { ...r.swap, outputs: (r.swap.outputs as object[]).map((x) => ({ ...x, id })) };
+    return true;
+  }
+  async function submit(key: string, r: Record_, again = false): Promise<void> {
     try {
       const res = await fetch(`${o.mintUrl.replace(/\/$/, '')}/v1/swap`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(r.swap), signal: AbortSignal.timeout(15_000) });
       const text = await res.text();
@@ -128,6 +136,8 @@ export async function startWatchtower(o: WatchtowerOptions) {
       } else if (res.status === 429) {
         limitedBy(o.mintUrl, Number(res.headers.get('retry-after') ?? 0) * 1000 || 0);
         r.detail = 'the mint limits how often it is asked'; // stays waiting, as the others do
+      } else if (!again && /"code":\s*1200[12]\b/.test(text) && (await inKeysetNow(r))) {
+        return await submit(key, r, true);
       } else if (/already spent|11001|spent/i.test(text)) {
         // The owner (or a payer's refund) got there first: nothing to do.
         Object.assign(r, { status: 'closed-by-owner', at: Date.now(), detail: text.slice(0, 200) });

@@ -31,7 +31,7 @@ import {
 } from './channel.ts';
 import { pubkeyOf } from './derive.ts';
 import { SpilmanError, deriveChannelSecret, isValidPubkey, normalizeMint, parseChannelParams, type ChannelParams, type CommitmentMode } from './params.ts';
-import { discoverOutputs, outputKeysetId, restoreOutputs, restoreOwnOutputs, sweepCommitmentProofs, sweepOutputsFor } from './settle.ts';
+import { discoverOutputs, keysFor, outputKeysetId, swapSaved, restoreOutputs, restoreOwnOutputs, sweepCommitmentProofs, sweepOutputsFor } from './settle.ts';
 
 // ---------------------------------------------------------------- messages (transport is out of the draft's scope)
 
@@ -308,6 +308,7 @@ export class SpilmanSender {
     if (notice.channel_id !== this.s.channel_id) throw new SpilmanError('unknown_channel', 'notice is for another channel');
     const mine = this.channel.commitmentOutputs(notice.balance).filter((o) => o.context === 'sender');
     if (mine.length !== notice.sender_signatures.length) throw new SpilmanError('bad_signatures', 'wrong number of signatures for this balance');
+    await keysFor(wallet, [...new Set(notice.sender_signatures.map((x) => x.id))]);
     const R = this.channel.rerandomized && mine.length ? (notice.rerandomization_r ?? (await this.closeRandomness(wallet))) : undefined;
     const proofs = mine.map((o, i) => {
       const sig = notice.sender_signatures[i]!;
@@ -371,17 +372,19 @@ export class SpilmanSender {
     if (now <= this.s.params.expiry_timestamp) throw new SpilmanError('not_expired', 'the refund path opens after expiry_timestamp');
     const funding = this.funding();
     const fee = wallet.getFeesForProofs(funding).toNumber();
-    const keyset = wallet.getKeyset(outputKeysetId(wallet, this.channel));
-    const outputs = this.s.refund_outputs?.map((o) => OutputData.deserialize(o)) ?? OutputData.createRandomData(this.s.params.funding_token_amount - fee, keyset);
-    this.s.refund_outputs = outputs.map((o) => OutputData.serialize(o));
-    await this.save();
-    const blinded = outputs.map((o) => o.blindedMessage);
-    const digest = SigAll.computeDigests(funding, blinded).v0;
-    const sig = this.channel.signDigest(digest, this.channel.stage1SecretKey('refund', this.s.sender_secret_key));
-    const inputs = funding.map((p, i) => ({ ...p, witness: i === 0 ? JSON.stringify({ signatures: [sig] }) : undefined }));
-    const { signatures } = await wallet.mint.swap({ inputs, outputs: blinded });
-    expectSignatures(signatures, outputs.length);
-    const proofs = outputs.map((o, i) => checkedProof(o, signatures[i], wallet.getKeyset(signatures[i]!.id)));
+    const proofs = await swapSaved(wallet, this.s.refund_outputs, {
+      make: () => OutputData.createRandomData(this.s.params.funding_token_amount - fee, wallet.getKeyset(outputKeysetId(wallet, this.channel))),
+      save: (outputs) => ((this.s.refund_outputs = outputs), this.save()),
+      swap: async (outputs) => {
+        const blinded = outputs.map((o) => o.blindedMessage);
+        const digest = SigAll.computeDigests(funding, blinded).v0;
+        const sig = this.channel.signDigest(digest, this.channel.stage1SecretKey('refund', this.s.sender_secret_key));
+        const inputs = funding.map((p, i) => ({ ...p, witness: i === 0 ? JSON.stringify({ signatures: [sig] }) : undefined }));
+        const { signatures } = await wallet.mint.swap({ inputs, outputs: blinded });
+        expectSignatures(signatures, outputs.length);
+        return outputs.map((o, i) => checkedProof(o, signatures[i], wallet.getKeyset(signatures[i]!.id)));
+      },
+    });
     // refund_outputs stay: until the caller has stored these proofs, refundProofs() can fetch them again.
     this.s.status = 'refunded';
     await this.save();
@@ -407,12 +410,11 @@ export class SpilmanSender {
       const done = await restoreOwnOutputs(wallet, this.s.sweep_outputs);
       if (done) return done;
     }
-    const outputs = this.s.sweep_outputs?.map((o) => OutputData.deserialize(o)) ?? sweepOutputsFor(wallet, this.channel, proofs);
-    if (!this.s.sweep_outputs) {
-      this.s.sweep_outputs = outputs.map((o) => OutputData.serialize(o));
-      await this.save();
-    }
-    return sweepCommitmentProofs(wallet, this.channel, 'sender', this.s.sender_secret_key, proofs, outputs);
+    return swapSaved(wallet, this.s.sweep_outputs, {
+      make: () => sweepOutputsFor(wallet, this.channel, proofs),
+      save: (outputs) => ((this.s.sweep_outputs = outputs), this.save()),
+      swap: (outputs) => sweepCommitmentProofs(wallet, this.channel, 'sender', this.s.sender_secret_key, proofs, outputs),
+    });
   }
 
   /** Swept proofs of an earlier sweep(), from the mint (undefined if there was none, or it never reached the mint). */

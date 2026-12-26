@@ -61,7 +61,7 @@ import {
   checkRedirect,
   checkSlotProofs,
   checkTerms,
-  claimOutputs,
+  claimSaved,
   claimSlot,
   cosignRedirect,
   openSlots,
@@ -380,16 +380,12 @@ export class EndowmentAuditor implements Cosigner {
       for (const s of h.slots.filter((x) => x.payee === this.pubkey && slotLocktime(h.record.terms, x.period) < Date.now() / 1000 - 1 && (this.again.get(x)?.next ?? 0) <= Date.now())) {
         if (restMs(this.o.wallet.mint.mintUrl)) return total; // (asking now would keep its limit up)
         const proofs = slotFromJSON(s).proofs;
-        if (!s.outputs) {
-          s.outputs = claimOutputs(this.o.wallet, proofs).map((x) => OutputData.serialize(x));
-          await this.save();
-        }
         let got: Proof[] | undefined;
         try {
-          got = await claimSlot(this.o.wallet, proofs, this.o.sk, s.outputs.map((x) => OutputData.deserialize(x)));
+          got = await claimSaved(this.o.wallet, proofs, this.o.sk, s, () => this.save());
         } catch (e) {
           if (restMs(this.o.wallet.mint.mintUrl)) return total;
-          got = await restoreClaim(this.o.wallet, s.outputs).catch(() => undefined);
+          got = await (s.outputs ? restoreClaim(this.o.wallet, s.outputs) : Promise.resolve(undefined)).catch(() => undefined);
           if (!got && (await slotState(this.o.wallet, proofs).catch(() => 'unknown')) !== 'spent') {
             this.log(`could not claim the fee for period ${s.period} yet: ${(e as Error).message}`);
             const times = (this.again.get(s)?.times ?? 0) + 1;

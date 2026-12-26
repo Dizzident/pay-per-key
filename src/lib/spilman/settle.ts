@@ -2,6 +2,7 @@
  * Mint operations both parties use: the stage-2 sweep of commitment proofs,
  * and NUT-09 restore of deterministic outputs.
  */
+import { keysetRefused } from '../keysets.ts';
 import { Amount, OutputData, signP2PKProof, type Proof, type SerializedBlindedMessage, type SerializedOutputData, type Wallet } from '@cashu/cashu-ts';
 import { SpilmanError } from './params.ts';
 import { checkedProof, expectSignatures, type DeterministicOutput, type KeysetInfo, type Role, type SpilmanChannel } from './channel.ts';
@@ -129,10 +130,45 @@ export async function restoreOwnOutputs(wallet: Wallet, serialized: SerializedOu
   return Promise.all(
     outs.map(async (o) => {
       const sig = byB.get(o.blindedMessage.B_)!;
-      await wallet.ensureOperableKeysets([sig.id]).catch(() => undefined);
+      await keysFor(wallet, [sig.id]);
       return checkedProof(o, sig, wallet.getKeyset(sig.id));
     }),
   );
+}
+
+/** The keys to unblind signatures of these keysets, one newer than this wallet's last look among them. */
+export const keysFor = (wallet: Wallet, ids: string[]): Promise<unknown> =>
+  wallet
+    .ensureOperableKeysets(ids)
+    .catch(() => wallet.loadMint(true).then(() => wallet.ensureOperableKeysets(ids)))
+    .catch(() => undefined);
+
+/**
+ * A swap into outputs that are saved before it is sent (`saved`, if an
+ * earlier try left some), so that a lost answer can be fetched again. If the
+ * mint has changed its keyset since they were made it will never sign them:
+ * once it has said that it did not before, others take their place.
+ */
+export async function swapSaved(wallet: Wallet, saved: SerializedOutputData[] | undefined, o: { make: () => OutputData[]; save: (outputs: SerializedOutputData[]) => unknown; swap: (outputs: OutputData[]) => Promise<Proof[]> }): Promise<Proof[]> {
+  let outs = saved?.map((x) => OutputData.deserialize(x));
+  for (let again = false; ; again = true) {
+    if (!outs) {
+      outs = o.make();
+      await o.save(outs.map((x) => OutputData.serialize(x)));
+    }
+    try {
+      return await o.swap(outs);
+    } catch (e) {
+      if (again || !keysetRefused(e)) throw e;
+      const orThrow = () => {
+        throw e;
+      };
+      const done = await restoreOwnOutputs(wallet, outs.map((x) => OutputData.serialize(x))).catch(orThrow);
+      if (done) return done;
+      await wallet.loadMint(true).catch(orThrow);
+      outs = undefined;
+    }
+  }
 }
 
 /**
@@ -176,7 +212,7 @@ export async function restoreOutputs(wallet: Wallet, channel: SpilmanChannel, ou
       continue;
     }
     if (Amount.from(hit.out.amount).toNumber() !== o.amount) throw new SpilmanError('bad_restore', 'mint restored an output with another amount');
-    await wallet.ensureOperableKeysets([hit.sig.id]).catch(() => undefined);
+    await keysFor(wallet, [hit.sig.id]);
     result.push(channel.unblind(o, hit.sig, wallet.getKeyset(hit.sig.id), randomness));
   }
   return result;

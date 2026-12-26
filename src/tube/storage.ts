@@ -8,8 +8,8 @@ import { CHUNK, merkleRoot, prove, type ChunkProof } from '../lib/merkle.ts';
 import { periodPrice } from '../lib/backup-math.ts';
 import { curvePrice, type SupplyCurve } from '../lib/market.ts';
 import { onlyEcash } from '../lib/keysets.ts';
-import { deserializeProofs, OutputData, serializeProofs, type Proof, type SerializedOutputData, type Wallet } from '@cashu/cashu-ts';
-import { acceptSlots, claimOutputs, claimSlot, restoreClaim, slotLocktime, slotState, type EndowmentTerms } from '../lib/endowment.ts';
+import { deserializeProofs, serializeProofs, type Proof, type SerializedOutputData, type Wallet } from '@cashu/cashu-ts';
+import { acceptSlots, claimSaved, restoreClaim, slotLocktime, slotState, type EndowmentTerms } from '../lib/endowment.ts';
 import { newSecpKey, secpPublicKey } from '../lib/locked.ts';
 import { writeWhole } from '../lib/write-whole.ts';
 import { checkVoucher, voucherId } from '../lib/voucher.ts';
@@ -389,14 +389,12 @@ export async function startStorage(o: StorageOptions) {
       if (restMs(wallet.mint.mintUrl)) return [503, 'the mint is busy: try again in some minutes'];
       // Kept before the claim, so that a lost answer can be fetched again (and that money is ours, whoever asks).
       const v = (seen[id] ??= {});
-      v.outputs ??= claimOutputs(wallet, proofs).map((d) => OutputData.serialize(d));
-      await save();
       let got: Proof[] | undefined;
       try {
-        got = await claimSlot(wallet, proofs, endowSk, v.outputs.map((d) => OutputData.deserialize(d)));
+        got = await claimSaved(wallet, proofs, endowSk, v, save);
       } catch (err) {
         if (restMs(wallet.mint.mintUrl)) return [503, 'the mint is busy: try again in some minutes'];
-        got = await restoreClaim(wallet, v.outputs).catch(() => undefined);
+        got = await (v.outputs ? restoreClaim(wallet, v.outputs) : Promise.resolve(undefined)).catch(() => undefined);
         if (!got) {
           const state = await slotState(wallet, proofs).catch(() => 'unknown');
           o.log(`could not claim a voucher for piece ${c.sha256.slice(0, 8)}: ${(err as Error).message}`);
@@ -507,16 +505,12 @@ export async function startStorage(o: StorageOptions) {
           for (const x of e.slots.filter((y) => y.locktime < Date.now() / 1000 - 1 && (again.get(y)?.next ?? 0) <= Date.now())) {
             if (restMs(wallet.mint.mintUrl)) return; // (asking now would keep its limit up)
             const proofs = deserializeProofs(x.proofs);
-            if (!x.outputs) {
-              x.outputs = claimOutputs(wallet, proofs).map((d) => OutputData.serialize(d));
-              await save();
-            }
             let got: Proof[] | undefined;
             try {
-              got = await claimSlot(wallet, proofs, endowSk, x.outputs.map((d) => OutputData.deserialize(d)));
+              got = await claimSaved(wallet, proofs, endowSk, x, save);
             } catch (err) {
               if (restMs(wallet.mint.mintUrl)) return;
-              got = await restoreClaim(wallet, x.outputs).catch(() => undefined); // our earlier claim went through?
+              got = await (x.outputs ? restoreClaim(wallet, x.outputs) : Promise.resolve(undefined)).catch(() => undefined); // our earlier claim went through?
               if (!got) {
                 if ((await slotState(wallet, proofs).catch(() => 'unknown')) !== 'spent') {
                   o.log(`could not claim period ${x.period} of piece ${c.sha256.slice(0, 8)} yet: ${(err as Error).message}`);

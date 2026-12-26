@@ -18,7 +18,7 @@
 import { SWAP_PROOFS, inSwaps, onlyEcash, onceMintAnswers } from './keysets.ts';
 import { SPACED_MS, mayAskMint, restMs, swapInHalves } from './mint-manners.ts';
 import { randomBytes } from 'node:crypto';
-import { HttpResponseError, MeltQuoteState, MintOperationError, MintQuoteState, NetworkError, Wallet, deserializeProofs, getEncodedToken, serializeProofs, type P2PKOptions, type Proof } from '@cashu/cashu-ts';
+import { HttpResponseError, MeltQuoteState, MintOperationError, MintQuoteState, NetworkError, StaleKeysetError, Wallet, deserializeProofs, getEncodedToken, serializeProofs, type P2PKOptions, type Proof } from '@cashu/cashu-ts';
 import { StateDb, deterministicWallet } from './state-db.ts';
 import { lockExpiry } from './locked.ts';
 import { mintId, normalizeMint } from './multi-mint.ts';
@@ -184,7 +184,11 @@ export class MintPurse {
         if (this.hooks.answerLost?.()) throw new Error('simulated: the mint carried the swap out and its answer was lost');
         return got;
       };
-      const received = await answered().catch(async (e) => {
+      const received = await answered().catch((e) => {
+        // The mint has changed its keyset: nothing was signed, and the wallet has read the new one.
+        if (e instanceof StaleKeysetError && e.repaired) return answered();
+        throw e;
+      }).catch(async (e) => {
         const found = await this.dw.afterFailure(this.wallet, at, e);
         if (!found.length) throw e;
         return found;

@@ -63,7 +63,7 @@ import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, hexToBytes } from './iso.ts';
 import { checkedProof, expectSignatures } from './spilman/channel.ts';
-import { restoreOwnOutputs } from './spilman/settle.ts';
+import { restoreOwnOutputs, swapSaved } from './spilman/settle.ts';
 
 /** The fixed terms of one endowment, published by the creator and given to every host and auditor. */
 export interface EndowmentTerms {
@@ -329,6 +329,14 @@ export function claimOutputs(wallet: Wallet, proofs: Proof[]): OutputData[] {
 export function claimSlot(wallet: Wallet, proofs: Proof[], payeeSk: string, outputs = claimOutputs(wallet, proofs)): Promise<Proof[]> {
   return spendWith(wallet, proofs, [signDigest(swapDigest(proofs, outputs), payeeSk)], outputs);
 }
+
+/** claimSlot with outputs that are kept in `saved` (and stored by `save`) before the claim goes out; new ones if the mint has changed its keyset since. */
+export const claimSaved = (wallet: Wallet, proofs: Proof[], payeeSk: string, saved: { outputs?: SerializedOutputData[] }, save: () => Promise<unknown>): Promise<Proof[]> =>
+  swapSaved(wallet, saved.outputs, {
+    make: () => claimOutputs(wallet, proofs),
+    save: (outputs) => ((saved.outputs = outputs), save()),
+    swap: (outputs) => claimSlot(wallet, proofs, payeeSk, outputs),
+  });
 
 /** Outputs of a claim (or redirect) the mint already signed, fetched again (NUT-09); undefined if it never happened. */
 export const restoreClaim = (wallet: Wallet, outputs: SerializedOutputData[]) => restoreOwnOutputs(wallet, outputs);

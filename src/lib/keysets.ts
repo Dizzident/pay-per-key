@@ -3,7 +3,7 @@
  * reads them when it starts; here they are read again when a token names one
  * it does not know, and now and then before it tells others which it takes.
  */
-import { HttpResponseError, MintOperationError, NetworkError, type Proof, type Wallet } from '@cashu/cashu-ts';
+import { HttpResponseError, MintOperationError, NetworkError, StaleKeysetError, type Proof, type Wallet } from '@cashu/cashu-ts';
 
 const read = new WeakMap<Wallet, { at: number; going?: Promise<boolean> }>();
 
@@ -63,6 +63,9 @@ export const withKeysFor = (wallet: Wallet, proofs: Proof[]) => wallet.ensureOpe
  * 401, 403 or 404, which a proxy says while the mint behind it is away.
  */
 export const refusedByMint = (e: unknown): boolean => e instanceof MintOperationError || (e instanceof HttpResponseError && e.status >= 400 && e.status < 500 && ![401, 403, 404, 408, 425, 429].includes(e.status));
+
+/** The mint signs nothing in these outputs' keyset any more (12001, 12002): it has changed it since they were made. */
+export const keysetRefused = (e: unknown): boolean => (e instanceof MintOperationError && (e.code === 12001 || e.code === 12002)) || e instanceof StaleKeysetError;
 
 /** The mint does not answer, or with a fault of its own (Nutshell: code 0, for a locked database): worth another try later. */
 export const mintIsAway = (e: unknown): boolean => (e instanceof MintOperationError ? !e.code : (e instanceof NetworkError || e instanceof HttpResponseError) && !refusedByMint(e));

@@ -27,6 +27,7 @@
  * (`TrustedKeyset.rerandomize`); `policy.requireRerandomized` refuses
  * ordinary ones; the output check applies to ordinary channels only.
  */
+import { keysetRefused } from '../keysets.ts';
 import { Keyset, OutputData, type Proof, type Wallet } from '@cashu/cashu-ts';
 import { AmountRules, DEFAULT_MAX_PROOFS, keysetAmounts } from './amounts.ts';
 import { SpilmanChannel, blindSigToJSON, checkFundingSpend, checkFundingState, expectSignatures, proofFromJSON, proofToJSON, proofY, type ProofJSON } from './channel.ts';
@@ -34,7 +35,7 @@ import { pubkeyOf } from './derive.ts';
 import { SpilmanError, deriveChannelSecret, normalizeMint, parseChannelParams, type ChannelParams } from './params.ts';
 import { parseRandomness } from './rerandomize.ts';
 import type { ChannelOpen, CloseNotice, PaymentUpdate } from './sender.ts';
-import { discoverOutputs, restoreOwnOutputs, signedOutputPoints, sweepCommitmentProofs, sweepOutputsFor, type TrustedKeyset } from './settle.ts';
+import { discoverOutputs, restoreOwnOutputs, signedOutputPoints, swapSaved, sweepCommitmentProofs, sweepOutputsFor, type TrustedKeyset } from './settle.ts';
 
 export interface ReceiverPolicy {
   /** Mint keysets Charlie trusts (public keys included): the only ones a channel may be funded from. */
@@ -538,11 +539,22 @@ export class SpilmanReceiver {
     });
     const req = this.swapRequest(rec, p.balance, p.signature, p.keyset_id);
     const outs = ch.commitmentOutputs(p.balance);
-    const res = await wallet.mint.swap({
-      inputs: req.inputs.map(proofFromJSON),
-      outputs: outs.map((o) => ch.blindedMessage(o, p.keyset_id)),
-      ...(req.rerandomize && { rerandomize: true }),
-    } as Parameters<Wallet['mint']['swap']>[0]);
+    const send = (keysetId: string) =>
+      wallet.mint.swap({
+        inputs: req.inputs.map(proofFromJSON),
+        outputs: outs.map((o) => ch.blindedMessage(o, keysetId)),
+        ...(req.rerandomize && { rerandomize: true }),
+      } as Parameters<Wallet['mint']['swap']>[0]);
+    const res = await send(p.keyset_id).catch(async (e) => {
+      // The mint has changed its keyset since the channel was opened. The same outputs in the one it uses now: both
+      // signatures are of the amounts, not of the keyset (the draft, "Keyset malleability").
+      if (!keysetRefused(e)) throw e;
+      await wallet.loadMint(true).catch(() => undefined);
+      const now = wallet.keysetId;
+      if (now === p.keyset_id) throw e;
+      this.update(rec, () => (rec.close = { ...p, keyset_id: now }));
+      return send(now);
+    });
     const signatures = expectSignatures(res.signatures, outs.length);
     let randomness: string | undefined;
     if (ch.rerandomized) {
@@ -639,14 +651,15 @@ export class SpilmanReceiver {
       }
     }
     const ch = this.channelFor(channelId);
-    const outputs = rec.sweep_outputs?.map((o) => OutputData.deserialize(JSON.parse(o))) ?? sweepOutputsFor(wallet, ch, proofs);
-    if (!rec.sweep_outputs) this.update(rec, () => (rec.sweep_outputs = outputs.map((o) => JSON.stringify(OutputData.serialize(o)))));
-    const swept = await sweepCommitmentProofs(wallet, ch, 'receiver', this.secretKey, proofs, outputs);
+    const swept = await swapSaved(wallet, rec.sweep_outputs?.map((o) => JSON.parse(o)), {
+      make: () => sweepOutputsFor(wallet, ch, proofs),
+      save: (outputs) => this.update(rec, () => (rec.sweep_outputs = outputs.map((o) => JSON.stringify(o)))),
+      swap: (outputs) => sweepCommitmentProofs(wallet, ch, 'receiver', this.secretKey, proofs, outputs),
+    });
     this.update(rec, () => (rec.swept = true));
     return swept;
   }
 
-  /** Record that our commitment proofs are safely in our wallet (when collected some other way than sweep()). */
   /** The payer took the funding back after the expiry (recoverClose: `refunded`): nothing is left to close. */
   lost(channelId: string) {
     const rec = this.record(channelId);
@@ -656,6 +669,7 @@ export class SpilmanReceiver {
     });
   }
 
+  /** Record that our commitment proofs are safely in our wallet (when collected some other way than sweep()). */
   markSwept(channelId: string) {
     const rec = this.record(channelId);
     if (!rec.swept) this.update(rec, () => (rec.swept = true));
