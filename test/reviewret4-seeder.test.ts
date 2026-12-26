@@ -101,7 +101,7 @@ describe('a creator that has paid', { skip: noMint, timeout: 180_000 }, () => {
     assert.ok(has(first), 'one failed look, and the place is sold again; the first order is never served, for as long as the second is good');
   });
 
-  it('is not kept waiting, nor the seeder’s memory filled, by copies that wait for their turn', async (t) => {
+  it('finds a seeder whose memory is not filled by copies that wait for their turn', async (t) => {
     const clean = new Cleanup();
     t.after(clean.run);
     const { root, pool } = await setup(clean);
