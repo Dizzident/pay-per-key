@@ -416,7 +416,7 @@ test('three hosts each drop one 4 KiB chunk and keep their hashes: checks pass f
 });
 
 test('control: an honest host with one bad chunk on disk fails its next check, whichever chunks are asked for', { timeout: 60_000 }, async (t) => {
-  // The host rebuilds its whole Merkle tree from the piece for every check, so one bad byte spoils every path it gives.
+  // The host makes its Merkle tree anew when the piece was written to, and reads it whole now and then (held-up.test.ts), so one bad byte spoils every path it gives.
   const [h] = await realHosts(1);
   t.after(() => h!.close());
   const piece = new Uint8Array(randomBytes(4_000_000));

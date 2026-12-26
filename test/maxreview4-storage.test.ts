@@ -8,6 +8,8 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { Wallet, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { schnorr } from '@noble/curves/secp256k1.js';
+import type { Send } from '../src/lib/channel-receiver.ts';
+import { endWith } from '../src/lib/from-disk.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
 import { fundEndowment, grossFor, termsId, type EndowmentTerms } from '../src/lib/endowment.ts';
 import { restMs } from '../src/lib/mint-manners.ts';
@@ -27,7 +29,7 @@ async function endowed(clean: Cleanup, pieces: number, host: { periodSec: number
     endowment: { wallet: cw, deposit: async (p) => void got.push(...p) }, log: () => undefined,
   });
   const server = await listen((req, res) => {
-    const send = (status: number, body: string | Uint8Array, h: Record<string, string> = {}) => void res.writeHead(status, h).end(body);
+    const send: Send = (status, body, h = {}) => void endWith(res, status, h, body);
     void st.route(req, new URL(req.url ?? '/', 'http://x').pathname, send).then((done) => done || send(404, 'not found'), (e: Error) => send(500, e.message));
   });
   clean.add(server.close);

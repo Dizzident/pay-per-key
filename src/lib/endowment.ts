@@ -531,8 +531,11 @@ export async function acceptSlots(wallet: Wallet, t: EndowmentTerms, payee: stri
     const total = s.proofs.reduce((x, p) => x + p.amount.toNumber(), 0);
     if (total - wallet.getFeesForProofs(s.proofs).toNumber() < minNet) return `period ${s.period} pays less than ${minNet} ${t.unit} after the fee`;
   }
-  const { invalid } = await verifyMintSignatures(slots.flatMap((s) => s.proofs), (id) => wallet.getKeyset(id), { require: true });
-  if (invalid.length) return 'missing or invalid DLEQ (not signed by the mint)';
+  // (One after the other, up to the first bad one: made-up payments cost whoever sends them nothing.)
+  for (const s of slots) {
+    const { invalid } = await verifyMintSignatures(s.proofs, (id) => wallet.getKeyset(id), { require: true });
+    if (invalid.length) return 'missing or invalid DLEQ (not signed by the mint)';
+  }
   return undefined;
 }
 

@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type Server } from 'node:http';
+import { FromDisk, endWith } from '../lib/from-disk.ts';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -78,17 +79,18 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
   let base = '';
 
   const readBody = (req: IncomingMessage, max: number) =>
-    new Promise<Buffer>((resolve, reject) => {
+    new Promise<{ body: Buffer; sha: string }>((resolve, reject) => {
       const chunks: Buffer[] = [];
+      const hash = createHash('sha256'); // (as it comes: all at once, a large one holds up everyone else)
       let size = 0;
       req.on('data', (c: Buffer) => {
         size += c.length;
         if (size > max) {
           reject(new Error('too large'));
           req.destroy();
-        } else chunks.push(c);
+        } else chunks.push(c), hash.update(c);
       });
-      req.on('end', () => resolve(Buffer.concat(chunks)));
+      req.on('end', () => resolve({ body: Buffer.concat(chunks), sha: hash.digest('hex') }));
       req.on('error', reject);
     });
 
@@ -139,8 +141,7 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
       } else if (req.method === 'OPTIONS') return res.writeHead(204, headers).end();
 
       if (req.method === 'PUT' && path === '/upload') {
-        const body = await readBody(req, opts.maxBytes ?? 200 * 1024 * 1024);
-        const sha = createHash('sha256').update(body).digest('hex');
+        const { body, sha } = await readBody(req, opts.maxBytes ?? 200 * 1024 * 1024);
         const claimed = req.headers['x-sha-256'];
         if (typeof claimed === 'string' && claimed.toLowerCase() !== sha) return fail(409, 'X-SHA-256 does not match the body');
         const auth = checkAuth(req.headers.authorization, sha);
@@ -184,15 +185,15 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
             return res.end();
           }
           stats.served++;
-          const body = (await readFile(join(opts.dir, sha))).subarray(start, end + 1);
-          res.writeHead(206, { ...common, 'Content-Range': `bytes ${start}-${end}/${meta.size}`, 'Content-Length': String(body.length) });
-          return res.end(body);
+          const part = await FromDisk.open(join(opts.dir, sha), start, end + 1);
+          if (!part) return fail(404, 'blob not found');
+          return await endWith(res, 206, { ...common, 'Content-Range': `bytes ${start}-${end}/${meta.size}` }, part);
         }
-        const whole = req.method === 'HEAD' ? undefined : await readFile(join(opts.dir, sha)); // (read before the headers go: a failure is still a 500)
-        res.writeHead(200, { ...common, 'Content-Length': String(meta.size) });
-        if (!whole) return res.end();
+        if (req.method === 'HEAD') return res.writeHead(200, { ...common, 'Content-Length': String(meta.size) }).end();
+        const whole = await FromDisk.open(join(opts.dir, sha)); // (before the headers go: a failure is still a 500)
+        if (!whole) return fail(404, 'blob not found');
         stats.served++;
-        return res.end(whole);
+        return await endWith(res, 200, common, whole);
       }
       if (path === '/') {
         res.writeHead(200, { ...headers, 'Content-Type': 'text/plain' });

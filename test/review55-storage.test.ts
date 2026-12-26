@@ -13,6 +13,8 @@ import { join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { Wallet, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { schnorr } from '@noble/curves/secp256k1.js';
+import type { Send } from '../src/lib/channel-receiver.ts';
+import { endWith } from '../src/lib/from-disk.ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
 import { fundVouchers, voucherOutputs } from '../src/lib/voucher.ts';
@@ -50,9 +52,8 @@ async function host(o: { periodSec: number; graceSec?: number; dir?: string }) {
     log: () => undefined,
   });
   const server: Server = createServer((req, res) => {
-    const send = (status: number, body: string | Uint8Array, h: Record<string, string> = {}) => {
-      res.writeHead(status, h);
-      res.end(body);
+    const send: Send = (status, body, h = {}) => {
+      void endWith(res, status, h, body);
     };
     void st
       .route(req, new URL(req.url ?? '/', 'http://x').pathname, send)

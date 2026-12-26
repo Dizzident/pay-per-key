@@ -24,6 +24,7 @@ import { readRecord } from './file-store.ts';
 import { writeWhole } from './write-whole.ts';
 import { BHttpDecoder, BHttpEncoder } from 'bhttp-ts';
 import { KeyConfig, MediaType, OHTTPServer, isOHTTPError, padmeWithFloor, type Padding } from 'ohttp-ts';
+import { readAtMost } from './read-limit.ts';
 import { GATEWAY_PATH, OHTTP_MAX_MESSAGE, OHTTP_SUITE, directFetch, pinOf, type PinnedKey } from './ohttp.ts';
 
 /** Largest encapsulated request taken (viewer requests are small: a token, a channel payment). */
@@ -279,7 +280,9 @@ export async function ohttpGateway(o: GatewayOptions & ({ route: (url: URL) => s
       const answer = await o.serve(request).catch(() => new Response('target unreachable', { status: 502 }));
       return reply(answer ?? new Response('this gateway does not serve that target', { status: 403 }));
     }
-    const target = o.route(new URL(request.url));
+    // (Nor itself: requests packed one in another would be answered by as many gateways, for the price of one.)
+    const wanted = new URL(request.url);
+    const target = wanted.pathname === GATEWAY_PATH ? undefined : o.route(wanted);
     if (!target) return reply(new Response('this gateway does not serve that origin', { status: 403 }));
     const headers = new Headers(request.headers);
     for (const h of STRIP_IN) headers.delete(h);
@@ -297,7 +300,10 @@ export async function ohttpGateway(o: GatewayOptions & ({ route: (url: URL) => s
     }
     const back = new Headers(answer.headers);
     for (const h of STRIP_OUT) back.delete(h);
-    return reply(new Response(request.method === 'HEAD' ? null : await answer.arrayBuffer(), { status: answer.status, statusText: answer.statusText, headers: back }));
+    // (No more than fits is read: the file asked for may be larger than the memory.)
+    const bytes = request.method === 'HEAD' ? null : await readAtMost(answer, OHTTP_MAX_MESSAGE).catch(() => undefined);
+    if (bytes === undefined) return reply(new Response('too large to be sent this way, or cut short', { status: 502 }));
+    return reply(new Response(bytes, { status: answer.status, statusText: answer.statusText, headers: back }));
   }
 
   return {

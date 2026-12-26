@@ -11,6 +11,8 @@ import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { Wallet, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { schnorr } from '@noble/curves/secp256k1.js';
+import type { Send } from '../src/lib/channel-receiver.ts';
+import { endWith } from '../src/lib/from-disk.ts';
 import { ChannelPayer } from '../src/lib/channel-payer.ts';
 import { fundEndowment, grossFor, termsId, type EndowmentTerms } from '../src/lib/endowment.ts';
 import { fileWallet } from '../src/lib/file-store.ts';
@@ -43,7 +45,7 @@ async function oneHost(clean: Cleanup, mintUrl: string) {
     endowment: { wallet: mint, deposit: async (p) => void got.push(...p) }, log: (m) => void log.push(m),
   });
   const server = await listen((req, res) => {
-    const send = (status: number, body: string | Uint8Array, h: Record<string, string> = {}) => void res.writeHead(status, h).end(body);
+    const send: Send = (status, body, h = {}) => void endWith(res, status, h, body);
     void st.route(req, new URL(req.url ?? '/', 'http://x').pathname, send).then((done) => done || send(404, 'not found'), (e: Error) => send(500, e.message));
   });
   clean.add(server.close);

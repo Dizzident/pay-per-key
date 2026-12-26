@@ -2,6 +2,7 @@ import { keepFor, limitsUs, mayAskMint, restMs, takesMore } from './mint-manners
 import { newKeysets } from './keysets.ts';
 import { jsonAtMost, said } from './read-limit.ts';
 import type { IncomingMessage } from 'node:http';
+import type { FromDisk } from './from-disk.ts';
 import { MintOperationError, deserializeProofs, serializeProofs, type Proof, type Wallet } from '@cashu/cashu-ts';
 import {
   SpilmanError,
@@ -211,7 +212,7 @@ const TAKE_BACK_GIVE_UP = 7 * 86_400;
 /** A kept fee token (Usage.towerToken): `failedAt`, the first failed take-back; `tries` since; `nextAt`, the next try (unix seconds). */
 type TowerToken = { fee: number; token: string; failedAt?: number; tries?: number; nextAt?: number };
 
-export type Send = (status: number, body: string | Uint8Array, headers?: Record<string, string>) => void;
+export type Send = (status: number, body: string | Uint8Array | FromDisk, headers?: Record<string, string>) => void;
 
 /**
  * What came of a channel payment: refused (`error`), a sale, or an exact

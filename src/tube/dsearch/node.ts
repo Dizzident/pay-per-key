@@ -38,6 +38,7 @@ import { mkdir, open, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PaymentRequest, Wallet, getTokenMetadata, type Proof } from '@cashu/cashu-ts';
 import { readBody } from '../../lib/channel-receiver.ts';
+import { FromDisk, endWith } from '../../lib/from-disk.ts';
 import { startChannelReceiver, type ChannelStats } from '../../lib/channel-receiver.ts';
 import { StateDb, deterministicWallet } from '../../lib/state-db.ts';
 import { InFlight, endConnections } from '../../lib/in-flight.ts';
@@ -150,6 +151,8 @@ const sum = (ps: { amount: { toNumber(): number } }[]) => ps.reduce((t, p) => t 
 
 /** Most indexes a node serves at once. */
 const MAX_SERVED = 32;
+/** The largest index taken in: the manifest of one of a million videos is 2.7 MB. */
+const MAX_MANIFEST = 16 << 20;
 
 export async function startSearchNode(o: SearchNodeOptions) {
   const log = o.log ?? (() => {});
@@ -218,7 +221,19 @@ export async function startSearchNode(o: SearchNodeOptions) {
   const served = new Map<string, Served>();
   const servedFile = join(o.dir, 'served.json');
   for (const s of (await readRecord<Served[]>(servedFile)) ?? []) served.set(s.manifestSha, s);
-  const held = (m: Manifest) => new Set(storage.pieces().map((p) => p.sha256).filter((sha) => m.packs.some((p) => p[0] === sha)));
+  /** Which packs an index names. (Worked out once: it may name very many, and as many pieces may be stored here.) */
+  const named = new WeakMap<Manifest, Set<string>>();
+  const packsOf = (m: Manifest) => {
+    let of = named.get(m);
+    if (!of) named.set(m, (of = new Set(m.packs.map((p) => p[0]))));
+    return of;
+  };
+  const held = (m: Manifest) => {
+    const of = packsOf(m);
+    return new Set(storage.pieces().map((p) => p.sha256).filter((sha) => of.has(sha)));
+  };
+  /** Until when no more manifests are looked at: each may be large, and anyone can send one. */
+  let serveNext = 0;
   const views = new Map<string, IndexView>();
   const viewOf = (s: Served) => {
     let v = views.get(s.manifestSha);
@@ -230,7 +245,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
   const cache = new Map<string, { recs: Uint8Array[]; levels: Uint8Array[][]; keys?: RecordKey[] }>();
   async function shardBytes(m: Manifest, ref: ShardRef): Promise<Uint8Array | undefined> {
     const pack = m.packs[ref[4]];
-    if (!pack || !storage.pieces().some((p) => p.sha256 === pack[0])) return undefined;
+    if (!pack || !storage.has(pack[0])) return undefined;
     const fh = await open(pieceFile(pack[0]), 'r').catch(() => undefined);
     if (!fh) return undefined;
     try {
@@ -411,13 +426,21 @@ export async function startSearchNode(o: SearchNodeOptions) {
   const share = Math.min(1, Math.max(0, o.relayShare ?? 0.2));
   const json = { 'Content-Type': 'application/json' };
 
-  async function handle(req: IncomingMessage, path: string, send: (s: number, b: string | Uint8Array, h?: Record<string, string>) => Promise<void>) {
+  async function handle(req: IncomingMessage, path: string, send: (s: number, b: string | Uint8Array | FromDisk, h?: Record<string, string>) => Promise<void>) {
     if (path === '/dsearch/info' && req.method === 'GET')
       return send(200, JSON.stringify({ name: o.name, pubkey: pubkeyOf(o.nostrSk), mint: o.mintUrl, unit, prices: o.prices, indexes: [...served.values()].map((s) => ({ x: s.manifestSha, packs: [...held(s.manifest)] })) }), json);
     if (path === '/dsearch/serve' && req.method === 'POST') {
       let body: { event: NostrEvent; manifest: Manifest };
       try {
-        body = JSON.parse(await readBody(req, 64 << 20)) as typeof body;
+        const text = await readBody(req, MAX_MANIFEST);
+        // (Read in one go: so one at a time, and most of the time is left for everyone else.)
+        if (Date.now() < serveNext) return send(503, 'busy: try again in some seconds');
+        const from = performance.now();
+        try {
+          body = JSON.parse(text) as typeof body;
+        } finally {
+          serveNext = Date.now() + 10 * (performance.now() - from);
+        }
       } catch {
         return send(400, 'expected {"event", "manifest"}');
       }
@@ -534,21 +557,23 @@ export async function startSearchNode(o: SearchNodeOptions) {
       const pack = s.manifest.packs[Number(m[3])];
       if (!pack) return send(404, 'no such pack');
       // (Only a piece it stores: the manifest is a stranger's, and may name any path: review 55, C1.)
-      const bytes = held(s.manifest).has(pack[0]) ? await readFile(pieceFile(pack[0])).catch(() => undefined) : undefined;
-      if (!bytes) return send(404, 'not holding that pack');
-      const paid = await takePayment(req, o.prices.pack);
-      if (paid) return send(...paid);
+      const file = storage.has(pack[0]) ? await FromDisk.open(pieceFile(pack[0])).catch(() => undefined) : undefined;
+      if (!file) return send(404, 'not holding that pack');
+      const paid = await takePayment(req, o.prices.pack).catch(async (e) => (await file.close(), Promise.reject(e)));
+      if (paid) {
+        await file.close();
+        return send(...paid);
+      }
       stats.packs++;
-      return send(200, new Uint8Array(bytes), { 'Content-Type': 'application/octet-stream' });
+      return send(200, file, { 'Content-Type': 'application/octet-stream' });
     }
     return send(405, 'method not allowed');
   }
 
   const server: Server = createServer(work.serve(async (req, res) => {
-    const send = async (status: number, body: string | Uint8Array, h: Record<string, string> = {}) => {
+    const send = async (status: number, body: string | Uint8Array | FromDisk, h: Record<string, string> = {}) => {
       await db.durable();
-      res.writeHead(status, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-Cashu, X-PPK-Pad, X-PPK-Channel, Content-Type', 'Access-Control-Expose-Headers': 'X-Cashu, X-PPK-Price', ...h });
-      res.end(body);
+      await endWith(res, status, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-Cashu, X-PPK-Pad, X-PPK-Channel, Content-Type', 'Access-Control-Expose-Headers': 'X-Cashu, X-PPK-Price', ...h }, body);
     };
     try {
       const path = new URL(req.url ?? '/', 'http://x').pathname;
@@ -568,7 +593,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
       if (!res.headersSent) await send(500, (e as Error).message);
     }
   }));
-  async function route(req: IncomingMessage, path: string, send: (s: number, b: string | Uint8Array, h?: Record<string, string>) => Promise<void>) {
+  async function route(req: IncomingMessage, path: string, send: (s: number, b: string | Uint8Array | FromDisk, h?: Record<string, string>) => Promise<void>) {
     if (path.startsWith('/channel/') && (await receiver.route(req, path, send))) return;
     if (path.startsWith('/storage/') && (await storage.route(req, path, send))) return;
     if (path.startsWith('/dsearch/')) return handle(req, path, send);

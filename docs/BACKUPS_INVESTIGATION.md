@@ -137,7 +137,8 @@ payments, unchanged (M: `test/backup-attacks.test.ts`,
 An honest host with a bad sector is caught at its next check, whichever chunks
 are asked for (M), because it rebuilds the whole hash tree each time. That is a
 useful accident. If hosts come to store the tree, to survive the flood of
-checks, they must reread their pieces regularly instead.
+checks, they must reread their pieces regularly instead. (Since 2026-12-26
+they do both.)
 
 **What a hidden operator earns** (C). At 1 sat a week, six keys bring in 26 sat
 a month per video ($0.013), one key 4. Keeping 4 pieces instead of 6 saves

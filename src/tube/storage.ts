@@ -1,10 +1,12 @@
 import type { IncomingMessage } from 'node:http';
 import { aboutPayment, restMs } from '../lib/mint-manners.ts';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createHash } from 'node:crypto';
-import { readBody, readBytes, type Send } from '../lib/channel-receiver.ts';
-import { CHUNK, merkleRoot, prove, type ChunkProof } from '../lib/merkle.ts';
+import { randomBytes } from 'node:crypto';
+import { FromDisk } from '../lib/from-disk.ts';
+import { TreeOf, proveFromDisk, treeBytes, treeOfFile } from '../lib/merkle-disk.ts';
+import { readBody, type Send } from '../lib/channel-receiver.ts';
+import { CHUNK, type ChunkProof } from '../lib/merkle.ts';
 import { periodPrice } from '../lib/backup-math.ts';
 import { curvePrice, type SupplyCurve } from '../lib/market.ts';
 import { onlyEcash } from '../lib/keysets.ts';
@@ -52,6 +54,11 @@ export interface StorageOptions {
   endowment?: { wallet: Wallet; deposit: (proofs: Proof[]) => Promise<unknown> };
   log: (msg: string) => void;
 }
+
+/** The most pieces that nobody has paid for: each costs a little at every look, however small it is. */
+const MAX_UNPAID = 10_000;
+/** Pieces up to this size are answered with from memory. */
+const SMALL = 64 << 10;
 
 /** A period's payment this host holds, until it can claim it. */
 interface HeldSlot {
@@ -105,6 +112,13 @@ export interface StorageStats {
 export async function startStorage(o: StorageOptions) {
   const dir = join(o.dir, 'pieces');
   await mkdir(dir, { recursive: true });
+  /** Of each piece, the hashes that a proof takes (lib/merkle-disk.ts). */
+  const trees = join(o.dir, 'trees');
+  await mkdir(trees, { recursive: true });
+  /** Uploads that are not all here yet (none is, at a start). */
+  const uploads = join(o.dir, 'uploads');
+  await rm(uploads, { recursive: true, force: true });
+  await mkdir(uploads);
   const stateFile = join(o.dir, 'contracts.json');
   const contracts = new Map<string, Contract>(
     ((await readRecord<Contract[]>(stateFile)) ?? []).map((c) => [c.sha256, c]),
@@ -155,10 +169,11 @@ export async function startStorage(o: StorageOptions) {
   let incoming = 0;
   /** Room for `bytes` more, if need be by deleting pieces nobody has paid for, oldest first. */
   async function makeRoom(bytes: number): Promise<boolean> {
-    const free = () => capacity - stats.bytes - incoming;
+    const free = () => (unpaid() < MAX_UNPAID ? capacity - stats.bytes - incoming : 0);
+    const unpaid = () => (contracts.size < MAX_UNPAID ? 0 : [...contracts.values()].filter((c) => !paidFor(c)).length);
     if (free() >= bytes) return true;
     const idle = [...contracts.values()].filter((c) => !paidFor(c) && !paying.has(c.sha256)).sort((a, b) => a.created - b.created);
-    if (free() + idle.reduce((t, c) => t + c.size, 0) < bytes) return false;
+    if (capacity - stats.bytes - incoming + idle.reduce((t, c) => t + c.size, 0) < bytes) return false;
     for (const c of idle) {
       if (free() >= bytes) break;
       if (contracts.get(c.sha256) !== c || paidFor(c) || paying.has(c.sha256)) continue;
@@ -180,9 +195,97 @@ export async function startStorage(o: StorageOptions) {
   const load = (sha: string) => readFile(join(dir, sha)).then((b) => new Uint8Array(b), (e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? undefined : Promise.reject(e)));
   const json = { 'Content-Type': 'application/json' };
 
+  /** Uploads under way, the oldest first. So much of them lies on the disk at most: then the one that has taken longest goes. */
+  const coming = new Set<{ bytes: number; stop: () => void }>();
+  const maxComing = Math.max(4 * maxBytes, 64 << 20);
+  /** An upload, onto the disk as it comes. Undefined if it is too large. Whoever gets the file moves or deletes it. */
+  async function takeIn(req: IncomingMessage) {
+    const file = join(uploads, randomBytes(12).toString('hex'));
+    const mine = { bytes: 0, stop: () => void req.destroy() };
+    const of = new TreeOf();
+    let came = 0;
+    const to = await open(file, 'w');
+    coming.add(mine);
+    try {
+      for await (const part of req as AsyncIterable<Buffer>) {
+        // (What is too much is read and dropped, so that the refusal can be sent.)
+        if ((came += part.length) > maxBytes) {
+          if (came > 2 * maxBytes + (1 << 20)) break;
+          continue;
+        }
+        of.update(part);
+        await to.write(part);
+        mine.bytes += part.length;
+        let all = [...coming].reduce((n, x) => n + x.bytes, 0);
+        for (const x of coming) {
+          if (all <= maxComing) break;
+          all -= x.bytes;
+          coming.delete(x);
+          x.stop();
+        }
+      }
+      await to.close();
+      if (came <= maxBytes) return { file, size: of.size, ...(await of.end()) };
+    } catch (e) {
+      await to.close().catch(() => undefined);
+      await rm(file, { force: true });
+      throw e;
+    } finally {
+      coming.delete(mine);
+    }
+    await rm(file, { force: true });
+    return undefined;
+  }
+  /**
+   * Where the tree of a piece is. Made anew, one at a time, if there is none yet, or if the piece was written to since:
+   * it is of what is on the disk, so that a piece gone bad in one place fails its next check wherever that looks.
+   */
+  let making: Promise<unknown> = Promise.resolve();
+  const made = new Map<string, Promise<void>>();
+  async function treeOf(c: Contract): Promise<string> {
+    const file = join(trees, c.sha256);
+    const [tree, piece] = await Promise.all([file, join(dir, c.sha256)].map((f) => stat(f).catch(() => undefined)));
+    if (tree?.size === treeBytes(c.size) && piece && tree.mtimeMs >= piece.mtimeMs) return file;
+    await makeTree(c);
+    return file;
+  }
+  function makeTree(c: Contract): Promise<void> {
+    const file = join(trees, c.sha256);
+    let mine = made.get(c.sha256);
+    if (!mine) {
+      mine = making.then(async () => {
+        const { tree, root } = await treeOfFile(join(dir, c.sha256));
+        if (!contracts.has(c.sha256)) return;
+        if (root !== c.root) o.log(`error: piece ${c.sha256.slice(0, 8)} has gone bad on the disk: it fails its checks from now on`);
+        await writeWhole(file, tree);
+      }).finally(() => made.delete(c.sha256));
+      made.set(c.sha256, mine);
+      making = mine.catch(() => undefined);
+    }
+    return mine;
+  }
+  /** When each piece was last read whole (ms), and how often that is done: at least once between two checks. */
+  const looked = new Map<string, number>();
+  const lookEvery = Math.max(3_600_000, (o.periodSec * 1000) / 2);
+  let looking = false;
+  /** A disk does not say when it loses something: every piece is read again now and then, one at a time, in the background. */
+  function lookAtOne() {
+    if (looking) return;
+    for (const sha of looked.keys()) if (!contracts.has(sha)) looked.delete(sha);
+    const at = (c: Contract) => looked.get(c.sha256) ?? 0;
+    let next: Contract | undefined;
+    for (const c of contracts.values()) if (Date.now() - at(c) > lookEvery && (!next || at(c) < at(next))) next = c;
+    if (!next) return;
+    looked.set(next.sha256, Date.now());
+    looking = true;
+    // (Gone altogether, or unreadable: whoever asks for it is told.)
+    void makeTree(next).catch(() => undefined).finally(() => (looking = false));
+  }
+
   async function drop(c: Contract, why: string) {
     contracts.delete(c.sha256);
     await rm(join(dir, c.sha256), { force: true });
+    await rm(join(trees, c.sha256), { force: true });
     refresh();
     await save();
     o.log(`deleted piece ${c.sha256.slice(0, 8)} (${why}) after ${c.periodsPaid} paid periods`);
@@ -199,49 +302,58 @@ export async function startStorage(o: StorageOptions) {
     const c = contracts.get(sha);
 
     if (!m[2] && req.method === 'PUT') {
-      let body: Buffer;
+      const came = await takeIn(req).catch(() => undefined);
+      if (!came) {
+        send(413, `piece larger than ${maxBytes} bytes, or cut short`);
+        return true;
+      }
+      const { file, size, root, tree } = came;
       try {
-        body = await readBytes(req, maxBytes);
-      } catch {
-        send(413, `piece larger than ${maxBytes} bytes`);
-        return true;
-      }
-      const bytes = new Uint8Array(body);
-      if (createHash('sha256').update(bytes).digest('hex') !== sha) {
-        send(400, 'bytes do not match the sha256 in the path');
-        return true;
-      }
-      if (!c) {
-        if (!(await makeRoom(bytes.length))) {
-          send(507, 'storage full');
+        if (came.sha256 !== sha) {
+          send(400, 'bytes do not match the sha256 in the path');
           return true;
         }
-        // The price is agreed now and holds for the contract: a quote this
-        // host made for this upload, or its list price as it will be with the piece.
-        const bidId = String(req.headers['x-ppk-bid'] ?? '');
-        let perGBMonth = listPrice(bytes.length);
-        if (bidId) {
-          const b = bids.get(bidId);
-          if (!b || b.validUntil < Date.now() / 1000 || bytes.length > b.maxBytes) {
-            send(409, 'unknown, used or expired bid');
+        if (!contracts.has(sha)) {
+          if (!(await makeRoom(size))) {
+            send(507, 'storage full');
             return true;
           }
-          bids.delete(bidId);
-          perGBMonth = b.price;
+          // The price is agreed now and holds for the contract: a quote this
+          // host made for this upload, or its list price as it will be with the piece.
+          const bidId = String(req.headers['x-ppk-bid'] ?? '');
+          let perGBMonth = listPrice(size);
+          if (bidId) {
+            const b = bids.get(bidId);
+            if (!b || b.validUntil < Date.now() / 1000 || size > b.maxBytes) {
+              send(409, 'unknown, used or expired bid');
+              return true;
+            }
+            bids.delete(bidId);
+            perGBMonth = b.price;
+          }
+          incoming += size;
+          try {
+            await writeFile(join(trees, sha), tree);
+            await rename(file, join(dir, sha));
+          } finally {
+            incoming -= size;
+          }
+          const now = Date.now();
+          // (Not over one that came at the same time: it may be paid for by now.)
+          if (!contracts.has(sha)) contracts.set(sha, { sha256: sha, size, root, price: periodPrice(size, perGBMonth, o.periodSec), perGBMonth, created: now, lastPaid: now, periodsPaid: 0, earned: 0, challenges: 0 });
+          looked.set(sha, now);
+          refresh();
+          await save();
+          o.log(`storing piece ${sha.slice(0, 8)} (${(size / 1024).toFixed(0)} KiB) at ${periodPrice(size, perGBMonth, o.periodSec)} ${o.unit} per ${o.periodSec} s period, paid after each check`);
         }
-        incoming += bytes.length;
-        try {
-          await writeFile(join(dir, sha), bytes);
-        } finally {
-          incoming -= bytes.length;
-        }
-        const now = Date.now();
-        contracts.set(sha, { sha256: sha, size: bytes.length, root: merkleRoot(bytes), price: periodPrice(bytes.length, perGBMonth, o.periodSec), perGBMonth, created: now, lastPaid: now, periodsPaid: 0, earned: 0, challenges: 0 });
-        refresh();
-        await save();
-        o.log(`storing piece ${sha.slice(0, 8)} (${(bytes.length / 1024).toFixed(0)} KiB) at ${contracts.get(sha)!.price} ${o.unit} per ${o.periodSec} s period, paid after each check`);
+      } finally {
+        await rm(file, { force: true });
       }
-      const k = contracts.get(sha)!;
+      const k = contracts.get(sha);
+      if (!k) {
+        send(503, 'dropped again already, for want of space: try again');
+        return true;
+      }
       send(200, JSON.stringify({ sha256: sha, size: k.size, root: k.root, chunkSize: CHUNK, price: k.price, pricePerGBMonth: k.perGBMonth, periodSec: o.periodSec }), json);
       return true;
     }
@@ -272,27 +384,31 @@ export async function startStorage(o: StorageOptions) {
       send(...(await turn));
       return true;
     }
-    let bytes: Uint8Array | undefined;
-    try {
-      bytes = m[2] === '/status' || m[2] === '/pay' ? undefined : await load(sha);
-    } catch (e) {
-      o.log(`could not read piece ${sha.slice(0, 8)}: ${(e as Error).message}`);
-      send(503, 'cannot read it now: try again');
-      return true;
-    }
-    if ((!m[2] || m[2] === '/challenge') && !bytes) {
-      // The file is gone (disk failure, someone deleted it): say so honestly,
-      // and stop charging for it.
-      contracts.delete(sha);
-      await save();
-      o.log(`piece ${sha.slice(0, 8)} is missing from disk; told its owner`);
-      send(404, 'lost this piece');
-      return true;
-    }
-    if (!m[2] && req.method === 'GET') {
-      // Retrieval is part of the contract: the owner (or anyone restoring) gets it back.
-      send(200, bytes!, { 'Content-Type': 'application/octet-stream' });
-      return true;
+    if ((!m[2] && req.method === 'GET') || m[2] === '/challenge') {
+      let piece: FromDisk | undefined;
+      try {
+        piece = await FromDisk.open(join(dir, sha));
+      } catch (e) {
+        o.log(`could not read piece ${sha.slice(0, 8)}: ${(e as Error).message}`);
+        send(503, 'cannot read it now: try again');
+        return true;
+      }
+      if (!piece) {
+        // The file is gone (disk failure, someone deleted it): say so honestly,
+        // and stop charging for it.
+        contracts.delete(sha);
+        await save();
+        o.log(`piece ${sha.slice(0, 8)} is missing from disk; told its owner`);
+        send(404, 'lost this piece');
+        return true;
+      }
+      if (!m[2]) {
+        // Retrieval is part of the contract: the owner (or anyone restoring) gets it back.
+        const small = piece.length <= SMALL ? await piece.close().then(() => load(sha)) : undefined;
+        send(200, small ?? piece, { 'Content-Type': 'application/octet-stream' });
+        return true;
+      }
+      await piece.close();
     }
     if (m[2] === '/status' && req.method === 'GET') {
       send(200, JSON.stringify({ size: c.size, root: c.root, price: c.price, periodsPaid: c.periodsPaid, lastPaid: c.lastPaid, challenges: c.challenges, paidUntil: paidUntil(c) || undefined }), json);
@@ -309,7 +425,7 @@ export async function startStorage(o: StorageOptions) {
       }
       c.challenges++;
       stats.challengesAnswered++;
-      const proofs: ChunkProof[] = prove(bytes!, indices.filter((i) => Number.isInteger(i) && i >= 0));
+      const proofs: ChunkProof[] = await proveFromDisk(join(dir, sha), await treeOf(c), c.size, indices);
       send(200, JSON.stringify({ proofs }), json);
       return true;
     }
@@ -540,6 +656,7 @@ export async function startStorage(o: StorageOptions) {
 
   /** Claim endowment payments that are due; delete pieces nobody paid for within a period plus the grace time. */
   async function tick() {
+    lookAtOne();
     await claimDue();
     await dropMoved();
     for (const c of [...contracts.values()]) {
@@ -562,6 +679,7 @@ export async function startStorage(o: StorageOptions) {
     registerBid,
     /** The key endowment payments refund to (undefined without `endowment`). */
     endowKey,
+    has: (sha: string) => contracts.has(sha),
     pieces: () => [...contracts.values()].map((c) => ({ sha256: c.sha256, size: c.size, periodsPaid: c.periodsPaid, earned: c.earned })),
     /** Test and simulation hook: silently zero a fraction of a piece's bytes, as a cheating or failing host would. */
     corrupt: async (sha: string, fraction: number) => {

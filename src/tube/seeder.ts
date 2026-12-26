@@ -13,6 +13,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { PaymentRequest, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { startChannelReceiver, type ChannelStats } from '../lib/channel-receiver.ts';
+import { FromDisk, endWith } from '../lib/from-disk.ts';
 import { ChannelPayer } from '../lib/channel-payer.ts';
 import { fileStore, fileWallet } from '../lib/file-store.ts';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
@@ -998,10 +999,9 @@ export async function startSeeder(o: SeederOptions) {
       'Access-Control-Expose-Headers': 'X-Reason, X-PPK-Channels, X-PPK-Price, X-Cashu',
     };
     // Nothing leaves before the state it depends on is on disk (group commit, src/lib/state-db.ts).
-    const send = async (status: number, body: string | Uint8Array, h: Record<string, string> = {}) => {
+    const send = async (status: number, body: string | Uint8Array | FromDisk, h: Record<string, string> = {}) => {
       await db.durable();
-      res.writeHead(status, { ...headers, ...(status >= 400 && typeof body === 'string' ? { 'X-Reason': body.slice(0, 200) } : {}), ...h });
-      res.end(body);
+      await endWith(res, status, { ...headers, ...(status >= 400 && typeof body === 'string' ? { 'X-Reason': body.slice(0, 200) } : {}), ...h }, body);
     };
     try {
       const path = new URL(req.url ?? '/', 'http://x').pathname;
@@ -1023,76 +1023,83 @@ export async function startSeeder(o: SeederOptions) {
         const owners = [...(blobOwner.get(sha) ?? [])].filter((x) => seeded.get(x)?.blobs.has(sha));
         const v = owners.length ? seeded.get(owners[0]!) : undefined;
         if (!v) return send(404, 'not seeding this (yet)');
-        const bytes = await readFile(join(o.dir, sha));
-        // The manifest is free (it is small and lets the viewer check everything else).
-        if (sha === v.manifestSha256) return send(200, bytes, { 'Content-Type': 'application/json' });
-        const ticket = req.headers['x-ppk-ticket'];
-        if (typeof ticket === 'string') {
-          // Paid for by the creator, ahead. (The same ticket gets the same segment again if its answer was lost.)
-          if (!repeatOf(ticket, sha)) {
-            // What is plainly no good takes nobody's place in this second.
-            const no = capacity.refuse(ticket);
-            if (no) return send(400, no);
-            if (overCapacity(true)) return (stats.busy++, send(503, 'busy: over upload capacity'));
-            const bad = capacity.spend(owners, ticket);
-            if (bad) return send(bad === NO_CAPACITY ? 409 : 400, bad); // (409: the ticket is still good elsewhere)
-            remember(ticket, sha);
-            stats.prepaidServed++;
+        const file = await FromDisk.open(join(o.dir, sha));
+        if (!file) throw new Error('cannot read it now');
+        let taken = false;
+        const take = () => ((taken = true), file);
+        try {
+          // The manifest is free (it is small and lets the viewer check everything else).
+          if (sha === v.manifestSha256) return send(200, take(), { 'Content-Type': 'application/json' });
+          const ticket = req.headers['x-ppk-ticket'];
+          if (typeof ticket === 'string') {
+            // Paid for by the creator, ahead. (The same ticket gets the same segment again if its answer was lost.)
+            if (!repeatOf(ticket, sha)) {
+              // What is plainly no good takes nobody's place in this second.
+              const no = capacity.refuse(ticket);
+              if (no) return send(400, no);
+              if (overCapacity(true)) return (stats.busy++, send(503, 'busy: over upload capacity'));
+              const bad = capacity.spend(owners, ticket);
+              if (bad) return send(bad === NO_CAPACITY ? 409 : 400, bad); // (409: the ticket is still good elsewhere)
+              remember(ticket, sha);
+              stats.prepaidServed++;
+            }
+            stats.bytesServed += file.length;
+            for (const x of owners) seeded.get(x)!.lastUseful = Date.now();
+            return send(200, take(), { 'Content-Type': 'video/mp2t' });
           }
-          stats.bytesServed += bytes.length;
-          for (const x of owners) seeded.get(x)!.lastUseful = Date.now();
-          return send(200, bytes, { 'Content-Type': 'video/mp2t', 'Content-Length': String(bytes.length) });
-        }
-        const header = req.headers['x-ppk-channel'];
-        const cashu = req.headers['x-cashu'];
-        const token = typeof header !== 'string' && typeof cashu === 'string' && cashu ? cashu : undefined;
-        if (token) await redeeming.get(tokenHash(token));
-        // Paid for already, its answer lost: owed, busy or not (it counts against the capacity all the same).
-        const repeat = !!token && repeatOf(token, sha);
-        if ((typeof header === 'string' || token) && overCapacity() && !repeat) {
-          // Refused before the payment is looked at: the payer takes it back (a token is not redeemed).
-          stats.busy++;
-          return send(503, 'busy: over upload capacity');
-        }
-        if (typeof header !== 'string' && !token) {
-          // The free check: busy says so (it counts nothing against the capacity), so no payment is made in vain.
-          if (busyNow()) {
+          const header = req.headers['x-ppk-channel'];
+          const cashu = req.headers['x-cashu'];
+          const token = typeof header !== 'string' && typeof cashu === 'string' && cashu ? cashu : undefined;
+          if (token) await redeeming.get(tokenHash(token));
+          // Paid for already, its answer lost: owed, busy or not (it counts against the capacity all the same).
+          const repeat = !!token && repeatOf(token, sha);
+          if ((typeof header === 'string' || token) && overCapacity() && !repeat) {
+            // Refused before the payment is looked at: the payer takes it back (a token is not redeemed).
             stats.busy++;
             return send(503, 'busy: over upload capacity');
           }
-          stats.unpaid++;
-          // What to pay: a channel payment, or a fresh token for the price (a NUT-18 request, as the key server's).
-          const request = new PaymentRequest(undefined, undefined, price, unit, [o.mintUrl], undefined, true);
-          return send(402, `payment required: ${price} ${unit} per segment, by payment channel or a fresh ecash token`, { 'X-Cashu': request.toEncodedCreqA(), 'X-PPK-Channels': '/channel/info', 'X-PPK-Price': `${price} ${unit}` });
-        }
-        let charge = price;
-        let retry = repeat;
-        if (repeat) stats.repeats++;
-        else if (token) {
-          const h = tokenHash(token);
-          const taking = takeToken(token).then((took) => ('error' in took || remember(token, sha), took));
-          if (!redeeming.has(h)) redeeming.set(h, taking.catch(() => undefined).finally(() => redeeming.delete(h)));
-          const took = await taking;
-          if ('error' in took) return send(400, took.error);
-          charge = took.charge;
-        } else {
-          let paid = await receiver.pay(header as string, path, sha, charge);
-          if (paid.error?.startsWith('balance must cover') && Date.now() < previous.until && previous.price < price) {
-            charge = previous.price; // paid at the price it last saw advertised
-            paid = await receiver.pay(header as string, path, sha, charge);
+          if (typeof header !== 'string' && !token) {
+            // The free check: busy says so (it counts nothing against the capacity), so no payment is made in vain.
+            if (busyNow()) {
+              stats.busy++;
+              return send(503, 'busy: over upload capacity');
+            }
+            stats.unpaid++;
+            // What to pay: a channel payment, or a fresh token for the price (a NUT-18 request, as the key server's).
+            const request = new PaymentRequest(undefined, undefined, price, unit, [o.mintUrl], undefined, true);
+            return send(402, `payment required: ${price} ${unit} per segment, by payment channel or a fresh ecash token`, { 'X-Cashu': request.toEncodedCreqA(), 'X-PPK-Channels': '/channel/info', 'X-PPK-Price': `${price} ${unit}` });
           }
-          if (paid.error !== undefined) return send(400, paid.error);
-          retry = paid.retry;
+          let charge = price;
+          let retry = repeat;
+          if (repeat) stats.repeats++;
+          else if (token) {
+            const h = tokenHash(token);
+            const taking = takeToken(token).then((took) => ('error' in took || remember(token, sha), took));
+            if (!redeeming.has(h)) redeeming.set(h, taking.catch(() => undefined).finally(() => redeeming.delete(h)));
+            const took = await taking;
+            if ('error' in took) return send(400, took.error);
+            charge = took.charge;
+          } else {
+            let paid = await receiver.pay(header as string, path, sha, charge);
+            if (paid.error?.startsWith('balance must cover') && Date.now() < previous.until && previous.price < price) {
+              charge = previous.price; // paid at the price it last saw advertised
+              paid = await receiver.pay(header as string, path, sha, charge);
+            }
+            if (paid.error !== undefined) return send(400, paid.error);
+            retry = paid.retry;
+          }
+          stats.bytesServed += file.length;
+          // An exact retry of the latest channel payment, or of a token's (its answer was lost), gets the bytes again, and is not a sale.
+          if (!retry) {
+            stats.segmentsSold++;
+            v.sales++;
+            v.earned += charge;
+            v.lastUseful = v.lastSale = Date.now();
+          }
+          return send(200, take(), { 'Content-Type': 'video/mp2t' });
+        } finally {
+          if (!taken) await file.close();
         }
-        stats.bytesServed += bytes.length;
-        // An exact retry of the latest channel payment, or of a token's (its answer was lost), gets the bytes again, and is not a sale.
-        if (!retry) {
-          stats.segmentsSold++;
-          v.sales++;
-          v.earned += charge;
-          v.lastUseful = v.lastSale = Date.now();
-        }
-        return send(200, bytes, { 'Content-Type': 'video/mp2t', 'Content-Length': String(bytes.length) });
       }
       if (path === '/') return send(200, `${o.name}: paid seeder (${price} ${unit} per segment)\n`, { 'Content-Type': 'text/plain' });
       return send(404, 'not found');
