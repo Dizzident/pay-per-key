@@ -6,11 +6,12 @@
  *
  *   npm run tube:auditor -- --name "Auditor A" --port 7401 [--lead]
  */
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { KIND, RelayPool, parseStorageOffer } from '../tube/nostr.ts';
 import { startAuditor } from '../tube/endowment.ts';
+import { keyFile } from '../lib/key-file.ts';
 import { newSecpKey } from '../lib/locked.ts';
 
 const { values: a } = parseArgs({
@@ -23,13 +24,8 @@ const { values: a } = parseArgs({
 });
 const network = JSON.parse(await readFile(join(a.root!, 'network.json'), 'utf8')) as { mint: string; relays: { url: string }[] };
 const dir = join(a.root!, 'auditors', a.name!.toLowerCase().replace(/[^a-z0-9]+/g, '-'));
-const keyFile = join(dir, 'key.json');
 await mkdir(dir, { recursive: true, mode: 0o700 });
-const sk = await readFile(keyFile, 'utf8').then((t) => (JSON.parse(t) as { sk: string }).sk, async () => {
-  const k = newSecpKey().sk;
-  await writeFile(keyFile, JSON.stringify({ sk: k }), { mode: 0o600 });
-  return k;
-});
+const { sk } = (await keyFile(join(dir, 'key.json'), () => ({ sk: newSecpKey().sk }))).keys;
 const pool = new RelayPool(network.relays.map((r) => r.url));
 const s = await startAuditor({
   name: a.name!, dir, mintUrl: network.mint, sk, port: Number(a.port), lead: a.lead, log: console.log,

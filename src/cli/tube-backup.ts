@@ -29,7 +29,7 @@ import { BackupAgent, backupEvent, keysFrom, parseBackup, pieceBytesFor, releasa
 import { backupSecret, recordName } from '../lib/piece-keys.ts';
 import { HostLedger, type HostRecord } from '../lib/market.ts';
 import { Wallet } from '@cashu/cashu-ts';
-import { fileWallet } from '../lib/file-store.ts';
+import { fileStore, fileWallet, readIfThere } from '../lib/file-store.ts';
 import { LeaseHeld, StateDb } from '../lib/state-db.ts';
 import { continueEndowment, endowBackup, planEndowment, type Endowed, type EndowmentDraft } from '../tube/endowment.ts';
 
@@ -115,7 +115,6 @@ if (a.restore) {
   process.exit(0);
 }
 
-const fileStore = (f: string) => ({ load: () => readFile(f, 'utf8').catch(() => null), save: (d: string) => writeWhole(f, d) });
 await mkdir(join(dir, 'backups'), { recursive: true });
 // One run at a time looks after a video: each keeps the whole record of its backup (<video>.json, the refund keys of what
 // is locked included) and writes all of it, so two would overwrite each other's.
@@ -161,7 +160,7 @@ const market = async (pieceBytes: number, pieces: number): Promise<Candidate[]> 
 };
 // What we know of hosts, kept across all our backups; plus records from attesters we trust.
 const ledgerFile = join(dir, 'hosts.json');
-const ledger = HostLedger.from(await readFile(ledgerFile, 'utf8').catch(() => null));
+const ledger = HostLedger.from(await readIfThere(ledgerFile));
 const trusted = a.trust!.split(',').map((x) => x.trim()).filter(Boolean);
 const attested = new Map<string, HostRecord[]>();
 if (trusted.length)
@@ -218,13 +217,11 @@ if (!agent) {
 }
 
 const endowFile = join(dir, 'backups', `${video.manifestSha256}.endowment.json`);
-let endowed = await readFile(endowFile, 'utf8').then((t) => JSON.parse(t) as { terms: { periods: number; periodSec: number; start: number; graceSec: number } }, () => undefined);
+let endowed = await readIfThere(endowFile).then((t) => (t ? (JSON.parse(t) as { terms: { periods: number; periodSec: number; start: number; graceSec: number } }) : undefined));
 // An endowment under way: the only way to money that is locked already. It goes once every host and auditor has its payments.
 const draftFile = join(dir, 'backups', `${video.manifestSha256}.endowing.json`);
-let draft = await readFile(draftFile, 'utf8').then((t) => JSON.parse(t) as EndowmentDraft, (e: NodeJS.ErrnoException) => {
-  if (e.code === 'ENOENT') return undefined;
-  throw e; // (never begin another beside one that cannot be read)
-});
+// (Never begin another beside one that cannot be read.)
+let draft = await readIfThere(draftFile).then((t) => (t ? (JSON.parse(t) as EndowmentDraft) : undefined));
 const keeper = {
   log: console.log,
   save: async (d: EndowmentDraft | undefined) => {
@@ -305,6 +302,8 @@ if (a.back) {
   }
 }
 
+/** Pieces without a host: lost just now, or earlier, when no other host could be had. */
+const lostPieces = () => agent!.report.pieces.filter((p) => p.state === 'lost').length;
 const show = () => {
   const r = agent!.report;
   console.log(`"${agent!.descriptor.title}": ${agent!.descriptor.n} pieces (any ${agent!.descriptor.k}); ${r.checks} checks, ${r.failedChecks} failed, ${r.repairs} repairs, ${r.moves} moves, ${r.spent} sat paid`);
@@ -326,27 +325,33 @@ if (a.status) {
   console.log('checking each host once per period, repairing, and looking for cheaper hosts every few minutes; Ctrl-C to stop');
   const pieceBytes = agent.descriptor.shardSize;
   let lastLook = Date.now();
-  let lastOwn = 0;
+  let [nextOwn, misses, tryAgain] = [0, 0, 0];
+  /** What goes wrong in one part of a round (the mint away, a full disk) ends neither the others nor the program. */
+  const goesWell = (part: () => Promise<unknown>) => part().then(() => true, (e: Error) => (console.error(`failed, and is tried again: ${e.message}`), false));
   for (;;) {
     stillOurs();
-    if (Date.now() - lastOwn > 86_400_000) {
-      lastOwn = Date.now();
-      await agent.checkOwn();
-      await agent.settleVouchers();
+    if (Date.now() >= nextOwn) {
+      const well = await goesWell(async () => (await agent!.checkOwn(), await agent!.settleVouchers()));
+      nextOwn = Date.now() + (well ? 86_400_000 : 3_600_000);
     }
-    const lost = await agent.check();
-    if (lost) await agent.repair(await market(pieceBytes, lost), network.mint, 'sat');
+    let lost = 0;
+    await goesWell(async () => (lost = await agent!.check()));
+    // A piece that found no new host when it was lost is tried again, ever less often: no other host then, or no line to the relays.
+    const missing = lostPieces();
+    if (lost || (missing && Date.now() >= tryAgain)) {
+      tryAgain = Date.now() + Math.min(3_600_000, 10_000 * 2 ** misses++);
+      await goesWell(async () => (await agent!.repair(await market(pieceBytes, missing), network.mint, 'sat')) >= missing && (misses = 0));
+    }
     if (Date.now() - lastLook > 300_000) {
       lastLook = Date.now();
-      await agent.rebalance(await market(pieceBytes, 2), network.mint, 'sat');
-      await attest();
+      await goesWell(async () => (await agent!.rebalance(await market(pieceBytes, 2), network.mint, 'sat'), await attest()));
     }
     await new Promise((r) => setTimeout(r, 5000));
   }
 } else {
   await agent.checkOwn();
-  const lost = await agent.check(!a.back);
-  if (lost) await agent.repair(await market(agent.descriptor.shardSize, lost), network.mint, 'sat');
+  await agent.check(!a.back);
+  if (lostPieces()) await agent.repair(await market(agent.descriptor.shardSize, lostPieces()), network.mint, 'sat');
   await attest();
   show();
 }

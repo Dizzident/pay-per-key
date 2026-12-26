@@ -1,7 +1,8 @@
 import type { SignedManifest } from '../lib/manifest.ts';
 import { said } from '../lib/read-limit.ts';
+import { keyFile, readKeys } from '../lib/key-file.ts';
 import { writeWhole } from '../lib/write-whole.ts';
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import type { ContentTerms } from '../lib/keyserver.ts';
 import { HLS_BLOB_TYPE, blossomPlaylists } from '../lib/blossom-hls.ts';
 import { createHash } from 'node:crypto';
@@ -45,6 +46,8 @@ export interface Creator {
   identity?: string;
   /** The signed kind:260 naming this key's migration (recovery) key, republished with the profile. */
   migration?: NostrEvent;
+  /** The signed events that led from the identity to this key (kinds 260 and 261), republished too: a relay may have been away then. */
+  moves?: NostrEvent[];
   /** Earlier keys, newest last, with when they were retired. */
   retired?: { pubkey: string; at: number }[];
 }
@@ -54,6 +57,23 @@ export const identityOf = (c: Creator) => c.identity ?? pubkeyOf(c.nostrSk);
 /** Tags each event the creator signs carries once it has rotated (NIP-D8 "on behalf of"). */
 export const behalf = (c: Creator) => onBehalfOf(identityOf(c), pubkeyOf(c.nostrSk));
 export const recoveryFile = (root: string, slug: string) => join(creatorDir(root, slug), 'recovery.json');
+
+/** A move to a new key that has begun: on disk before anyone hears of it, gone once it is through (rotateCreator). */
+interface Move {
+  /** The key it leaves. */
+  from: string;
+  asOf: number;
+  next: Creator;
+  /** The kind:261 that names the new key. */
+  migration: NostrEvent;
+  recovery: { words: string; pubkey: string };
+}
+const moveFile = (root: string, slug: string) => join(creatorDir(root, slug), 'moving.json');
+/** The move that this creator has begun and that is not through yet. */
+export async function moveBegun(root: string, c: Creator): Promise<Move | undefined> {
+  const move = await readKeys<Move>(moveFile(root, c.slug));
+  return move?.from === pubkeyOf(c.nostrSk) ? move : undefined; // (else it is through, and only its file was left)
+}
 
 export const creatorDir = (root: string, slug: string) => join(root, 'creators', slug);
 export const slugify = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'creator';
@@ -71,31 +91,28 @@ export async function listCreators(root: string): Promise<Creator[]> {
 
 export async function loadOrCreateCreator(root: string, name: string, about = '', firstPort = 7201): Promise<{ creator: Creator; created: boolean }> {
   const slug = slugify(name);
-  const file = join(creatorDir(root, slug), 'creator.json');
-  try {
-    return { creator: JSON.parse(await readFile(file, 'utf8')) as Creator, created: false };
-  } catch {}
-  const used = new Set((await listCreators(root)).map((c) => c.keyServerPort));
-  let port = firstPort;
-  while (used.has(port)) port++;
-  // One secret (12 words), the other keys derived from it; and a cold recovery key, committed now.
-  const secret = newCreatorSecret();
-  const recovery = newRecoveryKey();
-  const creator: Creator = {
-    slug,
-    name,
-    about,
-    nostrSk: secret.nostrSk,
-    manifestKeys: secret.manifestKeys,
-    lockSk: secret.lockSk,
-    keyServerPort: port,
-    words: secret.words,
-    migration: migrationKeyEvent(secret.nostrSk, recovery.sk),
-  };
-  await mkdir(creatorDir(root, slug), { recursive: true });
-  await writeFile(file, JSON.stringify(creator, null, 2), { mode: 0o600 });
-  await writeRecovery(root, slug, recovery);
-  return { creator, created: true };
+  const { keys: creator, made: created } = await keyFile(join(creatorDir(root, slug), 'creator.json'), async (): Promise<Creator> => {
+    const used = new Set((await listCreators(root)).map((c) => c.keyServerPort));
+    let port = firstPort;
+    while (used.has(port)) port++;
+    // One secret (12 words), the other keys derived from it; and a cold recovery key, committed now (and on disk before the creator is).
+    const secret = newCreatorSecret();
+    const recovery = newRecoveryKey();
+    await mkdir(creatorDir(root, slug), { recursive: true });
+    await writeRecovery(root, slug, recovery);
+    return {
+      slug,
+      name,
+      about,
+      nostrSk: secret.nostrSk,
+      manifestKeys: secret.manifestKeys,
+      lockSk: secret.lockSk,
+      keyServerPort: port,
+      words: secret.words,
+      migration: migrationKeyEvent(secret.nostrSk, recovery.sk),
+    };
+  });
+  return { creator, created };
 }
 
 export const keyServerUrl = (c: Creator, host = '127.0.0.1') => `http://${host}:${c.keyServerPort}`;
@@ -165,20 +182,21 @@ export async function refreshOhttpPins(root: string, c: Creator, relays: RelayPo
 
 async function writeRecovery(root: string, slug: string, r: { words: string; pubkey: string }) {
   const note = 'COLD RECOVERY KEY. Write these words down, keep them offline, and delete this file. They can do one thing: move this creator to a new key if the main one is lost or stolen (npm run tube:rotate).';
-  await writeFile(recoveryFile(root, slug), JSON.stringify({ note, words: r.words, pubkey: r.pubkey }, null, 2), { mode: 0o600 });
+  await writeWhole(recoveryFile(root, slug), JSON.stringify({ note, words: r.words, pubkey: r.pubkey }, null, 2));
 }
 
 /**
  * Publish (or refresh) the creator's profile (kind 0), Blossom server list
  * (kind 10063), the mints it accepts with its lock key (NIP-61 kind 10019,
- * if `mints` is given), and its recovery-key commitment (kind 260).
+ * if `mints` is given), its recovery-key commitment (kind 260), and the moves
+ * that led to its present key, if any (kind 261).
  */
 export async function publishProfile(c: Creator, relays: RelayPool, blossoms: string[], log: Log = () => {}, opts: { mints?: string[]; unit?: string } = {}) {
   const profile = sign({ kind: KIND.profile, content: JSON.stringify({ name: c.name, about: c.about }), tags: behalf(c) }, c.nostrSk);
   const servers = sign({ kind: KIND.blossomServers, content: '', tags: [...blossoms.map((b) => ['server', b]), ...behalf(c), ...(await ohttpPinTags(blossoms))] }, c.nostrSk);
   const events = [profile, servers];
   if (opts.mints?.length) events.push(nutzapInfoEvent({ mints: opts.mints, unit: opts.unit, p2pkPubkey: secpPublicKey(c.lockSk), identity: identityOf(c) }, c.nostrSk));
-  if (c.migration) events.push(c.migration);
+  events.push(...(c.moves ?? []), ...(c.migration ? [c.migration] : []));
   for (const ev of events) reportPublish(log, `${c.name}: kind ${ev.kind}`, await relays.publish(ev));
 }
 
@@ -371,6 +389,11 @@ export async function entrustKeys(
  * from there. Release-agent terms name the old lock key, so they are not
  * re-announced: run entrustKeys again. Channels and locked proofs still open
  * at the key server are locked to the old (derived) key: close them first.
+ *
+ * If it is ended before it is through, or no relay takes the move, the next
+ * call goes on with the same new key: there can be only one move (two
+ * successors make the chain contested), so that key is on disk before anyone
+ * hears of it.
  */
 export async function rotateCreator(
   root: string,
@@ -379,27 +402,38 @@ export async function rotateCreator(
   o: { relays: RelayPool; asOf?: number; message?: string; mints?: string[]; blossoms?: string[]; log?: Log },
 ): Promise<{ creator: Creator; successor: string; reannounced: number; recoveryWords: string }> {
   const log = o.log ?? (() => {});
-  const recoverySk = /^[0-9a-f]{64}$/.test(recoveryWordsOrSk) ? recoveryWordsOrSk : nostrKeyFromWords(recoveryWordsOrSk);
   const oldPub = pubkeyOf(c.nostrSk);
   const identity = identityOf(c);
-  if (c.migration && c.migration.tags.find((t) => t[0] === 'p')?.[1] !== pubkeyOf(recoverySk)) throw new Error('that is not the recovery key this creator committed to');
-  const asOf = o.asOf ?? Math.floor(Date.now() / 1000);
-  const secret = newCreatorSecret();
-  const recovery = newRecoveryKey();
-  const next: Creator = {
-    ...c,
-    nostrSk: secret.nostrSk,
-    lockSk: secret.lockSk,
-    retiredLockSks: [c.lockSk, ...(c.retiredLockSks ?? [])],
-    manifestKeys: secret.manifestKeys,
-    words: secret.words,
-    identity,
-    migration: migrationKeyEvent(secret.nostrSk, recovery.sk),
-    retired: [...(c.retired ?? []), { pubkey: oldPub, at: asOf }],
-  };
+  let move = await moveBegun(root, c);
+  if (move) log(`${c.name}: going on with the move to a new key that was begun before (as of ${new Date(move.asOf * 1000).toISOString()})`);
+  else {
+    const recoverySk = /^[0-9a-f]{64}$/.test(recoveryWordsOrSk) ? recoveryWordsOrSk : nostrKeyFromWords(recoveryWordsOrSk);
+    if (c.migration && c.migration.tags.find((t) => t[0] === 'p')?.[1] !== pubkeyOf(recoverySk)) throw new Error('that is not the recovery key this creator committed to');
+    const asOf = o.asOf ?? Math.floor(Date.now() / 1000);
+    const secret = newCreatorSecret();
+    const recovery = newRecoveryKey();
+    const migration = migrateEvent(recoverySk, secret.nostrSk, { asOf, message: o.message });
+    const next: Creator = {
+      ...c,
+      nostrSk: secret.nostrSk,
+      lockSk: secret.lockSk,
+      retiredLockSks: [c.lockSk, ...(c.retiredLockSks ?? [])],
+      manifestKeys: secret.manifestKeys,
+      words: secret.words,
+      identity,
+      moves: [...(c.moves ?? []), ...(c.migration ? [c.migration] : []), migration],
+      migration: migrationKeyEvent(secret.nostrSk, recovery.sk),
+      retired: [...(c.retired ?? []), { pubkey: oldPub, at: asOf }],
+    };
+    move = { from: oldPub, asOf, next, migration, recovery: { words: recovery.words, pubkey: recovery.pubkey } };
+    await writeWhole(moveFile(root, c.slug), JSON.stringify(move, null, 2));
+  }
+  const { asOf, next, migration, recovery } = move;
   const successor = pubkeyOf(next.nostrSk);
-  const migration = migrateEvent(recoverySk, secret.nostrSk, { asOf, message: o.message });
-  for (const ev of [migration, next.migration!]) reportPublish(log, `${c.name}: kind ${ev.kind}`, await o.relays.publish(ev));
+  const took = await o.relays.publish(migration);
+  reportPublish(log, `${c.name}: kind ${migration.kind}`, took);
+  if (![...took.values()].some((r) => r.ok)) throw new Error('no relay took the move to the new key, so this creator still has the old one: run this again when a relay can be reached');
+  reportPublish(log, `${c.name}: kind ${next.migration!.kind}`, await o.relays.publish(next.migration!));
 
   // Re-announce what the old key published before asOf, under the new key.
   const res = await o.relays.query([{ kinds: [KIND.profile, KIND.blossomServers, KIND.video], authors: [oldPub], until: asOf - 1 }]);
@@ -434,8 +468,10 @@ export async function rotateCreator(
     const info = nutzapInfoEvent({ mints: o.mints, p2pkPubkey: secpPublicKey(next.lockSk), identity }, next.nostrSk);
     reportPublish(log, `${c.name}: kind ${info.kind}`, await o.relays.publish(info));
   }
-  await writeWhole(join(creatorDir(root, c.slug), 'creator.json'), JSON.stringify(next, null, 2));
+  // (creator.json last: until it names the new key, the next call goes on from the file.)
   await writeRecovery(root, c.slug, recovery);
+  await writeWhole(join(creatorDir(root, c.slug), 'creator.json'), JSON.stringify(next, null, 2));
+  await rm(moveFile(root, c.slug), { force: true });
   log(`${c.name}: moved from key ${oldPub.slice(0, 8)}… to ${successor.slice(0, 8)}… (identity ${identity.slice(0, 8)}…); ${reannounced} events re-announced; a new recovery key is in ${recoveryFile(root, c.slug)}`);
   return { creator: next, successor, reannounced, recoveryWords: recovery.words };
 }

@@ -1,8 +1,8 @@
 import { createServer, type Server } from 'node:http';
-import { appendFile, readFile } from 'node:fs/promises';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { verifyEvent } from 'nostr-tools/pure';
 import { isEphemeral, isEvent, isFilter, matchFilter, replaceKey, type Filter, type NostrEvent } from './nostr.ts';
+import { jsonLines, lineFile } from '../lib/json-lines.ts';
 import { checkPow } from '../lib/pow.ts';
 
 export interface RelayOptions {
@@ -11,6 +11,15 @@ export interface RelayOptions {
   host?: string;
   /** Append accepted events here and reload them on start. */
   dataFile?: string;
+  /**
+   * The most it holds, in bytes (64 MB unless said). When it is full, room is
+   * made from the day on which most arrived, the oldest of that day first:
+   * so a flood displaces itself, not what came on other days, and the relay
+   * takes new events again with nobody looking after it.
+   */
+  maxBytes?: number;
+  /** Events that are never given up for room (a site's: those of the creators it names). */
+  lasting?: (ev: NostrEvent) => boolean;
   /** Pubkeys this relay refuses to carry: a stand-in for a relay that deplatforms someone. */
   blockedAuthors?: string[];
   /**
@@ -61,22 +70,89 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
     return min > 0 && !opts.powExempt?.(ev) ? checkPow(ev, min) : undefined;
   };
 
-  function insert(ev: NostrEvent): string | undefined {
+  const FULL = 'error: this relay is full';
+  const maxBytes = opts.maxBytes ?? 64_000_000;
+  const today = () => Math.floor(Date.now() / 86_400_000);
+  /** What arrived on each day (0: before days were written down), in order. */
+  const days = new Map<number, { bytes: number; ids: Set<string> }>();
+  const dayOf = new Map<string, number>();
+  const remove = (ev: NostrEvent) => {
+    const n = bytesOf(ev);
+    const [day, key] = [dayOf.get(ev.id)!, replaceKey(ev)];
+    const d = days.get(day)!;
+    d.bytes -= n;
+    d.ids.delete(ev.id);
+    if (!d.ids.size) days.delete(day);
+    dayOf.delete(ev.id);
+    store.delete(ev.id);
+    if (key && latest.get(key) === ev.id) latest.delete(key);
+    held -= n;
+  };
+  /** Room for `more` bytes; false if all that is held stays. */
+  const makeRoom = (more: number): boolean => {
+    if (more > maxBytes) return false;
+    if (held + more <= maxBytes) return true;
+    for (const [, d] of [...days].sort(([, a], [, b]) => b.bytes - a.bytes))
+      for (const id of d.ids) {
+        const ev = store.get(id)!;
+        if (opts.lasting?.(ev)) continue;
+        remove(ev);
+        if (held + more <= maxBytes) return true;
+      }
+    return false;
+  };
+  const bytesOf = (ev: NostrEvent) => JSON.stringify(ev).length;
+  let held = 0;
+  function insert(ev: NostrEvent, day = today()): string | undefined {
     if (store.has(ev.id)) return 'duplicate: already have this event';
     const key = replaceKey(ev);
-    if (key) {
-      const old = store.get(latest.get(key) ?? '');
-      if (old && old.created_at >= ev.created_at) return 'duplicate: have a newer version';
-      if (old) store.delete(old.id);
-      latest.set(key, ev.id);
+    const old = key ? store.get(latest.get(key) ?? '') : undefined;
+    if (old && old.created_at >= ev.created_at) return 'duplicate: have a newer version';
+    const n = bytesOf(ev);
+    // (A new version has the room of the old one, and its day: publishing again is no way out of a crowded day.)
+    if (old) (day = dayOf.get(old.id)!), remove(old);
+    if (!makeRoom(n)) {
+      if (old) insert(old, day);
+      return FULL;
     }
+    held += n;
+    if (!days.has(day)) days.set(day, { bytes: 0, ids: new Set() });
+    const d = days.get(day)!;
+    d.bytes += n;
+    d.ids.add(ev.id);
+    dayOf.set(ev.id, day);
+    if (key) latest.set(key, ev.id);
     store.set(ev.id, ev);
   }
 
-  if (opts.dataFile) {
-    const lines = await readFile(opts.dataFile, 'utf8').then((t) => t.split('\n').filter(Boolean), () => []);
-    for (const l of lines) insert(JSON.parse(l) as NostrEvent);
+  // The file: events, and before each day's a line {"day":n}. Written anew when more than half of it is no longer held.
+  let [written, writtenDay] = [0, 0];
+  if (opts.dataFile)
+    for await (const x of jsonLines<NostrEvent | { day: number }>(opts.dataFile)) {
+      if ('id' in x) insert(x, writtenDay), (written += bytesOf(x));
+      else if (Number.isInteger(x.day)) writtenDay = x.day;
+    }
+  const file = opts.dataFile ? lineFile(opts.dataFile) : undefined;
+  /** All that is held, day by day. */
+  function* lines() {
+    for (const [day, d] of [...days].sort(([a], [b]) => a - b)) {
+      yield { day };
+      for (const id of d.ids) yield store.get(id)!;
+    }
   }
+  const keep = async (ev: NostrEvent): Promise<void> => {
+    const day = dayOf.get(ev.id);
+    if (!file || day === undefined) return;
+    if (written > 2 * held + 1_000_000) {
+      [written, writtenDay] = [held, -1]; // (what comes next names its day again)
+      return file.rewrite(lines());
+    }
+    written += bytesOf(ev);
+    if (day !== writtenDay) {
+      writtenDay = day;
+      await Promise.all([file.add({ day }), file.add(ev)]); // (asked for at once, so nothing comes between the two)
+    } else await file.add(ev);
+  };
 
   const server = createServer((req, res) => {
     // NIP-11 relay information document.
@@ -107,17 +183,16 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
       if (msg[0] === 'EVENT') {
         const ev = msg[1] as NostrEvent;
         if (!isEvent(ev) || !verifyEvent(ev)) return send(['OK', String((ev as NostrEvent | null)?.id ?? ''), false, 'invalid: bad signature or id']);
-        const reason = refused(ev) ?? tooCheap(ev);
+        const no = refused(ev) ?? tooCheap(ev);
+        const dup = no || isEphemeral(ev.kind) ? undefined : insert(ev);
+        const reason = no ?? (dup === FULL ? dup : undefined);
         opts.onSubmission?.(ev, !reason, reason ?? '');
         if (reason) {
           log(`${opts.name}: refused kind ${ev.kind} from ${ev.pubkey.slice(0, 8)}: ${reason}`);
           return send(['OK', ev.id, false, reason]);
         }
-        if (!isEphemeral(ev.kind)) {
-          const dup = insert(ev);
-          if (dup) return send(['OK', ev.id, true, dup]);
-          if (opts.dataFile) await appendFile(opts.dataFile, JSON.stringify(ev) + '\n');
-        }
+        if (dup) return send(['OK', ev.id, true, dup]);
+        if (!isEphemeral(ev.kind)) await keep(ev);
         send(['OK', ev.id, true, '']);
         for (const [other, s] of subs)
           for (const [id, filters] of s)

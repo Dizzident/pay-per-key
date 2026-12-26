@@ -40,6 +40,9 @@ export const IDENTITY_KIND = {
   nutzapInfo: 10019,
 } as const;
 
+/** The longest a kind:260 or 261 may be, as JSON: sites carry them for anyone (site.ts), so they must stay small. */
+export const MAX_KEY_EVENT = 8_192;
+
 /** NIP-D8 soft limit on keys followed per identity. */
 const MAX_KEYS = 16;
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -70,7 +73,7 @@ export function migrationKeyEvent(authorizedSk: string, migrationSk: string, rel
 export function migrateEvent(migrationSk: string, successorSk: string, opts: { asOf?: number; message?: string; relayHint?: string } = {}): NostrEvent {
   const migration = xonly(migrationSk);
   const successor = xonly(successorSk);
-  return sign(
+  const ev = sign(
     {
       kind: IDENTITY_KIND.migrate,
       content: opts.message ?? '',
@@ -78,6 +81,9 @@ export function migrateEvent(migrationSk: string, successorSk: string, opts: { a
     },
     migrationSk,
   );
+  // (Better none than one that sites refuse: there can be only one, a second makes the chain contested.)
+  if (JSON.stringify(ev).length > MAX_KEY_EVENT) throw new Error('the message to go with the new key is too long: sites would not carry it');
+  return ev;
 }
 
 /** Tags an event by a successor key carries, naming the identity it speaks for (NIP-D8 "on behalf of"). */

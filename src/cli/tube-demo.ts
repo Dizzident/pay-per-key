@@ -24,6 +24,7 @@ import { buildWeb } from '../web/build.ts';
 import { startBlossom } from '../tube/blossom.ts';
 import { startSeeder } from '../tube/seeder.ts';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
+import { keyFile } from '../lib/key-file.ts';
 import { newSecpKey } from '../lib/locked.ts';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex } from '../lib/iso.ts';
@@ -169,9 +170,7 @@ const releaseAgents: Awaited<ReturnType<typeof startReleaseAgent>>[] = [];
 for (const [i, name] of ['Agent Ash', 'Agent Birch', 'Agent Cedar'].entries()) {
   const dir = join(root, 'release-agents', `agent-${i + 1}`);
   await mkdir(dir, { recursive: true });
-  const idFile = join(dir, 'identity.json');
-  const id = (await readFile(idFile, 'utf8').then((t) => JSON.parse(t) as { sk: string }, () => undefined)) ?? { sk: newSecpKey().sk };
-  await writeFile(idFile, JSON.stringify(id), { mode: 0o600 });
+  const id = (await keyFile(join(dir, 'identity.json'), () => ({ sk: newSecpKey().sk }))).keys;
   releaseAgents.push(await startReleaseAgent({ name, dir, mintUrl: mint, sk: id.sk, fee: [1, 1, 2][i]!, port: P(7401 + i), flushMs: 20_000, log: (m) => console.log(`[${name}] ${m}`) }));
 }
 
@@ -183,9 +182,7 @@ console.log(`watchtower: ${tower.url}`);
 
 /** Each creator's account key at the watchtower (only identifies their uploads). */
 async function towerAccountSk(dir: string): Promise<string> {
-  const f = join(dir, 'tower-account.json');
-  const id = (await readFile(f, 'utf8').then((t) => JSON.parse(t) as { sk: string }, () => undefined)) ?? { sk: newSecpKey().sk };
-  await writeFile(f, JSON.stringify(id), { mode: 0o600 });
+  const id = (await keyFile(join(dir, 'tower-account.json'), () => ({ sk: newSecpKey().sk }))).keys;
   return id.sk;
 }
 
@@ -231,9 +228,7 @@ const searchNodes: Awaited<ReturnType<typeof startSearchNode>>[] = [];
 for (const [i, name] of ['Finder North', 'Finder South'].entries()) {
   const dir = join(root, 'search-nodes', `node-${i + 1}`);
   await mkdir(dir, { recursive: true });
-  const idFile = join(dir, 'identity.json');
-  const id = (await readFile(idFile, 'utf8').then((t) => JSON.parse(t) as { nostrSk: string; channelSk: string }, () => undefined)) ?? { nostrSk: bytesToHex(generateSecretKey()), channelSk: newSecpKey().sk };
-  await writeFile(idFile, JSON.stringify(id), { mode: 0o600 });
+  const id = (await keyFile(join(dir, 'identity.json'), () => ({ nostrSk: bytesToHex(generateSecretKey()), channelSk: newSecpKey().sk }))).keys;
   try {
     searchNodes.push(
       await startSearchNode({
@@ -417,9 +412,7 @@ const hostNames = ['Sam’s seedbox', 'Kim’s seedbox', 'Attic NAS', 'Library s
 for (const [i, name] of hostNames.entries()) {
   const dir = join(root, 'seeders', `seeder-${i + 1}`);
   await mkdir(dir, { recursive: true });
-  const idFile = join(dir, 'identity.json');
-  const id = (await readFile(idFile, 'utf8').then((t) => JSON.parse(t) as { nostrSk: string; channelSk: string }, () => undefined)) ?? { nostrSk: bytesToHex(generateSecretKey()), channelSk: newSecpKey().sk };
-  await writeFile(idFile, JSON.stringify(id), { mode: 0o600 });
+  const id = (await keyFile(join(dir, 'identity.json'), () => ({ nostrSk: bytesToHex(generateSecretKey()), channelSk: newSecpKey().sk }))).keys;
   const store = await fileWallet(join(dir, 'wallet.json'));
   const wallet = await onceMintAnswers(() => ViewerWallet.open(mint, { store }), console.log);
   if (i < 2 && wallet.balance < 20) await wallet.topUp(50); // working capital, to buy copies from other seeders

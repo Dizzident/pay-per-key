@@ -9,10 +9,11 @@
  * video or when (keyserver.ts, referralEpochSec).
  */
 import { jsonAtMost } from '../lib/read-limit.ts';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex } from '../lib/iso.ts';
+import { keyFile } from '../lib/key-file.ts';
 import { newSecpKey, secpPublicKey } from '../lib/locked.ts';
 import type { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { curationTemplate, type ListSpec } from './curation.ts';
@@ -36,12 +37,7 @@ export async function loadOrCreateCurator(root: string, name: string): Promise<C
   const slug = slugify(name);
   const dir = join(root, 'curators');
   await mkdir(dir, { recursive: true });
-  const file = join(dir, `${slug}.json`);
-  const existing = await readFile(file, 'utf8').then((t) => JSON.parse(t) as Curator, () => undefined);
-  if (existing) return existing;
-  const c: Curator = { name, slug, nostrSk: bytesToHex(generateSecretKey()), payoutSk: newSecpKey().sk };
-  await writeFile(file, JSON.stringify(c, null, 2), { mode: 0o600 });
-  return c;
+  return (await keyFile(join(dir, `${slug}.json`), (): Curator => ({ name, slug, nostrSk: bytesToHex(generateSecretKey()), payoutSk: newSecpKey().sk }))).keys;
 }
 
 /** Publish the curator's profile and a list (with the proof of work that lets it count towards popularity). */

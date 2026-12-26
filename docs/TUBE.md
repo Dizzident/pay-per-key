@@ -233,6 +233,11 @@ site's invitations and per-video decisions all name the creator's key.
      signed before `as_of`, under the new key with the `=` tag, plus a new
      `kind:10019` naming the new lock key.
 
+  The new key is in `moving.json` before the first of these is sent. If the
+  command is interrupted, or no relay can be reached, run it again: it goes on
+  with the same key (two different successors would make the chain contested).
+  Every later publishing sends the `kind:261` again, for relays that were away.
+
   Release-agent terms name the old lock key, so they are not re-announced:
   entrust the keys again. Close the key server's channels first; they are
   locked to the old lock key.

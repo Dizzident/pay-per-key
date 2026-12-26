@@ -3,13 +3,16 @@ import { StateDb } from './state-db.ts';
 import { writeWhole } from './write-whole.ts';
 import { WalletTaken, type ProofStore } from './viewer-wallet.ts';
 
+/** What a file holds; null only if there is none. Any other error is thrown: whoever took that for "nothing yet" would soon write over it. */
+export const readIfThere = (path: string): Promise<string | null> =>
+  readFile(path, 'utf8').catch((e: NodeJS.ErrnoException) => {
+    if (e.code === 'ENOENT') return null;
+    throw new Error(`cannot read ${path}, which was left as it is: ${e.message}`);
+  });
+
 /** Node proof store: a JSON file readable only by its owner. */
 export const fileStore = (path: string): ProofStore => ({
-  load: () =>
-    readFile(path, 'utf8').catch((e: NodeJS.ErrnoException) => {
-      if (e.code === 'ENOENT') return null;
-      throw e;
-    }),
+  load: () => readIfThere(path),
   save: (data) => writeWhole(path, data),
 });
 

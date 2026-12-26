@@ -16,8 +16,9 @@
  */
 import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { readIfThere } from '../lib/file-store.ts';
 import { attachOhttpGateway } from '../lib/ohttp-gateway.ts';
 import { challengeHost, type HostCheck } from './backup.ts';
 
@@ -85,7 +86,7 @@ export async function startChecker(o: CheckerOptions) {
   const log = o.log ?? (() => undefined);
   await mkdir(o.dir, { recursive: true, mode: 0o700 });
   const file = join(o.dir, 'jobs.json');
-  const jobs = new Map<string, Held>((await readFile(file, 'utf8').then((t) => JSON.parse(t) as Held[], () => [])).map((j) => [j.id, j]));
+  const jobs = new Map<string, Held>((JSON.parse((await readIfThere(file)) ?? '[]') as Held[]).map((j) => [j.id, j]));
   let writing = Promise.resolve();
   const save = () =>
     (writing = writing.catch(() => undefined).then(async () => {

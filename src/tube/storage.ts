@@ -10,6 +10,7 @@ import { curvePrice, type SupplyCurve } from '../lib/market.ts';
 import { onlyEcash } from '../lib/keysets.ts';
 import { deserializeProofs, serializeProofs, type Proof, type SerializedOutputData, type Wallet } from '@cashu/cashu-ts';
 import { acceptSlots, claimSaved, restoreClaim, slotLocktime, slotState, type EndowmentTerms } from '../lib/endowment.ts';
+import { keyFile } from '../lib/key-file.ts';
 import { newSecpKey, secpPublicKey } from '../lib/locked.ts';
 import { writeWhole } from '../lib/write-whole.ts';
 import { checkVoucher, voucherId } from '../lib/voucher.ts';
@@ -114,13 +115,8 @@ export async function startStorage(o: StorageOptions) {
   );
   const stats: StorageStats = { pieces: contracts.size, bytes: 0, periodsPaid: 0, earned: 0, challengesAnswered: 0, droppedUnpaid: 0, endowClaimed: 0, endowRedirected: 0 };
   // The key endowment payments refund to: ours alone, kept with the pieces.
-  const keyFile = join(o.dir, 'endowment-key.json');
   const endowSk = o.endowment
-    ? await readFile(keyFile, 'utf8').then((t) => (JSON.parse(t) as { sk: string }).sk, async () => {
-        const k = newSecpKey().sk;
-        await writeFile(keyFile, JSON.stringify({ sk: k }), { mode: 0o600 });
-        return k;
-      })
+    ? (await keyFile(join(o.dir, 'endowment-key.json'), () => ({ sk: newSecpKey().sk }))).keys.sk
     : undefined;
   const endowKey = endowSk && secpPublicKey(endowSk);
   /** Paid up to (unix seconds): the last locktime of the endowment slots held for now and the periods that follow on. */

@@ -12,7 +12,7 @@
  */
 import { KIND, PPK_TAG, parseLive, parseVideo, tagValue, type NostrEvent, type VideoInfo } from './nostr.ts';
 import { parseCuration } from './curation.ts';
-import { IDENTITY_KIND, asIdentity, resolveChain, validIn } from './identity.ts';
+import { IDENTITY_KIND, MAX_KEY_EVENT, asIdentity, resolveChain, validIn } from './identity.ts';
 
 export interface SitePolicy {
   name: string;
@@ -142,7 +142,7 @@ export function relayWritePolicy(p: SitePolicy, carried: (address: string) => bo
       // so viewers of this site can follow a creator who moves to a new key.
       case IDENTITY_KIND.migrationKey:
       case IDENTITY_KIND.migrate:
-        return undefined;
+        return JSON.stringify(ev).length > MAX_KEY_EVENT ? 'invalid: too long for an event of this kind' : undefined;
       case KIND.comment: {
         const target = tagValue(ev, 'A');
         return target && carried(target) ? undefined : `blocked: ${p.name} only stores comments on videos it carries`;

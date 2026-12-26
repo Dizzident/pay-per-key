@@ -10,12 +10,13 @@
 import { jsonAtMost } from '../lib/read-limit.ts';
 import { readAtMost } from './backup.ts';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
-import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { decodePaymentRequest } from '@cashu/cashu-ts';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex, sha256Hex } from '../lib/iso.ts';
 import { fileWallet } from '../lib/file-store.ts';
+import { jsonLines, lineFile } from '../lib/json-lines.ts';
 import { newSecpKey, secpPublicKey } from '../lib/locked.ts';
 import { verifyManifest, type Manifest, type SignedManifest } from '../lib/manifest.ts';
 import { defaultGateway, fetchGatewayPins, type PinnedKey } from '../lib/ohttp.ts';
@@ -27,6 +28,7 @@ import { startRelay } from './relay.ts';
 import { commissionTerms, judgeVideo, powExempt, relayWritePolicy, sitePow, sponsors, type SitePolicy } from './site.ts';
 import { onceMintAnswers } from '../lib/keysets.ts';
 import { restMs } from '../lib/mint-manners.ts';
+import { keyFile } from '../lib/key-file.ts';
 import { writeWhole } from '../lib/write-whole.ts';
 
 export interface ServerInfo {
@@ -87,18 +89,14 @@ export interface Submission {
   reason: string;
 }
 
+/** Announcements kept in a site's log. */
+const SUBMISSIONS_KEPT = 1000;
+
 const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.map': 'application/json' };
 
 export async function loadSiteIdentity(dir: string): Promise<{ secrets: SiteSecrets; pubkey: string }> {
   await mkdir(dir, { recursive: true });
-  const file = join(dir, 'site.json');
-  let secrets: SiteSecrets;
-  try {
-    secrets = JSON.parse(await readFile(file, 'utf8')) as SiteSecrets;
-  } catch {
-    secrets = { nostrSk: bytesToHex(generateSecretKey()), payoutSk: newSecpKey().sk };
-    await writeFile(file, JSON.stringify(secrets, null, 2), { mode: 0o600 });
-  }
+  const { keys: secrets } = await keyFile(join(dir, 'site.json'), (): SiteSecrets => ({ nostrSk: bytesToHex(generateSecretKey()), payoutSk: newSecpKey().sk }));
   return { secrets, pubkey: pubkeyOf(secrets.nostrSk) };
 }
 
@@ -133,7 +131,28 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
 
   // The site's relay: creators announce here and get an answer.
   const submissionsFile = join(o.dir, 'submissions.jsonl');
-  const submissions: Submission[] = await readFile(submissionsFile, 'utf8').then((t) => t.split('\n').filter(Boolean).map((l) => JSON.parse(l) as Submission), () => []);
+  // Anyone may announce, and what is refused is logged too: only the last are kept, each cut to some hundred bytes.
+  const submissions: Submission[] = [];
+  const cut = (x: string) => (x.length > 200 ? `${x.slice(0, 200)}…` : x);
+  const remember = (s: Submission) => {
+    // (Written and read again: a cut string would keep the whole one in memory.)
+    submissions.push(JSON.parse(JSON.stringify({ ...s, title: cut(s.title), address: cut(s.address), reason: cut(s.reason) })) as Submission);
+    if (submissions.length > SUBMISSIONS_KEPT) submissions.shift();
+    return submissions.at(-1)!;
+  };
+  let logged = 0;
+  try {
+    for await (const s of jsonLines<Submission>(submissionsFile)) (remember(s), logged++);
+  } catch (e) {
+    log(`the submissions log could not be read: ${(e as Error).message}`);
+  }
+  const submissionsLog = lineFile(submissionsFile);
+  const logSubmission = (s: Submission) => {
+    const kept = remember(s);
+    const anew = ++logged > 2 * SUBMISSIONS_KEPT;
+    if (anew) logged = submissions.length;
+    (anew ? submissionsLog.rewrite([...submissions]) : submissionsLog.add(kept)).catch((e: Error) => log(`the submissions log could not be written: ${e.message}`));
+  };
   const relay = o.relayPort
     ? await startRelay({
         name: `${policy.name} relay`,
@@ -142,11 +161,10 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
         accept: (ev, ctx) => relayWritePolicy(policy, ctx.hasAddress, ctx.eventsOfKinds)(ev),
         minPow: () => sitePow(policy),
         powExempt: (ev) => powExempt(policy, ev),
+        lasting: (ev) => !!policy.creators.allow?.includes(ev.pubkey) || !!policy.spam?.trusted?.includes(ev.pubkey) || !!policy.videos?.accept?.some((a) => a.split(':')[1] === ev.pubkey),
         onSubmission: (ev, accepted, reason) => {
           if (ev.kind !== KIND.video) return;
-          const s: Submission = { at: ev.created_at, title: tagValue(ev, 'title') ?? '', author: ev.pubkey, address: `${KIND.video}:${ev.pubkey}:${tagValue(ev, 'd') ?? ''}`, accepted, reason };
-          submissions.push(s);
-          void appendFile(submissionsFile, JSON.stringify(s) + '\n');
+          logSubmission({ at: ev.created_at, title: tagValue(ev, 'title') ?? '', author: ev.pubkey, address: `${KIND.video}:${ev.pubkey}:${tagValue(ev, 'd') ?? ''}`, accepted, reason });
         },
         log,
       })

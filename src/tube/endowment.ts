@@ -39,9 +39,10 @@ import { aboutPayment, restMs } from '../lib/mint-manners.ts';
 import { keysetRefused, knowKeysets, onceMintAnswers } from '../lib/keysets.ts';
 import { jsonAtMost, said } from '../lib/read-limit.ts';
 import { readBody } from '../lib/channel-receiver.ts';
+import { fileStore, readIfThere } from '../lib/file-store.ts';
 import { writeWhole } from '../lib/write-whole.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { schnorr } from '@noble/curves/secp256k1.js';
@@ -643,16 +644,16 @@ export async function startAuditor(o: AuditorServerOptions) {
   const local = o.local ?? saysPrivate(o.mintUrl);
   const file = join(o.dir, 'auditor.json');
   const ledgerFile = join(o.dir, 'hosts.json');
-  const ledger = HostLedger.from(await readFile(ledgerFile, 'utf8').catch(() => null));
+  const ledger = HostLedger.from(await readIfThere(ledgerFile));
   const earnedFile = join(o.dir, 'earned.json');
   const auditor = await EndowmentAuditor.load({
     sk: o.sk, wallet, ledger, log,
     mayAsk: (url) => mayAsk(url, local),
     minPeriodSec: local ? 1 : 3600,
-    store: { load: () => readFile(file, 'utf8').catch(() => null), save: (d) => writeWhole(file, d) },
+    store: fileStore(file),
     // A real auditor would keep these in its wallet; the demo keeps them in a file.
     deposit: async (ps) => {
-      const had = JSON.parse(await readFile(earnedFile, 'utf8').catch(() => '[]')) as string[];
+      const had = JSON.parse((await readIfThere(earnedFile)) ?? '[]') as string[];
       await writeWhole(earnedFile, JSON.stringify([...had, ...serializeProofs(ps)]));
     },
   });

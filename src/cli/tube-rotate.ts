@@ -12,7 +12,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { RelayPool } from '../tube/nostr.ts';
-import { listCreators, recoveryFile, rotateCreator, slugify } from '../tube/publish.ts';
+import { listCreators, moveBegun, recoveryFile, rotateCreator, slugify } from '../tube/publish.ts';
 
 const { values: a } = parseArgs({
   options: {
@@ -38,12 +38,12 @@ if (!creator) {
   process.exit(1);
 }
 const words = a.recovery ?? ((JSON.parse(await readFile(recoveryFile(a.root!, creator.slug), 'utf8').catch(() => '{}')) as { words?: string }).words);
-if (!words) {
+if (!words && !(await moveBegun(a.root!, creator))) {
   console.error(`no recovery words given and none in ${recoveryFile(a.root!, creator.slug)}${creator.migration ? '' : ' (this creator was made before recovery keys existed: it has none)'}`);
   process.exit(1);
 }
 const pool = new RelayPool(network.relays.map((r) => r.url));
-const r = await rotateCreator(a.root!, creator, words, { relays: pool, asOf: a['as-of'] ? Number(a['as-of']) : undefined, message: a.message, mints: network.mints ?? [network.mint], log: console.log });
+const r = await rotateCreator(a.root!, creator, words ?? '', { relays: pool, asOf: a['as-of'] ? Number(a['as-of']) : undefined, message: a.message, mints: network.mints ?? [network.mint], log: console.log });
 pool.close();
 console.log(`\n${creator.name} now signs with ${r.successor}. New recovery words (write them down, then delete ${recoveryFile(a.root!, creator.slug)}):\n  ${r.recoveryWords}`);
 console.log('Restart the demo so the key server uses the new lock key; run entrustKeys again for videos with release agents.');
