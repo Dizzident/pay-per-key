@@ -27,6 +27,14 @@ export interface CapacityOrder {
   until: number;
   token: string;
 }
+/** A creator's thanks for a long good run (POST /capacity/bonus, signed like an order). */
+export interface BonusPayment {
+  /** Chosen by the payer: sent again, it is not taken twice. */
+  id: string;
+  contentId: string;
+  amount: number;
+  token: string;
+}
 interface Holding {
   contentId: string;
   creator: string;
@@ -63,6 +71,7 @@ export function startCapacity(o: {
   const receipts = o.db.table<NostrEvent>('capacity-receipts'); // creator:id
   const tickets = o.db.table<ServedTicket>('capacity-tickets'); // contentId:creator:number
   const used = o.db.table<1>('capacity-used'); // ticketKey hash:nonce
+  const bonuses = o.db.table<number>('capacity-bonuses'); // creator:id -> amount
   const buying = new Map<string, Promise<{ status: number; body: string }>>();
   const live = (h: Holding | undefined): h is Holding => !!h && h.left > 0 && h.until > Date.now() / 1000;
   const holdingsOf = (manifest: string) => holdings.all().filter(([k, h]) => k.startsWith(`${manifest}:`) && live(h));
@@ -89,6 +98,17 @@ export function startCapacity(o: {
     o.log(`${creator.slice(0, 8)} bought ${x.segments} segments of ${x.contentId.slice(0, 8)} ahead, for ${x.segments * x.price} ${o.unit}`);
     o.hold(x.manifestSha256, x.sources);
     return { status: 200, body: JSON.stringify(ev) };
+  }
+
+  async function takeBonus(creator: string, x: BonusPayment): Promise<{ status: number; body: string }> {
+    const at = `${creator}:${x.id}`;
+    if (!bonuses.has(at)) {
+      const bad = await o.take(x.token, x.amount);
+      if (bad) return { status: 400, body: JSON.stringify({ error: bad }) };
+      bonuses.put(at, x.amount, Math.floor(Date.now() / 1000) + MAX_DAYS * 86_400);
+      o.log(`${creator.slice(0, 8)} paid a loyalty bonus of ${x.amount} ${o.unit} for ${x.contentId.slice(0, 8)}`);
+    }
+    return { status: 200, body: JSON.stringify({ taken: bonuses.get(at) }) };
   }
 
   return {
@@ -120,7 +140,7 @@ export function startCapacity(o: {
       const ours = (origin: string) => origin === new URL(o.url()).origin;
       const err = (s: number, error: string) => send(s, JSON.stringify({ error }), json);
       if (path === '/capacity' && req.method === 'GET') return send(200, JSON.stringify({ price: o.price(), unit: o.unit, room: Math.max(0, o.maxOwed - owed()) }), json);
-      if (path === '/capacity' && req.method === 'POST') {
+      if ((path === '/capacity' || path === '/capacity/bonus') && req.method === 'POST') {
         const auth = httpAuth(req.headers.authorization, 'POST', path, ours);
         if (typeof auth === 'string') return err(401, auth);
         const raw = await readBody(req, 256 * 1024);
@@ -131,16 +151,24 @@ export function startCapacity(o: {
         } catch {
           return err(400, 'malformed order');
         }
+        // One at a time for each buyer: the same order sent twice at once is paid once.
+        const inTurn = async (f: () => Promise<{ status: number; body: string }>) => {
+          const run = (buying.get(auth.pubkey) ?? Promise.resolve()).catch(() => undefined).then(f);
+          buying.set(auth.pubkey, run as Promise<{ status: number; body: string }>);
+          const r = await run.finally(() => buying.get(auth.pubkey) === run && buying.delete(auth.pubkey));
+          return send(r.status, r.body, json);
+        };
+        if (path === '/capacity/bonus') {
+          const b = x as unknown as BonusPayment;
+          if (!b || !/^[0-9a-f]{32}$/.test(b.id) || !/^[0-9a-f]{32}$/.test(b.contentId) || !Number.isSafeInteger(b.amount) || b.amount < 1 || typeof b.token !== 'string') return err(400, 'malformed payment');
+          return inTurn(() => takeBonus(auth.pubkey, b));
+        }
         const good =
           /^[0-9a-f]{32}$/.test(x.id) && /^[0-9a-f]{32}$/.test(x.contentId) && /^[0-9a-f]{64}$/.test(x.manifestSha256) && /^[0-9a-f]{192}$/.test(x.ticketKey) &&
           Number.isSafeInteger(x.segments) && x.segments > 0 && Number.isSafeInteger(x.price) && x.price >= 0 && Number.isSafeInteger(x.until) && typeof x.token === 'string' &&
           Array.isArray(x.sources) && x.sources.length <= 8 && x.sources.every((s) => typeof s === 'string' && /^https?:\/\//.test(s));
         if (!good) return err(400, 'malformed order');
-        // One at a time for each buyer: the same order sent twice at once is paid once.
-        const run = (buying.get(auth.pubkey) ?? Promise.resolve()).catch(() => undefined).then(() => buy(auth.pubkey, x));
-        buying.set(auth.pubkey, run);
-        const r = await run.finally(() => buying.get(auth.pubkey) === run && buying.delete(auth.pubkey));
-        return send(r.status, r.body, json);
+        return inTurn(() => buy(auth.pubkey, x));
       }
       const m = /^\/capacity\/tickets\/([0-9a-f]{32})$/.exec(path);
       if (m && req.method === 'GET') {

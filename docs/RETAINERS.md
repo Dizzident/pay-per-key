@@ -21,6 +21,14 @@ Seeders come with demand, so a new video has none. For videos published in the l
 
 Capacity that no viewer used is not bought again when it runs out, so a quiet video costs one purchase for each seeder at most.
 
+### Loyalty bonus
+
+A seeder earns `bonusPct` percent of its price again for every segment it delivers to viewers. It is paid after each `bonusDays` in a row on the list, and lost if the seeder is dropped or goes away. The list says what is promised, and the records what was paid.
+
+- **Price and bonus together never exceed what the video's key sells for.** Above that, a seeder could buy keys itself and profit from its own "deliveries". So a seeder that already charges as much as the key costs gets no bonus.
+- **The promise is the creator's word.** Nothing forces it to pay. The record of bonuses paid is its word too.
+- **A lost answer costs nothing:** the same payment is sent again, and the seeder takes one only once.
+
 ### The policy (`retainers.json` in the creator's folder, read before every round)
 
 | | Default | |
@@ -32,6 +40,7 @@ Capacity that no viewer used is not bought again when it runs out, so a quiet vi
 | `minTests`, `minPass`, `maxMs` | 3, 0.9, 8000 | tests before a first retainer; share of the last 20 passed; median time |
 | `minDelivered` | 10 | segments delivered to viewers before it gets more than the first purchase |
 | `newVideoDays` | 7 | how long a video counts as new (0: only seeders that offer a video are paid) |
+| `bonusPct`, `bonusDays` | 10, 30 | the loyalty bonus (0 percent: none) |
 | `trust`, `minEndorsements` | none, 0 | other creators whose retainers count here, and how many must retain a seeder first |
 
 Retainers of trusted creators shorten the tests and improve a seeder's place. Creators nobody here chose to trust count for nothing: anyone can make keys and "retain" their own seeders.
@@ -74,7 +83,6 @@ So a record is good evidence for the creator itself, and for others as far as th
 - **A seeder and a creator that work together** see when a ticket was issued and when one was used, and could guess from the times which belong together when few people watch. The same is true of buying a key and a segment.
 - **Which seeders a creator pays, and how much, is public.** Its policy and total sales are not.
 - **Checking a ticket costs a seeder 11 ms,** so false ones can load it. They count against its capacity per second.
-- **No loyalty bonus yet** (part of the pay held back for a long good run).
 - Storage hosts have no such list; they are paid for each period after passing checks ([BACKUPS.md](BACKUPS.md)).
 
 ## Tests

@@ -55,6 +55,8 @@ export interface RetainerList {
   manifestSha256: string;
   ticketKey: string;
   retained: Retained[];
+  /** The loyalty bonus it promises: percent of the price, paid after so many days in a row. Its word: nobody can enforce it. */
+  bonus?: { pct: number; days: number };
 }
 export function retainerListEvent(l: Omit<RetainerList, 'creator'>, sk: string, extraTags: string[][] = []): NostrEvent {
   const { contentId, manifestSha256, ...rest } = l;
@@ -64,7 +66,7 @@ export function retainerListEvent(l: Omit<RetainerList, 'creator'>, sk: string, 
 export function parseRetainerList(ev: NostrEvent, at = Date.now() / 1000): RetainerList | undefined {
   try {
     if (ev.kind !== KIND.retainers) return undefined;
-    const c = JSON.parse(ev.content) as Pick<RetainerList, 'ticketKey' | 'retained'>;
+    const c = JSON.parse(ev.content) as Pick<RetainerList, 'ticketKey' | 'retained' | 'bonus'>;
     const contentId = tagValue(ev, 'd') ?? '';
     const manifestSha256 = tagValue(ev, 'x') ?? '';
     if (!/^[0-9a-f]{32}$/.test(contentId) || !HEX64.test(manifestSha256) || !/^[0-9a-f]{192}$/.test(c.ticketKey) || !Array.isArray(c.retained)) return undefined;
@@ -72,7 +74,7 @@ export function parseRetainerList(ev: NostrEvent, at = Date.now() / 1000): Retai
       const got = r && typeof r.url === 'string' && /^https?:\/\//.test(r.url) && r.receipt ? parseReceipt(r.receipt) : undefined;
       return got && got.seller === r.seller && got.creator === ev.pubkey && got.manifestSha256 === manifestSha256 && got.until > at;
     });
-    return { creator: ev.pubkey, contentId, manifestSha256, ticketKey: c.ticketKey, retained };
+    return { creator: ev.pubkey, contentId, manifestSha256, ticketKey: c.ticketKey, retained, ...(c.bonus && c.bonus.pct > 0 && c.bonus.days >= 0 && { bonus: { pct: c.bonus.pct, days: c.bonus.days } }) };
   } catch {
     return undefined;
   }
@@ -91,6 +93,8 @@ export interface SellerPeriod {
   medianMs?: number;
   /** Segments the creator paid for in advance. */
   bought: number;
+  /** Loyalty bonus paid, in the video's unit (the creator's word). */
+  bonus?: number;
 }
 export interface StatRecord {
   v: 1;
@@ -111,7 +115,7 @@ function parseRecord(ev: NostrEvent): StatRecord | undefined {
     const r = JSON.parse(ev.content) as StatRecord;
     const ok =
       r.v === 1 && count(r.seq) && count(r.from) && count(r.to) && Array.isArray(r.sellers) &&
-      r.sellers.every((s) => HEX64.test(s.seller) && [s.delivered, s.tests, s.passed, s.bought].every(count) && s.passed <= s.tests && (!s.delivered || HEX64.test(s.tickets ?? '')));
+      r.sellers.every((s) => HEX64.test(s.seller) && [s.delivered, s.tests, s.passed, s.bought].every(count) && (s.bonus === undefined || count(s.bonus)) && s.passed <= s.tests && (!s.delivered || HEX64.test(s.tickets ?? '')));
     return ok ? r : undefined;
   } catch {
     return undefined;

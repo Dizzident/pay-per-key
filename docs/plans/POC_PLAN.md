@@ -289,4 +289,5 @@ What payment amounts and coin denominations show the mint and the key server, in
 - ✅ Delivery tickets, signed blind, one for each key sold; capacity bought ahead; the creator's signed list and chained records (docs/RETAINERS.md).
 - ✅ An agent that finds, tests, pays, endorses, renews and drops seeders by the creator's policy; the video page and the demo (`--retain`).
 - ✅ Seeders for brand-new videos, chosen for their work on the creator's others.
-- **Left:** a loyalty bonus; storage hosts; time stamps for the records; live streams.
+- ✅ Loyalty bonus for a long good run.
+- **Left:** storage hosts; time stamps for the records; live streams.

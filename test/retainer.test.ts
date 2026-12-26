@@ -278,3 +278,80 @@ test('retainers, end to end: seeders found, tested, paid ahead, endorsed, counte
   assert.deepEqual((await list())!.retained.map((r) => r.seller), [l.retained[1]!.seller]);
   assert.ok((await history()).complete);
 });
+
+test('a seeder with a long good run gets a bonus, once, and never more with its price than a key sells for', { skip: !up && `no mint at ${MINT}`, timeout: 120_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ppk-loyal-'));
+  const relay = await startRelay({ name: 'R' });
+  const pool = new RelayPool([relay.url]);
+  const mirror = await startBlossom({ name: 'M', dir: join(root, 'mirror') });
+  const { creator } = await loadOrCreateCreator(root, 'Loyal Test', '', 17462);
+  const seeder = await startSeeder({ name: 'Steady', dir: join(root, 's'), nostrSk: newSk(), channelSk: newSecpKey().sk, mintUrl: MINT, price: 1, relays: new RelayPool([relay.url]), seedOnDemand: false, idleSec: 3600, checkMs: 3_600_000 });
+  let agent: Awaited<ReturnType<typeof startRetainerAgent>> | undefined;
+  const realFetch = globalThis.fetch;
+  t.after(async () => {
+    globalThis.fetch = realFetch;
+    await agent?.close();
+    await seeder.close();
+    await mirror.close();
+    pool.close();
+    await relay.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await publishProfile(creator, pool, [mirror.url]);
+  const pub = await publishVideo(creator, { generate: { source: 'testsrc2=size=160x90:rate=10', seconds: 24 }, title: 'Loyal clip', summary: '', hashtags: ['test'], pricePerSegment: 3, mint: MINT, blossoms: [mirror.url], relays: pool, root });
+  const check = verifyManifest((await (await fetch(`${mirror.url}/${pub.manifestSha256}.json`)).json()) as SignedManifest);
+  assert.ok(check.ok);
+  const m = check.manifest;
+  await seeder.seed(pub.manifestSha256, [mirror.url]);
+  const wallet = await ViewerWallet.open(MINT);
+  await wallet.topUp(300);
+  // Ten times the price is promised: the key's price (3) less the seeder's (1) is what it can come to.
+  const policy = { budgetPerDay: 250, maxSeeders: 1, firstSegments: 20, minTests: 2, testEverySec: 0.001, minDelivered: 3, recordEverySec: 0, bonusPct: 1000, bonusDays: 30 };
+  agent = await startRetainerAgent({ nostrSk: creator.nostrSk, ticketSk: creator.lockSk, dbFile: join(root, 'r.db'), relays: pool, wallet, checkMs: 0, log: (x) => t.diagnostic(x), videos: async () => [{ manifest: m, manifestSha256: pub.manifestSha256, sources: [mirror.url] }], policy: async () => policy });
+  const seller = () => Object.values(agent!.state(m.contentId)!.sellers)[0]!;
+  for (let i = 0; i < 8 && !agent.state(m.contentId)?.sellers[Object.keys(agent.state(m.contentId)?.sellers ?? {})[0] ?? '']?.retained; i++) await agent.tick();
+  assert.ok(seller().retained, 'control: retained');
+  for (let i = 0; i < 5; i++) assert.equal((await fetch(`${seeder.url}/${m.segments[i]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(ticketSecret(creator.lockSk, m.contentId))) } })).status, 200);
+
+  const sent: { url: string; init: RequestInit }[] = [];
+  let lose = true;
+  globalThis.fetch = async (u, i) => {
+    const res = await realFetch(u, i);
+    if (!String(u).endsWith('/capacity/bonus')) return res;
+    sent.push({ url: String(u), init: i! });
+    if (lose) throw new Error('the answer was lost'); // the seeder has the money
+    return res;
+  };
+  await agent.tick();
+  assert.equal(seller().loyal!.earned, 5 * 2000, 'two for each delivery, and nothing for the agent’s own tests');
+  assert.equal(sent.length, 0, 'not before its time');
+
+  await new Promise((r) => setTimeout(r, 1100)); // (a list replaces an older one, and times are whole seconds)
+  policy.bonusDays = 0;
+  await agent.tick();
+  assert.equal(sent.length, 1);
+  assert.equal(seller().bonus?.amount, 10, 'kept until the seeder is known to have it');
+  lose = false;
+  await agent.tick();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0]!.init.body, sent[1]!.init.body, 'the same payment again, not a second one');
+  assert.equal(seller().bonus, undefined);
+  assert.equal(seller().loyal!.earned, 0);
+  await agent.tick();
+  assert.equal(sent.length, 2, 'and none for nothing');
+  const { events } = await pool.query([{ kinds: [KIND.deliveryRecord], authors: [agent.pubkey], '#x': [pub.manifestSha256] }]);
+  const h = readHistory(events, agent.pubkey, pub.manifestSha256);
+  assert.ok(h.complete, h.problems.join());
+  assert.equal(h.records.flatMap((r) => r.record.sellers).reduce((x, y) => x + (y.bonus ?? 0), 0), 10, 'on the record');
+  const l = (await pool.query([{ kinds: [KIND.retainers], authors: [agent.pubkey] }])).events.map((e) => parseRetainerList(e))[0]!;
+  assert.deepEqual(l.bonus, { pct: 1000, days: 0 }, 'and promised in the list');
+
+  // Dropped: what it had earned is gone.
+  for (let i = 5; i < 7; i++) await realFetch(`${seeder.url}/${m.segments[i % m.segments.length]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(ticketSecret(creator.lockSk, m.contentId))) } });
+  policy.bonusDays = 30;
+  await agent.tick();
+  assert.ok(seller().loyal!.earned > 0, 'control: it earns again');
+  globalThis.fetch = (u, i) => (new Headers(i?.headers).has('X-PPK-Ticket') ? Promise.resolve(new Response('junk')) : realFetch(u, i));
+  for (let i = 0; i < 30 && seller().retained; i++) await agent.tick();
+  assert.deepEqual([seller().retained, seller().loyal], [undefined, undefined]);
+});
