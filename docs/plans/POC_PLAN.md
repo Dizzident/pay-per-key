@@ -290,4 +290,5 @@ What payment amounts and coin denominations show the mint and the key server, in
 - ✅ An agent that finds, tests, pays, endorses, renews and drops seeders by the creator's policy; the video page and the demo (`--retain`).
 - ✅ Seeders for brand-new videos, chosen for their work on the creator's others.
 - ✅ Loyalty bonus for a long good run.
-- **Left:** storage hosts; time stamps for the records; live streams.
+- ✅ Retained seeders for live streams.
+- **Left:** storage hosts; time stamps for the records.

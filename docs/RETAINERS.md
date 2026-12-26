@@ -21,6 +21,16 @@ Seeders come with demand, so a new video has none. For videos published in the l
 
 Capacity that no viewer used is not bought again when it runs out, so a quiet video costs one purchase for each seeder at most.
 
+### Live streams
+
+A stream has no seeders of its own when it starts, so they are chosen as for a brand-new video: by their work on the creator's others, or by trusted creators' retainers. A retained seeder follows the stream: it reads the creator's window of new entries, checks each entry's signature, copies the segment from a mirror and serves it for tickets. It keeps the newest 60 segments, and lets the stream go ten minutes after it is over.
+
+- **The first purchase is `liveSegments`** (60), since viewers of a stream all want the same segments at once. It is good for a day at most, and what is left when the stream ends is lost.
+- **The count goes on the record as soon as the stream is over.**
+- **The page asks a relay for all of the creator's lists and records,** not for the stream's, so the question does not name the stream.
+- **Only capacity paid ahead.** Viewers do not pay seeders for a live stream themselves.
+- **A crowd that comes suddenly outruns it.** The agent looks once a minute and at most doubles each time. For a stream with many viewers, raise `liveSegments` and the budget first.
+
 ### Loyalty bonus
 
 A seeder earns `bonusPct` percent of its price again for every segment it delivers to viewers. It is paid after each `bonusDays` in a row on the list, and lost if the seeder is dropped or goes away. The list says what is promised, and the records what was paid.
@@ -36,6 +46,7 @@ A seeder earns `bonusPct` percent of its price again for every segment it delive
 | `budgetPerDay` | 200 | most spent in 24 hours, tests included |
 | `maxSeeders`, `maxPrice` | 3, 2 | for each video; per segment |
 | `firstSegments`, `maxSegments`, `days` | 20, 2000, 7 | the first purchase, the largest, and how long one is good for |
+| `liveSegments` | 60 | the first purchase for a live stream |
 | `testEverySec` | 3600 | mean time between tests of a seeder |
 | `minTests`, `minPass`, `maxMs` | 3, 0.9, 8000 | tests before a first retainer; share of the last 20 passed; median time |
 | `minDelivered` | 10 | segments delivered to viewers before it gets more than the first purchase |
@@ -87,4 +98,4 @@ So a record is good evidence for the creator itself, and for others as far as th
 
 ## Tests
 
-`test/retainer.test.ts` (tickets; changed, missing, doubled and foreign records; and the whole cycle against a test mint, with a fake seeder that is tested and never retained, tickets used twice, made up or for another video, and one seeder that goes away and is dropped). `scripts/retain-smoke.ts` does it in a browser.
+`test/retainer.test.ts` (tickets; changed, missing, doubled and foreign records; and the whole cycle against a test mint, with a fake seeder that is tested and never retained, tickets used twice, made up or for another video, and one seeder that goes away and is dropped). `test/retainer-live.test.ts` does it for a live stream. `scripts/retain-smoke.ts` does it in a browser.

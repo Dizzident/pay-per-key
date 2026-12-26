@@ -10,7 +10,7 @@
  *     for viewers who turn on "Search the whole index".
  * Publishes the demo videos the first time. Needs the test mint running.
  */
-import { DEFAULT_POLICY, ownVideos, startRetainerAgent, type RetainerPolicy } from '../tube/retainer.ts';
+import { DEFAULT_POLICY, ownStreams, ownVideos, startRetainerAgent, type RetainerPolicy } from '../tube/retainer.ts';
 import { writeWhole } from '../lib/write-whole.ts';
 import { rm, mkdir, writeFile, readFile, readdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -451,7 +451,7 @@ if (a.retain)
         nostrSk: c.nostrSk, ticketSk: c.lockSk, dbFile: join(dir, 'private', 'retainers.db'), relays: new RelayPool([relayA.url, relayB.url]), wallet, checkMs: 5_000,
         ...(testVia && { testVia }),
         policy: async () => JSON.parse(await readFile(policyFile, 'utf8')) as Partial<RetainerPolicy>,
-        videos: () => ownVideos(dir, mirrors.map((x) => x.url)),
+        videos: async () => [...(await ownStreams(dir, mirrors.map((x) => x.url))), ...(await ownVideos(dir, mirrors.map((x) => x.url)))],
         log: (m) => console.log(`[${c.name}'s retainers] ${m}`),
       }),
     );

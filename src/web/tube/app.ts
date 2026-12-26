@@ -964,6 +964,7 @@ async function watch(pk: string, d: string, live = false) {
       if (e.state === 'fetching' && e.detail) status.textContent = `Buffering segment ${e.index}: ${e.detail}. Waiting for a free mirror${settings.seeders && (mode === 'channel' || (mode === 'online' && settings.seedTokens)) ? ' or a seeder' : ''}…`;
     } else if (e.type === 'busy') {
       announceDemand();
+      void lateRetainers();
     } else if (e.type === 'mirror' && e.later) {
       if (e.detail) addLog(`segment ${e.index}: ${mirrorName(e.url)}: ${e.detail}`, /taken back after all/.test(e.detail) ? 'ok' : 'bad'); // an earlier token's outcome
     } else if (e.type === 'mirror') {
@@ -1048,17 +1049,21 @@ async function watch(pk: string, d: string, live = false) {
   // from the video's own author.
   // (Not for a stream: its keys are made as it goes, and no agent holds them. Review P3.)
   // Seeders the creator pays ahead (docs/RETAINERS.md): its signed list, and its record of what they delivered.
-  const retainers = stream
-    ? undefined
-    : (await pool.query([{ kinds: [KIND.retainers], authors: [pk], '#d': [m.contentId] }], undefined, { waited: true }).catch(() => ({ events: [] as NostrEvent[] }))).events
-        .sort((a, b) => b.created_at - a.created_at)
-        .map((e) => parseRetainerList(e))
-        .find((l) => l?.creator === pk && l.manifestSha256 === v.manifestSha256 && l.contentId === m.contentId);
+  // (For a stream, all of this creator's lists are asked for: the query does not name the stream.)
+  const askRetainers = async () =>
+    (await pool.query([{ kinds: [KIND.retainers], authors: [pk], ...(!stream && { '#d': [m.contentId] }) }], undefined, { waited: true }).catch(() => ({ events: [] as NostrEvent[] }))).events
+      .sort((a, b) => b.created_at - a.created_at)
+      .map((e) => parseRetainerList(e))
+      .find((l) => l?.creator === pk && l.manifestSha256 === v.manifestSha256 && l.contentId === m.contentId);
+  let retainers = await askRetainers();
+  let askedRetainers = Date.now();
   if (gone()) return void stopOffers();
-  const retainedUrls = (retainers?.retained ?? []).filter((x) => safeUrl(x.url)).map((x) => x.url);
-  if (retainedUrls.length) {
+  let retainedUrls: string[] = [];
+  const useRetainers = () => {
+    retainedUrls = (retainers?.retained ?? []).filter((x) => safeUrl(x.url)).map((x) => x.url);
+    if (!retainedUrls.length) return;
     addLog(`${retainedUrls.length === 1 ? 'a seeder is' : `${retainedUrls.length} seeders are`} paid ahead by the creator: with each key you buy comes a ticket for one segment there, which cannot be traced to the purchase`);
-    void pool.query([{ kinds: [KIND.deliveryRecord], authors: [pk], '#x': [v.manifestSha256] }]).then(({ events }) => {
+    void pool.query([{ kinds: [KIND.deliveryRecord], authors: [pk], ...(!stream && { '#x': [v.manifestSha256] }) }]).then(({ events }) => {
       const hist = readHistory(events, pk, v.manifestSha256);
       deliveryBox.replaceChildren(
         h('div', { class: 'small strong' }, 'Seeders this creator retains'),
@@ -1069,7 +1074,18 @@ async function watch(pk: string, d: string, live = false) {
         h('div', { class: hist.complete ? 'muted small' : 'small bad' }, hist.complete ? `${hist.records.length} signed records, unbroken. The creator counts; each delivery is backed by a ticket anyone can check.` : `The record does not add up: ${hist.problems.join('; ')}.`),
       );
     }).catch(() => undefined);
-  }
+  };
+  useRetainers();
+  /** A stream may be joined before its creator has retained anyone: asked again when the mirrors are busy, a minute apart at least. */
+  const lateRetainers = async () => {
+    if (!stream || retainedUrls.length || Date.now() - askedRetainers < 60_000) return;
+    askedRetainers = Date.now();
+    const l = await askRetainers();
+    if (!l || gone() || !session) return;
+    retainers = l;
+    useRetainers();
+    if (retainedUrls.length) session.opts.retained = { ticketKey: l.ticketKey, sellers: retainedUrls };
+  };
   const releaseEv = stream
     ? undefined
     : (await pool.query([{ kinds: [KIND.keyRelease], authors: [pk], '#d': [m.contentId] }], undefined, { waited: true }).catch(() => ({ events: [] as NostrEvent[] }))).events.sort((a, b) => b.created_at - a.created_at)[0];

@@ -2,11 +2,14 @@ import { NO_CAPACITY, startCapacity } from './capacity.ts';
 import { createServer, type Server } from 'node:http';
 import { mkdir, readFile, rm, writeFile, appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setMaxListeners } from 'node:events';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { MintOperationError, PaymentRequest, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { startChannelReceiver, type ChannelStats } from '../lib/channel-receiver.ts';
 import { ChannelPayer } from '../lib/channel-payer.ts';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
+import { LIVE_WINDOW, liveStaleSeconds, verifyLiveEnd, verifyLiveEntry, verifyLiveStart, type LiveStart, type LiveWindow, type Signed } from '../lib/live.ts';
 import { levelCount, segmentAt, verifyManifest, type SignedManifest } from '../lib/manifest.ts';
 import { KIND, now, parseSeedOffer, parseStorageRequest, pubkeyOf, seedOfferEvent, storageBidEvent, storageOfferEvent, tagValue, tagValues, type NostrEvent, type RelayPool } from './nostr.ts';
 import { loadPrice } from '../lib/market.ts';
@@ -114,7 +117,14 @@ interface Seeded {
   /** Copied because of notes (not seeded on request): on probation until it sells. */
   onDemand: boolean;
   lastSale: number;
+  /** A live stream, followed as it is made (docs/LIVE.md): since when it is over (unix ms), once it is. */
+  live?: { over?: number };
 }
+/** Of a live stream, only the newest segments are kept: its viewers are near the end of it. */
+const LIVE_KEEP = 60;
+const LIVE_KEEP_BYTES = 512 << 20;
+/** How long a stream's last segments are still served after it is over. */
+const LIVE_LINGER_MS = 600_000;
 
 export interface SeederStats extends ChannelStats {
   wantsSeen: number;
@@ -474,12 +484,95 @@ export async function startSeeder(o: SeederOptions) {
   }
 
   /** The seeder's OHTTP gateway keys, pinned in its signed offers: viewers encrypt to these and no others (GAPS V1). */
+  /** Aborted at close: live streams are followed no more. */
+  const following = new AbortController();
+  setMaxListeners(0, following.signal);
   let gateway: Awaited<ReturnType<typeof attachOhttpGateway>> | undefined;
   const ohttpTags = async () => (gateway ? pinTags(base, await gateway.pins()) : []);
 
   async function publishOffer(v: Seeded, until: number) {
     v.offeredUntil = until;
     await o.relays.publish(seedOfferEvent({ name: o.name, manifestSha256: v.manifestSha256, url: base, price, unit, mint: o.mintUrl, expires: until }, o.nostrSk, await ohttpTags()));
+  }
+
+  async function makeRoom() {
+    while (seeded.size >= (o.maxVideos ?? 20)) {
+      const oldest = [...seeded.values()].filter((v) => !capacity.holds(v.manifestSha256)).sort((a, b) => a.lastUseful - b.lastUseful)[0];
+      if (!oldest) throw new Error('every video held was paid for ahead');
+      await drop(oldest, 'making room');
+    }
+  }
+
+  /** Hold a live stream: only for a creator that paid ahead. Followed in the background until it is over. */
+  async function seedLive(sha: string, raw: Uint8Array, signed: Signed<LiveStart>, sources: string[]) {
+    const check = verifyLiveStart(signed);
+    if (!check.ok) throw new Error(`start record rejected: ${check.reason}`);
+    if (check.value.unit !== unit) throw new Error(`stream priced in ${check.value.unit}, this seeder sells in ${unit}`);
+    if (!/^https?:\/\//.test(check.value.keyServer)) throw new Error('no key server to follow');
+    if (!capacity.holds(sha)) throw new Error('a live stream is held only when paid for ahead');
+    await makeRoom();
+    const v: Seeded = { manifestSha256: sha, title: check.value.title, blobs: new Set([sha]), bytes: raw.length, since: Date.now(), lastUseful: Date.now(), sales: 0, earned: 0, offeredUntil: 0, onDemand: false, lastSale: 0, live: {} };
+    await writeFile(join(o.dir, sha), raw);
+    seeded.set(sha, v);
+    blobOwner.set(sha, sha);
+    log(`${o.name}: following "${v.title}", live`);
+    void work.track(followLive(v, check.value, sources)).catch((e: Error) => log(`${o.name}: "${v.title}": ${e.message}`)).finally(() => void (v.live!.over ??= Date.now()));
+  }
+
+  /** Copy each segment as the creator shows its entry, every entry checked against the start record; the oldest go. */
+  async function followLive(v: Seeded, start: LiveStart, sources: string[]) {
+    const held: { sha: string; bytes: number }[] = [];
+    let next: number | undefined;
+    let total = Infinity;
+    let newest = Date.now();
+    const going = () => !work.stopping && seeded.get(v.manifestSha256) === v;
+    while (going() && (next ?? 0) < total) {
+      if (Date.now() - newest > 3000 * liveStaleSeconds(start)) return void log(`${o.name}: "${v.title}" stopped without saying so`);
+      const began = Date.now();
+      let w: LiveWindow | undefined;
+      try {
+        const res = await fetch(`${start.keyServer.replace(/\/$/, '')}/live/${start.streamId}${next === undefined ? '' : `?from=${next}`}`, { signal: AbortSignal.any([following.signal, AbortSignal.timeout(10_000)]) });
+        const bytes = res.ok ? await readAtMost(res, 1 << 20) : undefined;
+        w = bytes && (JSON.parse(new TextDecoder().decode(bytes)) as LiveWindow);
+      } catch {
+        // no answer this time: asked again below
+      }
+      for (const e of (Array.isArray(w?.entries) ? w.entries : []).slice(0, LIVE_WINDOW)) {
+        const ok = verifyLiveEntry(e, start);
+        if (!ok.ok) throw new Error(`entry rejected: ${ok.reason}`);
+        if (next !== undefined && ok.value.index < next) continue;
+        if (!going()) return;
+        next = ok.value.index + 1;
+        newest = Date.now();
+        const sha = ok.value.cipherSha256;
+        if (blobOwner.has(sha)) continue;
+        // A segment that cannot be had in time is left out: viewers of it go elsewhere, and the next one matters more.
+        const bytes = await fetchBlob(sha, sources, { deadline: Date.now() + Math.max(5000, start.segmentSeconds * 2000), budget: { left: 0 }, manifestSha: v.manifestSha256, segments: 0 }).catch(() => undefined);
+        if (!bytes) continue;
+        if (!going()) return;
+        await writeFile(join(o.dir, sha), bytes);
+        blobOwner.set(sha, v.manifestSha256);
+        v.blobs.add(sha);
+        v.bytes += bytes.length;
+        held.push({ sha, bytes: bytes.length });
+        if (held.length === 1) await publishOffer(v, now() + ttl);
+        while (held.length > LIVE_KEEP || (held.length > 1 && v.bytes > LIVE_KEEP_BYTES)) {
+          const old = held.shift()!;
+          v.blobs.delete(old.sha);
+          blobOwner.delete(old.sha);
+          v.bytes -= old.bytes;
+          await rm(join(o.dir, old.sha), { force: true });
+        }
+      }
+      if (w?.end) {
+        const end = verifyLiveEnd(w.end, start);
+        if (!end.ok) throw new Error(`end record rejected: ${end.reason}`);
+        total = end.value.segments;
+        if ((next ?? 0) < total && w.entries?.length) continue; // the rest of them, at once
+      }
+      await sleep(Math.max(100, Math.max(500, start.segmentSeconds * 250) - (Date.now() - began)), undefined, { signal: following.signal }).catch(() => undefined);
+    }
+    if (going()) log(`${o.name}: "${v.title}" is over`);
   }
 
   /** `freeOnly`: buy no segment from other seeders for it. Whoever asked for the copy could be the one selling. */
@@ -497,16 +590,12 @@ export async function startSeeder(o: SeederOptions) {
         raw = await fetchBlob(manifestSha, (await upstreamOffers(manifestSha)).map((u) => u.url), manifestCtx, '.json');
       }
       const signed = JSON.parse(new TextDecoder().decode(raw)) as SignedManifest;
+      if ((signed as unknown as Signed<LiveStart>).body?.type === 'live-start') return await seedLive(manifestSha, raw, signed as unknown as Signed<LiveStart>, sources);
       const check = verifyManifest(signed);
       if (!check.ok) throw new Error(`manifest rejected: ${check.reason}`);
       const m = check.manifest;
       if (m.unit !== unit) throw new Error(`video priced in ${m.unit}, this seeder sells in ${unit}`);
-      // Make room.
-      while (seeded.size >= (o.maxVideos ?? 20)) {
-        const oldest = [...seeded.values()].filter((v) => !capacity.holds(v.manifestSha256)).sort((a, b) => a.lastUseful - b.lastUseful)[0];
-        if (!oldest) throw new Error('every video held was paid for ahead');
-        await drop(oldest, 'making room');
-      }
+      await makeRoom();
       const v: Seeded = { manifestSha256: manifestSha, title: m.title, blobs: new Set([manifestSha]), bytes: raw.length, since: Date.now(), lastUseful: Date.now(), sales: 0, earned: 0, offeredUntil: 0, onDemand, lastSale: 0 };
       await writeFile(join(o.dir, manifestSha), raw);
       // Like torrent pieces: sell each segment as soon as we have it (viewers
@@ -638,6 +727,11 @@ export async function startSeeder(o: SeederOptions) {
     if (repriceForDemand()) for (const v of seeded.values()) await publishOffer(v, now() + ttl).catch(() => undefined);
     for (const v of [...seeded.values()]) {
       if (fetching.has(v.manifestSha256)) continue; // still copying (it has its own deadline)
+      if (v.live?.over && Date.now() - v.live.over > LIVE_LINGER_MS) {
+        capacity.release(v.manifestSha256);
+        await drop(v, 'the stream is over');
+        continue;
+      }
       if (Date.now() - v.lastUseful > idleMs && !capacity.holds(v.manifestSha256)) await drop(v, v.sales ? `no sales for ${Math.round(idleMs / 1000)} s` : `wanted, but nobody bought a segment in ${Math.round(idleMs / 1000)} s`);
       else if (v.offeredUntil - now() < ttl / 2) await publishOffer(v, now() + ttl).catch(() => undefined);
     }
@@ -778,6 +872,7 @@ export async function startSeeder(o: SeederOptions) {
     /** Take nothing new; wait for what is in flight (requests, closes, the timer's pass); then close the db. */
     close: async () => {
       work.stop();
+      following.abort();
       unsubscribe();
       stopBids();
       clearInterval(timer);

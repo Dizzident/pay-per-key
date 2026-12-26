@@ -115,6 +115,10 @@ export function startCapacity(o: {
     /** Is this video held for a creator that paid ahead? */
     holds: (manifest: string) => holdingsOf(manifest).length > 0,
     owed,
+    /** Nothing more is owed for it: a live stream that is over. */
+    release(manifest: string) {
+      for (const [k, h] of holdingsOf(manifest)) holdings.put(k, { ...h, left: 0 });
+    },
     /** Videos owed to creators, and where to get them. */
     videos: () => holdings.all().filter(([, h]) => live(h)).map(([k, h]) => ({ manifest: k.split(':')[0]!, sources: h.sources })),
     any: () => holdings.all().some(([, h]) => live(h)),

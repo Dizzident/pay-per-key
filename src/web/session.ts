@@ -1053,7 +1053,7 @@ export class KeySession {
           note(false, `${res.status} ${res.headers.get('X-Reason') ?? ''}`.trim(), res.status === 503);
           if (res.status === 503 || res.status === 404) busy = true;
           if (res.status !== 400) this.tickets.push(t); // not taken
-          this.ticketRest.set(seeder, now + (res.status === 503 ? 2_000 : 30_000));
+          this.ticketRest.set(seeder, now + (res.status === 503 ? 2_000 : res.status === 404 && this.opts.live ? 500 : 30_000)); // (a stream's newest segment may be a moment away)
           continue;
         }
         const bytes = await readSteadily(res);

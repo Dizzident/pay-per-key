@@ -48,7 +48,7 @@ While live, it carries a NIP-40 `expiration` 15 minutes ahead and is refreshed e
 - **Paying:** keys are bought per segment (the default) or by channel signature (opt-in), as for a video. They are not bought by prepaid batch: a batch covers the rest of what is watched, a stream has no rest to bound it, and its unused keys, locked to the creator, could not come back. With "Prepaid batch" chosen, a stream is paid per segment, and the page says so. It is not moved to a channel, which stays the viewer's own choice.
 - **The budget:** it covers one viewing. At the budget, buying stops, the viewing settles at once (its channel's change back, nothing left to a closed tab), and the page offers "Keep watching: another N sat". That is a new viewing from the newest segments. It keeps the keys already bought, so a segment is never paid for twice where it rejoins a little behind.
 - **Settling:** settling at the last key waits for the end record. If the last key was bought before the end record came, it settles when the record comes.
-- **No sponsorship or release agents:** sites don't sponsor streams (a site's sponsorship is per video). The page does not ask for seeder offers or release agents for a stream: there are none, and asking would name the stream to the relay.
+- **No sponsorship or release agents:** sites don't sponsor streams (a site's sponsorship is per video). The page does not ask for seeder offers or release agents for a stream: asking would name the stream to the relay. It asks for the creator's retained seeders, for all of its videos at once.
 - **Navigation:** a stream page left while it loads starts nothing: no session, no polling.
 
 ## What it links
@@ -105,6 +105,6 @@ An independent review found 4 money issues, 4 privacy issues and 8 correctness i
 - **A signing key per stream**, delegated by the creator: the creator's manifest key signs every entry, so it is online for the whole stream.
 - **The window from mirrors**, cacheable, for large audiences. Every viewer now polls the creator's key server through OHTTP every quarter segment (at least 500 ms) while playing: 8,000 viewers at 2-s segments is 16,000 requests a second.
 - **Windows in chunks.** The window is one file, rewritten whole at each segment and parsed whole by the key server. Once a creator has more than about 30 long ended streams (over the key server's 64 MB window cache), asking for them in turn costs a full parse each time: about 7 ms of CPU for a 2-hour stream, so about 140 requests a second keep a core busy (review round 3). Fixed-size chunk files would bound both the packager's writes and the key server's parses.
-- **Seeders for live.**
+- **Seeders viewers pay themselves.** Seeders a creator pays ahead do serve streams ([RETAINERS.md](RETAINERS.md)).
 - **Lower delay** (shorter segments, LL-HLS parts).
 - **Channel size for live.** A larger channel would mean fewer mint swaps but a larger give-away at a closed tab. It stays at 16 keys, as for videos.

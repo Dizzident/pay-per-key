@@ -10,8 +10,9 @@
 import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { decodePaymentRequest } from '@cashu/cashu-ts';
 import { effectivePrice, failureChance } from '../lib/market.ts';
-import { readFile, readdir } from 'node:fs/promises';
+import { readFile, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { liveManifest, liveSegment, liveStaleSeconds, verifyLiveStart, type LiveWindow } from '../lib/live.ts';
 import { levelCount, segmentAt, verifyManifest, type Manifest, type SignedManifest } from '../lib/manifest.ts';
 import { StateDb } from '../lib/state-db.ts';
 import { checkOwnTicket, ownTicket, packTickets, ticketHeader, ticketPublic, ticketSecret, type Ticket } from '../lib/tickets.ts';
@@ -34,7 +35,9 @@ export interface RetainerPolicy {
   /** Segments bought the first time; doubled each time they are used up, to at most `maxSegments`. */
   firstSegments: number;
   maxSegments: number;
-  /** How long bought capacity is good for (days). */
+  /** Segments bought the first time for a live stream, where every viewer wants the same ones at once. */
+  liveSegments: number;
+  /** How long bought capacity is good for (days; one at most for a live stream). */
   days: number;
   /** Mean time between tests of one seeder (seconds); each comes at a random moment. */
   testEverySec: number;
@@ -69,7 +72,7 @@ export interface RetainerPolicy {
   restSec: number;
 }
 export const DEFAULT_POLICY: RetainerPolicy = {
-  budgetPerDay: 200, maxSeeders: 3, maxPrice: 2, firstSegments: 20, maxSegments: 2000, days: 7, testEverySec: 3600, minTests: 3, minPass: 0.9, maxMs: 8000,
+  budgetPerDay: 200, maxSeeders: 3, maxPrice: 2, firstSegments: 20, maxSegments: 2000, liveSegments: 60, days: 7, testEverySec: 3600, minTests: 3, minPass: 0.9, maxMs: 8000,
   minDelivered: 10, trust: [], minEndorsements: 0, newVideoDays: 7, bonusPct: 10, bonusDays: 30, recordEverySec: 86_400, restSec: 86_400,
 };
 
@@ -87,6 +90,8 @@ export interface RetainedVideo {
   manifestSha256: string;
   /** Mirrors that hold it, by base address: where a seeder gets it, and where ticket files go. */
   sources: string[];
+  /** A live stream (its `manifest.segments`: some that a seeder following it should hold now), and whether it is over. */
+  live?: { ended: boolean };
 }
 /** The videos in a creator's folder. */
 export async function ownVideos(creatorDir: string, sources: string[]): Promise<RetainedVideo[]> {
@@ -95,6 +100,29 @@ export async function ownVideos(creatorDir: string, sources: string[]): Promise<
     const raw = await readFile(join(creatorDir, 'public', id, 'manifest.json')).catch(() => undefined);
     const check = raw && verifyManifest(JSON.parse(raw.toString('utf8')) as SignedManifest);
     if (check && check.ok) out.push({ manifest: check.manifest, manifestSha256: createHash('sha256').update(raw).digest('hex'), sources });
+  }
+  return out;
+}
+
+/** The live streams in a creator's folder: those on air, and for an hour after, to settle their count. */
+export async function ownStreams(creatorDir: string, sources: string[]): Promise<RetainedVideo[]> {
+  const out: RetainedVideo[] = [];
+  for (const id of await readdir(join(creatorDir, 'public')).catch(() => [] as string[])) {
+    const dir = join(creatorDir, 'public', id);
+    const at = (await stat(join(dir, 'live.json')).catch(() => undefined))?.mtimeMs ?? 0;
+    if (at < Date.now() - 3_600_000) continue; // (written at each segment)
+    try {
+      const raw = await readFile(join(dir, 'start.json'));
+      const w = JSON.parse(await readFile(join(dir, 'live.json'), 'utf8')) as LiveWindow;
+      const start = verifyLiveStart(w.start);
+      if (!start.ok || !w.entries.length) continue;
+      const ended = !!w.end || Date.now() - at > 1000 * liveStaleSeconds(start.value);
+      // Not the newest two: a seeder may still be copying those.
+      const segments = w.entries.slice(-12, -2).map((e) => liveSegment(e.body, start.value));
+      out.push({ manifest: { ...liveManifest(start.value), segments }, manifestSha256: createHash('sha256').update(raw).digest('hex'), sources, live: { ended } });
+    } catch {
+      // being written, or not a stream
+    }
   }
   return out;
 }
@@ -186,6 +214,7 @@ export async function startRetainerAgent(o: {
   /** Buy one random segment as any viewer does, or, once retained, for a ticket like a viewer's. */
   async function test(v: RetainedVideo, s: Seller, sk: Uint8Array): Promise<Test | 'skip'> {
     const m = v.manifest;
+    if (!m.segments.length) return 'skip'; // a stream that has just begun
     const seg = segmentAt(m, randomInt(levelCount(m)), randomInt(m.segments.length))!;
     const url = `${s.url}/${seg.cipherSha256}`;
     const fresh = !!s.retained && nowSec() - s.retained.at < 120; // it may still be copying the video
@@ -265,18 +294,19 @@ export async function startRetainerAgent(o: {
     log(`${s.name ?? id.slice(0, 8)} sold no capacity (${res ? res.status : 'no answer'}); ${back ? 'the money is back' : `${cost} ${o.wallet.unit} lost`}`);
   }
 
+  const days = (v: RetainedVideo) => (v.live ? Math.min(1, policy.days) : policy.days);
   async function buyAhead(v: RetainedVideo, id: string, s: Seller, sk: Uint8Array) {
     const r = s.retained;
     const used = r ? 1 - Math.max(0, r.left) / Math.max(1, r.bought) : 0;
     const last = r?.bought ?? 0;
-    const segments = !r ? policy.firstSegments : s.delivered >= policy.minDelivered && used >= 0.75 ? Math.min(policy.maxSegments, last * 2) : Math.min(last, policy.maxSegments);
+    const segments = !r ? (v.live ? policy.liveSegments : policy.firstSegments) : s.delivered >= policy.minDelivered && used >= 0.75 ? Math.min(policy.maxSegments, last * 2) : Math.min(last, policy.maxSegments);
     const amount = segments * s.price;
     if (spentToday() + amount + 2 > policy.budgetPerDay || o.wallet.balance < amount + 4) return;
     const { token, cost } = await o.wallet.pay(amount);
     spend(cost);
     s.order = {
       id: randomBytes(16).toString('hex'), contentId: v.manifest.contentId, manifestSha256: v.manifestSha256, sources: v.sources.slice(0, 8), ticketKey: ticketPublic(sk),
-      segments, price: s.price, until: nowSec() + Math.round(policy.days * 86_400), token, cost, tries: 0,
+      segments, price: s.price, until: nowSec() + Math.round(days(v) * 86_400), token, cost, tries: 0,
     };
   }
 
@@ -391,9 +421,9 @@ export async function startRetainerAgent(o: {
     await Promise.all(
       Object.entries(st.sellers).map(async ([id, s]) => {
         if (s.order) await place(s, id);
-        if (s.retained) await collect(contentId, id, s, sk, Math.min(...v.manifest.segments.map((x) => x.price))).catch(() => undefined);
+        if (s.retained) await collect(contentId, id, s, sk, v.manifest.segments.length ? Math.min(...v.manifest.segments.map((x) => x.price)) : 0).catch(() => undefined);
         if (s.retained && (s.retained.left <= 0 || s.retained.until <= nowSec()) && s.offerUntil <= nowSec()) s.retained = s.loyal = undefined;
-        if (Date.now() / 1000 < s.nextTest || nowSec() < s.restUntil || (!s.retained && s.offerUntil <= nowSec())) return;
+        if (v.live?.ended || Date.now() / 1000 < s.nextTest || nowSec() < s.restUntil || (!s.retained && s.offerUntil <= nowSec())) return;
         const t = await test(v, s, sk);
         // The first tests come sooner, so that a new seeder is not kept waiting for days.
         s.nextTest = Date.now() / 1000 + (s.recent.length < policy.minTests ? gap() / 10 : gap());
@@ -409,6 +439,11 @@ export async function startRetainerAgent(o: {
       }),
     );
     save();
+    if (v.live?.ended) {
+      // Over: nothing more is bought or tested. What was delivered goes on the record now.
+      await record(v, st, sk, true);
+      return save();
+    }
 
     // Who qualifies, the best first: price against how likely it is to fail, which passed tests and endorsements lower.
     const good = Object.entries(st.sellers)
@@ -436,7 +471,7 @@ export async function startRetainerAgent(o: {
       }
     for (const { id, s } of good) {
       const r = s.retained;
-      const ending = !!r && r.until - nowSec() <= policy.days * 8640;
+      const ending = !!r && r.until - nowSec() <= days(v) * 8640;
       if (s.order || (r && r.left > r.bought / 4 && !ending)) continue;
       if (r && r.left > r.bought / 4 && s.delivered === r.from) continue; // it runs out and no viewer used it: not bought again
       await buyAhead(v, id, s, sk);
@@ -451,7 +486,7 @@ export async function startRetainerAgent(o: {
   }
 
   /** The next record of the chain, if anything happened and it is time; the tickets behind it go to the mirrors first. */
-  async function record(v: RetainedVideo, st: VideoState, sk: Uint8Array) {
+  async function record(v: RetainedVideo, st: VideoState, sk: Uint8Array, last = false) {
     const contentId = v.manifest.contentId;
     const send = async () => {
       const ok = [...(await o.relays.publish(st.sending!)).values()].some((r) => r.ok);
@@ -459,7 +494,7 @@ export async function startRetainerAgent(o: {
       return ok;
     };
     if (st.sending && !(await send())) return;
-    if (nowSec() - st.recordedAt < policy.recordEverySec) return;
+    if (!last && nowSec() - st.recordedAt < policy.recordEverySec) return;
     const sellers: SellerPeriod[] = [];
     const counted: string[] = [];
     for (const [id, s] of Object.entries(st.sellers)) {
