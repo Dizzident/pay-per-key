@@ -93,6 +93,9 @@ npm run tube:backup -- --name "Ada Lattice" --title "Conway" --leave 30 --checke
 npm run tube:backup -- --name "Ada Lattice" --title "Conway" --back
 ```
 
+One run at a time looks after a video: stop `--watch` before `--leave`, `--back`
+or another change (`--status` and `--restore` may run beside it).
+
 One program at a time has a wallet open. A creator's backups share one; a second
 run beside `--watch` gives its video a wallet of its own, which that video keeps.
 

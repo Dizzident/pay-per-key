@@ -826,7 +826,8 @@ export class ViewerWallet {
   }
   /** In a program's own store (Entries.sole): what is unfinished is settled before the next change, ever more rarely while the mint does not answer. */
   private async settleLeft() {
-    if (!this.store?.entries?.sole || !this.interrupted.size || Date.now() < this.leftNext) return;
+    if (!this.store?.entries?.sole || !this.interrupted.size) return;
+    if (Date.now() < this.leftNext) return this.settleSoon(); // (the timer may have fired for an earlier moment)
     await this.settleInterrupted().catch(() => 0);
     this.leftTries = this.interrupted.size ? this.leftTries + 1 : 0;
     this.leftNext = this.interrupted.size ? Date.now() + Math.min(300_000, 2000 * 2 ** this.leftTries) : 0;

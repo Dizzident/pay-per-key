@@ -30,7 +30,7 @@ import { backupSecret, recordName } from '../lib/piece-keys.ts';
 import { HostLedger, type HostRecord } from '../lib/market.ts';
 import { Wallet } from '@cashu/cashu-ts';
 import { fileWallet } from '../lib/file-store.ts';
-import { LeaseHeld } from '../lib/state-db.ts';
+import { LeaseHeld, StateDb } from '../lib/state-db.ts';
 import { continueEndowment, endowBackup, planEndowment, type Endowed, type EndowmentDraft } from '../tube/endowment.ts';
 
 const { values: a } = parseArgs({
@@ -117,6 +117,14 @@ if (a.restore) {
 
 const fileStore = (f: string) => ({ load: () => readFile(f, 'utf8').catch(() => null), save: (d: string) => writeWhole(f, d) });
 await mkdir(join(dir, 'backups'), { recursive: true });
+// One run at a time looks after a video: each keeps the whole record of its backup (<video>.json, the refund keys of what
+// is locked included) and writes all of it, so two would overwrite each other's.
+if (!a.status)
+  await new StateDb(join(dir, 'backups', `${video.manifestSha256}.run.db`)).takeLease('run').catch((e: Error) => {
+    if (!(e instanceof LeaseHeld)) throw e;
+    console.error(`another run (--watch?) looks after the backup of "${video.title}": stop it first. Nothing was done or paid.`);
+    process.exit(1);
+  });
 // One program at a time has a wallet: while another run (--watch) has the creator's, this video gets one of its own, and keeps it.
 const purseFor = async () => {
   const [all, own] = [join(dir, 'backup'), join(dir, 'backups', video.manifestSha256)];
