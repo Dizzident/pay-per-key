@@ -10,6 +10,7 @@
  *     for viewers who turn on "Search the whole index".
  * Publishes the demo videos the first time. Needs the test mint running.
  */
+import { writeWhole } from '../lib/write-whole.ts';
 import { rm, mkdir, writeFile, readFile, readdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -197,7 +198,7 @@ async function startKeyServers() {
         ...(a['max-per-mint'] ? { maxPerMint: Number(a['max-per-mint']), overflow: a['move-excess'] ? ('move' as const) : ('refuse' as const) } : {}),
         port: c.keyServerPort,
         earningsFile: join(creatorDir(root, c.slug), 'earnings.jsonl'),
-        locked: { privkey: c.lockSk, flushMs: 15_000 },
+        locked: { privkey: c.lockSk, retired: c.retiredLockSks, flushMs: 15_000 },
         // closeAbove bounds what one channel can hold, and so what a payer who
         // blocks the close (a NUT-XX ordinary-mode flaw) can take.
         channels: { maxLifetime: 86_400, closeAbove: 500, watchtower: { url: tower.url, accountSk: await towerAccountSk(creatorDir(root, c.slug)) } },
@@ -414,7 +415,7 @@ for (const [i, name] of hostNames.entries()) {
   const id = (await readFile(idFile, 'utf8').then((t) => JSON.parse(t) as { nostrSk: string; channelSk: string }, () => undefined)) ?? { nostrSk: bytesToHex(generateSecretKey()), channelSk: newSecpKey().sk };
   await writeFile(idFile, JSON.stringify(id), { mode: 0o600 });
   const walletFile = join(dir, 'wallet.json');
-  const wallet = await ViewerWallet.open(mint, { store: { load: () => readFile(walletFile, 'utf8').catch(() => null), save: (d) => writeFile(walletFile, d, { mode: 0o600 }) } });
+  const wallet = await ViewerWallet.open(mint, { store: { load: () => readFile(walletFile, 'utf8').catch(() => null), save: (d) => writeWhole(walletFile, d) } });
   if (i < 2 && wallet.balance < 20) await wallet.topUp(50); // working capital, to buy copies from other seeders
   seeders.push(
     await startSeeder({

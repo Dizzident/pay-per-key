@@ -35,6 +35,8 @@
  *   PUT  /auditor/endowment   a creator hands over { record, box } (box: slots sealed to this auditor)
  *   POST /auditor/review      a redirect proposal: 200 { signature } or 409 { refused }
  */
+import { readBody } from '../lib/channel-receiver.ts';
+import { writeWhole } from '../lib/write-whole.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -520,23 +522,14 @@ export async function startAuditor(o: AuditorServerOptions) {
   const earnedFile = join(o.dir, 'earned.json');
   const auditor = await EndowmentAuditor.load({
     sk: o.sk, wallet, ledger, log,
-    store: { load: () => readFile(file, 'utf8').catch(() => null), save: (d) => writeFile(file, d, { mode: 0o600 }) },
+    store: { load: () => readFile(file, 'utf8').catch(() => null), save: (d) => writeWhole(file, d) },
     // A real auditor would keep these in its wallet; the demo keeps them in a file.
     deposit: async (ps) => {
       const had = JSON.parse(await readFile(earnedFile, 'utf8').catch(() => '[]')) as string[];
-      await writeFile(earnedFile, JSON.stringify([...had, ...serializeProofs(ps)]), { mode: 0o600 });
+      await writeWhole(earnedFile, JSON.stringify([...had, ...serializeProofs(ps)]));
     },
   });
-  const body = (req: IncomingMessage) =>
-    new Promise<string>((resolve, reject) => {
-      let s = '';
-      req.on('data', (c: Buffer) => {
-        s += c.toString();
-        if (s.length > 16_000_000) reject(new Error('too large'));
-      });
-      req.on('end', () => resolve(s));
-      req.on('error', reject);
-    });
+  const body = (req: IncomingMessage) => readBody(req, 16_000_000);
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const json = (status: number, v: unknown) => {
       res.writeHead(status, { 'Content-Type': 'application/json' });
@@ -583,7 +576,7 @@ export async function startAuditor(o: AuditorServerOptions) {
     busy = true;
     void auditor
       .tick({ lead: o.lead, candidates: o.candidates })
-      .then(() => writeFile(ledgerFile, JSON.stringify(ledger)))
+      .then(() => writeWhole(ledgerFile, JSON.stringify(ledger)))
       .catch((e: Error) => log(`${o.name}: ${e.message}`))
       .finally(() => (busy = false));
   }, o.tickMs ?? 5_000);

@@ -1,5 +1,6 @@
+import { AUTH_WINDOW, authHeader, httpAuth } from './http-auth.ts';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { appendFile, mkdir, readFile, stat } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, readdir, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { P2PKBuilder, PaymentRequest, deserializeProofs, getDecodedToken, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
@@ -50,7 +51,7 @@ export interface KeyServerOptions {
    * (Phase 2). Without it, every token is redeemed at the mint before the key
    * is released.
    */
-  locked?: { privkey: string; minLockSeconds?: number; batchSize?: number; flushMs?: number };
+  locked?: { privkey: string; /** Lock keys of before a rotation: payments locked to them are still redeemed. */ retired?: string[]; minLockSeconds?: number; batchSize?: number; flushMs?: number };
   /**
    * Accept payment channels (docs/CHANNELS.md): the viewer locks funds once,
    * then pays each key with a signature; the mint sees one swap to open and one
@@ -121,6 +122,10 @@ export interface KeyServerOptions {
   ohttp?: boolean;
   /** TEST ONLY: fail right after the mint answers a redemption, before saving (a crash at the worst moment). */
   crashAfterMintOnce?: boolean;
+  /** TEST ONLY: the mint carries the next swap out, and its answer is lost. */
+  loseAnswerOnce?: boolean;
+  /** Addresses it is reached by, besides its own and those its videos name (for sites' commission claims). */
+  publicUrls?: string[];
   /** TEST ONLY: serve a wrong key for segments >= this index, to exercise the viewer's defences. */
   cheatFromSegment?: number;
   log?: (msg: string) => void;
@@ -180,30 +185,6 @@ function lockExpiry(secret: string): number {
   return Math.floor(Date.now() / 1000) + 7 * 86_400;
 }
 
-/** How far an auth event's time may be from ours (seconds). */
-const AUTH_WINDOW = 120;
-
-/** NIP-98-style HTTP auth: a fresh signed event naming the URL path and method (the caller accepts each event once). */
-function httpAuth(header: string | undefined, method: string, path: string): NostrEvent | string {
-  if (!header?.startsWith('Nostr ')) return 'missing Nostr authorization';
-  let ev: NostrEvent;
-  try {
-    ev = JSON.parse(Buffer.from(header.slice(6), 'base64').toString('utf8')) as NostrEvent;
-  } catch {
-    return 'malformed authorization';
-  }
-  const tag = (n: string) => ev.tags.find((t) => t[0] === n)?.[1];
-  if (ev.kind !== 27235 || !verifyEvent(ev)) return 'invalid authorization event';
-  if (Math.abs(Date.now() / 1000 - ev.created_at) > AUTH_WINDOW) return 'authorization too old';
-  if (tag('method') !== method) return 'authorization is for another method';
-  try {
-    if (new URL(tag('u') ?? '').pathname !== path) return 'authorization is for another URL';
-  } catch {
-    return 'authorization has no URL';
-  }
-  return ev;
-}
-
 /**
  * The creator's only online component. It never sees who the viewer is: it
  * receives a bearer ecash token in the `X-Cashu` header (NUT-24), redeems it at
@@ -254,6 +235,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     const work = new InFlight(log);
     started.push(() => work.stop());
     let crashOnce = opts.crashAfterMintOnce ?? false;
+    let loseOnce = opts.loseAnswerOnce ?? false;
     const stats: KeyServerStats = { releaseCollected: 0, keysSold: 0, earned: 0, rejected: 0, mintRedemptions: 0, pendingLocked: 0, commissionCreditedMsat: 0, commissionPaid: 0, channelsOpened: 0, channelPayments: 0, channelSignatures: 0, channelsClosed: 0, channelsBlocked: 0, mintMoves: 0, moveFees: 0 };
     // One purse per accepted mint (mint-purse.ts): each keeps its own ecash,
     // locked proofs and deterministic secrets. The first is the primary, with
@@ -263,6 +245,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       stats,
       onRedeemed: opts.earningsFile ? (received: Proof[]) => appendFile(opts.earningsFile!, JSON.stringify(serializeProofs(received)) + '\n', { mode: 0o600 }) : undefined,
       crashNow: () => (crashOnce ? !(crashOnce = false) : false),
+      answerLost: () => (loseOnce ? !(loseOnce = false) : false),
     };
     const mintUrls = [...new Set([opts.mintUrl, ...(opts.mints ?? [])].map(normalizeMint))];
     const purses: MintPurse[] = [];
@@ -361,7 +344,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     /** Redeem queued locked proofs, one swap per mint. Must run well before their refund locktimes. */
     async function flush() {
       if (!opts.locked) return;
-      for (const p of purses) await p.flushLocked(opts.locked.privkey);
+      for (const p of purses) await p.flushLocked([opts.locked.privkey, ...(opts.locked.retired ?? [])]);
       stats.pendingLocked = pendingCount();
       afterIncome();
     }
@@ -375,10 +358,10 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       if (!opts.releaseAgents || !opts.locked || !lockedPubkey) return;
       for (const url of opts.releaseAgents.urls()) {
         try {
-          const r = (await (await fetch(`${url}/release/owed/${lockedPubkey}`, { signal: AbortSignal.timeout(5000) })).json()) as { proofs: string[] };
+          const r = (await (await fetch(`${url}/release/owed/${lockedPubkey}`, { headers: { Authorization: authHeader('GET', `${url}/release/owed/${lockedPubkey}`, opts.locked.privkey) }, signal: AbortSignal.timeout(5000) })).json()) as { proofs: string[] };
           const proofs = deserializeProofs(r.proofs).filter((p) => !collectedT.has(p.secret));
           if (!proofs.length) continue;
-          const amount = await primary.redeem(proofs, opts.locked.privkey);
+          const amount = await primary.redeem(proofs, [opts.locked.privkey, ...(opts.locked.retired ?? [])]);
           db.atomic(() => proofs.forEach((p) => collectedT.put(p.secret, 1, lockExpiry(p.secret) + 86_400)));
           stats.releaseCollected += amount;
           log(`collected ${proofs.length} payments for key shares from release agent ${url}: +${amount} ${unit}`);
@@ -413,6 +396,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
         const proofs = getDecodedToken(token, (await primary.wallet.keyChain.getKeysets()).map((k) => k.id)).proofs;
         const states = await primary.wallet.checkProofsStates(proofs);
         if (!states.length || !states.every((x) => x.state === 'SPENT')) throw e;
+        return 'spent' as const;
       }
     };
     const watchtower = opts.channels?.watchtower && { ...opts.channels.watchtower, payFee: payTowerFee, takeBack: takeBackTowerFee };
@@ -795,6 +779,22 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     }
 
     /**
+     * The origins this key server goes by: its own address, those it is told, and those its videos name. A site's claim
+     * for another key server is not good here: that one's owner could else hand it in and use up what is owed (review 55, L5).
+     */
+    const origins = new Set((opts.publicUrls ?? []).map((u) => new URL(u).origin));
+    async function ourOrigins(auth: string | undefined) {
+      origins.add(`http://${host}:${(server.address() as { port: number }).port}`);
+      const ours = (o: string) => origins.has(o);
+      if (/another server/.test(String(httpAuth(auth, 'POST', '/referrals/claim', ours)))) {
+        for (const id of await readdir(join(opts.outDir, 'public')).catch(() => [] as string[])) {
+          const u = (await load(id).catch(() => undefined))?.manifest.keyServer;
+          if (u && URL.canParse(u)) origins.add(new URL(u).origin);
+        }
+      }
+      return ours;
+    }
+    /**
      * A site collects what it is owed. It proves it is the site (a signed event
      * from its Nostr key, accepted once) and names a key to lock the payout to,
      * so the payout is useless to anyone who intercepts it. The creator pays the
@@ -804,7 +804,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
      */
     async function claim(req: IncomingMessage, send: (s: number, b: string, h?: Record<string, string>) => void) {
       const json = { 'Content-Type': 'application/json' };
-      const auth = httpAuth(req.headers.authorization, 'POST', '/referrals/claim');
+      const auth = httpAuth(req.headers.authorization, 'POST', '/referrals/claim', await ourOrigins(req.headers.authorization));
       if (typeof auth === 'string') return send(401, JSON.stringify({ error: auth }), json);
       // Events too old to be accepted again go now, not only at the next start: any key can add one (audit R3).
       authSeen.prune();

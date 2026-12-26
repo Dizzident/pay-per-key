@@ -1,5 +1,9 @@
 # Security review packet: pay-per-key proof of concept
 
+> **2026-12-25:** a later review of the whole project found and fixed more, some of it against what is said below
+> (2.3, 2.9, 6.6): [REVIEW-55-2026-12-25.md](REVIEW-55-2026-12-25.md).
+
+
 For a human security auditor. Prepared on 2026-12-21 by an AI agent (Claude), from the git worktree `/games/Projects/pay-per-key-resilience`, branch `resilience`.
 
 How to read the references:

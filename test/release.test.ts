@@ -1,3 +1,4 @@
+import { authHeader } from '../src/lib/http-auth.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -113,8 +114,13 @@ test('release agents: a key from 2 of 3 agents, none of which can keep the creat
   assert.equal(await Promise.race([agentClock(a1, hang, 300), new Promise((r) => setTimeout(() => r('still waiting'), 5_000))]), undefined, 'an agent that never answers: no time, within the limit');
   assert.ok(Date.now() - t0 < 5_000);
 
+  const owed = (url: string, sk = creatorLock.sk) => fetch(`${url}/release/owed/${creatorLock.pk}`, { headers: { Authorization: authHeader('GET', `${url}/release/owed/${creatorLock.pk}`, sk) } });
+  // ---- what it sold is the creator's to see, and nobody else's.
+  assert.equal((await fetch(`${agents[1]!.url}/release/owed/${creatorLock.pk}`)).status, 401);
+  assert.equal((await owed(agents[1]!.url, newSecpKey().sk)).status, 401);
+
   // ---- an agent cannot spend what it holds for the creator.
-  const owedRows = ((await (await fetch(`${agents[1]!.url}/release/owed/${creatorLock.pk}`)).json()) as { proofs: string[] }).proofs;
+  const owedRows = ((await (await owed(agents[1]!.url)).json()) as { proofs: string[] }).proofs;
   assert.ok(owedRows.length >= 4);
   const thief = new Wallet(MINT, { unit: 'sat' });
   await thief.loadMint();
@@ -133,7 +139,7 @@ test('release agents: a key from 2 of 3 agents, none of which can keep the creat
   // 9 shares sold through buyKeyFromAgents + 1 by hand, 2 sat each; the mint takes its input fees.
   assert.ok(got.amount >= 16 && got.amount <= 20, `creator collected ${got.amount} sat`);
   for (const a of agents) await a.flush();
-  assert.equal(((await (await fetch(`${agents[1]!.url}/release/owed/${creatorLock.pk}`)).json()) as { proofs: string[] }).proofs.length, 0, 'collected proofs are forgotten');
+  assert.equal(((await (await owed(agents[1]!.url)).json()) as { proofs: string[] }).proofs.length, 0, 'collected proofs are forgotten');
   assert.ok(agents[1]!.purse() + agents[2]!.purse() >= 6, 'the honest agents redeemed their fees');
 });
 

@@ -29,7 +29,7 @@ export interface CheckerPiece {
   chunkSize: number;
   everySec: number;
   /** One per period, each to be handed over after a passed check, not before `due` (ms). */
-  pay: { due: number; proofs: string[] }[];
+  pay: { due: number; proofs: string[]; /** Goes with it (lib/voucher.ts). */ salt: string }[];
 }
 export interface CheckerJob {
   /** Made by the creator: whoever has it can read and end the job. */
@@ -76,7 +76,7 @@ function wrong(j: CheckerJob): string | undefined {
   if (!Array.isArray(j.pieces) || !j.pieces.length || j.pieces.length > 64) return '1 to 64 pieces';
   for (const p of j.pieces) {
     if (typeof p?.url !== 'string' || !HEX.test(p.sha256) || !HEX.test(p.root) || !int(p.size, 1, 2 ** 40) || !int(p.chunkSize, 1024, 65_536) || !int(p.everySec, 1, 400 * 86_400)) return 'bad piece';
-    if (!Array.isArray(p.pay) || p.pay.length > 400 || p.pay.some((v) => !(v?.due > 0) || !Array.isArray(v.proofs) || !v.proofs.length || v.proofs.length > 64 || v.proofs.some((x) => typeof x !== 'string'))) return 'bad pay';
+    if (!Array.isArray(p.pay) || p.pay.length > 400 || p.pay.some((v) => !(v?.due > 0) || !HEX.test(v.salt) || !Array.isArray(v.proofs) || !v.proofs.length || v.proofs.length > 64 || v.proofs.some((x) => typeof x !== 'string'))) return 'bad pay';
   }
   return undefined;
 }
@@ -111,7 +111,7 @@ export async function startChecker(o: CheckerOptions) {
     s.lastOk = Date.now();
     const v = p.pay[0];
     if (v && v.due <= Date.now()) {
-      const res = await fetch(`${p.url}/storage/${p.sha256}/voucher`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ proofs: v.proofs }), signal: AbortSignal.timeout(30_000) }).catch(() => undefined);
+      const res = await fetch(`${p.url}/storage/${p.sha256}/voucher`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ proofs: v.proofs, salt: v.salt }), signal: AbortSignal.timeout(30_000) }).catch(() => undefined);
       await res?.body?.cancel().catch(() => undefined);
       // (A refusal is final: spent already, or not good. No answer, or a busy host: the same one again.)
       if (!res || res.status >= 500) s.next = soon;
@@ -170,7 +170,7 @@ export async function startChecker(o: CheckerOptions) {
       for (const p of j.pieces) if (!(await o.allow(p.url))) return json(400, { error: 'one of the hosts is not a storage host this checker knows' });
       jobs.set(id, {
         id, until: j.until,
-        pieces: j.pieces.map((p) => ({ url: p.url, sha256: p.sha256, root: p.root, size: p.size, chunkSize: p.chunkSize, everySec: p.everySec, pay: p.pay.map((v) => ({ due: v.due, proofs: v.proofs })) })),
+        pieces: j.pieces.map((p) => ({ url: p.url, sha256: p.sha256, root: p.root, size: p.size, chunkSize: p.chunkSize, everySec: p.everySec, pay: p.pay.map((v) => ({ due: v.due, proofs: v.proofs, salt: v.salt })) })),
         seen: j.pieces.map((p) => ({ next: Math.min(Date.now() + p.everySec * 1000, p.pay[0]?.due ?? Infinity), checks: 0, failed: 0, paid: 0, failures: [] })),
       });
       await save();

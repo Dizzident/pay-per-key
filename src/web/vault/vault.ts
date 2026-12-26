@@ -196,25 +196,32 @@ async function grant(origin: string, id: string, amount: number, perDay?: number
     note = `Gave ${amount} ${unit} to ${origin}.`;
   } catch (e) {
     giveBack();
-    reply(origin, { id, ok: false, error: (e as Error).message });
+    // (Not the wallet's own words: they say what it holds, which is not the site's to know.)
+    const short = /insufficient balance/.test((e as Error).message);
+    if (short) problem = (e as Error).message;
+    reply(origin, { id, ok: false, error: short ? 'the wallet does not hold enough' : (e as Error).message });
   }
   render();
   closeSoon();
 }
 
 async function decide(r: (typeof pending)[number], how: 'once' | 'daily' | 'deny') {
-  pending.splice(pending.indexOf(r), 1);
+  const at = pending.indexOf(r);
+  if (at < 0) return; // decided already: a second click while the first is at the mint pays nothing (review 55, M10)
+  pending.splice(at, 1);
   if (how === 'deny') {
     reply(r.origin, { id: r.id, ok: false, error: 'the viewer said no' });
     render();
     return closeSoon();
   }
+  render(); // its buttons go now, not when the mint has answered
   await grant(r.origin, r.id, r.amount, how === 'daily' ? Math.max(100, r.amount * 4) : undefined);
 }
 
 window.addEventListener('message', (e: MessageEvent) => {
   // Only the page that opened us, at the origin the browser vouches for.
   if (!popup || e.source !== window.opener || typeof e.data !== 'object' || !e.data) return;
+  if (e.origin === 'null') return; // a sandboxed page: nothing can be sent back to it alone
   const m = e.data as { type?: string; id?: string; amount?: number; purpose?: string; token?: string };
   const id = String(m.id ?? '');
   if (m.type === 'allowance') {
@@ -225,7 +232,7 @@ window.addEventListener('message', (e: MessageEvent) => {
     window.focus();
     render();
   } else if (m.type === 'deposit' && typeof m.token === 'string') {
-    void wallet.receive(m.token).then(
+    void wallet.receive(m.token, undefined, { proven: true }).then(
       (amount) => {
         reply(e.origin, { id, ok: true, amount });
         note = `${e.origin} returned ${amount} ${unit}.`;

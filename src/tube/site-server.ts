@@ -7,6 +7,7 @@
  * The policy lives in <dir>/policy.json and is re-read on use, so editing it
  * changes the site immediately.
  */
+import { readAtMost } from './backup.ts';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { extname, join, normalize, resolve, sep } from 'node:path';
@@ -184,8 +185,9 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     if (cached) return cached;
     for (const url of v.manifestUrls) {
       try {
-        const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
-        if (sha256Hex(bytes) !== v.manifestSha256) continue;
+        // (An address of the creator's choosing.)
+        const bytes = await readAtMost(await fetch(url, { signal: AbortSignal.timeout(15_000) }), 8 << 20);
+        if (!bytes || sha256Hex(bytes) !== v.manifestSha256) continue;
         const check = verifyManifest(JSON.parse(new TextDecoder().decode(bytes)) as SignedManifest);
         if (check.ok) {
           manifests.set(v.manifestSha256, check.manifest);
@@ -216,7 +218,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     if (window.spent + seg.price > p.sponsor!.maxPerView) return { status: 402, body: { error: `${p.name} pays at most ${p.sponsor!.maxPerView} sat per viewing` } };
 
     const keyUrl = `${m.keyServer}/content/${m.contentId}/key/${seg.index}`;
-    const challenge = await fetch(keyUrl);
+    const challenge = await fetch(keyUrl, { signal: AbortSignal.timeout(15_000) });
     const pr = decodePaymentRequest(challenge.headers.get('X-Cashu') ?? '');
     const price = pr.amount?.toNumber() ?? NaN;
     if (challenge.status !== 402 || !(price <= seg.price)) return { status: 502, body: { error: 'unexpected answer from the key server' } };
@@ -232,7 +234,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
       money.sponsoredByChannel++;
     } else {
       const paid = await wallet.pay(price);
-      res = await fetch(keyUrl, { headers: { 'X-Cashu': paid.token, ...refHeaders } });
+      res = await fetch(keyUrl, { headers: { 'X-Cashu': paid.token, ...refHeaders }, signal: AbortSignal.timeout(60_000) });
       if (res.status !== 200) {
         await paid.refund();
         return { status: 502, body: { error: `key server refused the site's payment (${res.status})` } };
@@ -262,7 +264,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
       try {
         const url = `${ks}/referrals/claim`;
         const auth = sign({ kind: 27235, content: '', tags: [['u', url], ['method', 'POST'], ['payout', secpPublicKey(secrets.payoutSk)]] }, secrets.nostrSk);
-        const res = await fetch(url, { method: 'POST', headers: { Authorization: `Nostr ${Buffer.from(JSON.stringify(auth)).toString('base64')}` } });
+        const res = await fetch(url, { method: 'POST', headers: { Authorization: `Nostr ${Buffer.from(JSON.stringify(auth)).toString('base64')}` }, signal: AbortSignal.timeout(60_000) });
         const r = (await res.json()) as { paid?: number; token?: string; owedMsat?: number; error?: string };
         money.commissionOwedMsat.set(ks, r.owedMsat ?? 0);
         if (r.token) {

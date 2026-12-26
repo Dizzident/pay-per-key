@@ -73,6 +73,17 @@ const CORS = {
   'Access-Control-Max-Age': '7200',
 };
 
+/** A body of at most `max` bytes, else undefined. */
+async function atMost(res: Response, max: number): Promise<Uint8Array | undefined> {
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for await (const b of res.body as unknown as AsyncIterable<Uint8Array>) {
+    if ((size += b.length) > max) return undefined; // (leaving the loop ends the transfer)
+    parts.push(b);
+  }
+  return new Uint8Array(Buffer.concat(parts));
+}
+
 export async function startOhttpRelay(o: RelayOptions = {}): Promise<{ server: Server; url: string; stats: () => RelayStats; close: () => Promise<void> }> {
   const counts = { requests: 0, keyRequests: 0, refused: 0, bytesIn: 0, bytesOut: 0 };
   const own = o.localAddress ? { http: new HttpAgent({ keepAlive: true, localAddress: o.localAddress }), https: new HttpsAgent({ keepAlive: true, localAddress: o.localAddress }) } : agents;
@@ -111,8 +122,10 @@ export async function startOhttpRelay(o: RelayOptions = {}): Promise<{ server: S
         if (!k || Date.now() - k.at > (o.keysTtlMs ?? 600_000)) {
           // Asked without anything from the client: the gateway sees only the relay.
           const r = await directFetch(gateway, { redirect: 'error', signal: AbortSignal.timeout(10_000) }).catch(() => undefined);
-          const body = r?.ok && r.headers.get('content-type') === 'application/ohttp-keys' ? new Uint8Array(await r.arrayBuffer()) : undefined;
+          const body = r?.ok && r.headers.get('content-type') === 'application/ohttp-keys' ? await atMost(r, 65_536) : undefined;
           if (r && !body) void r.body?.cancel();
+          keys.delete(gateway);
+          if (keys.size >= 5000) keys.delete(keys.keys().next().value!); // (anyone may ask for any address)
           k = { at: Date.now(), status: body ? 200 : 404, body: body ?? new Uint8Array() };
           // A missing gateway is remembered briefly, a working one for the TTL.
           if (body) keys.set(gateway, k);

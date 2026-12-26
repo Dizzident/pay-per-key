@@ -19,7 +19,8 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createHash, randomBytes } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
+import { writeWhole } from './write-whole.ts';
 import { BHttpDecoder, BHttpEncoder } from 'bhttp-ts';
 import { KeyConfig, MediaType, OHTTPServer, isOHTTPError, padmeWithFloor, type Padding } from 'ohttp-ts';
 import { GATEWAY_PATH, OHTTP_MAX_MESSAGE, OHTTP_SUITE, directFetch, pinOf, type PinnedKey } from './ohttp.ts';
@@ -127,7 +128,7 @@ export async function loadGatewayKeys(keyFile: string | undefined, o: { renew?: 
     keys.push({ id, seed: randomBytes(32).toString('hex'), expires: nowSec() + KEY_LIFETIME_DAYS * 86_400 });
     dirty = true;
   }
-  if (keyFile && dirty) await writeFile(keyFile, JSON.stringify({ keys }, null, 2), { mode: 0o600 });
+  if (keyFile && dirty) await writeWhole(keyFile, JSON.stringify({ keys }, null, 2));
   return keys;
 }
 
@@ -143,7 +144,7 @@ export async function rotateGatewayKey(keyFile: string, o: { retireAfterDays?: n
   let id = ((keys.at(-1)?.id ?? 0) % 255) + 1;
   while (used.has(id)) id = (id % 255) + 1;
   const next = [...keys.map((k) => ({ ...k, expires: Math.min(k.expires, until) })), { id, seed: randomBytes(32).toString('hex'), expires: nowSec() + KEY_LIFETIME_DAYS * 86_400 }];
-  await writeFile(keyFile, JSON.stringify({ keys: next }, null, 2), { mode: 0o600 });
+  await writeWhole(keyFile, JSON.stringify({ keys: next }, null, 2));
   return next;
 }
 
@@ -318,7 +319,13 @@ export async function attachOhttpGateway(server: Server, o: GatewayOptions & { o
   const host = addr.address === '::' || addr.address === '0.0.0.0' ? '127.0.0.1' : addr.address;
   const self = `http://${host.includes(':') ? `[${host}]` : host}:${addr.port}`;
   const origins = new Set([self, ...(o.origins ?? [])].map((u) => new URL(u).origin));
-  const gw = await ohttpGateway({ ...o, route: (url) => (origins.has(url.origin) ? new URL(url.pathname + url.search, self).href : undefined) });
+  const gw = await ohttpGateway({ ...o, route: (url) => {
+    // Never resolved against `self`: a path that begins with two slashes would then name another host, and the gateway
+    // would fetch from anywhere for anyone (review 55, C2).
+    if (!origins.has(url.origin) || url.pathname.startsWith('//')) return undefined;
+    const to = new URL(self + url.pathname + url.search);
+    return to.origin === self ? to.href : undefined;
+  } });
   const handlers = server.listeners('request') as ((req: IncomingMessage, res: ServerResponse) => void)[];
   server.removeAllListeners('request');
   server.on('request', (req: IncomingMessage, res: ServerResponse) => {

@@ -21,6 +21,7 @@
  *   POST /tower/<account>/<channelId>   { balance, closeBy, swap, sig } + X-Cashu for a new channel
  *   GET  /tower/<account>/<channelId>   status: waiting | submitted | closed-by-owner | failed
  */
+import { readBody } from '../lib/channel-receiver.ts';
 import { createServer, type IncomingMessage } from 'node:http';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -124,16 +125,7 @@ export async function startWatchtower(o: WatchtowerOptions) {
   const timer = setInterval(work.job('submitting closes', tick), o.checkMs ?? 5000);
   timer.unref();
 
-  const body = (req: IncomingMessage) =>
-    new Promise<string>((resolve, reject) => {
-      let s = '';
-      req.on('data', (c: Buffer) => {
-        s += c.toString();
-        if (s.length > 1_000_000) reject(new Error('too large'));
-      });
-      req.on('end', () => resolve(s));
-      req.on('error', reject);
-    });
+  const body = (req: IncomingMessage) => readBody(req, 1_000_000);
 
   const server = createServer(work.serve(async (req, res) => {
     const send = (status: number, v: unknown) => {

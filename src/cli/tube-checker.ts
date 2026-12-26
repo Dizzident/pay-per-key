@@ -9,6 +9,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
+import { hostIs } from '../tube/backup.ts';
 import { startChecker } from '../tube/checker.ts';
 import { KIND, RelayPool, parseStorageOffer } from '../tube/nostr.ts';
 
@@ -23,7 +24,8 @@ const allow = async (url: string) => {
     asked = Date.now();
     for (const ev of (await pool.query([{ kinds: [KIND.storageOffer] }])).events) {
       const o = parseStorageOffer(ev);
-      if (o) known.add(o.url);
+      // (Anyone may announce any address: only one whose host says the offer is its own is asked for more.)
+      if (o?.url === url && (await hostIs(o.url, o.host))) known.add(url);
     }
   }
   return known.has(url);

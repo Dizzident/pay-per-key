@@ -49,7 +49,7 @@ import { WebSocket } from 'ws';
 import { listenGateway, ohttpGateway, type GatewayOptions, type StandaloneGateway } from '../lib/ohttp-gateway.ts';
 import { directFetch } from '../lib/ohttp.ts';
 import { checkPow } from '../lib/pow.ts';
-import { matchFilter, type Filter, type NostrEvent } from './nostr.ts';
+import { isFilter, matchFilter, type Filter, type NostrEvent } from './nostr.ts';
 import { ANSWER_ROOM, MAX_FILTERS, MAX_HOLD_MS, NOSTR_ANSWER_BYTES, NOSTR_EOSE_MS, NOSTR_MEDIA, NOSTR_POLL_ANSWER_BYTES, NOSTR_REQUEST_BYTES, POLL_ROOM, checkedEvent, relayHttpUrl, relayKey, relayWsUrl, unpackFilter } from './nostr-ohttp.ts';
 
 export interface NostrGatewayOptions {
@@ -218,7 +218,7 @@ function powAsks(doc: ArrayBuffer): Record<string, number> {
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': NOSTR_MEDIA } });
 
-const isFilter = (f: unknown) => !!f && typeof f === 'object' && !Array.isArray(f);
+const isObject = (f: unknown) => !!f && typeof f === 'object' && !Array.isArray(f);
 
 /** One REQ on a fresh connection: the events, and whether the relay said it had sent all it stores. */
 type Limits = { eoseMs: number; maxEvents: number; maxBytes: number };
@@ -379,8 +379,9 @@ export function nostrServe(o: NostrGatewayOptions): ((inner: Request) => Promise
     const answer = (status: number, x: unknown) => (poll ? small(json(status, x)) : json(status, x));
     let req: Record<string, unknown>[] | undefined;
     if (body.req !== undefined) {
-      if (!Array.isArray(body.req) || !body.req.length || body.req.length > MAX_FILTERS || !body.req.every(isFilter)) return answer(400, { error: `1 to ${MAX_FILTERS} filters` });
+      if (!Array.isArray(body.req) || !body.req.length || body.req.length > MAX_FILTERS || !body.req.every(isObject)) return answer(400, { error: `1 to ${MAX_FILTERS} filters` });
       req = body.req.map((f) => unpackFilter(f as Record<string, unknown>)).filter((f): f is Record<string, unknown> => !!f);
+      if (!req.every(isFilter)) return answer(400, { error: 'malformed filter' });
       if (req.length !== body.req.length) return answer(400, { error: 'a packed list is malformed (base64url of 32-byte values)' });
     }
     const after = body.after as [number, string] | undefined;

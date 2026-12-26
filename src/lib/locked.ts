@@ -89,6 +89,24 @@ export function spendFromPurse(purse: PrepaidPurse, price: number): string | und
   return getEncodedToken({ mint: purse.mintUrl, unit: purse.unit, proofs: [proof!] });
 }
 
+/**
+ * Are this lock's tags ones we can redeem with others, in one swap, and read
+ * as the mint does? Each of the known ones once at most, and no SIG_ALL: the
+ * mint takes a SIG_ALL proof only with others of the very same lock, so one
+ * would hold up every payment redeemed with it until their senders could take
+ * them back (review 55, H3).
+ */
+export function plainLock(tags: string[][] | undefined): string | undefined {
+  if (tags === undefined) return undefined;
+  if (!Array.isArray(tags) || !tags.every((t) => Array.isArray(t) && t.every((x) => typeof x === 'string'))) return 'malformed lock';
+  const names = tags.map((t) => t[0]!);
+  if (new Set(names).size !== names.length || names.some((n) => !['pubkeys', 'n_sigs', 'locktime', 'refund', 'n_sigs_refund', 'sigflag'].includes(n))) return 'lock with tags this service does not know';
+  const value = (name: string) => tags.find((t) => t[0] === name)?.[1];
+  if ((value('sigflag') ?? 'SIG_INPUTS') !== 'SIG_INPUTS') return 'lock must be SIG_INPUTS';
+  if (!/^[1-9]\d{0,11}$/.test(value('locktime') ?? '1')) return 'malformed locktime';
+  return undefined;
+}
+
 export type LockedCheck = { ok: true; amount: number } | { ok: false; reason: string };
 
 /** Offline acceptance of proofs locked to `creatorPubkey`. Records accepted secrets in `seen`. */
@@ -110,6 +128,8 @@ export async function acceptLockedProofs(
       return { ok: false, reason: 'not a P2PK proof' };
     }
     if (kind !== 'P2PK' || data.data !== opts.creatorPubkey) return { ok: false, reason: 'not locked to this creator' };
+    const odd = plainLock(data.tags);
+    if (odd) return { ok: false, reason: odd };
     const tag = (name: string) => data.tags?.find((t) => t[0] === name)?.slice(1);
     // Extra spending keys would let someone else redeem it before us.
     if (tag('pubkeys')?.length || (tag('n_sigs') && tag('n_sigs')![0] !== '1')) return { ok: false, reason: 'lock admits other spenders' };

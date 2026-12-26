@@ -152,12 +152,13 @@ test('a voucher: only its host can spend it, once, for a period; the creator has
   const sha = sha256(piece);
   for (const x of [h!, other!]) await fetch(`${x.url}/storage/${sha}`, { method: 'PUT', body: piece });
   const hand = async (to: RealHost, proofs: Parameters<typeof serializeProofs>[0]) => {
-    const r = await fetch(`${to.url}/storage/${sha}/voucher`, { method: 'POST', body: JSON.stringify({ proofs: serializeProofs(proofs) }) });
+    const r = await fetch(`${to.url}/storage/${sha}/voucher`, { method: 'POST', body: JSON.stringify({ proofs: serializeProofs(proofs), salt }) });
     return { status: r.status, text: await r.text() };
   };
+  const salt = randomBytes(32).toString('hex');
   const refund = newSecpKey();
   const now = Math.floor(Date.now() / 1000);
-  const make = async (locktime: number, count = 1) => fundVouchers(wallet, voucherOutputs(w, { hostKey: h!.storage!.endowKey!, refundKey: refund.pk, locktime, net: 1, count }));
+  const make = async (locktime: number, count = 1) => fundVouchers(wallet, voucherOutputs(w, { piece: sha, salt, hostKey: h!.storage!.endowKey!, refundKey: refund.pk, locktime, net: 1, count }));
 
   const [a, b] = await make(now + 3600, 2);
   assert.match((await hand(other!, a!)).text, /not locked to this host/);

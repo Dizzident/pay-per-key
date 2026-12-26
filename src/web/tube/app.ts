@@ -41,7 +41,7 @@ import {
 } from '../../tube/nostr.ts';
 import { livePlaylist, liveManifest, liveSegment, liveStaleSeconds, verifyLiveEnd, verifyLiveEntry, verifyLiveStart, type LiveStart, type LiveWindow, type Signed } from '../../lib/live.ts';
 import { commissionTerms, describePolicy, judgeVideo, sponsors, type SitePolicy } from '../../tube/site.ts';
-import { POW_COMMENT_HINT, commentPow, powFor, progressText, signWithWork, splitComments } from './pow-client.ts';
+import { POW_COMMENT_HINT, commentPow, loadPowWorker, powFor, progressText, signWithWork, splitComments } from './pow-client.ts';
 import { cheapestFor, plan, videoValue } from '../../lib/backup-math.ts';
 import { TubeMints, authorsFor, followCreators, forSiteRules, identities } from './resilience.ts';
 import { discovery, type CardOptions } from './discover-ui.ts';
@@ -54,6 +54,8 @@ import { Drafts, KEPT_TEXT, askBeforeClosing, postOutcome, waitingText } from '.
 import { olderThan, readComments } from './comment-reads.ts';
 import { GiveAway, checkLaterOff, checksPossible, scheduleChecks } from '../give-away.ts';
 import { ViewingActivity } from '../viewing-activity.ts';
+
+loadPowWorker(new URL('./pow-worker.js', import.meta.url));
 
 // ------------------------------------------------------------------ helpers
 
@@ -1854,6 +1856,7 @@ async function route() {
   navigation++;
   cleanup?.();
   cleanup = undefined;
+  privacy.focus(undefined); // the last video's creator has no say in other pages' requests (review 55, M8)
   // Through OHTTP: the page's Nostr poll starts again with this page, whatever it is (nostr-ohttp.ts; review-dec2 2, 3).
   pool.newPage();
   const parts = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);

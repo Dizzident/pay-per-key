@@ -46,6 +46,12 @@ export function seedOptions(words: string, counters: CounterSource) {
 }
 
 /**
+ * How many unsigned outputs in a row end the scan. The standard procedure stops after 300; a payment the mint refuses
+ * can leave a gap of 500 (review 55, M5), and one too long here loses money.
+ */
+const GAP = 1500;
+
+/**
  * Scan the mint for everything ever issued to this seed (every keyset of our
  * unit, gap limit as in the standard procedure) and return what is still
  * unspent; counters move past what was found, so new secrets never collide.
@@ -65,7 +71,7 @@ export async function scanSeed(wallet: Wallet, counters: CounterSource, unit: st
   const spent = new Set<string>();
   for (const ks of await wallet.keyChain.getKeysets()) {
     if (ks.unit !== unit) continue;
-    const { proofs, lastCounterWithSignature } = await wallet.batchRestore(300, 100, 0, ks.id);
+    const { proofs, lastCounterWithSignature } = await wallet.batchRestore(GAP, 100, 0, ks.id);
     if (lastCounterWithSignature !== undefined) await counters.advanceToAtLeast(ks.id, lastCounterWithSignature + 1);
     if (!proofs.length) continue;
     for (const p of proofs) signed.add(p.secret);

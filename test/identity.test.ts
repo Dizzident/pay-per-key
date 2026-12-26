@@ -29,9 +29,9 @@ import {
   validIn,
   type PinStore,
 } from '../src/tube/identity.ts';
-import { KIND, RelayPool, parseVideo, pubkeyOf, sign, videoEvent, type NostrEvent } from '../src/tube/nostr.ts';
+import { KIND, RelayPool, parseVideo, pubkeyOf, sign, tagValue, videoEvent, type NostrEvent } from '../src/tube/nostr.ts';
 import { startRelay } from '../src/tube/relay.ts';
-import { identityOf, loadOrCreateCreator, publishProfile, recoveryFile, rotateCreator } from '../src/tube/publish.ts';
+import { identityOf, keyServerUrl, loadOrCreateCreator, publishProfile, recoveryFile, rotateCreator } from '../src/tube/publish.ts';
 import { relayWritePolicy, type SitePolicy } from '../src/tube/site.ts';
 
 const newSk = () => bytesToHex(generateSecretKey());
@@ -133,12 +133,14 @@ test('creators: one secret and a cold recovery key at creation; rotation re-anno
   policy.creators.allow = [A];
 
   await publishProfile(c, pool, ['http://mirror'], undefined, { mints: ['http://127.0.0.1:3338', 'http://127.0.0.1:3339'] });
-  const video = (sk: string, d: string, title: string) =>
+  const video = (sk: string, d: string, title: string, keyServer = keyServerUrl(c)) =>
     sign(
-      videoEvent({ contentId: d, title, summary: '', hashtags: [], duration: 8, manifestSha256: 'ab'.repeat(32), manifestUrls: ['http://mirror/x.json'], thumbnailUrls: [], dim: '640x360', price: { amount: 1, unit: 'sat', perSeconds: 4 }, keyServer: 'http://ks', mint: 'http://127.0.0.1:3338' }),
+      videoEvent({ contentId: d, title, summary: '', hashtags: [], duration: 8, manifestSha256: 'ab'.repeat(32), manifestUrls: ['http://mirror/x.json'], thumbnailUrls: [], dim: '640x360', price: { amount: 1, unit: 'sat', perSeconds: 4 }, keyServer, mint: 'http://127.0.0.1:3338' }),
       sk,
     );
   for (const r of (await pool.publish(at(video(c.nostrSk, 'd1', 'Mandelbrot'), Math.floor(Date.now() / 1000) - 60, c.nostrSk))).values()) assert.ok(r.ok, r.message);
+  // Whoever stole the key dated a video back to before it was found out: it sends buyers to the thief's key server.
+  await pool.publish(at(video(c.nostrSk, 'd2', 'Stolen', 'http://thief'), Math.floor(Date.now() / 1000) - 60, c.nostrSk));
   const info = (await pool.query([{ kinds: [IDENTITY_KIND.nutzapInfo], authors: [A] }])).events.map(parseNutzapInfo)[0]!;
   assert.equal(info.p2pkPubkey, secpPublicKey(c.lockSk), 'NIP-61: viewers find the lock key and the mints');
   assert.equal(info.mints.length, 2);
@@ -152,6 +154,8 @@ test('creators: one secret and a cold recovery key at creation; rotation re-anno
   assert.equal(identityOf(r.creator), A, 'the identity stays the first key');
   assert.equal(r.creator.lockSk, deriveLockKey(r.creator.nostrSk), 'the lock key moved with it');
   assert.ok(r.reannounced >= 3, `profile, server list and video re-announced (${r.reannounced})`);
+  assert.ok(!(await pool.query([{ kinds: [KIND.video], authors: [B] }])).events.some((e) => tagValue(e, 'title') === 'Stolen'), 'the thief’s edit is not signed again with the new key');
+  assert.deepEqual(r.creator.retiredLockSks, [c.lockSk], 'the old lock key is kept: money may still be locked to it');
   const newRecovery = JSON.parse(await readFile(recoveryFile(root, c.slug), 'utf8')) as { words: string };
   assert.notEqual(newRecovery.words, recovery.words, 'a fresh recovery key, already committed by the new key');
 
@@ -168,7 +172,7 @@ test('creators: one secret and a cold recovery key at creation; rotation re-anno
   const book = new IdentityBook(memPins());
   await book.resolve(pool, [A]);
   assert.deepEqual(book.expand([A]).sort(), [A, B].sort());
-  const all = (await pool.query([{ kinds: [KIND.video], authors: book.expand([A]) }])).events.map(parseVideo).filter((v) => !!v);
+  const all = (await pool.query([{ kinds: [KIND.video], authors: book.expand([A]) }])).events.map(parseVideo).filter((v) => !!v).filter((v) => v.title !== 'Stolen');
   assert.equal(all.length, 2, 'both announcements are on the relays');
   const shown = book.latestPerIdentity(all);
   assert.equal(shown.length, 1);

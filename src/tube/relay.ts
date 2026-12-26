@@ -2,7 +2,7 @@ import { createServer, type Server } from 'node:http';
 import { appendFile, readFile } from 'node:fs/promises';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { verifyEvent } from 'nostr-tools/pure';
-import { isEphemeral, matchFilter, replaceKey, type Filter, type NostrEvent } from './nostr.ts';
+import { isEphemeral, isEvent, isFilter, matchFilter, replaceKey, type Filter, type NostrEvent } from './nostr.ts';
 import { checkPow } from '../lib/pow.ts';
 
 export interface RelayOptions {
@@ -92,7 +92,10 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
     subs.set(ws, new Map());
     const send = (msg: unknown[]) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(msg));
     ws.on('close', () => subs.delete(ws));
-    ws.on('message', async (raw) => {
+    // (An error here would end the process, and with it all else that runs in it: a whole site. Review 55, M6.)
+    ws.on('message', (raw) => void onMessage(raw).catch((e: Error) => (log(`${opts.name}: ${e.message}`), send(['NOTICE', 'error: could not handle that message']))));
+    ws.on('error', () => ws.terminate());
+    const onMessage = async (raw: unknown) => {
       let msg: unknown[];
       try {
         msg = JSON.parse(String(raw)) as unknown[];
@@ -103,7 +106,7 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
       opts.inspect?.(msg, conn);
       if (msg[0] === 'EVENT') {
         const ev = msg[1] as NostrEvent;
-        if (!ev || typeof ev.id !== 'string' || !verifyEvent(ev)) return send(['OK', ev?.id ?? '', false, 'invalid: bad signature or id']);
+        if (!isEvent(ev) || !verifyEvent(ev)) return send(['OK', String((ev as NostrEvent | null)?.id ?? ''), false, 'invalid: bad signature or id']);
         const reason = refused(ev) ?? tooCheap(ev);
         opts.onSubmission?.(ev, !reason, reason ?? '');
         if (reason) {
@@ -122,6 +125,7 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
       } else if (msg[0] === 'REQ' && typeof msg[1] === 'string') {
         const id = msg[1];
         const filters = msg.slice(2) as Filter[];
+        if (!filters.every(isFilter)) return send(['CLOSED', id, 'invalid: malformed filter']);
         subs.get(ws)?.set(id, filters);
         const out = new Map<string, NostrEvent>();
         for (const f of filters) {
@@ -138,7 +142,7 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
       } else {
         send(['NOTICE', `unsupported message ${String(msg[0])}`]);
       }
-    });
+    };
   });
 
   await new Promise<void>((r) => server.listen(opts.port ?? 0, opts.host ?? '127.0.0.1', r));

@@ -27,6 +27,7 @@
  * manifest; the node cannot add, drop or change an entry or a document
  * unnoticed, only refuse.
  */
+import { writeWhole } from '../../lib/write-whole.ts';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { mkdir, open, writeFile, readFile } from 'node:fs/promises';
@@ -142,6 +143,9 @@ interface Served {
 const b64 = (b: Uint8Array) => Buffer.from(b).toString('base64');
 const sum = (ps: { amount: { toNumber(): number } }[]) => ps.reduce((t, p) => t + p.amount.toNumber(), 0);
 
+/** Most indexes a node serves at once. */
+const MAX_SERVED = 32;
+
 export async function startSearchNode(o: SearchNodeOptions) {
   const log = o.log ?? (() => {});
   /** Requests and the timer's pass in flight: close() waits for them before the db closes (lib/in-flight.ts). */
@@ -163,7 +167,12 @@ export async function startSearchNode(o: SearchNodeOptions) {
     log: (m) => log(`${o.name}: ${m}`),
     collect: async (proofs, privkey) => {
       stats.mintRedemptions++;
-      const got = await collector.receive(proofs as never, { privkey });
+      const at = dw.counters();
+      const got = await collector.receive(proofs as never, { privkey }).catch(async (e) => {
+        const found = await dw.afterFailure(collector, at, e);
+        if (!found.length) throw e;
+        return found;
+      });
       await purse.add(got);
       dw.markSaved();
       return sum(got);
@@ -171,9 +180,12 @@ export async function startSearchNode(o: SearchNodeOptions) {
   });
   const storage = await startStorage({
     ...o.storage, dir: join(o.dir, 'storage'), unit, mintUrl: o.mintUrl,
-    pay: async (h, p, item, price) => (await receiver.pay(h, p, item, price)).error, log: (m) => log(`${o.name}: ${m}`),
+    pubkey: pubkeyOf(o.nostrSk), pay: (h, p, item, price) => receiver.pay(h, p, item, price), log: (m) => log(`${o.name}: ${m}`),
   });
-  const pieceFile = (sha: string) => join(o.dir, 'storage', 'pieces', sha);
+  const pieceFile = (sha: string) => {
+    if (!/^[0-9a-f]{64}$/.test(sha)) throw new Error('not a piece');
+    return join(o.dir, 'storage', 'pieces', sha);
+  };
 
   const served = new Map<string, Served>();
   const servedFile = join(o.dir, 'served.json');
@@ -375,8 +387,21 @@ export async function startSearchNode(o: SearchNodeOptions) {
       }
       const c = parseIndexEvent(body.event);
       if (!c || sha256Hex(manifestBytes(body.manifest)) !== c.manifestSha) return send(400, 'the manifest is not the one the signed index event names');
+      // Only an index some of whose pieces are stored here: anyone may ask, and what is served is kept in memory and announced.
+      const packs = body.manifest.packs;
+      if (!Array.isArray(packs) || packs.length > 100_000 || !packs.every((p) => Array.isArray(p) && /^[0-9a-f]{64}$/.test(String(p[0])) && Number.isSafeInteger(p[1]))) return send(400, 'the manifest is malformed');
+      if (!held(body.manifest).size) return send(409, 'store at least one of its packs here first');
+      if (!served.has(c.manifestSha)) {
+        for (const [sha, x] of served) if (!held(x.manifest).size) served.delete(sha), views.delete(sha); // their pieces are gone: nobody pays for them
+        if (served.size >= MAX_SERVED) return send(503, 'serving as many indexes as it can');
+        try {
+          new IndexView(body.manifest);
+        } catch {
+          return send(400, 'the manifest is malformed');
+        }
+      }
       served.set(c.manifestSha, { manifest: body.manifest, manifestSha: c.manifestSha, event: body.event });
-      await writeFile(servedFile, JSON.stringify([...served.values()]));
+      await writeWhole(servedFile, JSON.stringify([...served.values()]));
       await announce();
       return send(200, JSON.stringify({ x: c.manifestSha, packs: [...held(body.manifest)] }), json);
     }
@@ -472,7 +497,8 @@ export async function startSearchNode(o: SearchNodeOptions) {
     if (m[3] && req.method === 'GET') {
       const pack = s.manifest.packs[Number(m[3])];
       if (!pack) return send(404, 'no such pack');
-      const bytes = await readFile(pieceFile(pack[0])).catch(() => undefined);
+      // (Only a piece it stores: the manifest is a stranger's, and may name any path: review 55, C1.)
+      const bytes = held(s.manifest).has(pack[0]) ? await readFile(pieceFile(pack[0])).catch(() => undefined) : undefined;
       if (!bytes) return send(404, 'not holding that pack');
       const paid = await takePayment(req, o.prices.pack);
       if (paid) return send(...paid);

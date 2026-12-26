@@ -163,7 +163,7 @@ export async function packageContent(opts: PackageOptions): Promise<PackageResul
     const publicDir = join(opts.outDir, 'public', manifest.contentId);
     const privateDir = join(opts.outDir, 'private', manifest.contentId);
     await mkdir(publicDir, { recursive: true });
-    await mkdir(privateDir, { recursive: true });
+    await mkdir(privateDir, { recursive: true, mode: 0o700 });
 
     for (const [i, e] of entries.entries()) await writeFile(join(publicDir, e.uri), ciphers[i]!);
     for (const [r, x] of extra.entries()) {

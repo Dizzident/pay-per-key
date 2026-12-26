@@ -121,6 +121,8 @@ interface Voucher {
   /** Ours again after this (unix seconds), with this key. */
   locktime: number;
   refundSk: string;
+  /** Goes with it, for the host to see which piece it pays for. */
+  salt: string;
   amount: number;
   outputs: SerializedOutputData[];
   proofs?: string[];
@@ -182,7 +184,25 @@ const DAY = 24 * HOUR;
 const transferMs = (bytes: number) => 30_000 + Math.ceil(bytes / 50);
 
 /** A response's body, given up as soon as it is longer than it may be. */
-async function readAtMost(res: Response, max: number): Promise<Uint8Array | undefined> {
+const originOf = (url: string) => {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return url;
+  }
+};
+/** Is the storage host at `url` the one that signs with `pubkey`? (By its own word; its offer, signed, names the address.) */
+export async function hostIs(url: string, pubkey: string): Promise<boolean> {
+  try {
+    const res = await fetch(`${url}/storage/info`, { signal: AbortSignal.timeout(30_000), redirect: 'error' });
+    if (!res.ok) return false;
+    return (JSON.parse(Buffer.from((await readAtMost(res, 65_536)) ?? []).toString()) as { pubkey?: string }).pubkey === pubkey;
+  } catch {
+    return false;
+  }
+}
+
+export async function readAtMost(res: Response, max: number): Promise<Uint8Array | undefined> {
   const parts: Uint8Array[] = [];
   let size = 0;
   for await (const part of res.body ?? []) {
@@ -525,6 +545,13 @@ export class BackupAgent {
   /** Give piece `index` to a host, encrypted afresh, at the price it offered. */
   private async place(index: number, shard: Uint8Array, host: Candidate): Promise<boolean> {
     const { unique, pieces } = this.s.descriptor;
+    // An offer may name anyone's address: it counts only if the host there says that it made it, and one address gets
+    // one piece, whatever keys it goes by (review 55, L1).
+    if (this.s.placements.some((p) => p.state === 'ok' && p.index !== index && originOf(p.host) === originOf(host.url))) return false;
+    if (!(await hostIs(host.url, host.host))) {
+      this.log(`${host.url} is not the storage host that ${host.host.slice(0, 8)}'s offer says it is: not used`);
+      return false;
+    }
     const generation = ((this.s.tries ??= {})[index] ?? 0);
     if (unique) this.s.tries[index] = generation + 1;
     const bytes = unique ? maskPiece(pieceKey(this.s.secret!, unique.salt, index, generation), shard) : shard;
@@ -664,11 +691,12 @@ export class BackupAgent {
       const { endowKey } = JSON.parse(Buffer.from((await readAtMost(res, 65_536)) ?? []).toString()) as { endowKey?: string };
       if (!endowKey || !/^0[23][0-9a-f]{64}$/.test(endowKey)) throw new Error(`${p.host} takes no pay in advance`);
       const refund = newSecpKey();
+      const salt = randomBytes(32).toString('hex');
       // (Two weeks past the end, for a creator who comes back late: the checks go on, and so must the pay.)
       const locktime = until + Math.max(3600, Math.min(14 * 86_400, 2 * p.periodSec));
-      const outputs = voucherOutputs(wallet, { hostKey: endowKey, refundKey: refund.pk, locktime, net: p.price, count: o.periods });
+      const outputs = voucherOutputs(wallet, { piece: d.pieces[p.index]!.sha256, salt, hostKey: endowKey, refundKey: refund.pk, locktime, net: p.price, count: o.periods });
       const made = outputs.map((x, i): Voucher => ({
-        piece: d.pieces[p.index]!.sha256, host: p.host, due: (p.lastPaid ?? p.lastCheck) + (i + 1) * p.periodSec * 1000, locktime, refundSk: refund.sk,
+        piece: d.pieces[p.index]!.sha256, host: p.host, due: (p.lastPaid ?? p.lastCheck) + (i + 1) * p.periodSec * 1000, locktime, refundSk: refund.sk, salt,
         amount: x.reduce((t, y) => t + y.blindedMessage.amount.toNumber(), 0), outputs: x.map((y) => OutputData.serialize(y)), state: 'held',
       }));
       vouchers.push(...made);
@@ -682,7 +710,7 @@ export class BackupAgent {
     const jobs = o.checkers.map((url) => ({ url, job: { token: randomBytes(32).toString('hex'), until, pieces: [] } as CheckerJob }));
     pieces.forEach((p, i) => {
       const { sha256: sha, root, size } = d.pieces[p.index]!;
-      const pay = vouchers.filter((v) => v.piece === sha && v.state === 'held' && v.proofs).map((v) => ({ due: v.due, proofs: v.proofs! }));
+      const pay = vouchers.filter((v) => v.piece === sha && v.state === 'held' && v.proofs).map((v) => ({ due: v.due, proofs: v.proofs!, salt: v.salt }));
       for (let c = 0; c < copies; c++) jobs[(i + c) % jobs.length]!.job.pieces.push({ url: p.host, sha256: sha, root, size, chunkSize: d.chunkSize, everySec: Math.min(86_400, p.periodSec), pay });
     });
     this.s.checkers = [];

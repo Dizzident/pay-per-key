@@ -68,20 +68,33 @@ export const progressText = (p: MineProgress) =>
   `proof of work against spam: ${(p.tried / 1e6).toFixed(1)} M of ~${(p.expected / 1e6).toFixed(1)} M hashes expected, ${(p.ms / 1000).toFixed(1)} s on ${p.threads} thread${p.threads === 1 ? '' : 's'}…`;
 
 let workersBroken = false;
+let script: Promise<string> | undefined;
+/**
+ * Fetch the workers' script, with every page, and keep it: fetched when a post
+ * is mined, it would tell the site, which sees the viewer's address, that this
+ * viewer is posting now (review 55, H4). Not called, or failed: mined on the
+ * page's thread, never fetched later.
+ */
+export function loadPowWorker(url: URL): void {
+  script = fetch(url).then((r) => (r.ok ? r.text() : Promise.reject(new Error(`pow-worker.js: ${r.status}`))));
+  script.catch(() => undefined);
+}
 
 /** Mine without blocking the page. */
 export async function mine(ev: UnsignedEvent, difficulty: number, onProgress?: (p: MineProgress) => void): Promise<Mined> {
   const t0 = performance.now();
   const expected = 2 ** difficulty;
-  if (!workersBroken && typeof Worker !== 'undefined') {
+  const text = await script?.catch(() => undefined);
+  if (text !== undefined && !workersBroken && typeof Worker !== 'undefined') {
     const n = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1));
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/javascript' }));
     try {
       return await new Promise<Mined>((resolve, reject) => {
         const tried = new Array<number>(n).fill(0);
         const workers: Worker[] = [];
         const stop = () => workers.forEach((w) => w.terminate());
         for (let k = 0; k < n; k++) {
-          const w = new Worker(new URL('./pow-worker.js', import.meta.url), { type: 'module' });
+          const w = new Worker(url, { type: 'module' });
           workers.push(w);
           w.onmessage = (e: MessageEvent<{ tried: number; mined?: Mined }>) => {
             tried[k] = e.data.tried;
@@ -99,6 +112,8 @@ export async function mine(ev: UnsignedEvent, difficulty: number, onProgress?: (
       });
     } catch {
       workersBroken = true; // e.g. pow-worker.js missing: fall back to the main thread from now on
+    } finally {
+      URL.revokeObjectURL(url);
     }
   }
   return mineSliced(ev, difficulty, { onProgress: (tried) => onProgress?.({ tried, expected, ms: performance.now() - t0, threads: 1 }) });

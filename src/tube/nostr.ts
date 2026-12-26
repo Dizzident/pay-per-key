@@ -103,6 +103,24 @@ export function searchableText(ev: NostrEvent): string {
   return [ev.content, tagValue(ev, 'title'), tagValue(ev, 'summary'), ...tagValues(ev, 't')].join(' ').toLowerCase();
 }
 
+const strings = (x: unknown) => Array.isArray(x) && x.every((v) => typeof v === 'string');
+/** Is this a filter as NIP-01 (and NIP-50) has them? For filters from others: matchFilter throws on what is not. */
+export function isFilter(f: unknown): f is Filter {
+  if (!f || typeof f !== 'object' || Array.isArray(f)) return false;
+  return Object.entries(f).every(([k, v]) =>
+    k === 'ids' || k === 'authors' || k.startsWith('#') ? strings(v)
+    : k === 'kinds' ? Array.isArray(v) && v.every((n) => Number.isInteger(n))
+    : k === 'since' || k === 'until' || k === 'limit' ? typeof v === 'number' && Number.isFinite(v)
+    : k === 'search' ? typeof v === 'string'
+    : true);
+}
+/** Has this an event's fields, of the right kinds? For events from others, before anything reads them (verifyEvent checks the signature). */
+export function isEvent(e: unknown): e is NostrEvent {
+  if (!e || typeof e !== 'object') return false;
+  const x = e as Record<string, unknown>;
+  return ['id', 'pubkey', 'sig', 'content'].every((k) => typeof x[k] === 'string') && Number.isSafeInteger(x.kind) && Number.isSafeInteger(x.created_at) && Array.isArray(x.tags) && x.tags.every(strings);
+}
+
 export function matchFilter(f: Filter, ev: NostrEvent): boolean {
   if (f.ids && !f.ids.includes(ev.id)) return false;
   if (f.authors && !f.authors.includes(ev.pubkey)) return false;
@@ -226,8 +244,14 @@ export class RelayPool {
         } catch {
           return;
         }
+        // (A relay is a stranger, and in Node an error thrown here ends the process: review 55, M7.)
+        if (!Array.isArray(msg)) return;
         const key = typeof msg[1] === 'string' ? msg[1] : '';
-        this.listeners.get(url)?.get(key)?.(msg);
+        try {
+          this.listeners.get(url)?.get(key)?.(msg);
+        } catch (e) {
+          console.error(`a message from ${url} was ignored: ${(e as Error)?.message}`);
+        }
       };
     });
     p.catch(() => {
@@ -278,7 +302,7 @@ export class RelayPool {
             if (msg[0] === 'CLOSED') return finish(String(msg[2] ?? 'closed by relay'));
             if (msg[0] !== 'EVENT') return;
             const ev = msg[2] as NostrEvent;
-            if (!filters.some((f) => matchFilter({ ...f, search: undefined }, ev)) || !verifyEvent(ev)) return;
+            if (!isEvent(ev) || !filters.some((f) => matchFilter({ ...f, search: undefined }, ev)) || !verifyEvent(ev)) return;
             if (!byId.has(ev.id)) this.onVerified?.(ev);
             byId.set(ev.id, ev);
             seenOn.set(ev.id, [...(seenOn.get(ev.id) ?? []), url]);
@@ -337,7 +361,7 @@ export class RelayPool {
           const off = this.listen(url, sub, (msg) => {
             if (msg[0] !== 'EVENT') return;
             const ev = msg[2] as NostrEvent;
-            if (filters.some((f) => matchFilter(f, ev)) && verifyEvent(ev)) {
+            if (isEvent(ev) && filters.some((f) => matchFilter(f, ev)) && verifyEvent(ev)) {
               this.onVerified?.(ev);
               onEvent(ev, url);
             }

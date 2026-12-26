@@ -18,6 +18,8 @@
  * (scripts/bench-keyserver.ts, docs/PERFORMANCE.md): a flush per key cost
  * 0.85 ms; grouped, the flush stops mattering.
  */
+import { MintOperationError } from '@cashu/cashu-ts';
+import { chmodSync, closeSync, existsSync, openSync } from 'node:fs';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
@@ -85,6 +87,11 @@ export class StateDb {
   /** `path` ':memory:' keeps nothing across restarts (tests, throwaway services). */
   constructor(readonly path: string, opts: { groupCommitMs?: number } = {}) {
     this.groupMs = opts.groupCommitMs;
+    // Wallet seeds are in here. (SQLite gives its -wal and -shm files the database's own mode.)
+    if (path !== ':memory:') {
+      closeSync(openSync(path, 'a', 0o600));
+      for (const f of [path, `${path}-wal`, `${path}-shm`]) if (existsSync(f)) chmodSync(f, 0o600);
+    }
     this.db = new DatabaseSync(path);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
@@ -355,6 +362,10 @@ export function deterministicWallet(db: StateDb) {
   if (!seedHex) meta.put('seed', (seedHex = randomBytes(64).toString('hex')));
   const next = db.table<number>('counter-next');
   const saved = db.table<number>('counter-saved');
+  /** Counters of swaps whose outcome is not known (their answer was lost), so that saving later ones does not pass over them. */
+  const lost = db.table<{ keysetId: string; start: number; count: number; at: number }>('counter-lost');
+  /** Of those, the ones whose proofs are about to be saved. */
+  const settled = new Set<string>();
   const counterSource: CounterSource = {
     // Each reservation is on disk before the wallet sends the outputs to the mint.
     reserve: async (keysetId: string, n: number): Promise<CounterRange> => {
@@ -390,7 +401,33 @@ export function deterministicWallet(db: StateDb) {
   return {
     options: { bip39seed: Uint8Array.from(Buffer.from(seedHex, 'hex')), counterSource, secretsPolicy: 'deterministic' as const },
     /** Everything reserved so far has been stored. */
-    markSaved: () => db.atomic(() => next.all().forEach(([k, v]) => saved.put(k, v))),
+    markSaved: () => {
+      db.atomic(() => {
+        next.all().forEach(([k, v]) => saved.put(k, v));
+        for (const k of settled) lost.delete(k);
+      });
+      settled.clear();
+    },
+    /**
+     * A swap begun at counters `at` failed with `e`. Refused by the mint: it
+     * signed nothing. Any other failure: it may have carried the swap out, and
+     * its answer is lost. Its outputs are asked for now, to be stored and
+     * markSaved; if the mint does not answer, or has not signed them yet, they
+     * are on record and `recover` asks again (review 55, M4).
+     */
+    async afterFailure(wallet: Wallet, at: Record<string, number>, e: unknown): Promise<Proof[]> {
+      if (e instanceof MintOperationError) return [];
+      const holes = next.all().filter(([k, n]) => n > (at[k] ?? 0)).map(([keysetId, n]) => ({ keysetId, start: at[keysetId] ?? 0, count: n - (at[keysetId] ?? 0), at: Date.now() }));
+      const key = (h: (typeof holes)[number]) => `${h.keysetId}:${h.start}`;
+      db.atomic(() => holes.forEach((h) => lost.put(key(h), h)));
+      const found: Proof[] = [];
+      for (const h of holes) {
+        const got = await this.recoverRange(wallet, new Set(), h.keysetId, h.start, h.count).catch(() => [] as Proof[]);
+        if (got.length) settled.add(key(h));
+        found.push(...got);
+      }
+      return found;
+    },
     /**
      * Outputs reserved but never marked saved: ask the mint for their
      * signatures, keep those still unspent and not already in `have`.
@@ -413,6 +450,15 @@ export function deterministicWallet(db: StateDb) {
      */
     async recover(wallet: Wallet, have: Set<string>, since?: Record<string, number>): Promise<Proof[]> {
       const found: Proof[] = [];
+      if (!since) {
+        for (const [k, h] of lost.all()) {
+          const got = await this.recoverRange(wallet, have, h.keysetId, h.start, h.count);
+          found.push(...got);
+          if (got.length) settled.add(k);
+          else if (Date.now() - h.at > 86_400_000) lost.delete(k); // the mint never signed them, or they are ours already
+        }
+        have = new Set([...have, ...found.map((p) => p.secret)]);
+      }
       for (const [keysetId, n] of next.all()) {
         const from = since ? (since[keysetId] ?? 0) : (saved.get(keysetId) ?? 0);
         if (n <= from) continue;

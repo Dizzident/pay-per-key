@@ -60,8 +60,11 @@ export function readBytes(req: IncomingMessage, limit = 1 << 20): Promise<Buffer
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => {
       size += c.length;
-      if (size > limit) reject(new Error('body too large'));
-      else chunks.push(c);
+      if (size > limit) {
+        reject(new Error('body too large'));
+        chunks.length = 0; // (the rest is read and dropped, so that the refusal can be sent)
+        if (size > 2 * limit + (1 << 20)) req.destroy();
+      } else chunks.push(c);
     });
     req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
@@ -190,7 +193,7 @@ export interface ChannelReceiverOptions {
    * balance grow payment by payment (the viewer's pace). Channels closed while
    * active (the usual case) never reach it.
    */
-  watchtower?: { url: string; accountSk: string; everyMs?: number; leadSec?: number; idleSec?: number; nearSec?: number; payFee?: (amount: number) => Promise<string | undefined>; takeBack?: (token: string) => Promise<void>; takeBackGiveUpSec?: number };
+  watchtower?: { url: string; accountSk: string; everyMs?: number; leadSec?: number; idleSec?: number; nearSec?: number; payFee?: (amount: number) => Promise<string | undefined>; /** The most to pay it for a channel (default 50, in the channel's unit): it names its fee itself. */ maxFee?: number; /** Resolves to 'spent' if the tower had taken it. */ takeBack?: (token: string) => Promise<void | 'spent'>; takeBackGiveUpSec?: number };
 }
 
 /** A failed take-back of a kept fee token is tried again after this (seconds), doubling up to TAKE_BACK_RETRY_MAX. */
@@ -701,7 +704,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       const overdue = t.failedAt !== undefined && now - t.failedAt >= (tower.takeBackGiveUpSec ?? TAKE_BACK_GIVE_UP);
       if (t.nextAt !== undefined && now < t.nextAt && !overdue) return false; // (overdue: the last try, now)
       try {
-        await tower.takeBack(t.token);
+        if ((await tower.takeBack(t.token)) === 'spent') towerTook(id);
       } catch (e) {
         const tries = (t.tries ?? 0) + 1;
         // Failing for long (the mint refuses it for good, say): given up, rather than asked about every round for ever.
@@ -729,6 +732,17 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       const u = usage.get(rec.channel_id);
       if (u?.towerToken && (rec.status !== 'open' || u.closed)) await takeBackTowerToken(rec.channel_id, u);
     }
+  }
+  /**
+   * It took a fee and did not take the channel: no second fee for that channel, and none for another for an hour
+   * (review 55, H2: it could else be paid again every round).
+   */
+  const towerPaid = new Set<string>();
+  let towerHold = 0;
+  function towerTook(id: string) {
+    towerPaid.add(id);
+    towerHold = Date.now() + 3_600_000;
+    o.log(`error: the watchtower took its fee for channel ${id.slice(0, 8)} and not the channel: no fee is paid to it for an hour`);
   }
   async function uploadToTower() {
     if (!tower) return;
@@ -764,6 +778,12 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
           const { fee } = (await res.json()) as { fee: number };
           // A token kept from a round whose upload got no answer: used if the fee is the same, else taken back first.
           if (u.towerToken && u.towerToken.fee !== fee && !(await takeBackTowerToken(id, u))) continue;
+          const most = tower.maxFee ?? 50;
+          if (!(Number.isSafeInteger(fee) && fee > 0 && fee <= most) || towerPaid.has(id) || Date.now() < towerHold) {
+            if (!towerUnpaid.has(id)) o.log(`watchtower: its fee of ${fee} ${o.unit} is not paid (${fee > most ? `more than ${most}` : 'it took one and gave nothing'}); channel ${id.slice(0, 8)} is not watched`);
+            towerUnpaid.add(id);
+            continue;
+          }
           const token = u.towerToken?.token ?? (await tower.payFee?.(fee).catch(() => undefined));
           if (!token) {
             if (!towerUnpaid.has(id)) o.log(`watchtower: no float to pay its ${fee} ${o.unit} fee; channel ${id.slice(0, 8)} is not watched until there is`);
@@ -786,6 +806,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
           continue;
         }
         towerUnpaid.delete(id);
+        towerHold = 0;
         u.towerBalance = balance;
         persist(id);
       } catch (e) {

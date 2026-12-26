@@ -11,6 +11,8 @@
  *   GET  /release/<author>/<contentId>/share/<i>        402 with the price; with X-Cashu: the share (hex)
  *   GET  /release/owed/<creatorPubkey>                  the creator's co-signed proofs, until they are spent or expire
  */
+import { authHeader, httpAuth } from '../lib/http-auth.ts';
+import { readBody } from '../lib/channel-receiver.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -92,7 +94,12 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
       const fees = deserializeProofs(feeQueue.all().map(([, v]) => v));
       if (fees.length) {
         try {
-          const got = await wallet.receive({ mint: o.mintUrl, unit, proofs: fees }, { privkey: o.sk });
+          const at = dw.counters();
+          const got = await wallet.receive({ mint: o.mintUrl, unit, proofs: fees }, { privkey: o.sk }).catch(async (e) => {
+            const found = await dw.afterFailure(wallet, at, e);
+            if (!found.length) throw e;
+            return found;
+          });
           db.atomic(() => {
             fees.forEach((p) => feeQueue.delete(p.secret));
             serializeProofs(got).forEach((v, i) => purseT.put(got[i]!.secret, v));
@@ -118,16 +125,7 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
   const timer = setInterval(work.job('redeeming fees', flush), o.flushMs ?? 30_000);
   timer.unref();
 
-  const body = (req: IncomingMessage) =>
-    new Promise<string>((resolve, reject) => {
-      let s = '';
-      req.on('data', (c: Buffer) => {
-        s += c.toString();
-        if (s.length > 4_000_000) reject(new Error('too large'));
-      });
-      req.on('end', () => resolve(s));
-      req.on('error', reject);
-    });
+  const body = (req: IncomingMessage) => readBody(req, 4_000_000);
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const send = (status: number, b: string, headers: Record<string, string> = {}) => {
@@ -162,6 +160,9 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
 
     const owedM = /^\/release\/owed\/(0[23][0-9a-f]{64})$/.exec(path);
     if (owedM && req.method === 'GET') {
+      // (Each names a sale's time and the buyer's refund key: the creator's to see and nobody else's, review 55, L5.)
+      const auth = httpAuth(req.headers.authorization, 'GET', path);
+      if (typeof auth === 'string' || auth.pubkey !== owedM[1]!.slice(2)) return send(401, typeof auth === 'string' ? auth : 'not signed with that key');
       const proofs = owed.all().filter(([, v]) => v.creator === owedM[1]).map(([, v]) => v.proof);
       return json(200, { proofs });
     }
@@ -234,7 +235,7 @@ export async function collectFromAgents(wallet: Wallet, terms: ReleaseTerms, cre
   const out: Proof[] = [];
   for (const a of terms.agents) {
     try {
-      const r = (await (await fetch(`${a.url}/release/owed/${terms.creatorPubkey}`)).json()) as { proofs: string[] };
+      const r = (await (await fetch(`${a.url}/release/owed/${terms.creatorPubkey}`, { headers: { Authorization: authHeader('GET', `${a.url}/release/owed/${terms.creatorPubkey}`, creatorSk) } })).json()) as { proofs: string[] };
       const proofs = deserializeProofs(r.proofs);
       if (!proofs.length) continue;
       out.push(...(await wallet.receive({ mint: terms.mint, unit: terms.unit, proofs }, { privkey: creatorSk })));

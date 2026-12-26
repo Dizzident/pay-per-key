@@ -7,6 +7,7 @@ import {
   StaleKeysetError,
   deserializeProofs,
   getDecodedToken,
+  verifyMintSignatures,
   getEncodedToken,
   getTokenMetadata,
   isMintOperationError,
@@ -1730,9 +1731,24 @@ export class ViewerWallet {
     });
   }
 
+  /**
+   * Throws if the mint would refuse the token: asked before anything is
+   * derived for it. A swap that fails uses up up to 500 of the words'
+   * counters, and enough of those in a row would put what comes in later out
+   * of reach of a restore (review 55, M5).
+   */
+  private async worthTaking(token: string, proven: boolean) {
+    const { proofs } = getDecodedToken(token, this.wallet.keyChain.getAllKeysetIds());
+    const { invalid } = await verifyMintSignatures(proofs, (id) => this.wallet.getKeyset(id), { require: proven });
+    if (invalid.length) throw new Error('the token is not one this mint signed, or lacks the proof of it');
+    const states = await this.wallet.checkProofsStates(proofs);
+    if (states.some((s) => s.state !== 'UNSPENT')) throw new Error('the token is already spent');
+  }
+
   /** Take in a token (e.g. a commission payout), unlocking it with `privkey` if it is P2PK-locked to us. */
-  receive(token: string, privkey?: string): Promise<number> {
+  receive(token: string, privkey?: string, o: { /** From a stranger: only with proof that the mint signed it (DLEQ). */ proven?: boolean } = {}): Promise<number> {
     return this.serial(async () => {
+      if (this.fromWords) await this.worthTaking(token, o.proven === true);
       const amount = getTokenMetadata(token).amount.toNumber();
       // The fee the swap takes comes out of the outputs: split what is left.
       const fee = this.wallet.getFeesForProofs(getDecodedToken(token, this.wallet.keyChain.getAllKeysetIds()).proofs).toNumber();

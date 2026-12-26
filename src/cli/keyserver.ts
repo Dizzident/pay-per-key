@@ -25,7 +25,9 @@ if (a.locked || a.channels) {
   let sk: string;
   try {
     sk = (JSON.parse(await readFile(a['lock-key']!, 'utf8')) as { sk: string }).sk;
-  } catch {
+  } catch (e) {
+    // Only where there is none: any other error, and money locked to the key in it would be lost with it.
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(`cannot read the lock key in ${a['lock-key']}: ${(e as Error).message}`);
     sk = newSecpKey().sk;
     await writeFile(a['lock-key']!, JSON.stringify({ sk }), { mode: 0o600 });
   }

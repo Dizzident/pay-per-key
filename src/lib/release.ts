@@ -22,7 +22,7 @@
 import { split, combine } from 'shamir-secret-sharing';
 import { P2PKBuilder, getEncodedToken, parseP2PKSecret, verifyMintSignatures, type Proof, type Wallet } from '@cashu/cashu-ts';
 import { bytesToHex, hexToBytes } from './iso.ts';
-import { lockUntil, newSecpKey, type LockingWallet } from './locked.ts';
+import { lockUntil, newSecpKey, plainLock, type LockingWallet } from './locked.ts';
 
 export interface ReleaseAgentRef {
   /** Base URL of the agent's HTTP service. */
@@ -205,6 +205,8 @@ export async function checkSharePayment(
       return { ok: false, reason: 'not a P2PK proof' };
     }
     if (kind !== 'P2PK') return { ok: false, reason: 'not a P2PK proof' };
+    const odd = plainLock(data.tags);
+    if (odd) return { ok: false, reason: odd };
     const tag = (name: string) => data.tags?.find((x) => x[0] === name)?.slice(1);
     const locktime = Number(tag('locktime')?.[0] ?? NaN);
     if (!(locktime >= now + o.minLockSeconds)) return { ok: false, reason: 'refund locktime missing or too soon' };

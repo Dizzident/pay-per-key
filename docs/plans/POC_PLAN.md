@@ -275,3 +275,7 @@ What payment amounts and coin denominations show the mint and the key server, in
 - ✅ A key paid on an open channel no longer waits for a slow mint to collect another channel's change (`ChannelPayer.collectAside`).
 - ✅ Wallet: finished operations are noted in IndexedDB, so a tab with an old copy of storage cannot take one back again (audit B4, F3); "Restore from words" drops what the mint shows spent (I1).
 - **Still `todo`, on purpose:** H2 (two devices with the same words: nothing tells whose proofs are whose, and choosing could lose money); a tab closed while its channel closes loses the change (keeping it would link viewings); a channel's close shows the mint something of how much was watched; two flaws of the Spilman channel draft itself (NUTs PR #463).
+
+## Phase 17: Security review of the whole project ✅ COMPLETED (2026-12-25)
+- ✅ 23 findings by an independent AI reviewer, each reproduced or read here, fixed but for part of M8 (docs/REVIEW-55-2026-12-25.md).
+- **Left:** its "Still open" list; a human audit before real money.

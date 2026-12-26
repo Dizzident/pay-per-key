@@ -99,7 +99,8 @@ passed check hands the host its pay for the period.
 
 - **The pay is a voucher** (`src/lib/voucher.ts`): ecash locked to that one
   host's key (NUT-11, `SIG_ALL`), which goes back to the creator after a
-  locktime. **A checker cannot spend it.** Together with a host, it could hand
+  locktime. **A checker cannot spend it,** nor hand
+  it in for another piece: it names its own, as a salted hash. Together with a host, it could hand
   over that host's vouchers unearned: the most that can go wrong is the pay
   left for that host.
 - **What a checker is told:** hosts' addresses, pieces' hashes and roots, the

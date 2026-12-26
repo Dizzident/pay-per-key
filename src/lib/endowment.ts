@@ -409,6 +409,8 @@ export async function acceptSlots(wallet: Wallet, t: EndowmentTerms, payee: stri
   const why = checkTerms(t);
   if (why) return why;
   if (t.mint !== wallet.mint.mintUrl) return 'another mint';
+  const secrets = slots.flatMap((s) => s.proofs.map((p) => p.secret));
+  if (new Set(secrets).size !== secrets.length) return 'a proof is there twice';
   for (const s of slots) {
     if (!Number.isInteger(s.period) || s.period < 0 || s.period >= t.periods) return 'no such period';
     const bad = checkSlotProofs(t, s.period, payee, s.proofs);

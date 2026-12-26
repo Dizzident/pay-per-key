@@ -1,12 +1,14 @@
+import { writeWhole } from '../lib/write-whole.ts';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import type { ContentTerms } from '../lib/keyserver.ts';
 import { HLS_BLOB_TYPE, blossomPlaylists } from '../lib/blossom-hls.ts';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { sha256Hex, type CreatorKeys } from '../lib/crypto.ts';
 import { secpPublicKey } from '../lib/locked.ts';
 import { splitKeys, type ReleaseTerms } from '../lib/release.ts';
 import { packageContent } from '../lib/packager.ts';
-import { KIND, RelayPool, keyReleaseEvent, newestVersions, pubkeyOf, sign, uploadBlob, videoEvent, type NostrEvent } from './nostr.ts';
+import { KIND, RelayPool, keyReleaseEvent, newestVersions, parseVideo, pubkeyOf, sign, tagValue, tagValues, uploadBlob, videoEvent, type NostrEvent } from './nostr.ts';
 import { migrateEvent, migrationKeyEvent, nutzapInfoEvent, onBehalfOf } from './identity.ts';
 import { newCreatorSecret, newRecoveryKey, nostrKeyFromWords } from './creator-keys.ts';
 import { PIN_TAG, defaultGateway, fetchGatewayPins, pinScope, pinTags } from '../lib/ohttp.ts';
@@ -29,6 +31,8 @@ export interface Creator {
   nostrSk: string;
   manifestKeys: CreatorKeys;
   lockSk: string;
+  /** Lock keys of before rotations: money may still be locked to them (the key server redeems with them too). */
+  retiredLockSks?: string[];
   /** Port of this creator's own key server. */
   keyServerPort: number;
   /** The 12 words the keys come from (absent for creators made before D5). */
@@ -378,6 +382,7 @@ export async function rotateCreator(
     ...c,
     nostrSk: secret.nostrSk,
     lockSk: secret.lockSk,
+    retiredLockSks: [c.lockSk, ...(c.retiredLockSks ?? [])],
     manifestKeys: secret.manifestKeys,
     words: secret.words,
     identity,
@@ -392,6 +397,19 @@ export async function rotateCreator(
   const res = await o.relays.query([{ kinds: [KIND.profile, KIND.blossomServers, KIND.video], authors: [oldPub], until: asOf - 1 }]);
   let reannounced = 0;
   for (const ev of newestVersions(res.events)) {
+    // Whoever stole the old key can date an edit back to before it was retired: only what agrees with this creator's own
+    // files is signed again (review 55, M11).
+    if (ev.kind === KIND.profile) ev.content = JSON.stringify({ name: c.name, about: c.about });
+    if (ev.kind === KIND.video) {
+      const v = parseVideo(ev);
+      const own = v && (await readFile(join(creatorDir(root, c.slug), 'public', tagValue(ev, 'd') ?? '', 'manifest.json')).catch(() => undefined));
+      const why = !v ? 'it cannot be read' : v.keyServer !== keyServerUrl(c) ? `it names another key server, ${v.keyServer}` : own && createHash('sha256').update(own).digest('hex') !== v.manifestSha256 ? 'its manifest is not the one made here' : undefined;
+      if (why) {
+        log(`${c.name}: NOT announced again: ${tagValue(ev, 'title') ?? ev.id} (${why}). If you made that change yourself, publish it again.`);
+        continue;
+      }
+    }
+    if (ev.kind === KIND.blossomServers) log(`${c.name}: mirrors announced again: ${tagValues(ev, 'server').join(', ')} (check that they are yours)`);
     const tags = [...ev.tags.filter((t) => t[0] !== '='), ...onBehalfOf(identity, successor)];
     reportPublish(log, `${c.name}: re-announce kind ${ev.kind}`, await o.relays.publish(sign({ kind: ev.kind, content: ev.content, tags }, next.nostrSk)));
     reannounced++;
@@ -400,7 +418,7 @@ export async function rotateCreator(
     const info = nutzapInfoEvent({ mints: o.mints, p2pkPubkey: secpPublicKey(next.lockSk), identity }, next.nostrSk);
     reportPublish(log, `${c.name}: kind ${info.kind}`, await o.relays.publish(info));
   }
-  await writeFile(join(creatorDir(root, c.slug), 'creator.json'), JSON.stringify(next, null, 2), { mode: 0o600 });
+  await writeWhole(join(creatorDir(root, c.slug), 'creator.json'), JSON.stringify(next, null, 2));
   await writeRecovery(root, c.slug, recovery);
   log(`${c.name}: moved from key ${oldPub.slice(0, 8)}… to ${successor.slice(0, 8)}… (identity ${identity.slice(0, 8)}…); ${reannounced} events re-announced; a new recovery key is in ${recoveryFile(root, c.slug)}`);
   return { creator: next, successor, reannounced, recoveryWords: recovery.words };

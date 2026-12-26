@@ -14,6 +14,7 @@
  *   npm run tube:backup -- --name "Ada Lattice" --title "Conway" --endow 12 --auditors http://127.0.0.1:7401,http://127.0.0.1:7402,http://127.0.0.1:7403 [--threshold 2] [--endow-period 30] [--grace 15] [--auditor-fee 1]
  *     pay for 12 future periods now (locked ecash the hosts claim each period; auditors check and can move a failed host's pay); see docs/BACKUPS.md
  */
+import { writeWhole } from '../lib/write-whole.ts';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -111,7 +112,7 @@ if (a.restore) {
   process.exit(0);
 }
 
-const fileStore = (f: string) => ({ load: () => readFile(f, 'utf8').catch(() => null), save: (d: string) => writeFile(f, d, { mode: 0o600 }) });
+const fileStore = (f: string) => ({ load: () => readFile(f, 'utf8').catch(() => null), save: (d: string) => writeWhole(f, d) });
 await mkdir(join(dir, 'backups'), { recursive: true });
 const wallet = await ViewerWallet.open(network.mint, { store: fileStore(join(dir, 'backup-wallet.json')) });
 if (wallet.balance < 100) await wallet.topUp(200); // test mint: the invoice pays itself
@@ -154,7 +155,7 @@ const opts = {
   payer, store, samples: 16, log: console.log, attested,
   ...(a['max-month'] && { maxMonthly: Number(a['max-month']) }),
   ...(!a['no-own-copy'] && { own: ownCopy }),
-  ledger: { hosts: ledger, save: () => writeFile(ledgerFile, JSON.stringify(ledger)) },
+  ledger: { hosts: ledger, save: () => writeWhole(ledgerFile, JSON.stringify(ledger)) },
   publish: async (d: BackupDescriptor) => void (await pool.publish(backupEvent(d, creator.nostrSk, d.unique && secret))),
 };
 

@@ -9,6 +9,7 @@ import { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { levelCount, segmentAt, verifyManifest, type SignedManifest } from '../lib/manifest.ts';
 import { KIND, now, parseSeedOffer, parseStorageRequest, pubkeyOf, seedOfferEvent, storageBidEvent, storageOfferEvent, tagValue, tagValues, type NostrEvent, type RelayPool } from './nostr.ts';
 import { loadPrice } from '../lib/market.ts';
+import { readAtMost } from './backup.ts';
 import { startStorage } from './storage.ts';
 import { StateDb, deterministicWallet } from '../lib/state-db.ts';
 import { InFlight, endConnections } from '../lib/in-flight.ts';
@@ -214,7 +215,12 @@ export async function startSeeder(o: SeederOptions) {
     collect: async (proofs, privkey) => {
       const run = collecting.then(async () => {
         stats.mintRedemptions++;
-        const got = await collector.receive(proofs as never, { privkey });
+        const at = dw.counters();
+        const got = await collector.receive(proofs as never, { privkey }).catch(async (e) => {
+          const found = await dw.afterFailure(collector, at, e);
+          if (!found.length) throw e;
+          return found;
+        });
         await vw.add(got); // earnings become working capital
         dw.markSaved();
         return got;
@@ -339,8 +345,7 @@ export async function startSeeder(o: SeederOptions) {
     } catch (e) {
       // Refused by the mint (spent already, ...): nothing came in. Anything else: the swap may have gone through.
       // Only this swap's outputs (from the counters before it): an older swap's would not be these tokens' payment.
-      if (e instanceof MintOperationError) throw e;
-      const found = await dw.recover(collector, new Set(), at).catch(() => [] as Proof[]);
+      const found = await dw.afterFailure(collector, at, e);
       if (!found.length) throw e;
       got = found;
     }
@@ -406,6 +411,10 @@ export async function startSeeder(o: SeederOptions) {
       .sort((a, b) => a.price - b.price);
   }
 
+  /** The most taken from a source, which may be anyone's (a note names it): a manifest is a few KB an hour of video, a segment a few MB. */
+  const MAX_MANIFEST = 8 << 20;
+  const MAX_SEGMENT = 64 << 20;
+
   /**
    * Get a blob by hash: from the free sources (through their replication
    * lane), else bought from another seeder. Retries with backoff until the
@@ -415,9 +424,14 @@ export async function startSeeder(o: SeederOptions) {
     for (let round = 0; Date.now() < ctx.deadline; round++) {
       for (const s of free) {
         try {
-          const res = await fetch(`${s.replace(/\/$/, '')}/${sha}${ext}`, { headers: { 'X-PPK-Replicate': '1' } });
+          const res = await fetch(`${s.replace(/\/$/, '')}/${sha}${ext}`, { headers: { 'X-PPK-Replicate': '1' }, signal: AbortSignal.timeout(Math.max(1, ctx.deadline - Date.now())) });
           if (!res.ok) continue;
-          const bytes = new Uint8Array(await res.arrayBuffer());
+          const bytes = await readAtMost(res, ext ? MAX_MANIFEST : MAX_SEGMENT);
+          if (!bytes) {
+            log(`${o.name}: ${s} sent more than a ${ext ? 'manifest' : 'segment'} can be for ${sha.slice(0, 8)}; ignored`);
+            free = free.filter((x) => x !== s);
+            continue;
+          }
           if (sha256(bytes) === sha) return bytes;
           log(`${o.name}: ${s} served wrong bytes for ${sha.slice(0, 8)}; ignored`);
         } catch {
@@ -433,8 +447,8 @@ export async function startSeeder(o: SeederOptions) {
           ctx.budget.left -= up.price;
           stats.spentUpstream += up.price;
           stats.segmentsBought++;
-          const bytes = new Uint8Array(await res.arrayBuffer());
-          if (sha256(bytes) === sha) return bytes;
+          const bytes = await readAtMost(res, MAX_SEGMENT);
+          if (bytes && sha256(bytes) === sha) return bytes;
           log(`${o.name}: seeder ${up.url} sold wrong bytes for ${sha.slice(0, 8)} (lost ${up.price} ${unit})`);
         } catch (e) {
           log(`${o.name}: could not buy from ${up.url}: ${(e as Error).message}`);
@@ -559,7 +573,7 @@ export async function startSeeder(o: SeederOptions) {
 
   const storage = o.storage
     ? await startStorage({
-        ...o.storage, dir: join(o.dir, 'storage'), unit, mintUrl: o.mintUrl, pay: async (h, p, item, price) => (await receiver.pay(h, p, item, price)).error, log: (m) => log(`${o.name}: ${m}`),
+        ...o.storage, dir: join(o.dir, 'storage'), unit, mintUrl: o.mintUrl, pubkey: myPubkey, pay: (h, p, item, price) => receiver.pay(h, p, item, price), log: (m) => log(`${o.name}: ${m}`),
         // Endowment periods are claimed into the seeder's wallet, like channel earnings.
         endowment: { wallet: collector, deposit: (proofs) => vw.add(proofs) },
       })

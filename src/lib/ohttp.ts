@@ -458,13 +458,13 @@ export class OhttpClient {
    * cache) a key this viewer was given in a signed record? 'failed' if it
    * serves none of the pinned keys, or more than MAX_KEYS (enough to sort
    * users into groups); 'unknown' if it cannot be asked now (asked again
-   * after 30 s). The pinned keys it does serve are used first: during a
+   * after 5 s). The pinned keys it does serve are used first: during a
    * rotation the relay's cache may not have the newest key yet.
    */
-  private consistent(gateway: string, pins: PinnedKey[]) {
+  private consistent(gateway: string, pins: PinnedKey[], again = false) {
     const id = `${gateway} ${pins.map((k) => k.config).join(' ')}`;
     const prev = this.checks.get(id);
-    if (prev && Date.now() - prev.at < (prev.done === 'unknown' ? 30_000 : (this.opts.keysTtlMs ?? 3_600_000))) return prev;
+    if (prev && !(again && prev.done === 'unknown') && Date.now() - prev.at < (prev.done === 'unknown' ? 5_000 : (this.opts.keysTtlMs ?? 3_600_000))) return prev;
     const entry: Check = { at: Date.now(), served: new Set(), result: Promise.resolve('unknown' as const) };
     entry.result = this.relayKeys(gateway).then(
       (served) => {
@@ -501,8 +501,19 @@ export class OhttpClient {
     let keys = p.keys;
     const check = this.opts.check ?? 'first';
     if (keys.length && check !== 'off') {
-      const c = this.consistent(gateway, keys);
-      if (check === 'first' && (await c.result) === 'failed') return { reason: this.failed.get(gateway)! };
+      let c = this.consistent(gateway, keys);
+      if (check === 'first') {
+        let done = await c.result;
+        if (done === 'unknown') {
+          // Could not be asked: once more, then nothing is sent. The gateway that gave this viewer a key of its own can
+          // also keep the relay from reading its list, so no answer is not a good one (review 55, M9).
+          await new Promise((r) => setTimeout(r, 500));
+          c = this.consistent(gateway, keys, true);
+          done = await c.result;
+        }
+        if (done === 'failed') return { reason: this.failed.get(gateway)! };
+        if (done !== 'ok') return { reason: 'its key could not be checked against the one everyone gets' };
+      }
       if (c.done === 'ok') keys = [...keys.filter((k) => c.served.has(k.config)), ...keys.filter((k) => !c.served.has(k.config))];
     }
     const clients = keys.map((k) => this.clientOf(k.config, k.requestSize ?? this.sizes.get(gateway))).filter((c): c is OHTTPClient => !!c);

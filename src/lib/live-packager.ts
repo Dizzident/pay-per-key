@@ -103,7 +103,7 @@ export async function startLive(opts: LiveOptions): Promise<LiveStream> {
   const publicDir = join(opts.outDir, 'public', streamId);
   const privateDir = join(opts.outDir, 'private', streamId);
   await mkdir(publicDir, { recursive: true });
-  await mkdir(privateDir, { recursive: true });
+  await mkdir(privateDir, { recursive: true, mode: 0o700 });
   const work = await mkdtemp(join(tmpdir(), 'ppk-live-'));
   const keys: string[] = [];
   const entries: Signed<LiveEntry>[] = [];
