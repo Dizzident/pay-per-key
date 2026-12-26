@@ -49,6 +49,12 @@ export interface RetainerPolicy {
   trust: string[];
   /** Trusted creators that must retain a seeder before this one does (0: none). */
   minEndorsements: number;
+  /**
+   * A video published in the last so many days and not offered by enough good
+   * seeders yet gets some of those that proved themselves on this creator's
+   * other videos, or that a trusted creator retains now (0: never).
+   */
+  newVideoDays: number;
   /** Time between records (seconds). */
   recordEverySec: number;
   /** How long one that failed is left alone (seconds). */
@@ -56,7 +62,7 @@ export interface RetainerPolicy {
 }
 export const DEFAULT_POLICY: RetainerPolicy = {
   budgetPerDay: 200, maxSeeders: 3, maxPrice: 2, firstSegments: 20, maxSegments: 2000, days: 7, testEverySec: 3600, minTests: 3, minPass: 0.9, maxMs: 8000,
-  minDelivered: 10, trust: [], minEndorsements: 0, recordEverySec: 86_400, restSec: 86_400,
+  minDelivered: 10, trust: [], minEndorsements: 0, newVideoDays: 7, recordEverySec: 86_400, restSec: 86_400,
 };
 
 /** The policy, if every number in it makes sense; an error that says what does not. */
@@ -97,7 +103,9 @@ interface Seller {
   recent: Test[];
   nextTest: number;
   /** Set while it holds capacity bought from us. */
-  retained?: { since: number; receipt: NostrEvent; bought: number; left: number; until: number; at: number };
+  retained?: { since: number; receipt: NostrEvent; bought: number; left: number; until: number; at: number; /** `delivered` when it was bought. */ from: number };
+  /** Chosen for its work elsewhere, before it offered this video. */
+  invited?: boolean;
   /** Being paid: kept until its receipt is here or the money is back. */
   order?: CapacityOrder & { cost: number; tries: number };
   restUntil: number;
@@ -223,7 +231,7 @@ export async function startRetainerAgent(o: {
         const r = parseReceipt(ev);
         if (r && ev.pubkey === id && r.id === x.id && r.segments === x.segments && r.creator === me && r.manifestSha256 === x.manifestSha256 && r.until === x.until) {
           const was = s.retained;
-          s.retained = { since: was?.since ?? nowSec(), receipt: ev, bought: x.segments, left: (was?.left ?? 0) + x.segments, until: x.until, at: nowSec() };
+          s.retained = { since: was?.since ?? nowSec(), receipt: ev, bought: x.segments, left: (was?.left ?? 0) + x.segments, until: x.until, at: nowSec(), from: s.delivered };
           s.bought += x.segments;
           s.order = undefined;
           log(`${was ? 'more' : 'retained:'} ${s.name ?? id.slice(0, 8)}, ${x.segments} segments ahead for ${cost} ${o.wallet.unit}`);
@@ -281,6 +289,35 @@ export async function startRetainerAgent(o: {
   const passRate = (s: Seller) => (s.recent.length ? s.recent.filter((t) => t.ok).length / s.recent.length : 0);
   const speed = (s: Seller) => median(s.recent.filter((t) => t.ok).map((t) => t.ms)) ?? Infinity;
 
+  const newSeller = (x: { name?: string; url: string; price: number; offerUntil: number }): Seller => ({
+    ...(x.name && { name: x.name }), url: x.url, price: x.price, offerUntil: x.offerUntil, recent: [], nextTest: 0, restUntil: 0, cursor: 0, delivered: 0, tests: 0, passed: 0, times: [], bought: 0,
+  });
+
+  /**
+   * Seeders to ask for a video they do not hold: those on duty for this
+   * creator's other videos that viewers used and that pass its tests, the
+   * most used first; then those trusted creators retain. One that fails on
+   * any of this creator's videos is asked for none.
+   */
+  function proven(contentId: string, v: RetainedVideo, endorsed: Map<string, number>) {
+    const out = new Map<string, { id: string; name?: string; url: string; price: number; offerUntil: number; delivered: number; why: string }>();
+    const failing = new Set<string>();
+    for (const [other, st] of videosDb.all()) {
+      if (other === contentId) continue;
+      for (const [id, s] of Object.entries(st.sellers)) {
+        if (s.restUntil > nowSec()) failing.add(id);
+        if (!s.retained || s.offerUntil <= nowSec() || s.delivered < policy.minDelivered || s.recent.length < policy.minTests || passRate(s) < policy.minPass || speed(s) > policy.maxMs || s.price > policy.maxPrice) continue;
+        const delivered = (out.get(id)?.delivered ?? 0) + s.delivered;
+        out.set(id, { id, name: s.name, url: s.url, price: s.price, offerUntil: s.offerUntil, delivered, why: `${delivered} segments delivered for this creator's other videos` });
+      }
+    }
+    const own = [...out.values()].sort((a, b) => b.delivered - a.delivered);
+    const others = trusted
+      .filter((x) => !out.has(x.seller) && x.price <= policy.maxPrice && x.unit === v.manifest.unit)
+      .map((x) => ({ id: x.seller, name: x.name, url: x.url, price: x.price, offerUntil: nowSec() + 3600, delivered: 0, why: `retained by ${endorsed.get(x.seller) ?? 1} trusted creator(s)` }));
+    return [...own, ...others].filter((x) => !failing.has(x.id) && (endorsed.get(x.id) ?? 0) >= policy.minEndorsements);
+  }
+
   async function look(v: RetainedVideo, endorsed: Map<string, number>) {
     const contentId = v.manifest.contentId;
     const sk = ticketSecret(o.ticketSk, contentId);
@@ -298,7 +335,7 @@ export async function startRetainerAgent(o: {
       const s = st.sellers[x.seller];
       if (s) Object.assign(s, { url: x.url, price: x.price, offerUntil: x.expires, name: x.name });
       else if (Object.values(st.sellers).filter((y) => !y.retained && y.offerUntil > nowSec()).length < 4 * policy.maxSeeders)
-        st.sellers[x.seller] = { name: x.name, url: x.url, price: x.price, offerUntil: x.expires, recent: [], nextTest: 0, restUntil: 0, cursor: 0, delivered: 0, tests: 0, passed: 0, times: [], bought: 0 };
+        st.sellers[x.seller] = newSeller({ name: x.name, url: x.url, price: x.price, offerUntil: x.expires });
     }
     save();
     await Promise.all(
@@ -337,9 +374,21 @@ export async function startRetainerAgent(o: {
       })
       .sort((a, b) => a.score - b.score)
       .slice(0, policy.maxSeeders);
+    if (good.length < policy.maxSeeders && nowSec() - Date.parse(v.manifest.createdAt) / 1000 < policy.newVideoDays * 86_400)
+      for (const x of proven(contentId, v, endorsed)) {
+        if (good.length >= policy.maxSeeders) break;
+        if (good.some((g) => g.id === x.id)) continue;
+        const had = st.sellers[x.id];
+        if (had && (had.recent.length || had.retained || had.order || had.invited || had.restUntil > nowSec())) continue; // judged by what it does here
+        const s = (st.sellers[x.id] = { ...newSeller(x), ...(had && { nextTest: had.nextTest }), invited: true });
+        log(`${s.name ?? x.id.slice(0, 8)} asked to hold "${v.manifest.title}", new: ${x.why}`);
+        good.push({ id: x.id, s, score: 0 });
+      }
     for (const { id, s } of good) {
       const r = s.retained;
-      if (s.order || (r && r.left > r.bought / 4 && r.until - nowSec() > policy.days * 8640)) continue;
+      const ending = !!r && r.until - nowSec() <= policy.days * 8640;
+      if (s.order || (r && r.left > r.bought / 4 && !ending)) continue;
+      if (r && r.left > r.bought / 4 && s.delivered === r.from) continue; // it runs out and no viewer used it: not bought again
       await buyAhead(v, id, s, sk);
       save(); // the money is written down before it goes
       if (s.order) await place(s, id);
@@ -398,11 +447,17 @@ export async function startRetainerAgent(o: {
   }
 
   /** How many trusted creators retain each seeder now, for any video. */
+  let trusted: { seller: string; name?: string; url: string; price: number; unit: string }[] = [];
   async function endorsements(): Promise<Map<string, number>> {
     const by = new Map<string, Set<string>>();
+    trusted = [];
     if (policy.trust.length) {
       const { events } = await o.relays.query([{ kinds: [KIND.retainers], authors: policy.trust }]);
-      for (const ev of events) for (const r of (policy.trust.includes(ev.pubkey) ? parseRetainerList(ev)?.retained : undefined) ?? []) by.set(r.seller, (by.get(r.seller) ?? new Set()).add(ev.pubkey));
+      for (const ev of events)
+        for (const r of (policy.trust.includes(ev.pubkey) ? parseRetainerList(ev)?.retained : undefined) ?? []) {
+          if (!by.has(r.seller)) trusted.push({ seller: r.seller, name: r.name, url: r.url, price: parseReceipt(r.receipt)!.price, unit: parseReceipt(r.receipt)!.unit });
+          by.set(r.seller, (by.get(r.seller) ?? new Set()).add(ev.pubkey));
+        }
     }
     return new Map([...by].map(([k, s]) => [k, s.size]));
   }

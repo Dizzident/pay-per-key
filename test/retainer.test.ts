@@ -28,7 +28,7 @@ import { KIND, RelayPool, pubkeyOf, seedOfferEvent, type NostrEvent } from '../s
 import { creatorDir, loadOrCreateCreator, publishProfile, publishVideo } from '../src/tube/publish.ts';
 import { startRelay } from '../src/tube/relay.ts';
 import { startSeeder } from '../src/tube/seeder.ts';
-import { startRetainerAgent } from '../src/tube/retainer.ts';
+import { startRetainerAgent, type RetainedVideo } from '../src/tube/retainer.ts';
 import { parseRetainerList, readHistory, receiptEvent, recordEvent, retainerListEvent, type StatRecord } from '../src/tube/retainer-events.ts';
 
 const MINT = process.env.PPK_MINT ?? 'http://127.0.0.1:3338';
@@ -150,6 +150,7 @@ test('retainers, end to end: seeders found, tested, paid ahead, endorsed, counte
   for (const s of seeders) await s.seed(pub.manifestSha256, [mirror.url]);
   await pool.publish(seedOfferEvent({ name: 'Fake', manifestSha256: pub.manifestSha256, url: `http://127.0.0.1:${(fake.address() as AddressInfo).port}`, price: 1, unit: 'sat', mint: MINT, expires: now() + 600 }, fakeSk, pinTags(fakeUrl, await fakeGateway.pins())));
 
+  const videos: RetainedVideo[] = [{ manifest: m, manifestSha256: pub.manifestSha256, sources: [mirror.url] }];
   // The tests go through the relay, as viewers' requests do. (The fake has a gateway too: any server can.)
   const ohRelay = await startOhttpRelay({});
   t.after(() => ohRelay.close());
@@ -167,11 +168,11 @@ test('retainers, end to end: seeders found, tested, paid ahead, endorsed, counte
   await wallet.topUp(200);
   agent = await startRetainerAgent({
     nostrSk: creator.nostrSk, ticketSk: creator.lockSk, dbFile: join(root, 'retainers.db'), relays: pool, wallet, checkMs: 0, testVia: oh, log: (x) => t.diagnostic(x),
-    videos: async () => [{ manifest: m, manifestSha256: pub.manifestSha256, sources: [mirror.url] }],
+    videos: async () => videos,
     policy: { budgetPerDay: 150, maxSeeders: 2, firstSegments: 4, maxSegments: 16, minTests: 2, testEverySec: 0.001, minDelivered: 3, recordEverySec: 0 },
   });
   const list = async () => (await pool.query([{ kinds: [KIND.retainers], authors: [agent!.pubkey], '#d': [m.contentId] }])).events.map((e) => parseRetainerList(e))[0];
-  const history = async () => readHistory((await pool.query([{ kinds: [KIND.deliveryRecord], authors: [agent!.pubkey] }])).events, agent!.pubkey, pub.manifestSha256);
+  const history = async () => readHistory((await pool.query([{ kinds: [KIND.deliveryRecord], authors: [agent!.pubkey], '#x': [pub.manifestSha256] }])).events, agent!.pubkey, pub.manifestSha256);
 
   // 1 and 2: found, tested, paid ahead.
   for (let i = 0; i < 8 && ((await list())?.retained.length ?? 0) < 2; i++) await agent.tick();
@@ -247,6 +248,26 @@ test('retainers, end to end: seeders found, tested, paid ahead, endorsed, counte
   }
   assert.equal(h.sellers.get(pubkeyOf(fakeSk))?.passed ?? 0, 0);
   assert.ok(agent.spentToday() <= 150);
+
+  // A new video that no seeder offers: those that delivered on the first one are asked to hold it, before anyone watches.
+  const second = await publishVideo(creator, { generate: { source: 'testsrc=size=160x90:rate=10', seconds: 8 }, title: 'Brand new', summary: '', hashtags: ['test'], pricePerSegment: 1, mint: MINT, blossoms: [mirror.url], relays: pool, root });
+  const old = await publishVideo(creator, { generate: { source: 'testsrc=size=160x90:rate=10', seconds: 8, tone: 300 }, title: 'Old and quiet', summary: '', hashtags: ['test'], pricePerSegment: 1, mint: MINT, blossoms: [mirror.url], relays: pool, root });
+  const open = async (sha: string) => (verifyManifest((await (await fetch(`${mirror.url}/${sha}.json`)).json()) as SignedManifest) as { manifest: typeof m }).manifest;
+  const m2 = await open(second.manifestSha256);
+  const m3 = { ...(await open(old.manifestSha256)), createdAt: new Date(Date.now() - 30 * 86_400_000).toISOString() };
+  videos.push({ manifest: m2, manifestSha256: second.manifestSha256, sources: [mirror.url] }, { manifest: m3, manifestSha256: old.manifestSha256, sources: [mirror.url] });
+  const offered = async () => (await pool.query([{ kinds: [KIND.seedOffer], '#d': [second.manifestSha256] }])).events.length;
+  assert.equal(await offered(), 0, 'control: nobody offers it');
+  await agent.tick();
+  const l2 = (await pool.query([{ kinds: [KIND.retainers], authors: [agent.pubkey], '#d': [m2.contentId] }])).events.map((e) => parseRetainerList(e))[0]!;
+  const workers = [...(await history()).sellers].filter(([, x]) => x.delivered >= 3).map(([k]) => k);
+  assert.ok(workers.length >= 1);
+  assert.deepEqual(l2.retained.map((r) => r.seller).sort(), workers.sort(), 'those with enough deliveries, and only those');
+  for (const end = Date.now() + 15_000; !(await offered()) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 200));
+  assert.ok(await offered(), 'and it fetched the video and offers it');
+  const fresh = ownTicket(ticketSecret(creator.lockSk, m2.contentId));
+  assert.equal((await fetch(`${l2.retained[0]!.url}/${m2.segments[0]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(fresh) } })).status, 200);
+  assert.equal(Object.keys(agent.state(m3.contentId)!.sellers).length, 0, 'an old video gets none this way');
 
   // 5: one goes away: off the list by itself.
   const gone = seeders.find((x) => x.url === l.retained[0]!.url)!;

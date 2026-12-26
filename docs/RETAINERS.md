@@ -15,6 +15,12 @@ The creator sets a policy and a budget. An agent does the rest, for each video, 
 5. **Count** what they deliver, by the tickets viewers gave them.
 6. **Buy more** when it is used up, twice as much each time viewers used it; or **drop** one that fails its tests, at once and whatever is left of its capacity.
 
+### Brand-new videos
+
+Seeders come with demand, so a new video has none. For videos published in the last `newVideoDays`, the agent asks seeders that have proved themselves: those that delivered `minDelivered` segments of this creator's other videos and pass its tests there, then those that trusted creators retain. They are paid the first purchase and fetch the video at once. From then on they are judged by what they do with it. One that is failing on any of the creator's videos is asked for none.
+
+Capacity that no viewer used is not bought again when it runs out, so a quiet video costs one purchase for each seeder at most.
+
 ### The policy (`retainers.json` in the creator's folder, read before every round)
 
 | | Default | |
@@ -25,6 +31,7 @@ The creator sets a policy and a budget. An agent does the rest, for each video, 
 | `testEverySec` | 3600 | mean time between tests of a seeder |
 | `minTests`, `minPass`, `maxMs` | 3, 0.9, 8000 | tests before a first retainer; share of the last 20 passed; median time |
 | `minDelivered` | 10 | segments delivered to viewers before it gets more than the first purchase |
+| `newVideoDays` | 7 | how long a video counts as new (0: only seeders that offer a video are paid) |
 | `trust`, `minEndorsements` | none, 0 | other creators whose retainers count here, and how many must retain a seeder first |
 
 Retainers of trusted creators shorten the tests and improve a seeder's place. Creators nobody here chose to trust count for nothing: anyone can make keys and "retain" their own seeders.
@@ -63,7 +70,7 @@ So a record is good evidence for the creator itself, and for others as far as th
 - **A ticket shows that a paying viewer chose a seeder, not that the bytes came.** One that takes tickets and sends nothing is dropped by each viewer after one or two, and by the creator's tests.
 - **A seeder copies a video it was paid ahead for from free sources only.** It never buys it from other seeders: whoever sent the order could be the one selling.
 - **What was paid ahead is lost** if a seeder disappears: at most one purchase, which starts small and grows only with use.
-- **Only seeders that already offer a video are found.** They come with demand, so a new video has none yet.
+- **A creator's first video** has no proven seeders to ask, unless it trusts other creators.
 - **A seeder and a creator that work together** see when a ticket was issued and when one was used, and could guess from the times which belong together when few people watch. The same is true of buying a key and a segment.
 - **Which seeders a creator pays, and how much, is public.** Its policy and total sales are not.
 - **Checking a ticket costs a seeder 11 ms,** so false ones can load it. They count against its capacity per second.
