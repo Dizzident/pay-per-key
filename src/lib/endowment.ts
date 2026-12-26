@@ -55,14 +55,17 @@ import {
 } from '@cashu/cashu-ts';
 import * as nip44 from 'nostr-tools/nip44';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
+import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, hexToBytes } from './iso.ts';
 import { checkedProof, expectSignatures } from './spilman/channel.ts';
 import { restoreOwnOutputs } from './spilman/settle.ts';
 
 /** The fixed terms of one endowment, published by the creator and given to every host and auditor. */
 export interface EndowmentTerms {
-  /** Names the endowment (e.g. the video's manifest hash and a nonce). */
+  /** Names the endowment: the hash of everything below (`termsId`), so nobody can put other terms, or another creator's key, under it. */
   id: string;
+  /** A key made for this endowment alone (x-only hex): it signs the record auditors go by. */
+  creator: string;
   mint: string;
   unit: string;
   /** Auditors' secp256k1 keys (compressed hex): the main path of every lock. */
@@ -97,13 +100,18 @@ export interface SlotSpec {
 
 const KEY = /^0[23][0-9a-f]{64}$/;
 
+export const termsId = (t: Omit<EndowmentTerms, 'id'>): string =>
+  bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(['ppk-endowment-v1', t.creator, t.mint, t.unit, t.auditors, t.threshold, t.start, t.periodSec, t.periods, t.graceSec]))));
+
 export function checkTerms(t: EndowmentTerms): string | undefined {
   if (!t.id || typeof t.id !== 'string') return 'missing id';
+  if (!/^[0-9a-f]{64}$/.test(t.creator)) return 'bad creator key';
   if (!t.auditors.length || t.auditors.some((a) => !KEY.test(a))) return 'bad auditor key';
   if (new Set(t.auditors.map((a) => a.slice(2))).size !== t.auditors.length) return 'an auditor is listed twice';
   if (!Number.isInteger(t.threshold) || t.threshold < 1 || t.threshold > t.auditors.length) return 'bad threshold';
   if (!Number.isInteger(t.periods) || t.periods < 1) return 'bad period count';
   if (!(t.periodSec > 0 && t.graceSec >= 0 && t.start > 0)) return 'bad times';
+  if (t.id !== termsId(t)) return 'the id does not match the terms';
   return undefined;
 }
 

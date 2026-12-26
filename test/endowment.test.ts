@@ -18,7 +18,7 @@ import {
   proposeRedirect,
   redirectedProofs,
   signDigest,
-  slotLocktime,
+  slotLocktime, termsId,
   slotState,
   spendWith,
   submitRedirect,
@@ -61,7 +61,8 @@ test('endowment cost against the calculator: fixed amounts, no interest, a fee p
 
 test('endowment: refuses to lock past the keyset’s final expiry', async () => {
   const fake = { mint: { mintUrl: 'http://m' }, getKeyset: () => ({ id: '00', unit: 'sat', fee: 0, keys: {}, expiry: nowSec() + 60 }) } as unknown as Wallet;
-  const t: EndowmentTerms = { id: 'x', mint: 'http://m', unit: 'sat', auditors: [newSecpKey().pk], threshold: 1, start: nowSec(), periodSec: 3600, periods: 2, graceSec: 60 };
+  const t: EndowmentTerms = { id: '', creator: newSecpKey().pk.slice(2), mint: 'http://m', unit: 'sat', auditors: [newSecpKey().pk], threshold: 1, start: nowSec(), periodSec: 3600, periods: 2, graceSec: 60 };
+  t.id = termsId(t);
   await assert.rejects(fundEndowment({ sendToOutputs: async () => [] }, fake, t, [{ period: 1, payee: newSecpKey().pk, role: 'host', amount: 4 }]), /expires/);
 });
 
@@ -75,9 +76,10 @@ async function setup(o: { periods: number; periodSec: number; graceSec: number; 
   const host = newSecpKey();
   const spare = newSecpKey();
   const t: EndowmentTerms = {
-    id: bytesToHex(randomBytes(16)), mint: MINT, unit: 'sat', auditors: auditors.map((a) => a.pk), threshold: 2,
+    id: '', creator: newSecpKey().pk.slice(2), mint: MINT, unit: 'sat', auditors: auditors.map((a) => a.pk), threshold: 2,
     start: nowSec(), periodSec: o.periodSec, periods: o.periods, graceSec: o.graceSec,
   };
+  t.id = termsId(t);
   const fee = wallet.getKeyset().fee;
   const amount = grossFor(o.net ?? 5, fee, 2);
   const specs = Array.from({ length: o.periods }, (_, period) => ({ period, payee: host.pk, role: 'host' as const, piece: 0, amount }));

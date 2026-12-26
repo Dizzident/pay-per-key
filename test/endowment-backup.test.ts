@@ -104,6 +104,7 @@ test('endowed backup: hosts paid with the creator gone; auditors catch a cheat a
   const now = auditors[0]!.endowments[0]!.placements.find((p) => p.piece === cheatPiece)!;
   const replacement = hosts.find((h) => h.url === now.url)!;
   assert.ok(spares.includes(replacement), 'the piece is on a spare host now');
+  await auditors[1]!.sync(); // (its own round begins with this)
   assert.equal(auditors[1]!.endowments[0]!.placements.find((p) => p.piece === cheatPiece)!.url, replacement.url, 'and auditor 1, which checked for itself, agrees');
   assert.equal(replacement.storage!.pieces()[0]!.sha256, agent.descriptor.pieces[cheatPiece]!.sha256, 'byte-identical piece');
 

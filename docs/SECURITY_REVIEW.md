@@ -172,7 +172,7 @@ The key server is the creator's online component. It is listed apart from the cr
   - An honest auditor signs only if the current host fails the auditor's **own** check and the new host passes it (src/tube/endowment.ts:243-250).
   - An honest auditor stops signing `marginSec` before the locktime (src/lib/endowment.ts:348).
 - **What it learns:** the endowment schedule, the hosts' URLs and keys, and the piece hashes.
-- **Observation:** `PUT /auditor/endowment` needs no authentication (src/tube/endowment.ts:480-490). `adopt()` checks the record's structure but not a signature by the creator (src/tube/endowment.ts:162-186). For an endowment id it already holds, it keeps the first record and merges later slots into it (:177-181). Hosts receive the terms before auditors do (src/tube/endowment.ts:597-605). Whether a host that knows the terms can plant a record with misleading placements first was not tested.
+- **Observation:** `PUT /auditor/endowment` needs no authentication (src/tube/endowment.ts:480-490). `adopt()` checks the record's structure but not a signature by the creator (src/tube/endowment.ts:162-186). For an endowment id it already holds, it keeps the first record and merges later slots into it (:177-181). Hosts receive the terms before auditors do (src/tube/endowment.ts:597-605). Whether a host that knows the terms can plant a record with misleading placements first was not tested. (Fixed 2026-12-25: the record is signed by a key the endowment's id commits to; `test/endowment-attacks.test.ts`.)
 
 ### 2.9 Watchtower
 

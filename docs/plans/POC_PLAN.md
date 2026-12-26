@@ -266,4 +266,5 @@ What payment amounts and coin denominations show the mint and the key server, in
 - ✅ Unique pieces (a key each), and a record on the relays only the creator can read.
 - ✅ Optional checkers for a creator who is away, with pay locked to each host.
 - ✅ Tests: ten attacks of `test/backup-attacks.test.ts` now fail; `test/checker.test.ts`, `test/unique-pieces.test.ts`.
-- **Left:** free junk uploads, the endowment auditors (`test/endowment-attacks.test.ts`), piece keys at release agents, rarer payments by default, pieces spread by network.
+- ✅ Endowment auditors: records signed by the creator, and a silent host loses its pay only after auditors have seen a long silence themselves.
+- **Left:** free junk uploads, piece keys at release agents, rarer payments by default, pieces spread by network.

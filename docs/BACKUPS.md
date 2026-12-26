@@ -246,10 +246,11 @@ operators is the defence, and it is not built (GAPS D11).
 
 ## Endowments: paying hosts after the creator is gone (D10)
 
-> **Experimental, and not safe for money yet.** The way auditors decide to
-> move a host's pay is too easily misled, and is to be repaired. A longer term
-> is also a longer bet on one mint and on the price of storage in sats: we
-> suggest a year at most.
+> **Experimental, and not for real money yet.** The auditors were repaired on
+> 2026-12-25: until then, one dishonest auditor or a planted record could take
+> hosts' pay. No outsider has reviewed this. Enough auditors acting together can
+> still take it all. A longer term is also a longer bet on one mint and on the
+> price of storage in sats: we suggest a year at most.
 
 Without an endowment, someone has to pay every period, after checking the
 proofs. An endowment pays for N periods at once, from standard Cashu parts
@@ -284,7 +285,10 @@ holds the money. Code is in `src/lib/endowment.ts` (the locks) and
    has disappeared.** It keeps the piece as long as it holds unclaimed
    payments.
 3. **Auditors check.** Each auditor gets the backup record and a copy of every
-   payment, sealed to it (NIP-44). It challenges every host twice a period
+   payment, sealed to it (NIP-44). The endowment's id is the hash of its terms,
+   which name a key the creator made for it alone. That key signs the record:
+   hosts, pieces and payments. An auditor takes nothing else, so nobody can hand
+   it a record of their own first. It challenges every host twice a period
    with the backup agent's own chunk check (`challengeHost`), and records the
    results in a `HostLedger`.
 4. **A quorum moves a failed host's payments before the locktime.** The lead
@@ -300,7 +304,11 @@ holds the money. Code is in `src/lib/endowment.ts` (the locks) and
    - every output's B_, recomputed from its secret, is the same lock to the
      new host, and the amounts add up;
    - the locktime is not near;
-   - the current host fails **its own** challenge;
+   - the current host fails **its own** challenge. A host that does not answer
+     has not failed yet: the auditor must have seen it silent for a quarter of a
+     period (three days at most), in three looks or more, with no long gap
+     between them. One answer starts this over. If the mint does not answer
+     either, the auditor takes itself to be offline;
    - the new host passes it and owns the key named.
 
    `SIG_ALL` binds the signatures to those exact outputs, so whoever collects
@@ -449,6 +457,10 @@ For the example (three copies, 299 sat a year, `endowmentCost` in
 
   If fewer than k auditors remain, nothing can move. Hosts are still paid,
   but failed pieces are repaired with nobody to pay the new host.
+- **A host away for longer than that** (a quarter of a period, three days at
+  most) can lose all its pay still to come, piece or no piece.
+- **Anyone can send an auditor an endowment of their own,** and so have it
+  look at addresses they choose. Limiting that is not built.
 - **The auditor set is fixed** in every lock. A vanished auditor cannot be
   replaced without a quorum re-locking every payment (possible, not built).
 - **One mint holds years of money** (P6):

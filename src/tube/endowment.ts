@@ -18,8 +18,10 @@
  * - challenges every host a few times per period, with the backup agent's own
  *   chunk check (backup.ts `challengeHost`), recording each result in a
  *   HostLedger;
+ * - takes only a record signed by the key the endowment's id commits to;
  * - signs a proposal to move a payment only after its own checks: the paid
- *   host fails *its* challenge, the new host passes it and owns the key named,
+ *   host fails *its* challenge (or has been silent through its own looks for
+ *   a quarter of a period, three days at most), the new host passes it and owns the key named,
  *   the outputs are what they claim, and there is time left before the
  *   locktime (`checkRedirect`);
  * - claims its own fee for each period after that period's locktime, like a
@@ -37,6 +39,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { schnorr } from '@noble/curves/secp256k1.js';
 import { OutputData, Wallet, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { rebuild } from '../lib/erasure.ts';
 import { HostLedger } from '../lib/market.ts';
@@ -66,6 +69,7 @@ import {
   slotState,
   slotToJSON,
   submitRedirect,
+  termsId,
   type EndowmentTerms,
   type RedirectProposal,
   type Slot,
@@ -81,6 +85,26 @@ export interface EndowmentRecord {
   placements: { piece: number; url: string; payee: string }[];
   /** Where to reach each auditor (same order as terms.auditors), for the lead to gather signatures. */
   auditorUrls?: string[];
+  /** Hash of every payment (`paymentsHash`), and `terms.creator`'s signature over all of the above. */
+  payments?: string;
+  sig?: string;
+}
+
+const paymentsHash = (slots: Slot[]) => sha256(new TextEncoder().encode(JSON.stringify(slots.map((s) => [s.period, s.role, s.piece ?? null, s.payee, s.proofs.map((p) => [p.id, p.amount.toNumber(), p.secret, p.C])]))));
+const recordDigest = ({ sig: _, ...r }: EndowmentRecord) => createHash('sha256').update(`ppk-endowment-record-v1${JSON.stringify(r)}`).digest();
+
+/** The record with its payments' hash, signed with the endowment's one-off key. */
+export function signRecord(record: EndowmentRecord, slots: Slot[], secretKey: Uint8Array): EndowmentRecord {
+  // (Through JSON first: what is signed is what auditors will read.)
+  const r = JSON.parse(JSON.stringify({ ...record, payments: paymentsHash(slots) })) as EndowmentRecord;
+  return { ...r, sig: Buffer.from(schnorr.sign(recordDigest(r), secretKey)).toString('hex') };
+}
+function signedByCreator(r: EndowmentRecord): boolean {
+  try {
+    return !!r.sig && schnorr.verify(Buffer.from(r.sig, 'hex'), recordDigest(r), Buffer.from(r.terms.creator, 'hex'));
+  } catch {
+    return false;
+  }
 }
 
 /** Anyone who can be asked to co-sign a redirect: an auditor here, or one over HTTP. */
@@ -95,6 +119,8 @@ interface Held {
   lastCheck: Record<number, number>;
   /** Checks in a row a piece's host could not be reached. */
   unreachable: Record<number, number>;
+  /** Pieces whose host is silent: since when, the last look (ms), and how many looks. */
+  silent?: Record<number, { since: number; last: number; looks: number }>;
   /** Moves this auditor agreed to, as "piece:from:to". */
   approved: string[];
   /** Proposals it signed, until their outcome is known. */
@@ -112,8 +138,6 @@ export interface AuditorOptions {
   checksPerPeriod?: number;
   /** Stop signing redirects this long before a locktime. Default: half the grace time, at least 1 s. */
   marginSec?: number;
-  /** Unreachable this many checks in a row: replaced. Default 2. */
-  unreachableLimit?: number;
   store?: Store;
   /** Where the auditor's own fees go once claimed. */
   deposit?: (proofs: Proof[]) => Promise<unknown>;
@@ -149,6 +173,16 @@ export class EndowmentAuditor implements Cosigner {
     return this.o.marginSec ?? Math.max(1, Math.floor(t.graceSec / 2));
   }
 
+  /** How long (ms) a host must be silent before its pay may be moved. An outage is not a loss. */
+  private silenceLimit(t: EndowmentTerms) {
+    return Math.min(3 * 86_400_000, t.periodSec * 250);
+  }
+  /** Silent for that long, by our own looks: at least three, none far apart (between two looks a host may have been back). */
+  private silentLongEnough(h: Held, piece: number) {
+    const s = h.silent?.[piece];
+    return !!s && s.looks >= 3 && s.last - s.since >= this.silenceLimit(h.record.terms);
+  }
+
   /** The endowments held, with each piece's current host. */
   get endowments() {
     return [...this.held.values()].map((h) => ({ id: h.record.terms.id, placements: h.record.placements.map((p) => ({ ...p })), slots: h.slots.length }));
@@ -164,6 +198,8 @@ export class EndowmentAuditor implements Cosigner {
     const t = record.terms;
     const why = checkTerms(t);
     if (why) return why;
+    if (!signedByCreator(record)) return 'the record is not signed by the creator of this endowment';
+    if (record.payments !== paymentsHash(slots)) return 'these are not the payments the creator signed for';
     if (!t.auditors.includes(this.pubkey)) return 'these terms do not name this auditor';
     if (t.mint !== this.o.wallet.mint.mintUrl) return 'another mint';
     if (record.placements.length !== record.descriptor.n) return 'a placement for every piece is needed';
@@ -196,22 +232,43 @@ export class EndowmentAuditor implements Cosigner {
       if (nowSec() > slotLocktime(t, t.periods - 1)) continue; // over
       const every = (t.periodSec * 1000) / (this.o.checksPerPeriod ?? 2);
       const d = h.record.descriptor;
-      await Promise.all(
+      h.silent ??= {};
+      const limit = this.silenceLimit(t);
+      const looks = await Promise.all(
         h.record.placements.map(async (pl) => {
-          if (!force && Date.now() - (h.lastCheck[pl.piece] ?? 0) < every) return;
+          // A silent host is looked at more often, so that its return is not missed.
+          if (!force && Date.now() - (h.lastCheck[pl.piece] ?? 0) < (h.silent![pl.piece] ? Math.min(every, limit / 8) : every)) return undefined;
           h.lastCheck[pl.piece] = Date.now();
-          const r = await challengeHost(pl.url, d.pieces[pl.piece]!, d.chunkSize, this.o.samples ?? 16);
+          return { pl, r: await challengeHost(pl.url, d.pieces[pl.piece]!, d.chunkSize, this.o.samples ?? 16) };
+        }),
+      );
+      const done = looks.filter((x) => !!x);
+      // Nobody answers, the mint included: we are offline, and no host is to blame.
+      if (done.length && done.every((x) => x.r === 'unreachable') && !(await this.mintAnswers())) {
+        this.log('no host answers, nor the mint: this auditor seems to be offline');
+        h.silent = {};
+        continue;
+      }
+      for (const { pl, r } of done) {
+          const now = Date.now();
+          const was = h.silent[pl.piece];
+          if (r === 'ok') h.approved = h.approved.filter((m) => !m.startsWith(`${pl.piece}:${pl.payee}:`)); // it is back: a move must be argued anew
+          if (r !== 'unreachable') delete h.silent[pl.piece];
+          else h.silent[pl.piece] = was && now - was.last <= limit / 2 ? { since: was.since, last: now, looks: was.looks + 1 } : { since: now, last: now, looks: 1 };
           this.o.ledger?.record(pl.payee, r === 'ok');
           h.unreachable[pl.piece] = r === 'unreachable' ? (h.unreachable[pl.piece] ?? 0) + 1 : 0;
           if (r !== 'ok') {
             this.log(`piece ${pl.piece} on ${pl.url}: ${HOST_CHECK_WHY[r]}`);
             out.push({ id: t.id, piece: pl.piece, url: pl.url, result: r, inARow: h.unreachable[pl.piece] || 1 });
           }
-        }),
-      );
+      }
     }
     await this.save();
     return out;
+  }
+
+  private async mintAnswers() {
+    return fetch(`${this.o.wallet.mint.mintUrl}/v1/info`, { signal: AbortSignal.timeout(10_000) }).then((r) => r.ok, () => false);
   }
 
   /** Our own check of a host, retried once if it could not be reached (a blip should not cost a host its pay). */
@@ -238,19 +295,19 @@ export class EndowmentAuditor implements Cosigner {
     if (p.piece === undefined) return { refused: 'only a host’s payments are moved' };
     const move = `${p.piece}:${p.from}:${p.to}`;
     if (!h.approved.includes(move)) {
+      await this.sync(); // an earlier move of this piece may have gone through
       const cur = h.record.placements.find((x) => x.piece === p.piece);
       if (!cur || cur.payee !== p.from) return { refused: 'that is not the host paid for this piece' };
       const old = await this.ownCheck(cur.url, h, p.piece);
       this.o.ledger?.record(cur.payee, old === 'ok');
       if (old === 'ok') return { refused: 'the host passed my own check' };
+      if (old === 'unreachable' && !this.silentLongEnough(h, p.piece)) return { refused: 'the host has not been silent for long enough' };
       if (!p.toUrl) return { refused: 'no new host named' };
       if (h.record.placements.some((x) => x.url === p.toUrl)) return { refused: 'the new host already holds a piece of this video' };
       const info = (await fetch(`${p.toUrl}/storage/info`).then((r) => r.json(), () => undefined)) as { endowKey?: string } | undefined;
       if (info?.endowKey !== p.to) return { refused: 'the new host does not own the key named' };
       if ((await this.ownCheck(p.toUrl, h, p.piece)) !== 'ok') return { refused: 'the new host does not hold the piece' };
-      h.approved.push(move);
-      cur.url = p.toUrl;
-      cur.payee = p.to;
+      h.approved.push(move); // (the placement changes once the mint has moved a payment: others may refuse)
       this.log(`agreed: piece ${p.piece} moves to ${p.toUrl} (${HOST_CHECK_WHY[old]})`);
     }
     h.signed.push(p);
@@ -270,7 +327,15 @@ export class EndowmentAuditor implements Cosigner {
         const first = proposalInputs(p)[0]!.secret;
         const i = h.slots.findIndex((s) => slotFromJSON(s).proofs[0]!.secret === first);
         const got = i >= 0 ? await redirectedProofs(this.o.wallet, p).catch(() => undefined) : undefined;
-        if (got) h.slots[i] = slotToJSON({ ...slotFromJSON(h.slots[i]!), payee: p.to, proofs: got });
+        if (got) {
+          h.slots[i] = slotToJSON({ ...slotFromJSON(h.slots[i]!), payee: p.to, proofs: got });
+          const cur = h.record.placements.find((x) => x.piece === p.piece);
+          if (cur && cur.payee === p.from && p.toUrl) {
+            cur.url = p.toUrl;
+            cur.payee = p.to;
+            delete h.silent?.[cur.piece];
+          }
+        }
         if (got || i < 0 || nowSec() > slotLocktime(t, p.period)) h.signed = h.signed.filter((x) => x !== p);
       }
       h.slots = h.slots.filter((s) => s.payee === this.pubkey || nowSec() <= slotLocktime(t, s.period) + t.periodSec);
@@ -371,6 +436,9 @@ export class EndowmentAuditor implements Cosigner {
         moved.push({ period: s.period, proofs: serializeProofs(proofs) });
         const i = h.slots.findIndex((x) => slotFromJSON(x).proofs[0]!.secret === s.proofs[0]!.secret);
         if (i >= 0) h.slots[i] = slotToJSON({ ...s, payee: info.endowKey, proofs });
+        cur.url = url;
+        cur.payee = info.endowKey;
+        delete h.silent?.[piece];
       }
       await this.sync();
       if (due.length && !moved.length) return undefined;
@@ -379,7 +447,7 @@ export class EndowmentAuditor implements Cosigner {
         if (!r?.ok) this.log(`${url} did not take the moved payments (${r?.status} ${await r?.text()}); it can still fetch them from the mint`);
       }
       if (cur.payee === from) {
-        // Nothing was left to move (or no review ran): record the new host ourselves.
+        // Nothing was left to move: record the new host ourselves.
         cur.url = url;
         cur.payee = info.endowKey;
       }
@@ -394,8 +462,7 @@ export class EndowmentAuditor implements Cosigner {
 
   /**
    * One round: sync with the mint, claim our fees, check every host; as the
-   * lead, replace hosts that failed (or were unreachable `unreachableLimit`
-   * times in a row).
+   * lead, replace hosts that failed (or were silent for long enough).
    */
   async tick(o: { lead?: boolean; peers?: (r: EndowmentRecord) => Cosigner[]; candidates?: () => Promise<string[]> } = {}) {
     await this.sync();
@@ -403,8 +470,8 @@ export class EndowmentAuditor implements Cosigner {
     const failed = await this.check();
     if (!o.lead) return failed;
     for (const f of failed) {
-      if (f.result === 'unreachable' && f.inARow < (this.o.unreachableLimit ?? 2)) continue;
       const h = this.held.get(f.id)!;
+      if (f.result === 'unreachable' && !this.silentLongEnough(h, f.piece)) continue;
       const peers = o.peers?.(h.record) ?? httpPeers(h.record, this.pubkey);
       await this.replace(f.id, f.piece, (await o.candidates?.()) ?? [], peers, HOST_CHECK_WHY[f.result as Exclude<HostCheck, 'ok'>]).catch((e: Error) => this.log(`repair of piece ${f.piece} failed: ${e.message}`));
     }
@@ -556,7 +623,7 @@ export interface EndowOptions {
 }
 
 /** The terms and every payment an endowment would lock, with each host's endowment key (asked of the host). */
-export async function planEndowment(o: Omit<EndowOptions, 'funder'>): Promise<{ terms: EndowmentTerms; specs: SlotSpec[]; record: EndowmentRecord; budget: EndowmentBudget }> {
+export async function planEndowment(o: Omit<EndowOptions, 'funder'>): Promise<{ terms: EndowmentTerms; specs: SlotSpec[]; record: EndowmentRecord; budget: EndowmentBudget; secretKey: Uint8Array }> {
   if (o.descriptor.unique) throw new Error('auditors could not rebuild this backup’s pieces (each is encrypted under a key of its own): back it up with plain pieces to endow it');
   const fee = o.wallet.getKeyset().fee;
   const infos = await Promise.all(
@@ -566,10 +633,12 @@ export async function planEndowment(o: Omit<EndowOptions, 'funder'>): Promise<{ 
       return { ...p, payee: info.endowKey };
     }),
   );
+  const { secretKey, publicKey } = schnorr.keygen();
   const terms: EndowmentTerms = {
-    id: `${o.descriptor.manifestSha256.slice(0, 16)}-${Date.now().toString(36)}`, mint: o.wallet.mint.mintUrl, unit: o.wallet.unit,
+    id: '', creator: Buffer.from(publicKey).toString('hex'), mint: o.wallet.mint.mintUrl, unit: o.wallet.unit,
     auditors: o.auditors.map((a) => a.pubkey), threshold: o.threshold, start: o.start ?? nowSec(), periodSec: o.periodSec, periods: o.periods, graceSec: o.graceSec,
   };
+  terms.id = termsId(terms);
   const swaps = o.movable === false ? 1 : 2;
   const specs: SlotSpec[] = [];
   for (let period = 0; period < o.periods; period++) {
@@ -582,7 +651,7 @@ export async function planEndowment(o: Omit<EndowOptions, 'funder'>): Promise<{ 
     placements: infos.map((p) => ({ piece: p.index, url: p.host, payee: p.payee })),
     ...(o.auditors.every((a) => a.url) && { auditorUrls: o.auditors.map((a) => a.url!) }),
   };
-  return { terms, specs, record, budget: budget(specs, fee) };
+  return { terms, specs, record, budget: budget(specs, fee), secretKey };
 }
 
 /**
@@ -592,8 +661,9 @@ export async function planEndowment(o: Omit<EndowOptions, 'funder'>): Promise<{ 
  * every slot, the record, what was locked, and any refusals.
  */
 export async function endowBackup(o: EndowOptions, plan?: Awaited<ReturnType<typeof planEndowment>>): Promise<{ terms: EndowmentTerms; slots: Slot[]; record: EndowmentRecord; budget: EndowmentBudget; refused: string[] }> {
-  const { terms, specs, record, budget: b } = plan ?? (await planEndowment(o));
+  const { terms, specs, record: unsigned, budget: b, secretKey } = plan ?? (await planEndowment(o));
   const slots = await fundEndowment(o.funder, o.wallet, terms, specs);
+  const record = signRecord(unsigned, slots, secretKey);
   const refused: string[] = [];
   for (const pl of record.placements) {
     const mine = slots.filter((s) => s.role === 'host' && s.piece === pl.piece);
