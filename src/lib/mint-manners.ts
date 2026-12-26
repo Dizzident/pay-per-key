@@ -16,11 +16,13 @@ const originOf = (url: string) => new URL(url).origin;
 // Every answer to any wallet in this program: they share its address.
 setGlobalRequestOptions({
   onResponseMeta: (m) => {
-    if (m.status !== 429) return;
-    const rest = Math.max(REST_MS, Math.min(m.retryAfterMs ?? 0, 3_600_000));
-    until.set(originOf(m.endpoint), Date.now() + rest);
+    if (m.status === 429) limitedBy(m.endpoint, m.retryAfterMs);
   },
 });
+/** This mint said "too many requests" (to a request not made by one of our wallets, which are seen above). */
+export function limitedBy(mintUrl: string, retryAfterMs = 0): void {
+  until.set(originOf(mintUrl), Date.now() + Math.max(REST_MS, Math.min(retryAfterMs, 3_600_000)));
+}
 /** How long this mint is to be left alone still (0: not). */
 export const restMs = (mintUrl: string): number => Math.min(3_600_000, Math.max(0, (until.get(originOf(mintUrl)) ?? 0) - Date.now()));
 /** Nothing was sent: the mint is being left alone. */

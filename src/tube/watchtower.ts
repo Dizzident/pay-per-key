@@ -28,10 +28,11 @@ import { join } from 'node:path';
 import { schnorr } from '@noble/curves/secp256k1.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
-import { Wallet, getTokenMetadata } from '@cashu/cashu-ts';
+import { MintOperationError, getTokenMetadata } from '@cashu/cashu-ts';
 import { StateDb } from '../lib/state-db.ts';
 import { InFlight, endConnections } from '../lib/in-flight.ts';
-import { onceMintAnswers } from '../lib/keysets.ts';
+import { aboutPayment, limitedBy, restMs } from '../lib/mint-manners.ts';
+import { MintPurse } from '../lib/mint-purse.ts';
 
 /**
  * A mint swap request, as POSTed to /v1/swap. The close of a rerandomized
@@ -63,7 +64,9 @@ export function signTowerUpload(accountSk: string, channelId: string, u: Omit<To
 }
 export const towerAccount = (accountSk: string) => bytesToHex(schnorr.getPublicKey(hexToBytes(accountSk)));
 
-type Record_ = TowerUpload & { status: 'waiting' | 'submitted' | 'closed-by-owner' | 'failed'; detail?: string; at?: number };
+type Record_ = TowerUpload & { status: 'waiting' | 'submitted' | 'closed-by-owner' | 'failed'; detail?: string; at?: number; tries?: number; next?: number };
+/** A close that the mint has not decided is handed in again for so long after its time (the payer may not have asked for its money back). */
+const KEEP_TRYING_SEC = 7 * 86_400;
 
 export interface WatchtowerOptions {
   name: string;
@@ -80,6 +83,17 @@ export interface WatchtowerOptions {
 
 const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-Cashu, Content-Type' };
 
+/** Does this answer to a swap decide it? Only the mint's own codes do (`aboutPayment`). */
+function final(status: number, text: string): boolean {
+  if (status !== 400) return false;
+  try {
+    const x = JSON.parse(text) as { code?: unknown; detail?: unknown };
+    return typeof x.code === 'number' && aboutPayment(new MintOperationError(x.code, String(x.detail)));
+  } catch {
+    return false;
+  }
+}
+
 export async function startWatchtower(o: WatchtowerOptions) {
   const unit = o.unit ?? 'sat';
   const log = o.log ?? (() => {});
@@ -89,11 +103,11 @@ export async function startWatchtower(o: WatchtowerOptions) {
   /** Requests and submissions in flight: close() waits for them before the db closes (lib/in-flight.ts). */
   const work = new InFlight(log);
   const watched = db.table<Record_>('watched');
-  const wallet = new Wallet(o.mintUrl, { unit });
-  await onceMintAnswers(() => wallet.loadMint(), log);
   const stats = { watching: 0, submitted: 0, closedByOwner: 0, failed: 0, earned: 0 };
   const count = () => (stats.watching = watched.all().filter(([, r]) => r.status === 'waiting').length);
   count();
+  /** The fees it earned. */
+  const purse = await MintPurse.open(db.scoped('fees:'), o.mintUrl, { unit, primary: true, hooks: { log, stats: { mintRedemptions: 0, earned: 0, mintMoves: 0, moveFees: 0 } } });
 
   async function submit(key: string, r: Record_) {
     try {
@@ -103,10 +117,18 @@ export async function startWatchtower(o: WatchtowerOptions) {
         Object.assign(r, { status: 'submitted', at: Date.now(), detail: 'the mint accepted the close' });
         stats.submitted++;
         log(`closed channel ${key.split('/')[1]!.slice(0, 12)}… at balance ${r.balance} for its owner (before its expiry)`);
+      } else if (res.status === 429) {
+        limitedBy(o.mintUrl, Number(res.headers.get('retry-after') ?? 0) * 1000 || 0);
+        r.detail = 'the mint limits how often it is asked'; // stays waiting, as the others do
       } else if (/already spent|11001|spent/i.test(text)) {
         // The owner (or a payer's refund) got there first: nothing to do.
         Object.assign(r, { status: 'closed-by-owner', at: Date.now(), detail: text.slice(0, 200) });
         stats.closedByOwner++;
+      } else if (!final(res.status, text) && Date.now() / 1000 < r.closeBy + KEEP_TRYING_SEC) {
+        // A fault of the mint's, or of something in front of it, says nothing of this close.
+        const tries = (r.tries ?? 0) + 1;
+        Object.assign(r, { tries, next: Date.now() + Math.min(300_000, 1000 * 2 ** Math.min(tries, 9)), detail: `${res.status} ${text.slice(0, 200)}` });
+        log(`error: the mint did not take the close for ${key} (${r.detail}): handed in again`);
       } else {
         Object.assign(r, { status: 'failed', at: Date.now(), detail: `${res.status} ${text.slice(0, 200)}` });
         stats.failed++;
@@ -121,7 +143,10 @@ export async function startWatchtower(o: WatchtowerOptions) {
 
   const tick = async () => {
     const now = Math.floor(Date.now() / 1000);
-    for (const [key, r] of watched.all()) if (r.status === 'waiting' && r.closeBy <= now) await submit(key, r);
+    // What must be closed soonest comes first. (Not asked at all while it limits us: that would keep its limit up.)
+    const due = watched.all().filter(([, r]) => r.status === 'waiting' && r.closeBy <= now && (r.next ?? 0) <= Date.now()).sort((a, b) => a[1].closeBy - b[1].closeBy);
+    for (const [key, r] of due) if (!restMs(o.mintUrl)) await submit(key, r);
+    if (!due.length) await purse.recoverLost();
   };
   const timer = setInterval(work.job('submitting closes', tick), o.checkMs ?? 5000);
   timer.unref();
@@ -165,11 +190,13 @@ export async function startWatchtower(o: WatchtowerOptions) {
       } else if (o.fee > 0) {
         const token = req.headers['x-cashu'];
         if (typeof token !== 'string') return send(402, { error: `watching a channel costs ${o.fee} ${unit}`, fee: o.fee, unit, mint: o.mintUrl });
+        // Closes that are due have the mint to themselves: anyone can send fees that are none, and use up what it allows us.
+        const now = Math.floor(Date.now() / 1000);
+        if (restMs(o.mintUrl) || watched.all().some(([, r]) => r.status === 'waiting' && r.closeBy <= now)) return send(503, { error: 'the mint is busy: send it again in a minute' });
         try {
           const meta = getTokenMetadata(token);
           if (meta.mint.replace(/\/$/, '') !== o.mintUrl.replace(/\/$/, '') || meta.unit !== unit) return send(400, { error: 'token from another mint or unit' });
-          const got = await wallet.receive(token);
-          const amount = got.reduce((t, p) => t + p.amount.toNumber(), 0);
+          const amount = await purse.redeem(token);
           if (amount < o.fee) return send(400, { error: `the fee is ${o.fee} ${unit}` });
           stats.earned += amount;
         } catch (e) {
@@ -190,6 +217,8 @@ export async function startWatchtower(o: WatchtowerOptions) {
   return {
     url,
     stats,
+    /** The fees it holds. */
+    purse: () => purse.balance,
     tick: () => work.track(tick()),
     /** Take nothing new, wait for what is in flight (an upload being stored, a close being submitted), then close the db. */
     close: async () => {
@@ -197,6 +226,7 @@ export async function startWatchtower(o: WatchtowerOptions) {
       clearInterval(timer);
       const listening = new Promise<void>((r) => server.close(() => r()));
       await work.drain();
+      await purse.idle();
       db.close();
       await endConnections(server, listening);
     },

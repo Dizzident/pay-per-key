@@ -1,3 +1,4 @@
+import { mayAskMint, restMs } from './mint-manners.ts';
 import { newKeysets } from './keysets.ts';
 import { jsonAtMost, said } from './read-limit.ts';
 import type { IncomingMessage } from 'node:http';
@@ -456,6 +457,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       if (final?.channel_id === id && final.balance === 0 && u.consumed === 0 && rcv.checkCooperative(final)) {
         // Never used: co-sign the all-to-the-payer commitment, so its money is
         // not stuck until expiry. Costs us one mint call and nothing else.
+        mayAskMint(o.mintUrl, byPayer);
         unused = await execute(id, final);
         // (Unless a give-away came while its pre-check ran, and was carried out instead: ours, collected below. Round 5.)
         if (!unused.proofs.length) {
@@ -474,6 +476,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
         return u.closed;
       }
     }
+    if (!unused) mayAskMint(o.mintUrl, byPayer);
     o.stats.mintRedemptions++;
     let out: Awaited<ReturnType<typeof execute>>;
     try {
@@ -553,7 +556,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
         const unspent = proofs.filter((_, i) => st[i]?.state !== 'SPENT');
         if (st.length !== proofs.length || unspent.length) {
           // Never sooner than a minute (a mint that is down is not asked in a loop).
-          u.pending = { proofs: unspent.length && st.length === proofs.length ? unspent : proofs, due: Date.now() + Math.max(60_000, sweepDelay(proofs)) };
+          u.pending = { proofs: unspent.length && st.length === proofs.length ? unspent : proofs, due: Date.now() + Math.max(restMs(o.mintUrl) + 1000, 60_000, sweepDelay(proofs)) };
           persist(id);
           scheduleSweep(id);
           o.log(`error: sweeping channel ${id.slice(0, 8)}: ${(e as Error).message}; tried again in about ${Math.round((u.pending.due - Date.now()) / 60_000)} min`);
@@ -587,7 +590,12 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
 
   async function closeExpiring() {
     const now = Math.floor(Date.now() / 1000);
-    const due = unclosed().filter((rec) => rec.params.expiry_timestamp - now <= closeMargin);
+    // While the mint limits how often it is asked, it is not: each try would keep the limit up, until all have expired.
+    if (restMs(o.mintUrl)) return;
+    // The soonest first; and where many expire together, some sooner, ten a minute: a mint may allow no more than 20.
+    const due = unclosed()
+      .sort((a, b) => a.params.expiry_timestamp - b.params.expiry_timestamp)
+      .filter((rec, i) => rec.params.expiry_timestamp - now <= closeMargin + Math.max(0, i - 20) * 6);
     // The pre-close checks of all due channels in one go (instead of one mint request per close).
     const checked = new Set<string>();
     const toCheck = due.filter((r) => r.status === 'open' && r.signature && !isRerandomized(r)).map((r) => r.channel_id);
@@ -603,6 +611,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     }
     for (const rec of due) {
       if (rec.status === 'blocked') continue;
+      if (restMs(o.mintUrl)) return;
       await closeChannel(rec.channel_id, 'expiring', undefined, checked.has(rec.channel_id)).catch((e) => o.log(`error: closing ${rec.channel_id.slice(0, 8)}: ${(e as Error).message}`));
     }
     // A watchtower fee token kept on a channel goes back before the channel's row does; one the mint could not take
