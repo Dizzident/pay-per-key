@@ -79,7 +79,7 @@ describe('what a seeder says of its tickets', { skip: noMint, timeout: 180_000 }
     for (let round = 0; round < 6; round++) {
       // Viewers use all that is left at the honest one.
       for (let i = 0; i < 12; i++) {
-        const r = await fetch(`${h.url}/${c.video.manifest.segments[i % 6]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(c.ticketSk, h.pubkey), ticketPublic(c.ticketSk)) } });
+        const r = await fetch(`${h.url}/${c.video.manifest.segments[i % 6]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(c.ticketSk, { creator: c.creator, seller: h.pubkey }), ticketPublic(c.ticketSk), c.creator) } });
         void r.body?.cancel();
         if (r.status === 409) refused++;
       }
@@ -104,7 +104,7 @@ describe('what a seeder says of its tickets', { skip: noMint, timeout: 180_000 }
     await agent.tick();
     const s = () => agent.state(c.video.manifest.contentId)!.sellers[m.pubkey]!;
     assert.ok(s().retained, 'control: retained');
-    const one = ownTicket(c.ticketSk, m.pubkey);
+    const one = ownTicket(c.ticketSk, { creator: c.creator, seller: m.pubkey });
     real.push({ ...one, n: 1 });
     await agent.tick();
     assert.deepEqual([s().delivered, !!s().retained], [1, true], 'control: counted');
@@ -132,7 +132,7 @@ describe('the record of a creator', { skip: noMint, timeout: 180_000 }, () => {
     const history = async (by: string) => readHistory((await c.pool.query([{ kinds: [KIND.deliveryRecord], authors: [by] }])).events, by, c.video.manifestSha256);
     const first = await c.agent({ recordEverySec: 0, firstSegments: 10 }, { sources: [mirror.url], dbFile, wallet: w });
     for (let i = 0; i < 3; i++) await first.tick();
-    assert.equal((await fetch(`${h.url}/${c.video.manifest.segments[0]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(c.ticketSk, h.pubkey), ticketPublic(c.ticketSk)) } })).status, 200);
+    assert.equal((await fetch(`${h.url}/${c.video.manifest.segments[0]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(c.ticketSk, { creator: c.creator, seller: h.pubkey }), ticketPublic(c.ticketSk), c.creator) } })).status, 200);
     await first.tick();
     const old = await history(c.creator);
     const file = old.records.flatMap((r) => r.record.sellers.flatMap((x) => x.tickets ?? []))[0]!;

@@ -95,7 +95,7 @@ test('a retained seeder follows a live stream and serves it for tickets', { skip
   const s = new KeySession(m, `${mirror.url}/${l.manifestSha256}.json`, viewer, {
     live: true, budget: 50, mode: 'online', patienceMs: 6000, onEvent: (e) => events.push(e),
     sources: (i) => [`${free ? mirror.url : `http://127.0.0.1:${(busy.address() as AddressInfo).port}`}/${m.segments[i]!.cipherSha256}`],
-    retained: { ticketKey: l.ticketKey, sellers: l.retained },
+    retained: { creator: l.creator, ticketKey: l.ticketKey, sellers: l.retained },
   });
   let bought = 0;
   await until(async () => {
@@ -123,7 +123,7 @@ test('a retained seeder follows a live stream and serves it for tickets', { skip
 
   // The seeder stops following, serves the end of it a while longer, then lets it go.
   const last = m.segments.at(-1)!.cipherSha256;
-  const ask = () => fetch(`${seeder.url}/${last}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(ticketSecret(creator.lockSk, live!.streamId), seeder.pubkey), l.ticketKey) } }).then((r) => (r.arrayBuffer(), r.status));
+  const ask = () => fetch(`${seeder.url}/${last}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(ticketSecret(creator.lockSk, live!.streamId), { creator: l.creator, seller: seeder.pubkey }), l.ticketKey, l.creator) } }).then((r) => (r.arrayBuffer(), r.status));
   await new Promise((r) => setTimeout(r, 1500));
   await seeder.tick();
   assert.equal(await ask(), 200, 'still there for viewers who are a little behind');

@@ -205,9 +205,9 @@ export async function setup(clean: Cleanup, o: { video?: Video; sats?: number } 
   const agent = async (policy: Partial<RetainerPolicy>, more: { sats?: number; wallet?: ViewerWallet; sources?: string[]; testVia?: OhttpClient; videos?: () => Promise<{ manifest: Manifest; manifestSha256: string; sources: string[] }[]>; relays?: RelayPool; dbFile?: string } = {}) => {
     const w = more.wallet ?? (await wallet(more.sats ?? 200));
     const a = await startRetainerAgent({
-      nostrSk, ticketSk: lockSk, dbFile: more.dbFile ?? join(root, `retainers-${randomBytes(4).toString('hex')}.db`), relays: more.relays ?? pool, wallet: w, checkMs: 0, testVia: more.testVia, log: (x) => void log.push(x),
+      nostrSk, ticketSk: lockSk, dbFile: more.dbFile ?? join(root, `retainers-${randomBytes(4).toString('hex')}.db`), relays: more.relays ?? pool, wallet: w, checkMs: 0, pace: 0, testVia: more.testVia, log: (x) => void log.push(x),
       videos: more.videos ?? (async () => [{ manifest: video.manifest, manifestSha256: video.manifestSha256, sources: more.sources ?? [] }]),
-      policy: { budgetPerDay: 200, maxSeeders: 3, firstSegments: 4, maxSegments: 16, minTests: 1, testEverySec: 0.001, minDelivered: 3, recordEverySec: 3600, ...policy },
+      policy: { budgetPerDay: 200, maxSeeders: 3, firstSegments: 4, maxSegments: 16, minTests: 1, testEverySec: 0.001, testSegments: 1, minDelivered: 3, recordEverySec: 3600, ...policy },
     });
     clean.add(() => a.close());
     return { ...a, wallet: w };

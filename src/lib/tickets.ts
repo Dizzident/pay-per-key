@@ -2,8 +2,9 @@
  * Delivery tickets (docs/RETAINERS.md). With each key it buys, a viewer gets
  * one ticket from the creator's key server, signed blind: the server cannot
  * recognise it later. Each is made out to one seeder the creator retains,
- * chosen by the viewer and hidden from the server, and is worth nothing at
- * any other. The viewer hands it to that seeder, which serves one segment for
+ * chosen by the viewer and hidden from the server, and to the creator who
+ * paid that seeder: it is worth nothing at any other, and counts against
+ * nobody else's capacity there. The viewer hands it to that seeder, which serves one segment for
  * it. So a ticket stands for one key sold, and a seeder that wants to look
  * busy has to buy keys.
  *
@@ -22,7 +23,7 @@ const S = bls.shortSignatures;
 const Fr = bls.fields.Fr;
 const G1 = bls.G1.Point;
 const utf8 = (s: string) => new TextEncoder().encode(s);
-const point = (seller: string, nonce: string) => S.hash(hexToBytes(seller + nonce), 'PPK-TICKET-V2_BLS12381G1_XMD:SHA-256_SSWU_RO_');
+const point = (at: TicketFor, nonce: string) => S.hash(hexToBytes(at.creator + at.seller + nonce), 'PPK-TICKET-V3_BLS12381G1_XMD:SHA-256_SSWU_RO_');
 /** A point someone sent: on the curve and in the right subgroup, or an error. */
 const received = (hex: string) => {
   const p = G1.fromHex(hex);
@@ -31,7 +32,12 @@ const received = (hex: string) => {
   return p;
 };
 
-/** A ticket: 32 random bytes, and the signature on the seeder's public key and them, hex. */
+/** Whom a ticket is made out to, by their Nostr public keys: the seeder that serves for it, and the creator that paid it. */
+export interface TicketFor {
+  creator: string;
+  seller: string;
+}
+/** A ticket: 32 random bytes, and the signature on the two public keys and them, hex. */
 export interface Ticket {
   nonce: string;
   sig: string;
@@ -43,16 +49,16 @@ export const TICKET_BYTES = 80;
 export const ticketSecret = (creatorSk: string, contentId: string) => bls.utils.randomSecretKey(hkdf(sha256, hexToBytes(creatorSk), utf8('ppk-tickets-v1'), utf8(contentId), 48));
 export const ticketPublic = (sk: Uint8Array) => S.getPublicKey(sk).toHex(true);
 
-/** The viewer's side: what to send with a purchase, and how to open the answer. `seller`: the Nostr public key of the seeder it is for. */
-export function requestTicket(seller: string): { blinded: string; open: (answer: string, publicKey: string) => Ticket | undefined } {
+/** The viewer's side: what to send with a purchase, and how to open the answer. */
+export function requestTicket(at: TicketFor): { blinded: string; open: (answer: string, publicKey: string) => Ticket | undefined } {
   const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
   const r = Fr.fromBytes(bls.utils.randomSecretKey());
   return {
-    blinded: point(seller, nonce).multiply(r).toHex(true),
+    blinded: point(at, nonce).multiply(r).toHex(true),
     open(answer, publicKey) {
       try {
         const t = { nonce, sig: received(answer).multiply(Fr.inv(r)).toHex(true) };
-        return checkTicket(t, publicKey, seller) ? t : undefined;
+        return checkTicket(t, publicKey, at) ? t : undefined;
       } catch {
         return undefined;
       }
@@ -63,29 +69,28 @@ export function requestTicket(seller: string): { blinded: string; open: (answer:
 /** The key server's side. */
 export const signBlinded = (blinded: string, sk: Uint8Array) => received(blinded).multiply(Fr.fromBytes(sk)).toHex(true);
 
-export function checkTicket(t: Ticket, publicKey: string, seller: string): boolean {
+export function checkTicket(t: Ticket, publicKey: string, at: TicketFor): boolean {
   try {
     if (!/^[0-9a-f]{64}$/.test(t.nonce) || !/^[0-9a-f]{96}$/.test(t.sig)) return false;
     const pk = bls.G2.Point.fromHex(publicKey);
     pk.assertValidity();
-    return !pk.is0() && S.verify(received(t.sig), point(seller, t.nonce), pk);
+    return !pk.is0() && S.verify(received(t.sig), point(at, t.nonce), pk);
   } catch {
     return false;
   }
 }
 /** The same for the creator, who has the secret: about four times as fast. */
-export function checkOwnTicket(t: Ticket, sk: Uint8Array, seller: string): boolean {
-  return /^[0-9a-f]{64}$/.test(t.nonce) && point(seller, t.nonce).multiply(Fr.fromBytes(sk)).toHex(true) === t.sig;
+export function checkOwnTicket(t: Ticket, sk: Uint8Array, at: TicketFor): boolean {
+  return /^[0-9a-f]{64}$/.test(t.nonce) && point(at, t.nonce).multiply(Fr.fromBytes(sk)).toHex(true) === t.sig;
 }
 /** A ticket the creator makes for itself, to test a seeder as a viewer would. */
-export const ownTicket = (sk: Uint8Array, seller: string): Ticket => {
-  const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
-  return { nonce, sig: point(seller, nonce).multiply(Fr.fromBytes(sk)).toHex(true) };
+export const ownTicket = (sk: Uint8Array, at: TicketFor, nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(32)))): Ticket => {
+  return { nonce, sig: point(at, nonce).multiply(Fr.fromBytes(sk)).toHex(true) };
 };
 
-/** Names a ticket key in a header, so that a seeder checks a ticket against that key only: the same for every viewer of a video. */
-export const ticketKeyId = (publicKey: string) => bytesToHex(sha256(utf8(publicKey))).slice(0, 32);
-export const ticketHeader = (t: Ticket, publicKey: string) => `${t.nonce}.${t.sig}.${ticketKeyId(publicKey)}`;
+/** Names a creator's ticket key in a header, so that a seeder checks a ticket against that key only: the same for every viewer of a video. */
+export const ticketKeyId = (publicKey: string, creator: string) => bytesToHex(sha256(utf8(creator + publicKey))).slice(0, 32);
+export const ticketHeader = (t: Ticket, publicKey: string, creator: string) => `${t.nonce}.${t.sig}.${ticketKeyId(publicKey, creator)}`;
 export function parseTicket(header: string): (Ticket & { key: string }) | undefined {
   const m = /^([0-9a-f]{64})\.([0-9a-f]{96})\.([0-9a-f]{32})$/.exec(header);
   return m ? { nonce: m[1]!, sig: m[2]!, key: m[3]! } : undefined;

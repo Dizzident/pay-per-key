@@ -7,7 +7,7 @@
  *   - a Cashu mint: the viewer's anonymous wallet
  * Nothing from a relay is trusted as HTML; every check that matters is done here.
  */
-import { parseRetainerList, readHistory } from '../../tube/retainer-events.ts';
+import { listFilter, parseRetainerList, readHistory, recordFilter } from '../../tube/retainer-events.ts';
 import { DAY_LOSSES, SeederBook } from '../seeder-book.ts';
 import { announcedOrigins, cardPrice, priceCheck } from './listing.ts';
 import Hls from 'hls.js';
@@ -1049,9 +1049,9 @@ async function watch(pk: string, d: string, live = false) {
   // from the video's own author.
   // (Not for a stream: its keys are made as it goes, and no agent holds them. Review P3.)
   // Seeders the creator pays ahead (docs/RETAINERS.md): its signed list, and its record of what they delivered.
-  // (For a stream, all of this creator's lists are asked for: the query does not name the stream.)
+  // (For a stream, those of all of this creator's streams are asked for: the query does not name the one.)
   const askRetainers = async () =>
-    (await pool.query([{ kinds: [KIND.retainers], authors: [pk], ...(!stream && { '#d': [m.contentId] }) }], undefined, { waited: true }).catch(() => ({ events: [] as NostrEvent[] }))).events
+    (await pool.query([listFilter(pk, stream ? undefined : m.contentId)], undefined, { waited: true }).catch(() => ({ events: [] as NostrEvent[] }))).events
       .sort((a, b) => b.created_at - a.created_at)
       .map((e) => parseRetainerList(e))
       .find((l) => l?.creator === pk && l.manifestSha256 === v.manifestSha256 && l.contentId === m.contentId);
@@ -1063,7 +1063,7 @@ async function watch(pk: string, d: string, live = false) {
     retained = (retainers?.retained ?? []).filter((x) => safeUrl(x.url)).map(({ seller, url }) => ({ seller, url }));
     if (!retained.length) return;
     addLog(`${retained.length === 1 ? 'a seeder is' : `${retained.length} seeders are`} paid ahead by the creator: with each key you buy comes a ticket for one segment at one of them, which cannot be traced to the purchase`);
-    void pool.query([{ kinds: [KIND.deliveryRecord], authors: [pk], ...(!stream && { '#x': [v.manifestSha256] }) }]).then(({ events }) => {
+    void pool.query([recordFilter(pk, stream ? undefined : v.manifestSha256)]).then(({ events }) => {
       const hist = readHistory(events, pk, v.manifestSha256);
       deliveryBox.replaceChildren(
         h('div', { class: 'small strong' }, 'Seeders this creator retains'),
@@ -1084,7 +1084,7 @@ async function watch(pk: string, d: string, live = false) {
     if (!l || gone() || !session) return;
     retainers = l;
     useRetainers();
-    if (retained.length) session.opts.retained = { ticketKey: l.ticketKey, sellers: retained };
+    if (retained.length) session.opts.retained = { creator: pk, ticketKey: l.ticketKey, sellers: retained };
   };
   const releaseEv = stream
     ? undefined
@@ -1106,7 +1106,7 @@ async function watch(pk: string, d: string, live = false) {
     sources,
     seeders: seederList,
     seederBook,
-    ...(retained.length && { retained: { ticketKey: retainers!.ticketKey, sellers: retained } }),
+    ...(retained.length && { retained: { creator: pk, ticketKey: retainers!.ticketKey, sellers: retained } }),
     seedPayer: channels,
     seedTokens: settings.seedTokens,
     relayed: privacy.mode !== 'off',

@@ -19,9 +19,9 @@ import { startRelay } from '../src/tube/relay.ts';
 import { readHistory } from '../src/tube/retainer-events.ts';
 import { MINT, Cleanup, bodyOf, buyCapacity, host, listen, makeVideo, newSk, noMint, now, offer, seeder, sellerAt, servedFor, setup, sleep, until, wallet } from './reviewret-lib.ts';
 
-/** Show a ticket of this ticket key: a new one made out to the seeder there, or `t`. */
-const withTicket = async (url: string, blob: string, sk: Uint8Array, t?: Ticket) =>
-  fetch(`${url}/${blob}`, { headers: { 'X-PPK-Ticket': ticketHeader(t ?? ownTicket(sk, await sellerAt(url)), ticketPublic(sk)) } }).then(async (r) => ({ status: r.status, body: r.status === 200 ? undefined : await r.text() }));
+/** Show a ticket of this ticket key and creator: a new one made out to the seeder there, or `t`. */
+const withTicket = async (url: string, blob: string, sk: Uint8Array, creator: string, t?: Ticket) =>
+  fetch(`${url}/${blob}`, { headers: { 'X-PPK-Ticket': ticketHeader(t ?? ownTicket(sk, { creator, seller: await sellerAt(url) }), ticketPublic(sk), creator) } }).then(async (r) => ({ status: r.status, body: r.status === 200 ? undefined : await r.text() }));
 
 describe('an order for one segment', { skip: noMint, timeout: 240_000 }, () => {
   it('does not make the seeder spend more on buying the video from others than it was paid', async (t) => {
@@ -101,7 +101,7 @@ describe('an order for one segment', { skip: noMint, timeout: 240_000 }, () => {
     assert.equal((await buyCapacity(s.url, nostrSk, video, w, { segments: 20, sources: [free.url], ticketKey: ticketPublic(sk) })).status, 200);
     assert.ok(await until(() => s.stats.fetched === 1));
     const blob = video.manifest.segments[0]!.cipherSha256;
-    assert.equal((await withTicket(s.url, blob, sk)).status, 200, 'control: the creator’s tickets work');
+    assert.equal((await withTicket(s.url, blob, sk, pubkeyOf(nostrSk))).status, 200, 'control: the creator’s tickets work');
 
     // A stranger's manifest: its own signature and title, the same encrypted segments (their hashes are public).
     const copy = makeVideo({ like: video, title: 'another' });
@@ -109,7 +109,7 @@ describe('an order for one segment', { skip: noMint, timeout: 240_000 }, () => {
     clean.add(evil.close);
     assert.equal((await buyCapacity(s.url, newSk(), copy, w, { segments: 1, sources: [evil.url] })).status, 200);
     assert.ok(await until(() => s.stats.fetched === 2));
-    const after = await withTicket(s.url, blob, sk);
+    const after = await withTicket(s.url, blob, sk, pubkeyOf(nostrSk));
     assert.deepEqual([after.status, after.body], [200, undefined], 'the creator paid for 20 segments; its viewers’ tickets are refused (and used up: a 400 is not given back)');
   });
 
@@ -132,13 +132,13 @@ describe('an order for one segment', { skip: noMint, timeout: 240_000 }, () => {
     const evilSk = newSk();
     await buyCapacity(s.url, evilSk, copy, w, { segments: 1, sources: [evil.url] });
     assert.ok(await until(() => s.stats.fetched === 2));
-    assert.equal((await withTicket(s.url, blob, ticketSecret(evilSk, copy.manifest.contentId))).status, 200, 'control: the stranger’s one segment, now used');
+    assert.equal((await withTicket(s.url, blob, ticketSecret(evilSk, copy.manifest.contentId), pubkeyOf(evilSk))).status, 200, 'control: the stranger’s one segment, now used');
     await sleep(20);
     await s.tick();
     await s.tick();
     assert.deepEqual(s.seeding().map((x) => x.title), ['a video'], 'control: the stranger’s is dropped, the creator’s is still held');
     await sleep(500);
-    const after = await withTicket(s.url, blob, sk);
+    const after = await withTicket(s.url, blob, sk, pubkeyOf(nostrSk));
     assert.equal(after.status, 200, `the segments the creator paid for are gone for good (${after.body})`);
   });
 
@@ -242,7 +242,7 @@ describe('an order for one segment', { skip: noMint, timeout: 240_000 }, () => {
     const db = new StateDb(join(root, 'slow.db'));
     clean.add(() => db.close());
     // (The money is taken as given here: 300 orders of 1 sat through the mint would take a minute.)
-    const cap = startCapacity({ db, sk: newSk(), unit: 'sat', url: () => s.url, price: () => 1, maxOwed: 100_000, hold: () => undefined, log: () => undefined, take: async () => undefined });
+    const cap = startCapacity({ db, sk: newSk(), unit: 'sat', url: () => s.url, price: () => 1, maxOwed: 100_000, hold: () => undefined, log: () => undefined, take: async () => undefined, took: async () => false });
     const s = await listen((req, res) => {
       const u = new URL(req.url!, 'http://x');
       return cap.route(req, u.pathname, u.searchParams, (st, b) => void res.writeHead(st).end(b));
@@ -277,7 +277,7 @@ describe('an order for one segment', { skip: noMint, timeout: 240_000 }, () => {
       const ms: number[] = [];
       for (let i = 0; i < 3; i++) {
         const t0 = performance.now();
-        assert.equal((await withTicket(s.url, video.manifest.segments[0]!.cipherSha256, ticketSecret(newSk(), 'cc'.repeat(16)))).status, 400);
+        assert.equal((await withTicket(s.url, video.manifest.segments[0]!.cipherSha256, ticketSecret(newSk(), 'cc'.repeat(16)), pubkeyOf(newSk()))).status, 400);
         ms.push(performance.now() - t0);
       }
       return ms.sort((a, b) => a - b)[1]!;
@@ -310,7 +310,7 @@ describe('tickets at the seeder', { skip: noMint, timeout: 180_000 }, () => {
     for (let i = 0; i < 4 && Object.values(agent.state(c.video.manifest.contentId)?.sellers ?? {}).filter((s) => s.retained).length < 2; i++) await agent.tick();
     // Four viewers use a ticket each, at A.
     const blob = (i: number) => c.video.manifest.segments[i]!.cipherSha256;
-    for (let i = 0; i < 4; i++) assert.equal((await withTicket(a.url, blob(i), c.ticketSk)).status, 200, 'control: used at A');
+    for (let i = 0; i < 4; i++) assert.equal((await withTicket(a.url, blob(i), c.ticketSk, c.creator)).status, 200, 'control: used at A');
     await agent.tick();
     // A stranger reads the creator's record, and the file of tickets it names.
     const h = readHistory((await c.pool.query([{ kinds: [KIND.deliveryRecord], authors: [c.creator] }])).events, c.creator, c.video.manifestSha256);
@@ -318,7 +318,7 @@ describe('tickets at the seeder', { skip: noMint, timeout: 180_000 }, () => {
     const tickets = (await Promise.all(files.map(async (f) => unpackTickets(new Uint8Array(await (await fetch(`${mirror.url}/${f}`)).arrayBuffer()))!))).flat();
     assert.equal(tickets.length, 4, 'control: the four are published');
     const before = b.stats.prepaidServed;
-    const got = await Promise.all(tickets.map((x, i) => withTicket(b.url, blob(i), c.ticketSk, x)));
+    const got = await Promise.all(tickets.map((x, i) => withTicket(b.url, blob(i), c.ticketSk, c.creator, x)));
     t.diagnostic(`the four used tickets at B: ${got.map((x) => x.status).join(', ')}; the creator’s capacity there went down by ${b.stats.prepaidServed - before}`);
     assert.deepEqual(got.map((x) => x.status), [400, 400, 400, 400], 'each used ticket is good again at every other seeder the creator pays');
   });
@@ -339,13 +339,14 @@ describe('tickets at the seeder', { skip: noMint, timeout: 180_000 }, () => {
     let thief = newSk();
     while (pubkeyOf(thief) > creator) thief = newSk();
     assert.equal((await buyCapacity(s.url, thief, video, w, { segments: 3, sources: [], ticketKey: ticketPublic(sk) })).status, 200);
-    for (let i = 0; i < 3; i++) assert.equal((await withTicket(s.url, video.manifest.segments[i]!.cipherSha256, sk)).status, 200);
+    for (let i = 0; i < 3; i++) assert.equal((await withTicket(s.url, video.manifest.segments[i]!.cipherSha256, sk, creator)).status, 200);
     const [theirs, ours] = [await servedFor(s.url, thief, video.manifest.contentId), await servedFor(s.url, nostrSk, video.manifest.contentId)];
     t.diagnostic(`three viewers’ tickets used here: shown to the creator ${ours.tickets.length}, to the thief ${theirs.tickets.length}`);
     assert.equal(ours.tickets.length, 3, 'whoever paid for them');
     const me = await sellerAt(s.url);
-    assert.ok(ours.tickets.every((x) => checkOwnTicket(x, sk, me)), 'control: good tickets');
-    assert.ok([...theirs.tickets, ...ours.tickets].every((x) => !checkOwnTicket(x, sk, pubkeyOf(thief))), 'what it reads here is worth nothing as a delivery of its own');
+    assert.ok(ours.tickets.every((x) => checkOwnTicket(x, sk, { creator, seller: me })), 'control: good tickets');
+    assert.equal(theirs.tickets.length, 0);
+    assert.ok(ours.tickets.every((x) => !checkOwnTicket(x, sk, { creator, seller: pubkeyOf(thief) })), 'nor would they be worth anything as a delivery of its own');
   });
 
   it('those that are not even well-formed do not use up what was paid for', async (t) => {
@@ -363,7 +364,7 @@ describe('tickets at the seeder', { skip: noMint, timeout: 180_000 }, () => {
     await sleep(1010 - (Date.now() % 1000)); // the start of a second
     const junk = await Promise.all(Array.from({ length: 20 }, () => fetch(`${s.url}/${blob}`, { headers: { 'X-PPK-Ticket': 'x' } }).then((r) => (void r.body?.cancel(), r.status))));
     assert.ok(junk.every((x) => x === 400), 'control: refused');
-    assert.equal((await withTicket(s.url, blob, sk)).status, 200, 'twenty free requests a second keep everyone out, those with capacity paid ahead included');
+    assert.equal((await withTicket(s.url, blob, sk, pubkeyOf(nostrSk))).status, 200, 'twenty free requests a second keep everyone out, those with capacity paid ahead included');
   });
 
   it('an order is not paid twice, nor lost, if the seeder stops between taking the money and writing it down', async (t) => {
@@ -379,10 +380,12 @@ describe('tickets at the seeder', { skip: noMint, timeout: 180_000 }, () => {
       const db = new StateDb(file);
       const cap = startCapacity({
         db, sk: sellerSk, unit: 'sat', url: () => s.url, price: () => 1, maxOwed: 100, hold: () => undefined, log: () => undefined,
-        take: async (token) => {
-          const bad = await purse.receive(token).then(() => undefined, (e: Error) => `payment rejected: ${e.message}`);
-          return stopAfterTaking && !bad ? new Promise<string>(() => undefined) : bad; // (the process ends here)
+        take: async (token, _amount, begin) => {
+          begin('mark');
+          const bad = await purse.receive(token).then(() => undefined, (e: Error) => ({ error: `payment rejected: ${e.message}` }));
+          return stopAfterTaking && !bad ? new Promise<undefined>(() => undefined) : bad; // (the process ends here)
         },
+        took: async (mark) => mark === 'mark' && purse.balance > 0, // (the seeder asks the mint for its own swap's outputs)
       });
       const s = await listen((req, res) => {
         const u = new URL(req.url!, 'http://x');

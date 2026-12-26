@@ -115,7 +115,7 @@ describe('the agent’s money', { skip: noMint, timeout: 300_000 }, () => {
     for (let i = 0; i < 12; i++) {
       await agent.tick();
       const sold = m.orders.reduce((x, o) => x + o.segments, 0);
-      while (sold && own.length + m.got.length < sold - Math.floor((m.orders.at(-1)!.segments - 1) / 4)) own.push(ownTicket(c.ticketSk, m.pubkey)); // three quarters used: more is bought
+      while (sold && own.length + m.got.length < sold - Math.floor((m.orders.at(-1)!.segments - 1) / 4)) own.push(ownTicket(c.ticketSk, { creator: c.creator, seller: m.pubkey })); // three quarters used: more is bought
     }
     const earned = m.orders.reduce((x, o) => x + o.segments * o.price, 0);
     t.diagnostic(`the creator paid ${earned} sat (${m.orders.map((o) => o.segments * o.price).join(' + ')}) for capacity no viewer used; the seeder paid ${2 * own.length} sat for keys`);
@@ -326,7 +326,7 @@ describe('the agent’s list', { skip: noMint, timeout: 300_000 }, () => {
       await sleep(1100);
       // A viewer's ticket, at any other moment.
       const b = c.video.manifest.segments[i % 6]!.cipherSha256;
-      const got = Buffer.from(await (await fetch(`${m.url}/${b}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(c.ticketSk, m.pubkey), ticketPublic(c.ticketSk)) } })).arrayBuffer());
+      const got = Buffer.from(await (await fetch(`${m.url}/${b}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(c.ticketSk, { creator: c.creator, seller: m.pubkey }), ticketPublic(c.ticketSk), c.creator) } })).arrayBuffer());
       viewers++;
       if (got.equals(c.video.blobs.get(b)!)) served++;
     }
@@ -335,7 +335,7 @@ describe('the agent’s list', { skip: noMint, timeout: 300_000 }, () => {
     assert.deepEqual(await listed(c), [], 'it serves no viewer, passes every test, and stays endorsed (RETAINERS.md: "Test them at random moments … as a viewer does")');
   });
 
-  it('neither pays nor credits a seeder that holds nothing and passes each ticket on to another one', async (t) => {
+  it('pays a seeder that holds nothing, and passes each ticket on to another one, no more than one first purchase, and credits it nothing', async (t) => {
     const clean = new Cleanup();
     t.after(clean.run);
     const c = await setup(clean);
@@ -376,7 +376,7 @@ describe('the agent’s list', { skip: noMint, timeout: 300_000 }, () => {
     for (let i = 0; i < 6; i++) {
       const b = c.video.manifest.segments[i]!.cipherSha256;
       const ask = async (url: string, seller: string) => {
-        const r = await fetch(`${url}/${b}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(c.ticketSk, seller), ticketPublic(c.ticketSk)) } });
+        const r = await fetch(`${url}/${b}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(c.ticketSk, { creator: c.creator, seller: seller }), ticketPublic(c.ticketSk), c.creator) } });
         void r.body?.cancel();
         return r.status;
       };

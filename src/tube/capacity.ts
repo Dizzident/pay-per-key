@@ -43,6 +43,8 @@ interface Holding {
   contentId: string;
   creator: string;
   ticketKey: string;
+  /** What names the two in a ticket's header. */
+  key: string;
   sources: string[];
   left: number;
   until: number;
@@ -57,6 +59,13 @@ const PAGE = 2000;
 const MAX_DAYS = 90;
 const DAY = 86_400;
 type Answer = { status: number; body: string; headers?: Record<string, string> };
+/** Money on its way in: for which order (a hash of its token and amount), and where each try to take it began. */
+interface Taking {
+  of: string;
+  marks: string[];
+}
+/** Why a token was not taken. `unsure`: the mint gave no answer, so it may have been. */
+export type NotTaken = { error: string; unsure?: boolean; /** The mint was not even asked. */ notSent?: boolean };
 
 export function startCapacity(o: {
   db: StateDb;
@@ -67,18 +76,20 @@ export function startCapacity(o: {
   price: () => number;
   /** Most segments owed at once, over all creators. */
   maxOwed: number;
-  /** Why a video not held yet cannot be, if so: asked before any money is taken. */
-  room?: (manifestSha256: string) => string | undefined;
-  /** Take a token worth at least `amount` after the mint's fee; an error, or nothing. */
-  take: (token: string, amount: number) => Promise<string | undefined>;
+  /** Why a video not held yet cannot be, if so: asked before any money is taken. `owed`: those owed to buyers, orders being paid included. */
+  room?: (manifestSha256: string, owed: Set<string>) => string | undefined;
+  /** Take a token worth at least `amount` after the mint's fee; what is wrong, or nothing. `begin` is called right before the mint is asked, with a mark for `took`. */
+  take: (token: string, amount: number, begin: (mark: string) => void) => Promise<NotTaken | undefined>;
+  /** Did the mint carry out what began at this mark, for this seeder? An error if it does not answer. */
+  took: (mark: string) => Promise<boolean>;
   /** Get the video and hold it. */
-  hold: (manifestSha256: string, sources: string[]) => void;
+  hold: (manifestSha256: string) => void;
   log: (m: string) => void;
 }) {
   const me = pubkeyOf(o.sk);
   const table = o.db.table<Holding>('capacity-held'); // manifest:creator
   const receipts = o.db.table<NostrEvent>('capacity-receipts'); // creator:id
-  const taking = o.db.table<1>('capacity-taking'); // creator:id, while its money is being taken
+  const taking = o.db.table<Taking>('capacity-taking'); // creator:id, while its money is being taken
   const tickets = o.db.table<ServedTicket>('capacity-served'); // manifest:ticket key id:number
   const counts = o.db.table<number>('capacity-counts'); // manifest:ticket key id -> tickets served
   const used = o.db.table<1>('capacity-used'); // ticket key id:nonce
@@ -87,6 +98,8 @@ export function startCapacity(o: {
   const nowSec = () => Math.floor(Date.now() / 1000);
   /** In memory too: asked several times for every request. */
   const held = new Map<string, Map<string, Holding>>();
+  /** Orders whose money is being taken: their place is theirs already. */
+  const paying = new Set<{ manifest: string; segments: number }>();
   const put = (manifest: string, creator: string, h: Holding) => {
     if (!held.has(manifest)) held.set(manifest, new Map());
     held.get(manifest)!.set(creator, h);
@@ -94,6 +107,7 @@ export function startCapacity(o: {
   };
   for (const [k, h] of table.all()) {
     const [manifest, creator] = k.split(':') as [string, string];
+    h.key ??= ticketKeyId(h.ticketKey, creator);
     if (!held.has(manifest)) held.set(manifest, new Map());
     held.get(manifest)!.set(creator, h);
   }
@@ -102,66 +116,120 @@ export function startCapacity(o: {
   const owed = () => {
     let n = 0;
     for (const m of held.values()) for (const h of m.values()) if (live(h)) n += h.left;
+    for (const x of paying) n += x.segments;
     return n;
   };
-  const served = (manifest: string, ticketKey: string) => counts.get(`${manifest}:${ticketKeyId(ticketKey)}`) ?? 0;
+  const served = (manifest: string, key: string) => counts.get(`${manifest}:${key}`) ?? 0;
 
   /**
    * Take the money of `at` once. A process that ended after taking it and
-   * before writing down what it bought finds the note, and the token spent:
-   * spent by itself, then, and the order goes through.
+   * before writing down what it bought, or that got no answer from the mint,
+   * finds its note, and asks the mint whether its own swap went through. (That
+   * the token is spent says nothing: anyone can send one they spent
+   * themselves.) What is wrong, as an answer, or nothing.
    */
-  async function takeOnce(at: string, token: string, amount: number): Promise<string | undefined> {
-    const interrupted = taking.has(at);
-    taking.put(at, 1, nowSec() + MAX_DAYS * DAY);
-    const bad = await o.take(token, amount);
-    if (bad && interrupted && /spent/i.test(bad)) return undefined;
-    if (bad) taking.delete(at);
-    return bad;
+  async function takeOnce(at: string, token: string, amount: number): Promise<Answer | undefined> {
+    const no = (status: number, error: string) => ({ status, body: JSON.stringify({ error }) });
+    const of = createHash('sha256').update(`${amount}:${token}`).digest('hex');
+    const note = taking.get(at) ?? { of, marks: [] };
+    if (note.of !== of || note.marks.length >= 20) return no(400, 'this id was used for another payment, or too often');
+    const took = async () => {
+      for (const m of note.marks) if (await o.took(m)) return true;
+      return false;
+    };
+    try {
+      if (await took()) return undefined;
+    } catch {
+      return no(503, 'the mint does not answer: send it again');
+    }
+    const earlier = note.marks.length;
+    const bad = await o.take(token, amount, (mark) => {
+      note.marks.push(mark);
+      taking.put(at, note, nowSec() + MAX_DAYS * DAY);
+    });
+    if (!bad) return undefined;
+    if (bad.notSent) {
+      note.marks.pop(); // (nothing began there: what comes in later at that mark is another's money)
+      taking.put(at, note, nowSec() + MAX_DAYS * DAY);
+      return no(503, `${bad.error}: send it again`);
+    }
+    // An earlier try may have reached the mint only now.
+    const [mine, unsure] = await (earlier ? took() : Promise.resolve(false)).then((x) => [x, false], () => [false, true]);
+    if (mine) return undefined;
+    if (bad.unsure || unsure) return no(503, `${bad.error}: send it again`);
+    taking.delete(at);
+    return no(400, bad.error);
   }
 
   async function buy(creator: string, x: CapacityOrder): Promise<Answer> {
     const no = (status: number, error: string) => ({ status, body: JSON.stringify({ error }) });
     const at = `${creator}:${x.id}`;
     const answer = (ev: NostrEvent, before: number) => ({ status: 200, body: JSON.stringify(ev), headers: { 'X-PPK-Served': String(before) } });
+    const key = ticketKeyId(x.ticketKey, creator);
     const had = receipts.get(at);
-    if (had) return answer(had, served(x.manifestSha256, x.ticketKey));
+    if (had) return answer(had, served(x.manifestSha256, key));
     const days = (x.until - nowSec()) / DAY;
     if (x.price < o.price()) return no(409, `the price is ${o.price()} ${o.unit} per segment`);
     if (x.until < nowSec() + 60 || days > MAX_DAYS) return no(400, `until: at most ${MAX_DAYS} days ahead`);
     // (Holding a video costs something too: a segment or two would otherwise keep a place for three months.)
     if (x.segments * x.price < Math.ceil(days)) return no(400, `at least 1 ${o.unit} for each day`);
     if (owed() + x.segments > o.maxOwed) return no(409, `room for ${Math.max(0, o.maxOwed - owed())} more segments only`);
-    const full = holdingsOf(x.manifestSha256).length ? undefined : o.room?.(x.manifestSha256);
+    const places = new Set([...videos().map((v) => v.manifest), ...[...paying].map((p) => p.manifest)]);
+    const full = places.has(x.manifestSha256) ? undefined : o.room?.(x.manifestSha256, places);
     if (full) return no(409, full);
     const other = held.get(x.manifestSha256)?.get(creator);
     if (live(other) && other.ticketKey !== x.ticketKey) return no(409, 'you hold capacity here under another ticket key');
-    const bad = await takeOnce(at, x.token, x.segments * x.price);
-    if (bad) return no(400, bad);
+    const place = { manifest: x.manifestSha256, segments: x.segments };
+    paying.add(place);
+    try {
+      // (Names are looked up last: an order that is refused for anything else costs none.)
+      const local = saysPrivate(o.url());
+      if ((await Promise.all(x.sources.map((s) => mayAsk(s, local)))).includes(false)) return no(400, 'a source this seeder will not ask');
+      const bad = await takeOnce(at, x.token, x.segments * x.price);
+      if (bad) return bad;
+    } finally {
+      paying.delete(place);
+    }
     const receipt: Receipt = { id: x.id, contentId: x.contentId, manifestSha256: x.manifestSha256, creator, segments: x.segments, price: x.price, unit: o.unit, until: x.until };
     const ev = receiptEvent(receipt, o.sk);
     const h = held.get(x.manifestSha256)?.get(creator);
     o.db.atomic(() => {
       // What is left of an earlier payment is kept if that has not run out.
-      put(x.manifestSha256, creator, { contentId: x.contentId, creator, ticketKey: x.ticketKey, sources: x.sources, left: (live(h) ? h.left : 0) + x.segments, until: Math.max(live(h) ? h.until : 0, x.until) });
+      put(x.manifestSha256, creator, { contentId: x.contentId, creator, ticketKey: x.ticketKey, key, sources: x.sources, left: (live(h) ? h.left : 0) + x.segments, until: Math.max(live(h) ? h.until : 0, x.until) });
       receipts.put(at, ev, x.until + 7 * DAY);
       taking.delete(at);
     });
     o.log(`${creator.slice(0, 8)} bought ${x.segments} segments of ${x.contentId.slice(0, 8)} ahead, for ${x.segments * x.price} ${o.unit}`);
-    o.hold(x.manifestSha256, x.sources);
-    return answer(ev, served(x.manifestSha256, x.ticketKey));
+    o.hold(x.manifestSha256);
+    return answer(ev, served(x.manifestSha256, key));
   }
 
   async function takeBonus(creator: string, x: BonusPayment): Promise<Answer> {
     const at = `${creator}:${x.id}`;
     if (!bonuses.has(at)) {
       const bad = await takeOnce(at, x.token, x.amount);
-      if (bad) return { status: 400, body: JSON.stringify({ error: bad }) };
+      if (bad) return bad;
       bonuses.put(at, x.amount, nowSec() + MAX_DAYS * DAY);
       taking.delete(at);
       o.log(`${creator.slice(0, 8)} paid a loyalty bonus of ${x.amount} ${o.unit} for ${x.contentId.slice(0, 8)}`);
     }
     return { status: 200, body: JSON.stringify({ taken: bonuses.get(at) }) };
+  }
+
+  /**
+   * Videos owed to creators, and where to get them: what most is owed of
+   * comes first, and so do the sources of whoever is owed most, one of each
+   * buyer in turn. (Anyone can order for 1 sat, with sources that are no good.)
+   */
+  function videos() {
+    return [...held.keys()]
+      .flatMap((manifest) => {
+        const hs = holdingsOf(manifest).map(([, h]) => h).sort((a, b) => b.left - a.left);
+        if (!hs.length) return [];
+        const sources = Array.from({ length: 8 }, (_, i) => hs.map((h) => h.sources[i]).filter((s) => s !== undefined)).flat();
+        return [{ manifest, left: hs.reduce((n, h) => n + h.left, 0), sources: [...new Set(sources)].slice(0, 32) }];
+      })
+      .sort((a, b) => b.left - a.left);
   }
 
   return {
@@ -172,11 +240,7 @@ export function startCapacity(o: {
     release(manifest: string) {
       for (const [creator, h] of holdingsOf(manifest)) put(manifest, creator, { ...h, left: 0 });
     },
-    /** Videos owed to creators, and where to get them. */
-    videos: () => [...held.keys()].flatMap((manifest) => {
-      const hs = holdingsOf(manifest);
-      return hs.length ? [{ manifest, sources: [...new Set(hs.flatMap(([, h]) => h.sources))].slice(0, 16) }] : [];
-    }),
+    videos,
     /** What can be said of a ticket at no cost: malformed, or used before. */
     refuse(header: string): string | undefined {
       const t = parseTicket(header);
@@ -190,11 +254,11 @@ export function startCapacity(o: {
       const t = parseTicket(header)!;
       const mine = [...manifests].flatMap((manifest) => holdingsOf(manifest).map(([creator, h]) => ({ manifest, creator, h })));
       if (!mine.length) return NO_CAPACITY;
-      // All with this key are one video's: one check, whoever and however many paid for it.
-      const at = mine.find((x) => ticketKeyId(x.h.ticketKey) === t.key);
-      if (!at) return [...manifests].some((m) => [...(held.get(m)?.values() ?? [])].some((h) => ticketKeyId(h.ticketKey) === t.key)) ? NO_CAPACITY : 'not a ticket for this video';
-      if (!checkTicket(t, at.h.ticketKey, me)) return 'not a ticket for this seeder';
-      const n = served(at.manifest, at.h.ticketKey) + 1;
+      // The key named is one creator's for one video: one check, however many paid here.
+      const at = mine.find((x) => x.h.key === t.key);
+      if (!at) return [...manifests].some((m) => [...(held.get(m)?.values() ?? [])].some((h) => h.key === t.key)) ? NO_CAPACITY : 'not a ticket for this video';
+      if (!checkTicket(t, at.h.ticketKey, { creator: at.creator, seller: me })) return 'not a ticket for this seeder';
+      const n = served(at.manifest, t.key) + 1;
       const keep = at.h.until + 365 * DAY;
       o.db.atomic(() => {
         used.put(`${t.key}:${t.nonce}`, 1, keep);
@@ -240,21 +304,19 @@ export function startCapacity(o: {
           Number.isSafeInteger(x.segments) && x.segments > 0 && Number.isSafeInteger(x.price) && x.price >= 0 && Number.isSafeInteger(x.until) && typeof x.token === 'string' &&
           Array.isArray(x.sources) && x.sources.length <= 8 && x.sources.every((s) => typeof s === 'string' && plainAddress(s));
         if (!good) return err(400, 'malformed order');
-        const local = saysPrivate(o.url());
-        for (const s of x.sources) if (!(await mayAsk(s, local))) return err(400, 'a source this seeder will not ask');
         return inTurn(() => buy(auth.pubkey, x));
       }
       const m = /^\/capacity\/tickets\/([0-9a-f]{32})$/.exec(path);
       if (m && req.method === 'GET') {
-        // For buyers. Anyone may buy under a creator's public ticket key, and then reads the same list: a ticket is worth
-        // nothing at another seeder, so it can only add to what the creator paid for, not hide or take a delivery.
+        // Each buyer sees the tickets made out to it, and no others: whoever else buys capacity for the same video, or
+        // under the same (public) ticket key, does not learn when it is watched.
         const auth = httpAuth(req.headers.authorization, 'GET', path, ours);
         if (typeof auth === 'string') return err(401, auth);
         const after = Math.max(0, Math.floor(Number(query.get('after') ?? 0)) || 0);
-        const mine = [...held].flatMap(([manifest, hs]) => [...hs].filter(([c, h]) => c === auth.pubkey && h.contentId === m[1]).map(([, h]) => ({ manifest, h })))[0];
+        const mine = [...held].flatMap(([manifest, hs]) => [...hs].filter(([c, h]) => c === auth.pubkey && h.contentId === m[1]).map(([, h]) => ({ manifest, h }))).sort((a, b) => b.h.until - a.h.until)[0];
         const out: ServedTicket[] = [];
         for (let n = after + 1; mine && out.length < PAGE; n++) {
-          const t = tickets.get(`${mine.manifest}:${ticketKeyId(mine.h.ticketKey)}:${String(n).padStart(12, '0')}`);
+          const t = tickets.get(`${mine.manifest}:${mine.h.key}:${String(n).padStart(12, '0')}`);
           if (!t) break;
           out.push(t);
         }

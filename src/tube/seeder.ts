@@ -1,10 +1,11 @@
-import { NO_CAPACITY, startCapacity } from './capacity.ts';
+import { mayAsk, plainAddress, saysPrivate } from './address.ts';
+import { NO_CAPACITY, startCapacity, type NotTaken } from './capacity.ts';
 import { createServer, type Server } from 'node:http';
 import { mkdir, readFile, rm, writeFile, appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setMaxListeners } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { MintOperationError, PaymentRequest, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { startChannelReceiver, type ChannelStats } from '../lib/channel-receiver.ts';
 import { ChannelPayer } from '../lib/channel-payer.ts';
@@ -117,12 +118,19 @@ interface Seeded {
   /** Copied because of notes (not seeded on request): on probation until it sells. */
   onDemand: boolean;
   lastSale: number;
+  /** Paid for ahead, and not all here yet: what is there is served, the rest is fetched. */
+  partial?: boolean;
   /** A live stream, followed as it is made (docs/LIVE.md): since when it is over (unix ms), once it is. */
   live?: { over?: number };
 }
 /** Of a live stream, only the newest segments are kept: its viewers are near the end of it. */
 const LIVE_KEEP = 60;
 const LIVE_KEEP_BYTES = 512 << 20;
+/** The mint was not asked: whatever went wrong came before. */
+class NotSent extends Error {}
+/** For a video paid for ahead: longest wait for a source to begin its answer, and for the whole of one file. */
+const HEAD_MS = 5_000;
+const FILE_MS = 30_000;
 /** How long a stream's last segments are still served after it is over. */
 const LIVE_LINGER_MS = 600_000;
 
@@ -210,6 +218,13 @@ export async function startSeeder(o: SeederOptions) {
   // a crash between the mint's answer and saving them loses nothing.
   const dw = deterministicWallet(db);
   const collector = new Wallet(o.mintUrl, { unit, ...dw.options });
+  /** Each run of this program, and the counters at its end: nothing past those was sent to the mint by it. */
+  const run = randomUUID();
+  const runs = db.table<Record<string, number>>('runs');
+  const lastRun = db.table<string>('last-run');
+  const before = lastRun.get('id');
+  if (before) runs.put(before, dw.counters(), now() + 120 * 86_400);
+  lastRun.put('id', run);
   await collector.loadMint();
   const recovered = await dw.recover(collector, new Set()).catch(() => []); // vw.add skips proofs it already holds
   if (recovered.length) {
@@ -340,12 +355,12 @@ export async function startSeeder(o: SeederOptions) {
    * trip. The mint already sees this seeder redeem each of them; together it
    * learns nothing more.
    */
-  type Waiting = { proofs: Proof[]; done: (worth: number) => void; fail: (e: unknown) => void };
+  type Waiting = { proofs: Proof[]; done: (worth: number) => void; fail: (e: unknown) => void; /** Swapped alone, and told the counters it begins at. */ begin?: (at: Record<string, number>) => void };
   const waiting: Waiting[] = [];
 
   /** Take one token's proofs in at the mint; what they are worth to us (the mint's fee off, as for that token alone). */
-  function redeem(proofs: Proof[]): Promise<number> {
-    const p = new Promise<number>((done, fail) => waiting.push({ proofs, done, fail }));
+  function redeem(proofs: Proof[], begin?: Waiting['begin']): Promise<number> {
+    const p = new Promise<number>((done, fail) => waiting.push({ proofs, done, fail, begin }));
     collecting = collecting.then(redeemWaiting).catch(() => undefined);
     return p;
   }
@@ -357,7 +372,7 @@ export async function startSeeder(o: SeederOptions) {
     for (let i = 0; i < waiting.length; ) {
       const w = waiting[i]!;
       // A proof twice in one swap fails the swap: the same token sent twice at once waits for the next one.
-      if (batch.length && (batch.length >= BATCH_TOKENS || n + w.proofs.length > BATCH_PROOFS || w.proofs.some((x) => secrets.has(x.secret)))) {
+      if (batch.length && (w.begin || batch[0]!.begin || batch.length >= BATCH_TOKENS || n + w.proofs.length > BATCH_PROOFS || w.proofs.some((x) => secrets.has(x.secret)))) {
         i++;
         continue;
       }
@@ -381,9 +396,11 @@ export async function startSeeder(o: SeederOptions) {
     stats.mintRedemptions++;
     let got: Proof[];
     const at = dw.counters();
+    batch[0]!.begin?.(at);
     try {
       got = await collector.receive(batch.flatMap((w) => w.proofs));
     } catch (e) {
+      if (JSON.stringify(dw.counters()) === JSON.stringify(at)) throw new NotSent((e as Error).message);
       // Refused by the mint (spent already, ...): nothing came in. Anything else: the swap may have gone through.
       // Only this swap's outputs (from the counters before it): an older swap's would not be these tokens' payment.
       const found = await dw.afterFailure(collector, at, e);
@@ -416,31 +433,48 @@ export async function startSeeder(o: SeederOptions) {
    * log line; only the counts in `stats`, and in memory, for five minutes, a
    * hash of it, so that a lost answer can be asked for again (`bought`).
    */
-  async function takeToken(token: string, exact?: number): Promise<{ charge: number } | { error: string }> {
-    const refuse = (error: string) => (stats.tokensRefused++, { error });
+  async function takeToken(token: string, exact?: number, begin?: Waiting['begin']): Promise<{ charge: number } | NotTaken> {
+    const refuse = (error: string, unsure = false, notSent = false): NotTaken => (stats.tokensRefused++, { error, ...(unsure && { unsure }), ...(notSent && { notSent }) });
     let proofs: Proof[];
+    let fee: number;
     try {
       const meta = getTokenMetadata(token);
       if (meta.mint.replace(/\/+$/, '') !== o.mintUrl.replace(/\/+$/, '')) return refuse(`token from another mint (this seeder takes ${o.mintUrl})`);
       if ((meta.unit ?? 'sat') !== unit) return refuse(`token in another unit (this seeder takes ${unit})`);
       proofs = collector.decodeToken(token).proofs;
+      fee = collector.getFeesForProofs(proofs).toNumber(); // (throws for a keyset the mint does not have)
     } catch {
       return refuse('malformed token');
     }
-    const fee = collector.getFeesForProofs(proofs).toNumber();
     const net = proofs.reduce((t, p) => t + p.amount.toNumber(), 0) - fee;
     // Paid at the price it last saw advertised, within the grace period after a change (as for channels).
     const charge = exact !== undefined ? (net >= exact ? exact : undefined) : net >= price ? price : Date.now() < previous.until && net >= previous.price ? previous.price : undefined;
     if (charge === undefined) return refuse(exact !== undefined ? `insufficient: ${exact} ${unit} after the mint's fee of ${fee}` : `insufficient: ${price} ${unit} per segment after the mint's fee of ${fee} for taking the token in`);
     let worth: number;
     try {
-      worth = await redeem(proofs);
+      worth = await redeem(proofs, begin);
     } catch (e) {
-      return refuse(`payment rejected: ${(e as Error).message}`);
+      return refuse(`payment rejected: ${(e as Error).message}`, !(e instanceof MintOperationError), e instanceof NotSent);
     }
     stats.earned += worth;
     if (exact === undefined) stats.tokenPayments++;
     return { charge };
+  }
+
+  /**
+   * Did the mint carry out the swap that began at these counters? Its first
+   * output is then signed. (Outputs are numbered, each number on disk before
+   * the mint sees it and used once; if the run that made the mark used none
+   * from there on, there was no swap.)
+   */
+  async function swapWent(mark: string): Promise<boolean> {
+    const { at, by } = JSON.parse(mark) as { at: Record<string, number>; by: string };
+    const until = by === run ? dw.counters() : (runs.get(by) ?? {});
+    for (const [keysetId, n] of Object.entries(until)) {
+      const from = at[keysetId] ?? 0;
+      if (n > from && (await collector.restore(from, 1, { keysetId })).proofs.length) return true;
+    }
+    return false;
   }
 
   /** Other seeders' live offers for a video, cheapest first. */
@@ -452,6 +486,20 @@ export async function startSeeder(o: SeederOptions) {
       .sort((a, b) => a.price - b.price);
   }
 
+  type Sources = string[] | (() => string[]);
+  /** How often each source of a video paid for ahead has failed since it last gave something. */
+  const failing = new Map<string, Map<string, number>>();
+  const failures = (manifest: string) => {
+    if (!failing.has(manifest)) failing.set(manifest, new Map());
+    return failing.get(manifest)!;
+  };
+  /** Our own network is one machine: then, and only then, are private addresses asked. */
+  const local = () => saysPrivate(base);
+  const allowed = async (urls: string[]) => {
+    const ok = await Promise.all(urls.map((u) => mayAsk(u, local())));
+    return urls.filter((_, i) => ok[i]);
+  };
+
   /** The most taken from a source, which may be anyone's (a note names it): a manifest is a few KB an hour of video, a segment a few MB. */
   const MAX_MANIFEST = 8 << 20;
   const MAX_SEGMENT = 64 << 20;
@@ -459,25 +507,40 @@ export async function startSeeder(o: SeederOptions) {
   /**
    * Get a blob by hash: from the free sources (through their replication
    * lane), else bought from another seeder. Retries with backoff until the
-   * deadline; checks the bytes either way.
+   * deadline; checks the bytes either way. `ordered`: buyers named the
+   * sources (asked for anew at each round: another buyer may bring better
+   * ones). Those do not send this seeder on to other addresses, and have a
+   * short time each; one that failed is asked after the others.
    */
-  async function fetchBlob(sha: string, free: string[], ctx: { deadline: number; budget: { left: number }; manifestSha: string; segments: number; /** The sources were named by a buyer: they do not send this seeder on to other addresses. */ ordered?: boolean }, ext = ''): Promise<Uint8Array> {
+  async function fetchBlob(sha: string, from: Sources, ctx: { deadline: number; budget: { left: number }; manifestSha: string; segments: number; ordered?: boolean }, ext = ''): Promise<Uint8Array> {
+    const tooLong = new Set<string>();
+    const failed = ctx.ordered ? failures(ctx.manifestSha) : new Map<string, number>();
     for (let round = 0; Date.now() < ctx.deadline; round++) {
+      const free = (typeof from === 'function' ? from() : from).filter((s) => !tooLong.has(s)).sort((a, b) => (failed.get(a) ?? 0) - (failed.get(b) ?? 0));
       for (const s of free) {
+        const left = ctx.deadline - Date.now();
+        if (left <= 0) break;
+        const stop = new AbortController();
+        const whole = setTimeout(() => stop.abort(), ctx.ordered ? Math.min(left, FILE_MS * 2 ** Math.min(3, failed.get(s) ?? 0)) : left);
+        const head = ctx.ordered ? setTimeout(() => stop.abort(), Math.min(HEAD_MS, Math.max(500, left / 3))) : undefined;
         try {
-          const res = await fetch(`${s.replace(/\/$/, '')}/${sha}${ext}`, { headers: { 'X-PPK-Replicate': '1' }, ...(ctx.ordered && { redirect: 'error' as const }), signal: AbortSignal.timeout(Math.max(1, ctx.deadline - Date.now())) });
-          if (!res.ok) continue;
-          const bytes = await readAtMost(res, ext ? MAX_MANIFEST : MAX_SEGMENT);
-          if (!bytes) {
-            log(`${o.name}: ${s} sent more than a ${ext ? 'manifest' : 'segment'} can be for ${sha.slice(0, 8)}; ignored`);
-            free = free.filter((x) => x !== s);
-            continue;
+          const res = await fetch(`${s.replace(/\/$/, '')}/${sha}${ext}`, { headers: { 'X-PPK-Replicate': '1' }, ...(ctx.ordered && { redirect: 'error' as const }), signal: stop.signal });
+          clearTimeout(head);
+          const bytes = res.ok ? await readAtMost(res, ext ? MAX_MANIFEST : MAX_SEGMENT) : undefined;
+          if (bytes && sha256(bytes) === sha) {
+            failed.delete(s);
+            return bytes;
           }
-          if (sha256(bytes) === sha) return bytes;
-          log(`${o.name}: ${s} served wrong bytes for ${sha.slice(0, 8)}; ignored`);
+          if (res.ok) log(`${o.name}: ${s} ${bytes ? 'served wrong bytes' : `sent more than a ${ext ? 'manifest' : 'segment'} can be`} for ${sha.slice(0, 8)}; ignored`);
+          if (res.ok && !bytes) tooLong.add(s);
+          else if (!res.ok) void res.body?.cancel();
         } catch {
           /* try the next source */
+        } finally {
+          clearTimeout(whole);
+          clearTimeout(head);
         }
+        failed.set(s, (failed.get(s) ?? 0) + 1);
       }
       // The free sources are busy: buy it from a seeder that already has it.
       for (const up of ext || ctx.budget.left <= 0 ? [] : await upstreamOffers(ctx.manifestSha)) {
@@ -523,11 +586,12 @@ export async function startSeeder(o: SeederOptions) {
   }
 
   /** Hold a live stream: only for a creator that paid ahead. Followed in the background until it is over. */
-  async function seedLive(sha: string, raw: Uint8Array, signed: Signed<LiveStart>, sources: string[]) {
+  async function seedLive(sha: string, raw: Uint8Array, signed: Signed<LiveStart>, sources: Sources) {
     const check = verifyLiveStart(signed);
     if (!check.ok) throw new Error(`start record rejected: ${check.reason}`);
     if (check.value.unit !== unit) throw new Error(`stream priced in ${check.value.unit}, this seeder sells in ${unit}`);
-    if (!/^https?:\/\//.test(check.value.keyServer)) throw new Error('no key server to follow');
+    // (Anyone can sign a start record: what it names is asked under the same rules as an order's sources.)
+    if (!plainAddress(check.value.keyServer) || !(await mayAsk(check.value.keyServer, local()))) throw new Error('no key server to follow');
     if (!capacity.holds(sha)) throw new Error('a live stream is held only when paid for ahead');
     await makeRoom(true);
     const v: Seeded = { manifestSha256: sha, title: check.value.title, blobs: new Set([sha]), bytes: raw.length, since: Date.now(), lastUseful: Date.now(), sales: 0, earned: 0, offeredUntil: 0, onDemand: false, lastSale: 0, live: {} };
@@ -538,19 +602,30 @@ export async function startSeeder(o: SeederOptions) {
     void work.track(followLive(v, check.value, sources)).catch((e: Error) => log(`${o.name}: "${v.title}": ${e.message}`)).finally(() => void (v.live!.over ??= Date.now()));
   }
 
-  /** Copy each segment as the creator shows its entry, every entry checked against the start record; the oldest go. */
-  async function followLive(v: Seeded, start: LiveStart, sources: string[]) {
+  /**
+   * Copy each segment as the creator shows its entry, every entry checked
+   * against the start record; the oldest go. A creator that is offline for a
+   * while is asked again, less and less often, for as long as segments are
+   * owed; only its signed end, or that nothing is owed any more, ends it.
+   */
+  async function followLive(v: Seeded, start: LiveStart, sources: Sources) {
     const held: { sha: string; bytes: number }[] = [];
     let next: number | undefined;
     let total = Infinity;
     let newest = Date.now();
     const going = () => !work.stopping && seeded.get(v.manifestSha256) === v;
+    let complained = false;
     while (going() && (next ?? 0) < total) {
-      if (Date.now() - newest > 3000 * liveStaleSeconds(start)) return void log(`${o.name}: "${v.title}" stopped without saying so`);
+      const quiet = Date.now() - newest;
+      if (quiet > 3000 * liveStaleSeconds(start)) {
+        if (!capacity.holds(v.manifestSha256) || total !== Infinity) return void log(`${o.name}: "${v.title}" stopped without ${total === Infinity ? 'saying so' : 'its last segments'}`);
+        if (!complained) log(`${o.name}: "${v.title}" shows nothing new; asked again now and then`);
+        complained = true;
+      } else complained = false;
       const began = Date.now();
       let w: LiveWindow | undefined;
       try {
-        const res = await fetch(`${start.keyServer.replace(/\/$/, '')}/live/${start.streamId}${next === undefined ? '' : `?from=${next}`}`, { signal: AbortSignal.any([following.signal, AbortSignal.timeout(10_000)]) });
+        const res = await fetch(`${start.keyServer.replace(/\/$/, '')}/live/${start.streamId}${next === undefined ? '' : `?from=${next}`}`, { redirect: 'error', signal: AbortSignal.any([following.signal, AbortSignal.timeout(10_000)]) });
         const bytes = res.ok ? await readAtMost(res, 1 << 20) : undefined;
         w = bytes && (JSON.parse(new TextDecoder().decode(bytes)) as LiveWindow);
       } catch {
@@ -558,7 +633,10 @@ export async function startSeeder(o: SeederOptions) {
       }
       for (const e of (Array.isArray(w?.entries) ? w.entries : []).slice(0, LIVE_WINDOW)) {
         const ok = verifyLiveEntry(e, start);
-        if (!ok.ok) throw new Error(`entry rejected: ${ok.reason}`);
+        if (!ok.ok) {
+          log(`${o.name}: "${v.title}": entry rejected: ${ok.reason}`);
+          break;
+        }
         if (next !== undefined && ok.value.index < next) continue;
         if (!going()) return;
         next = ok.value.index + 1;
@@ -584,28 +662,37 @@ export async function startSeeder(o: SeederOptions) {
       }
       if (w?.end) {
         const end = verifyLiveEnd(w.end, start);
-        if (!end.ok) throw new Error(`end record rejected: ${end.reason}`);
-        total = end.value.segments;
-        if ((next ?? 0) < total && w.entries?.length) continue; // the rest of them, at once
+        if (end.ok) total = end.value.segments;
+        else log(`${o.name}: "${v.title}": end record rejected: ${end.reason}`);
       }
-      await sleep(Math.max(100, Math.max(500, start.segmentSeconds * 250) - (Date.now() - began)), undefined, { signal: following.signal }).catch(() => undefined);
+      // (Always a pause: a key server that keeps saying there is more is not asked without end.)
+      const rest = total !== Infinity && newest >= began ? 500 : Math.max(500, start.segmentSeconds * 250, Math.min(300_000, (Date.now() - newest) / 20));
+      await sleep(Math.max(100, rest - (Date.now() - began)), undefined, { signal: following.signal }).catch(() => undefined);
     }
     if (going()) log(`${o.name}: "${v.title}" is over`);
   }
 
+  /** A file of ours from before (another try, a restart), if it is whole. */
+  const onDisk = async (sha: string): Promise<Uint8Array | undefined> => {
+    const b = await readFile(join(o.dir, sha)).catch(() => undefined);
+    return b && sha256(b) === sha ? b : undefined;
+  };
+
   /** `freeOnly`: buy no segment from other seeders for it. Whoever asked for the copy could be the one selling. */
-  async function seed(manifestSha: string, sources: string[], onDemand = false, freeOnly = false) {
-    if (seeded.has(manifestSha) || fetching.has(manifestSha)) return;
+  async function seed(manifestSha: string, sources: Sources, onDemand = false, freeOnly = false) {
+    if ((seeded.has(manifestSha) && !seeded.get(manifestSha)!.partial) || fetching.has(manifestSha)) return;
     fetching.add(manifestSha);
     try {
-      const deadline = Date.now() + (o.fetchTimeoutSec ?? 60) * 1000;
-      const manifestCtx = { deadline, budget: { left: 0 }, manifestSha, segments: 0, ordered: freeOnly };
-      let raw: Uint8Array;
+      if (onDemand && Array.isArray(sources)) sources = await allowed(sources); // (named by notes, which are anyone's)
+      const limit = (o.fetchTimeoutSec ?? 60) * 1000;
+      const deadline = Date.now() + limit;
+      const manifestCtx = { deadline: Date.now() + (2 * limit) / 3, budget: { left: 0 }, manifestSha, segments: 0, ordered: freeOnly };
+      let raw = await onDisk(manifestSha);
       try {
-        raw = await fetchBlob(manifestSha, sources, manifestCtx, '.json');
+        raw ??= await fetchBlob(manifestSha, sources, manifestCtx, '.json');
       } catch {
         // Seeders serve the manifest free: ask them too.
-        raw = await fetchBlob(manifestSha, (await upstreamOffers(manifestSha)).map((u) => u.url), manifestCtx, '.json');
+        raw = await fetchBlob(manifestSha, await allowed((await upstreamOffers(manifestSha)).slice(0, 8).map((u) => u.url)), { ...manifestCtx, deadline }, '.json');
       }
       const signed = JSON.parse(new TextDecoder().decode(raw)) as SignedManifest;
       if ((signed as unknown as Signed<LiveStart>).body?.type === 'live-start') return await seedLive(manifestSha, raw, signed as unknown as Signed<LiveStart>, sources);
@@ -613,34 +700,42 @@ export async function startSeeder(o: SeederOptions) {
       if (!check.ok) throw new Error(`manifest rejected: ${check.reason}`);
       const m = check.manifest;
       if (m.unit !== unit) throw new Error(`video priced in ${m.unit}, this seeder sells in ${unit}`);
-      await makeRoom(freeOnly);
-      const v: Seeded = { manifestSha256: manifestSha, title: m.title, blobs: new Set([manifestSha]), bytes: raw.length, since: Date.now(), lastUseful: Date.now(), sales: 0, earned: 0, offeredUntil: 0, onDemand, lastSale: 0 };
-      await writeFile(join(o.dir, manifestSha), raw);
-      // Like torrent pieces: sell each segment as soon as we have it (viewers
-      // ask for a segment we lack get a 404 and try the next source).
-      seeded.set(manifestSha, v);
-      own(manifestSha, manifestSha);
+      let v = seeded.get(manifestSha);
+      if (!v) {
+        await makeRoom(freeOnly);
+        v = { manifestSha256: manifestSha, title: m.title, blobs: new Set([manifestSha]), bytes: raw.length, since: Date.now(), lastUseful: Date.now(), sales: 0, earned: 0, offeredUntil: 0, onDemand, lastSale: 0, partial: true };
+        await writeFile(join(o.dir, manifestSha), raw);
+        // Like torrent pieces: sell each segment as soon as we have it (viewers
+        // ask for a segment we lack get a 404 and try the next source).
+        seeded.set(manifestSha, v);
+        own(manifestSha, manifestSha);
+      }
       // Every quality level (a viewer may be on any), the main one first.
       const all = Array.from({ length: levelCount(m) }, (_, l) => m.segments.map((_, i) => segmentAt(m, l, i)!)).flat();
       const price = all.length * o.price;
       const allowance = freeOnly ? 0 : (o.maxUpstreamPerVideo ?? 2 * price);
       const ctx = { deadline, budget: { left: allowance }, manifestSha, segments: all.length, ordered: freeOnly };
       for (const s of all) {
-        const bytes = await fetchBlob(s.cipherSha256, sources, ctx);
+        if (v.blobs.has(s.cipherSha256)) continue;
+        const here = await onDisk(s.cipherSha256);
+        const bytes = here ?? (await fetchBlob(s.cipherSha256, sources, ctx));
         if (!seeded.has(manifestSha)) return; // dropped meanwhile
-        await writeFile(join(o.dir, s.cipherSha256), bytes);
+        if (!here) await writeFile(join(o.dir, s.cipherSha256), bytes);
         v.blobs.add(s.cipherSha256);
         own(s.cipherSha256, manifestSha);
         v.bytes += bytes.length;
         if (v.blobs.size === 2) await publishOffer(v, now() + ttl); // first segment in: start selling
       }
       stats.fetched++;
+      v.partial = undefined;
       v.lastUseful = Math.max(v.lastUseful, Date.now()); // probation (idleSec to make a sale) starts with the whole copy
       const bought = allowance - ctx.budget.left;
       log(`${o.name}: now seeding "${m.title}" (${m.segments.length} segments, ${(v.bytes / 1024).toFixed(0)} KiB, checked against the signed manifest${bought ? `; paid ${bought} ${unit} to other seeders for the copy` : ''}) at ${o.price} ${unit} per segment`);
       void payer.settle().catch(() => undefined); // close our channels upstream: pays those seeders, returns our change
     } catch (e) {
       const v = seeded.get(manifestSha);
+      // Paid for ahead: what is here stays, and the next try goes on from it (a long video takes longer than one try).
+      if (v && freeOnly && v.blobs.size > 1 && capacity.holds(manifestSha)) return void log(`${o.name}: "${v.title}": ${v.blobs.size - 1} segments copied so far`);
       if (v) await drop(v, 'incomplete copy', true);
       log(`${o.name}: could not seed ${manifestSha.slice(0, 8)}: ${(e as Error).message}`);
     } finally {
@@ -650,23 +745,30 @@ export async function startSeeder(o: SeederOptions) {
 
   /**
    * Copies of videos paid for ahead and not here (a new order, a restart, a
-   * copy that failed): two at a time, however many orders there are. One that
-   * fails is tried again after ever longer, up to a day: its sources are
-   * addresses the buyer chose.
+   * copy that failed): two at a time, however many orders there are, each for
+   * a minute at a time. One that got something done goes on in its next turn;
+   * one that got nothing is tried again after ever longer, up to a day: its
+   * sources are addresses the buyer chose.
    */
-  const ordered = { now: 0, failed: new Map<string, { times: number; until: number }>() };
+  const ordered = { now: 0, turn: new Map<string, number>(), failed: new Map<string, { times: number; until: number }>() };
   function copyOrdered() {
     const all = capacity.videos();
-    for (const k of ordered.failed.keys()) if (!all.some((x) => x.manifest === k)) ordered.failed.delete(k);
-    for (const x of all) {
+    for (const m of [ordered.failed, ordered.turn, failing]) for (const k of m.keys()) if (!all.some((x) => x.manifest === k)) m.delete(k);
+    // (Whoever waited longest first; of those that never had a turn, the one most is owed of.)
+    for (const x of all.sort((a, b) => (ordered.turn.get(a.manifest) ?? 0) - (ordered.turn.get(b.manifest) ?? 0))) {
       if (work.stopping || ordered.now >= 2) return;
       const f = ordered.failed.get(x.manifest);
-      if (seeded.has(x.manifest) || fetching.has(x.manifest) || (f && f.until > Date.now())) continue;
+      const had = seeded.get(x.manifest);
+      if ((had && !had.partial) || fetching.has(x.manifest) || (f && f.until > Date.now())) continue;
       ordered.now++;
+      ordered.turn.set(x.manifest, Date.now());
+      const sources = () => capacity.videos().find((y) => y.manifest === x.manifest)?.sources ?? [];
+      const [askedOf, held] = [sources().length, had?.blobs.size ?? 0];
       void work.track(
-        seed(x.manifest, x.sources, false, true).finally(() => {
+        seed(x.manifest, sources, false, true).finally(() => {
           ordered.now--;
-          if (seeded.has(x.manifest)) ordered.failed.delete(x.manifest);
+          const got = seeded.get(x.manifest);
+          if ((got && (!got.partial || got.blobs.size > held)) || sources().length > askedOf) ordered.failed.delete(x.manifest);
           else ordered.failed.set(x.manifest, { times: (f?.times ?? 0) + 1, until: Date.now() + Math.min(86_400_000, 10_000 * 4 ** (f?.times ?? 0)) });
           copyOrdered();
         }),
@@ -677,16 +779,20 @@ export async function startSeeder(o: SeederOptions) {
   /** Capacity creators bought ahead (capacity.ts). */
   const capacity = startCapacity({
     db, sk: o.nostrSk, unit, url: () => base, price: () => (Date.now() < previous.until ? Math.min(price, previous.price) : price), maxOwed: o.maxPrepaid ?? 100_000,
-    room: (sha) => {
+    room: (sha, owed) => {
       if (seeded.has(sha)) return undefined;
-      const taken = new Set([...seeded.keys(), ...capacity.videos().map((x) => x.manifest)]).size;
+      const taken = new Set([...seeded.keys(), ...owed]).size;
       return taken - evictable(true).length < (o.maxVideos ?? 20) ? undefined : 'no room for another video';
     },
-    take: async (token, amount) => {
-      const got = await takeToken(token, amount);
-      return 'error' in got ? got.error : undefined;
+    take: async (token, amount, begin) => {
+      const got = await takeToken(token, amount, (at) => begin(JSON.stringify({ at, by: run })));
+      return 'error' in got ? got : undefined;
     },
-    hold: () => copyOrdered(),
+    took: swapWent,
+    hold: (sha) => {
+      ordered.failed.delete(sha); // whoever paid now does not wait for the failures of others
+      copyOrdered();
+    },
     log: (m) => log(`${o.name}: ${m}`),
   });
 
@@ -810,7 +916,8 @@ export async function startSeeder(o: SeederOptions) {
       if (path.startsWith('/storage/') && storage && (await storage.route(req, path, send))) return;
       if (path === '/capacity' || path.startsWith('/capacity/')) return await capacity.route(req, path, new URL(req.url ?? '/', 'http://x').searchParams, send);
       if (path === '/stats') {
-        const videos = [...seeded.values()].map((v) => ({ manifestSha256: v.manifestSha256, title: v.title, sales: v.sales, earned: v.earned, bytes: v.bytes }));
+        // (Nothing here says which video sold: read often, it would show when one is watched.)
+        const videos = [...seeded.values()].map((v) => ({ manifestSha256: v.manifestSha256, title: v.title, bytes: v.bytes }));
         return send(200, JSON.stringify({ name: o.name, pubkey: myPubkey, price, unit, ...stats, held: vw.balance, videos, storage: storage && { ...storage.stats, listPrice: storage.listPrice(), capacityBytes: storage.capacity } }), { 'Content-Type': 'application/json' });
       }
       const m = /^\/([0-9a-f]{64})(\.[a-z0-9]+)?$/.exec(path);

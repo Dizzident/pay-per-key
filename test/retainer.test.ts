@@ -18,7 +18,7 @@ import { verifyManifest, type SignedManifest } from '../src/lib/manifest.ts';
 import { newSecpKey } from '../src/lib/locked.ts';
 import { ViewerWallet } from '../src/lib/viewer-wallet.ts';
 import { authHeader } from '../src/lib/http-auth.ts';
-import { checkOwnTicket, checkTicket, ownTicket, packTickets, requestTicket, signBlinded, ticketHeader, ticketPublic, ticketSecret, unpackTickets } from '../src/lib/tickets.ts';
+import { checkOwnTicket, checkTicket, ownTicket, packTickets, requestTicket, signBlinded, ticketHeader, ticketPublic, ticketSecret, unpackTickets, type TicketFor } from '../src/lib/tickets.ts';
 import { KeySession, type SessionEvent } from '../src/web/session.ts';
 import { attachOhttpGateway } from '../src/lib/ohttp-gateway.ts';
 import { OhttpClient, defaultGateway, fetchGatewayPins, pinTags } from '../src/lib/ohttp.ts';
@@ -40,13 +40,15 @@ describe('delivery tickets', () => {
   const creator = newSk();
   const sk = ticketSecret(creator, 'aa'.repeat(16));
   const pk = ticketPublic(sk);
-  const [seeder, another] = [pubkeyOf(newSk()), pubkeyOf(newSk())];
+  const [seeder, another] = [pubkeyOf(newSk()), pubkeyOf(newSk())].map((seller) => ({ creator: pubkeyOf(creator), seller })) as [TicketFor, TicketFor];
+  const elsewhere = { creator: pubkeyOf(newSk()), seller: seeder.seller };
 
   it('signed blind, checked by anyone, and unknown to the signer', () => {
     const a = requestTicket(seeder);
     const t = a.open(signBlinded(a.blinded, sk), pk)!;
     assert.ok(checkTicket(t, pk, seeder) && checkOwnTicket(t, sk, seeder));
     assert.ok(!checkTicket(t, pk, another) && !checkOwnTicket(t, sk, another), 'worth nothing at another seeder');
+    assert.ok(!checkTicket(t, pk, elsewhere) && !checkOwnTicket(t, sk, elsewhere), 'nor against what another creator paid for there');
     assert.ok(!JSON.stringify(t).includes(a.blinded) && !signBlinded(a.blinded, sk).includes(t.sig), 'nothing it saw is in the ticket');
     assert.equal(checkTicket(t, ticketPublic(ticketSecret(creator, 'bb'.repeat(16))), seeder), false, 'not good for another video');
   });
@@ -196,7 +198,7 @@ test('retainers, end to end: seeders found, tested, paid ahead, endorsed, counte
   const s = new KeySession(m, `${mirror.url}/${pub.manifestSha256}.json`, viewer, {
     budget: 50, mode: 'online', patienceMs: 0, onEvent: (e) => events.push(e),
     sources: (i) => [`${free ? mirror.url : `http://127.0.0.1:${(busy.address() as AddressInfo).port}`}/${m.segments[i]!.cipherSha256}`],
-    retained: { ticketKey: l.ticketKey, sellers: l.retained },
+    retained: { creator: l.creator, ticketKey: l.ticketKey, sellers: l.retained },
   });
   await s.buyKey(0); // from the free mirror; its key brings the first ticket
   free = false;
@@ -209,16 +211,17 @@ test('retainers, end to end: seeders found, tested, paid ahead, endorsed, counte
   // A used ticket, one for another video, and one made up buy nothing.
   const sk = ticketSecret(creator.lockSk, m.contentId);
   const [first, second_] = [l.retained[0]!.seller, l.retained[1]!.seller];
-  const good = ownTicket(sk, first);
+  const at = (seller: string) => ({ creator: l.creator, seller });
+  const good = ownTicket(sk, at(first));
   const ask = (h: string, i = 0) => fetch(`${l.retained[0]!.url}/${m.segments[i]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': h } }).then((r) => (r.arrayBuffer(), r.status));
   const before = agent.state(m.contentId)!;
   assert.ok(Object.values(before.sellers).some((x) => x.retained));
-  assert.equal(await ask(ticketHeader(good, l.ticketKey)), 200);
-  assert.equal(await ask(ticketHeader(good, l.ticketKey), 1), 400, 'used');
+  assert.equal(await ask(ticketHeader(good, l.ticketKey, l.creator)), 200);
+  assert.equal(await ask(ticketHeader(good, l.ticketKey, l.creator), 1), 400, 'used');
   const otherSk = ticketSecret(creator.lockSk, 'bb'.repeat(16));
-  assert.equal(await ask(ticketHeader(ownTicket(otherSk, first), ticketPublic(otherSk))), 400, 'another video’s');
-  assert.equal(await ask(ticketHeader(ownTicket(sk, second_), l.ticketKey)), 400, 'another seeder’s');
-  assert.equal(await ask(ticketHeader({ nonce: '12'.repeat(32), sig: good.sig }, l.ticketKey)), 400, 'made up');
+  assert.equal(await ask(ticketHeader(ownTicket(otherSk, at(first)), ticketPublic(otherSk), l.creator)), 400, 'another video’s');
+  assert.equal(await ask(ticketHeader(ownTicket(sk, at(second_)), l.ticketKey, l.creator)), 400, 'another seeder’s');
+  assert.equal(await ask(ticketHeader({ nonce: '12'.repeat(32), sig: good.sig }, l.ticketKey, l.creator)), 400, 'made up');
   // Only the creator can read which tickets were served.
   const ticketsUrl = `${l.retained[0]!.url}/capacity/tickets/${m.contentId}`;
   assert.equal((await fetch(ticketsUrl)).status, 401);
@@ -228,13 +231,13 @@ test('retainers, end to end: seeders found, tested, paid ahead, endorsed, counte
 
   // Through the OHTTP relay, as the app sends everything: the blind request, its answer and the ticket all get across.
   oh.pin(defaultGateway(ks.url), await fetchGatewayPins(defaultGateway(ks.url)), 'test');
-  const asked = requestTicket(second_);
+  const asked = requestTicket(at(second_));
   const { token } = await viewer.pay(1);
   const sold = await oh.fetch(`${ks.url}/content/${m.contentId}/key/5`, { headers: { 'X-Cashu': token, 'X-PPK-Blind': asked.blinded } });
   const through = asked.open(sold.headers.get('X-PPK-Ticket') ?? '', l.ticketKey);
   assert.ok(sold.status === 200 && through, `a ticket through the relay (${sold.status})`);
   oh.pin(defaultGateway(l.retained[1]!.url), await fetchGatewayPins(defaultGateway(l.retained[1]!.url)), 'test');
-  const viaRelay = await oh.fetch(`${l.retained[1]!.url}/${m.segments[2]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(through, l.ticketKey) } });
+  const viaRelay = await oh.fetch(`${l.retained[1]!.url}/${m.segments[2]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(through, l.ticketKey, l.creator) } });
   assert.equal(viaRelay.status, 200);
 
   // 4: counted by the tickets, in a record anyone can check; more bought from those that are used.
@@ -249,7 +252,7 @@ test('retainers, end to end: seeders found, tested, paid ahead, endorsed, counte
   for (const f of files) {
     const got = unpackTickets(new Uint8Array(await (await fetch(`${mirror.url}/${f.tickets}`)).arrayBuffer()))!;
     assert.equal(got.length, f.delivered);
-    for (const x of got) assert.ok(checkTicket(x, f.key, f.seller) && !all.has(x.nonce)), all.add(x.nonce);
+    for (const x of got) assert.ok(checkTicket(x, f.key, at(f.seller)) && !all.has(x.nonce)), all.add(x.nonce);
   }
   assert.equal(h.sellers.get(pubkeyOf(fakeSk))?.passed ?? 0, 0);
   assert.ok(agent.spentToday() <= 150);
@@ -270,8 +273,8 @@ test('retainers, end to end: seeders found, tested, paid ahead, endorsed, counte
   assert.deepEqual(l2.retained.map((r) => r.seller).sort(), workers.sort(), 'those with enough deliveries, and only those');
   for (const end = Date.now() + 15_000; !(await offered()) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 200));
   assert.ok(await offered(), 'and it fetched the video and offers it');
-  const fresh = ownTicket(ticketSecret(creator.lockSk, m2.contentId), l2.retained[0]!.seller);
-  assert.equal((await fetch(`${l2.retained[0]!.url}/${m2.segments[0]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(fresh, l2.ticketKey) } })).status, 200);
+  const fresh = ownTicket(ticketSecret(creator.lockSk, m2.contentId), at(l2.retained[0]!.seller));
+  assert.equal((await fetch(`${l2.retained[0]!.url}/${m2.segments[0]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(fresh, l2.ticketKey, l2.creator) } })).status, 200);
   assert.equal(Object.keys(agent.state(m3.contentId)!.sellers).length, 0, 'an old video gets none this way');
 
   // 5: one goes away: off the list by itself.
@@ -316,7 +319,7 @@ test('a seeder with a long good run gets a bonus, once, and never more with its 
   const seller = () => Object.values(agent!.state(m.contentId)!.sellers)[0]!;
   for (let i = 0; i < 8 && !agent.state(m.contentId)?.sellers[Object.keys(agent.state(m.contentId)?.sellers ?? {})[0] ?? '']?.retained; i++) await agent.tick();
   assert.ok(seller().retained, 'control: retained');
-  for (let i = 0; i < 5; i++) assert.equal((await fetch(`${seeder.url}/${m.segments[i]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(ticketSecret(creator.lockSk, m.contentId), seeder.pubkey), ticketPublic(ticketSecret(creator.lockSk, m.contentId))) } })).status, 200);
+  for (let i = 0; i < 5; i++) assert.equal((await fetch(`${seeder.url}/${m.segments[i]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(ticketSecret(creator.lockSk, m.contentId), { creator: pubkeyOf(creator.nostrSk), seller: seeder.pubkey }), ticketPublic(ticketSecret(creator.lockSk, m.contentId)), pubkeyOf(creator.nostrSk)) } })).status, 200);
 
   const sent: { url: string; init: RequestInit }[] = [];
   let lose = true;
@@ -352,7 +355,7 @@ test('a seeder with a long good run gets a bonus, once, and never more with its 
   assert.deepEqual(l.bonus, { pct: 1000, days: 0 }, 'and promised in the list');
 
   // Dropped: what it had earned is gone.
-  for (let i = 5; i < 7; i++) await realFetch(`${seeder.url}/${m.segments[i % m.segments.length]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(ticketSecret(creator.lockSk, m.contentId), seeder.pubkey), ticketPublic(ticketSecret(creator.lockSk, m.contentId))) } });
+  for (let i = 5; i < 7; i++) await realFetch(`${seeder.url}/${m.segments[i % m.segments.length]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(ticketSecret(creator.lockSk, m.contentId), { creator: pubkeyOf(creator.nostrSk), seller: seeder.pubkey }), ticketPublic(ticketSecret(creator.lockSk, m.contentId)), pubkeyOf(creator.nostrSk)) } });
   policy.bonusDays = 30;
   await agent.tick();
   assert.ok(seller().loyal!.earned > 0, 'control: it earns again');

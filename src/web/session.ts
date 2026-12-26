@@ -216,7 +216,7 @@ export interface SessionOptions {
   /** What this device remembers of seeders: which to pay first, and which not at all. */
   seederBook?: SeederBook;
   /** Seeders the creator bought capacity from (docs/RETAINERS.md), from its signed list: they serve a segment for a ticket. */
-  retained?: { ticketKey: string; sellers: { seller: string; url: string }[] };
+  retained?: { /** The Nostr key that signed the list. */ creator: string; ticketKey: string; sellers: { seller: string; url: string }[] };
   /** Pays seeders (channel mode). */
   seedPayer?: ChannelPayer;
   /**
@@ -325,6 +325,8 @@ export class KeySession {
   /** Retained seeders not asked before this (ms), how often each did not answer, and the last one that served. */
   private ticketRest = new Map<string, number>();
   private noAnswer = new Map<string, number>();
+  /** Retained seeders that said "busy" to so many tickets in a row. */
+  private busyRow = new Map<string, number>();
   private lastRetained?: string;
   /** Seeders paid by channel that have served a segment in this viewing. */
   private servedHere = new Set<string>();
@@ -1034,13 +1036,13 @@ export class KeySession {
    * or not, so asking says nothing about where the viewer gets its bytes.
    */
   private askTicket(): { headers: Record<string, string>; open?: (answer: string) => void } {
-    const { ticketKey: key, sellers } = this.opts.retained ?? {};
-    if (!key || !sellers?.length) return { headers: {} };
+    const { creator, ticketKey: key, sellers } = this.opts.retained ?? {};
+    if (!creator || !key || !sellers?.length) return { headers: {} };
     // For one of them at random, which the server cannot see; not one that failed here, if there is another.
     const good = sellers.filter((x) => !this.badSeeders.has(x.url));
     const from = good.length ? good : sellers;
     const { seller } = from[Math.floor(Math.random() * from.length)]!;
-    const t = requestTicket(seller);
+    const t = requestTicket({ creator, seller });
     return {
       headers: { 'X-PPK-Blind': t.blinded },
       open: (answer) => {
@@ -1055,7 +1057,7 @@ export class KeySession {
   /** One segment from a seeder the creator retains, for a ticket: no money moves. */
   private async segmentByTicket(index: number, level: number, cipherSha256: string): Promise<ArrayBuffer | 'busy' | undefined> {
     let busy = false;
-    const { ticketKey, sellers = [] } = this.opts.retained ?? {};
+    const { creator, ticketKey, sellers = [] } = this.opts.retained ?? {};
     const inOrder = sellers.map((x) => ({ ...x, r: x.url === this.lastRetained ? -1 : Math.random() })).sort((a, b) => a.r - b.r);
     for (const { seller, url: seeder } of inOrder) {
       if (this.badSeeders.has(seeder) || (this.ticketRest.get(seeder) ?? 0) > Date.now()) continue;
@@ -1067,11 +1069,15 @@ export class KeySession {
       const note = (ok: boolean, detail?: string, isBusy = false) => this.opts.onEvent({ type: 'mirror', index, url, ok, ...(detail && { detail }), ...(isBusy && { busy: true }), how: 'ticket' });
       const t0 = performance.now();
       try {
-        const res = await fetch(url, { headers: { 'X-PPK-Ticket': ticketHeader(t, ticketKey!) }, signal: AbortSignal.timeout(this.paidLimitMs(index, level)) });
+        const res = await fetch(url, { headers: { 'X-PPK-Ticket': ticketHeader(t, ticketKey!, creator!) }, signal: AbortSignal.timeout(this.paidLimitMs(index, level)) });
         if (!res.ok) {
           void res.body?.cancel();
           note(false, `${res.status} ${res.headers.get('X-Reason') ?? ''}`.trim(), res.status === 503);
           if (res.status === 503 || res.status === 404) busy = true;
+          // The creator paid it for just this. Three times in a row, and its tickets are better asked for at another.
+          const row = res.status === 503 ? (this.busyRow.get(seeder) ?? 0) + 1 : 0;
+          this.busyRow.set(seeder, row);
+          if (row >= 3) this.badSeeders.add(seeder);
           if (res.status !== 400) mine.push(t); // not taken
           this.ticketRest.set(seeder, Date.now() + (res.status === 503 ? 2_000 : res.status === 404 && this.opts.live ? 500 : 30_000)); // (a stream's newest segment may be a moment away)
           continue;
@@ -1083,6 +1089,7 @@ export class KeySession {
           continue;
         }
         this.lastRetained = seeder;
+        this.busyRow.delete(seeder);
         note(true);
         this.fetchTimes.set(`${level}:${index}`, performance.now() - t0);
         this.ciphers.set(`${level}:${index}`, bytes);

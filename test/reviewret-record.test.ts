@@ -183,7 +183,7 @@ describe('an honest creator’s history', () => {
     await h.seed(c.video.manifestSha256, [free.url]);
     const agent = await c.agent({ recordEverySec: 0, firstSegments: 20 }, { sources: [liar.url, url] });
     await agent.tick();
-    assert.equal((await fetch(`${h.url}/${c.video.manifest.segments[0]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(c.ticketSk, h.pubkey), ticketPublic(c.ticketSk)) } })).status, 200);
+    assert.equal((await fetch(`${h.url}/${c.video.manifest.segments[0]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(c.ticketSk, { creator: c.creator, seller: h.pubkey }), ticketPublic(c.ticketSk), c.creator) } })).status, 200);
     await agent.tick();
     const mirror = await start(Number(new URL(url).port));
     clean.add(() => mirror.close());
@@ -233,7 +233,7 @@ describe('the chain', { skip: noMint, timeout: 240_000 }, () => {
     }
     const n = Object.keys(agent.state(c.video.manifest.contentId)!.sellers).length;
     // A viewer's ticket at the honest one: something to record.
-    assert.equal((await fetch(`${h.url}/${c.video.manifest.segments[0]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(c.ticketSk, h.pubkey), ticketPublic(c.ticketSk)) } })).status, 200);
+    assert.equal((await fetch(`${h.url}/${c.video.manifest.segments[0]!.cipherSha256}`, { headers: { 'X-PPK-Ticket': ticketHeader(ownTicket(c.ticketSk, { creator: c.creator, seller: h.pubkey }), ticketPublic(c.ticketSk), c.creator) } })).status, 200);
     policy.recordEverySec = 0;
     for (let i = 0; i < 3; i++) await agent.tick();
     const st = agent.state(c.video.manifest.contentId)!;

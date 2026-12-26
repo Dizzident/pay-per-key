@@ -68,7 +68,7 @@ describe('tickets in a viewing', { skip: noMint, timeout: 240_000 }, () => {
     clean.add(free.close);
     const v = new KeySession(s.video.manifest, `${free.url}/${s.video.manifestSha256}.json`, await wallet(60), {
       budget: 50, mode: 'online', patienceMs: 0, onEvent: () => undefined, sources: (i) => [`${free.url}/${s.video.manifest.segments[i]!.cipherSha256}`],
-      retained: { ticketKey: s.ticketKey, sellers: [{ seller: 'ab'.repeat(32), url: 'http://127.0.0.1:1' }] },
+      retained: { creator: c.creator, ticketKey: s.ticketKey, sellers: [{ seller: 'ab'.repeat(32), url: 'http://127.0.0.1:1' }] },
     });
     for (let i = 0; i < 6; i++) await v.buyKey(i);
     const asks = s.asked.filter((x) => x.paid).map((x) => !!x.blind);
@@ -94,7 +94,7 @@ describe('tickets in a viewing', { skip: noMint, timeout: 240_000 }, () => {
     let mirrors = true;
     const v = new KeySession(s.video.manifest, `${free.url}/${s.video.manifestSha256}.json`, await wallet(100), {
       budget: 80, mode: 'online', seedTokens: true, patienceMs: 0, onEvent: () => undefined, sources: (i) => [`${mirrors ? free.url : 'http://127.0.0.1:1'}/${s.video.manifest.segments[i]!.cipherSha256}`],
-      seeders: () => [{ url: h.url, price: 1 }], retained: { ticketKey: s.ticketKey, sellers: [{ seller: 'ab'.repeat(32), url: hangs.url }] },
+      seeders: () => [{ url: h.url, price: 1 }], retained: { creator: c.creator, ticketKey: s.ticketKey, sellers: [{ seller: 'ab'.repeat(32), url: hangs.url }] },
     });
     await v.buyKey(0);
     mirrors = false;
@@ -129,7 +129,7 @@ describe('tickets in a viewing', { skip: noMint, timeout: 240_000 }, () => {
     let mirrors = true;
     const v = new KeySession(s.video.manifest, `${free.url}/${s.video.manifestSha256}.json`, await wallet(10), {
       budget: 9, mode: 'online', patienceMs: 0, onEvent: () => undefined, sources: (i) => [`${mirrors ? free.url : 'http://127.0.0.1:1'}/${s.video.manifest.segments[i]!.cipherSha256}`],
-      retained: { ticketKey: s.ticketKey, sellers: [{ seller: 'ab'.repeat(32), url: endless.url }] },
+      retained: { creator: c.creator, ticketKey: s.ticketKey, sellers: [{ seller: 'ab'.repeat(32), url: endless.url }] },
     });
     await v.buyKey(0);
     mirrors = false;
@@ -155,7 +155,7 @@ describe('tickets in a viewing', { skip: noMint, timeout: 240_000 }, () => {
       let mirrors = true;
       const v = new KeySession(s.video.manifest, `${free.url}/${s.video.manifestSha256}.json`, await wallet(10), {
         budget: 9, mode: 'online', patienceMs: 0, onEvent: () => undefined, sources: (i) => [`${mirrors ? free.url : 'http://127.0.0.1:1'}/${s.video.manifest.segments[i]!.cipherSha256}`],
-        retained: { ticketKey: s.ticketKey, sellers: [{ seller: 'ab'.repeat(32), url: busy.url }, { seller: 'cd'.repeat(32), url: serves.url }] },
+        retained: { creator: c.creator, ticketKey: s.ticketKey, sellers: [{ seller: 'ab'.repeat(32), url: busy.url }, { seller: 'cd'.repeat(32), url: serves.url }] },
       });
       await v.buyKey(0);
       mirrors = false;

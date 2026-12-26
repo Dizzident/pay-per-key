@@ -58,11 +58,18 @@ export interface RetainerList {
   /** The loyalty bonus it promises: percent of the price, paid after so many days in a row. Its word: nobody can enforce it. */
   bonus?: { pct: number; days: number };
 }
-/** `at`: its time, later than the last one's, which it replaces. */
-export function retainerListEvent(l: Omit<RetainerList, 'creator'>, sk: string, extraTags: string[][] = [], at?: number): NostrEvent {
+/** On the lists and records of every live stream: what a stream's page asks for, so that the question names no stream. */
+const LIVE_TAG = ['t', 'ppk-live'];
+/** What to ask a relay for: this video's list, or (`contentId` left out) those of all of the creator's live streams. */
+export const listFilter = (creator: string, contentId?: string) => ({ kinds: [KIND.retainers], authors: [creator], ...(contentId ? { '#d': [contentId] } : { '#t': [LIVE_TAG[1]!] }) });
+export const recordFilter = (creator: string, manifestSha256?: string) => ({ kinds: [KIND.deliveryRecord], authors: [creator], ...(manifestSha256 ? { '#x': [manifestSha256] } : { '#t': [LIVE_TAG[1]!] }) });
+
+export function retainerListTemplate(l: Omit<RetainerList, 'creator'>, live = false) {
   const { contentId, manifestSha256, ...rest } = l;
-  return sign({ ...(at && { created_at: at }), kind: KIND.retainers, content: JSON.stringify(rest), tags: [['d', contentId], ['x', manifestSha256], ...l.retained.map((r) => ['p', r.seller]), ...extraTags] }, sk);
+  return { kind: KIND.retainers as number, content: JSON.stringify(rest), tags: [['d', contentId], ['x', manifestSha256], ...l.retained.map((r) => ['p', r.seller]), ...(live ? [LIVE_TAG] : [])] };
 }
+/** `at`: its time, later than the last one's, which it replaces. */
+export const retainerListEvent = (l: Omit<RetainerList, 'creator'>, sk: string, at?: number, live = false): NostrEvent => sign({ ...(at && { created_at: at }), ...retainerListTemplate(l, live) }, sk);
 /** A list, with only the entries whose receipt the seeder signed for this creator and video and which is still good. */
 export function parseRetainerList(ev: NostrEvent, at = Date.now() / 1000): RetainerList | undefined {
   try {
@@ -129,7 +136,8 @@ export function addUp(before: Sums[], sellers: SellerPeriod[]): Sums[] {
   }
   return [...by.values()];
 }
-export const recordEvent = (r: StatRecord, sk: string) => sign({ kind: KIND.deliveryRecord, content: JSON.stringify(r), tags: [['x', r.manifestSha256], ['n', String(r.seq)], ...(r.prev ? [['e', r.prev]] : [])] }, sk);
+export const recordTemplate = (r: StatRecord, live = false) => ({ kind: KIND.deliveryRecord as number, content: JSON.stringify(r), tags: [['x', r.manifestSha256], ['n', String(r.seq)], ...(r.prev ? [['e', r.prev]] : []), ...(live ? [LIVE_TAG] : [])] });
+export const recordEvent = (r: StatRecord, sk: string) => sign(recordTemplate(r), sk);
 
 export function parseRecord(ev: NostrEvent): StatRecord | undefined {
   try {
@@ -189,9 +197,10 @@ export function readHistory(events: NostrEvent[], creator: string, manifestSha25
     if (before && record.seq !== before.record.seq + 1) problems.push(`record ${before.record.seq + 1} is missing`);
     else if (i ? record.prev !== before!.id : !record.seq === !!record.prev) problems.push(`record ${record.seq} does not follow the one before it`);
     if (record.to < record.from || (before && record.from < before.record.to)) problems.push(`record ${record.seq} overlaps the one before it`);
-    if (before?.record.before && record.before) {
-      const sums = new Map(addUp(before.record.before, before.record.sellers).map((x) => [x.seller, x]));
-      if (record.before.some((x) => (['delivered', 'tests', 'passed', 'bought'] as const).some((k) => x[k] !== (sums.get(x.seller)?.[k] ?? 0)))) problems.push(`the sums in record ${record.seq} are not those of the records before it`);
+    // (Both ways: a seller left out is a change too. And sums once given are given from then on.)
+    if (before?.record.before && record.seq === before.record.seq + 1) {
+      const [was, is] = [addUp(before.record.before, before.record.sellers), record.before ?? []].map((a) => new Map(a.map((x) => [x.seller, x])));
+      if ([...new Set([...was!.keys(), ...is!.keys()])].some((id) => (['delivered', 'tests', 'passed', 'bought'] as const).some((k) => (is!.get(id)?.[k] ?? 0) !== (was!.get(id)?.[k] ?? 0)))) problems.push(`the sums in record ${record.seq} are not those of the records before it`);
     }
     for (const s of record.sellers) {
       const t = sellers.get(s.seller) ?? { delivered: 0, tests: 0, passed: 0, bought: 0, records: 0, since: record.from, until: 0 };
