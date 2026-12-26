@@ -1742,7 +1742,9 @@ export class ViewerWallet {
     const { invalid } = await verifyMintSignatures(proofs, (id) => this.wallet.getKeyset(id), { require: proven });
     if (invalid.length) throw new Error('the token is not one this mint signed, or lacks the proof of it');
     const states = await this.wallet.checkProofsStates(proofs);
-    if (states.some((s) => s.state !== 'UNSPENT')) throw new Error('the token is already spent');
+    if (states.some((s) => s.state === 'SPENT')) throw new Error('the token is already spent');
+    // (One of the viewer's own is tried, and settled later if the mint cannot tell yet.)
+    if (proven && states.some((s) => s.state !== 'UNSPENT')) throw new Error('the token is in use in another payment');
   }
 
   /** Take in a token (e.g. a commission payout), unlocking it with `privkey` if it is P2PK-locked to us. */
