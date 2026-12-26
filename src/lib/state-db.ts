@@ -92,12 +92,17 @@ export class StateDb {
   /** `path` ':memory:' keeps nothing across restarts (tests, throwaway services). */
   constructor(readonly path: string, opts: { groupCommitMs?: number } = {}) {
     this.groupMs = opts.groupCommitMs;
-    // Wallet seeds are in here. (SQLite gives its -wal and -shm files the database's own mode.)
-    if (path !== ':memory:') {
-      closeSync(openSync(path, 'a', 0o600));
-      for (const f of [path, `${path}-wal`, `${path}-shm`]) if (existsSync(f)) chmodSync(f, 0o600);
+    try {
+      // Wallet seeds are in here. (SQLite gives its -wal and -shm files the database's own mode.)
+      if (path !== ':memory:') {
+        closeSync(openSync(path, 'a', 0o600));
+        for (const f of [path, `${path}-wal`, `${path}-shm`]) if (existsSync(f)) chmodSync(f, 0o600);
+      }
+      this.db = new DatabaseSync(path);
+      this.db.prepare('SELECT count(*) AS n FROM sqlite_schema').get();
+    } catch (e) {
+      throw new Error(`cannot open ${path}, which was left as it is: ${(e as Error).message}`, { cause: e });
     }
-    this.db = new DatabaseSync(path);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = FULL;

@@ -29,6 +29,7 @@
  */
 import { newKeysets, tokenProofs, onceMintAnswers } from '../../lib/keysets.ts';
 import { said } from '../../lib/read-limit.ts';
+import { readRecord } from '../../lib/file-store.ts';
 import { writeWhole } from '../../lib/write-whole.ts';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { randomBytes } from 'node:crypto';
@@ -215,7 +216,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
 
   const served = new Map<string, Served>();
   const servedFile = join(o.dir, 'served.json');
-  for (const s of await readFile(servedFile, 'utf8').then((t) => JSON.parse(t) as Served[], () => [])) served.set(s.manifestSha, s);
+  for (const s of (await readRecord<Served[]>(servedFile)) ?? []) served.set(s.manifestSha, s);
   const held = (m: Manifest) => new Set(storage.pieces().map((p) => p.sha256).filter((sha) => m.packs.some((p) => p[0] === sha)));
   const views = new Map<string, IndexView>();
   const viewOf = (s: Served) => {

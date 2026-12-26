@@ -10,9 +10,27 @@ export const readIfThere = (path: string): Promise<string | null> =>
     throw new Error(`cannot read ${path}, which was left as it is: ${e.message}`);
   });
 
+/** The JSON in a file; undefined only if there is no file. Whether it cannot be read or is damaged: the error names it, and it stays as it is. */
+export async function readRecord<T>(path: string): Promise<T | undefined> {
+  const text = await readIfThere(path);
+  return text === null ? undefined : (parsed(path, text) as T);
+}
+function parsed(path: string, text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    // (Not why: a parser's reason quotes what it read, which may be keys or money.)
+    throw new Error(`${path} is damaged: mend it by hand, or put a copy back. It was left as it is`);
+  }
+}
+
 /** Node proof store: a JSON file readable only by its owner. */
 export const fileStore = (path: string): ProofStore => ({
-  load: () => readIfThere(path),
+  load: async () => {
+    const text = await readIfThere(path);
+    if (text !== null) parsed(path, text);
+    return text;
+  },
   save: (data) => writeWhole(path, data),
 });
 
@@ -37,8 +55,11 @@ export async function fileWallet(path: string): Promise<ProofStore & { close(): 
   const ours = () => {
     if (!closed && !lease.held()) throw new WalletTaken(`another program has taken over the wallet ${path} while this one was paused`);
   };
+  const file = fileStore(path);
   return {
-    ...fileStore(path),
+    ...file,
+    // (Empty once what it held is in the database: that is no damage.)
+    load: async () => ((await readIfThere(path)) === '' ? null : file.load()),
     entries: {
       sole: true,
       all: () => new Map(t.all()),

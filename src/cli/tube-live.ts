@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { RelayPool, pubkeyOf } from '../tube/nostr.ts';
-import { loadOrCreateCreator, publishProfile } from '../tube/publish.ts';
+import { loadOrCreateCreator, moveUnderWay, publishProfile } from '../tube/publish.ts';
 import { endOnSignals, goLive } from '../tube/live.ts';
 
 const { values: a } = parseArgs({
@@ -32,6 +32,11 @@ const network = JSON.parse(await readFile(join(a.root!, 'network.json'), 'utf8')
 })) as { mint: string; relays: { url: string }[]; mirrors: { url: string }[] };
 
 const { creator, created } = await loadOrCreateCreator(a.root!, a.name, a.about);
+const unfinished = await moveUnderWay(a.root!, creator);
+if (unfinished) {
+  console.error(unfinished);
+  process.exit(1);
+}
 if (created) {
   console.log(`new creator ${creator.name} (npub hex ${pubkeyOf(creator.nostrSk)}); key server port ${creator.keyServerPort}`);
   console.log('The running demo starts this creator\'s key server within 5 seconds.');

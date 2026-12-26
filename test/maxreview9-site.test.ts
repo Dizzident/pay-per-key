@@ -151,7 +151,7 @@ describe('a relay', { timeout: 60_000 }, () => {
     t.after(clean.run);
     const told: boolean[] = [];
     // (Else it makes room from the day on which most arrived: test/relay-full.test.ts.)
-    const r = await start(clean, { maxBytes: 1_000_000, lasting: () => true, onSubmission: (_: unknown, taken: boolean) => void told.push(taken) });
+    const r = await start(clean, { maxBytes: 1_000_000, lasting: () => () => true, onSubmission: (_: unknown, taken: boolean) => void told.push(taken) });
     const sks = Array.from({ length: 12 }, newSk);
     const answers = [];
     for (const sk of sks) answers.push(await r.publish(version(sk, 0)));
@@ -164,7 +164,7 @@ describe('a relay', { timeout: 60_000 }, () => {
   });
 
   it('of a site carries whatever event a creator can sign to move to a new key: there can be only one (guards the fix)', (t) => {
-    const refuses = relayWritePolicy({ ...SITES.find((s) => s.id === 'gamehub')!.policy(() => ''), pubkey: 'f'.repeat(64) }, () => false, () => []);
+    const refuses = relayWritePolicy({ ...SITES.find((s) => s.id === 'gamehub')!.policy(() => ''), pubkey: 'f'.repeat(64) }, () => false);
     const [carried, notSigned] = [[] as number[], [] as number[]];
     for (const n of [0, 500, 5_000, 7_000, 9_000, 100_000]) {
       let ev;

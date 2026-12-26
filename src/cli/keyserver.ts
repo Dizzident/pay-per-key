@@ -1,5 +1,5 @@
-import { readFile, writeFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
+import { keyFile } from '../lib/key-file.ts';
 import { startKeyServer } from '../lib/keyserver.ts';
 import { newSecpKey } from '../lib/locked.ts';
 
@@ -22,15 +22,7 @@ const { values: a } = parseArgs({
 let locked;
 let channels;
 if (a.locked || a.channels) {
-  let sk: string;
-  try {
-    sk = (JSON.parse(await readFile(a['lock-key']!, 'utf8')) as { sk: string }).sk;
-  } catch (e) {
-    // Only where there is none: any other error, and money locked to the key in it would be lost with it.
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(`cannot read the lock key in ${a['lock-key']}: ${(e as Error).message}`);
-    sk = newSecpKey().sk;
-    await writeFile(a['lock-key']!, JSON.stringify({ sk }), { mode: 0o600 });
-  }
+  const { sk } = (await keyFile(a['lock-key']!, () => ({ sk: newSecpKey().sk }))).keys;
   if (a.locked) locked = { privkey: sk, flushMs: 65_000 };
   if (a.channels) channels = { privkey: sk };
 }

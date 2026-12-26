@@ -5,7 +5,7 @@
  * added after it begins on a line of its own.
  */
 import { createReadStream } from 'node:fs';
-import { appendFile, open, rename } from 'node:fs/promises';
+import { appendFile, open, rename, rm } from 'node:fs/promises';
 
 /** The values, one after another (the file may be larger than a string can be); none if there is no such file. */
 export async function* jsonLines<T>(path: string): AsyncGenerator<T> {
@@ -60,6 +60,9 @@ export function lineFile(path: string) {
           }
           await f.appendFile(part);
           await f.sync();
+        } catch (e) {
+          await rm(`${path}.new`, { force: true }).catch(() => undefined); // (on a full disk it takes the last room there is)
+          throw e;
         } finally {
           await f.close();
         }

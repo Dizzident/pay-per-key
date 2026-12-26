@@ -12,7 +12,7 @@
  */
 import { KIND, PPK_TAG, parseLive, parseVideo, tagValue, type NostrEvent, type VideoInfo } from './nostr.ts';
 import { parseCuration } from './curation.ts';
-import { IDENTITY_KIND, MAX_KEY_EVENT, asIdentity, resolveChain, validIn } from './identity.ts';
+import { IDENTITY_KIND, MAX_KEY_EVENT, asIdentity, validIn, type KeyChain } from './identity.ts';
 
 export interface SitePolicy {
   name: string;
@@ -104,7 +104,7 @@ export function judgeVideo(p: SitePolicy, v: Pick<VideoInfo, 'pubkey' | 'address
  * server lists only from creators the site admits; comments only on videos it
  * carries. Returns a refusal reason, or undefined to accept.
  */
-export function relayWritePolicy(p: SitePolicy, carried: (address: string) => boolean, stored?: (kinds: number[]) => NostrEvent[]) {
+export function relayWritePolicy(p: SitePolicy, carried: (address: string) => boolean, chainOf?: (identity: string) => KeyChain) {
   /**
    * Who an event speaks for: a creator's successor key (NIP-D8 draft) speaks
    * for the identity in its `=` tag if the key chain this relay holds says
@@ -113,9 +113,8 @@ export function relayWritePolicy(p: SitePolicy, carried: (address: string) => bo
    */
   const speaker = (ev: NostrEvent) => {
     const claim = tagValue(ev, '=');
-    if (!claim || claim === ev.pubkey || !stored) return ev.pubkey;
-    const chain = resolveChain(claim, stored([IDENTITY_KIND.migrationKey, IDENTITY_KIND.migrate]));
-    return validIn(chain, ev.pubkey, ev.created_at) ? claim : ev.pubkey;
+    if (!claim || claim === ev.pubkey || !chainOf || !/^[0-9a-f]{64}$/.test(claim)) return ev.pubkey;
+    return validIn(chainOf(claim), ev.pubkey, ev.created_at) ? claim : ev.pubkey;
   };
   return (ev: NostrEvent): string | undefined => {
     switch (ev.kind) {
@@ -159,6 +158,12 @@ export function relayWritePolicy(p: SitePolicy, carried: (address: string) => bo
         return `blocked: ${p.name}'s relay only carries videos, profiles and comments`;
     }
   };
+}
+
+/** The keys of all whom the site names (allowed, trusted, or with a video it accepted): also those they moved to, and those that say so. */
+export function namedKeys(p: SitePolicy, chainOf: (identity: string) => KeyChain): Set<string> {
+  const names = [...(p.creators.allow ?? []), ...(p.spam?.trusted ?? []), ...(p.videos?.accept ?? []).map((a) => a.split(':')[1] ?? '')];
+  return new Set(names.flatMap((n) => [n, ...chainOf(n).keys.flatMap((k) => [k.pubkey, k.migrationKey ?? n])]));
 }
 
 /** Proof of work per kind the site's relay asks for (relay.ts `minPow`). */

@@ -1,9 +1,38 @@
 import { createServer, type Server } from 'node:http';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { verifyEvent } from 'nostr-tools/pure';
-import { isEphemeral, isEvent, isFilter, matchFilter, replaceKey, type Filter, type NostrEvent } from './nostr.ts';
+import { IDENTITY_KIND, KeyEvents, MAX_KEY_EVENTS, hasProof, type KeyChain } from './identity.ts';
+import { isEphemeral, isEvent, isFilter, matcher, replaceKey, valuesByName, type Filter, type NostrEvent } from './nostr.ts';
 import { jsonLines, lineFile } from '../lib/json-lines.ts';
 import { checkPow } from '../lib/pow.ts';
+
+/**
+ * What one client may ask: it costs a stranger nothing to ask a lot. In one
+ * question (a gateway asks up to 32 filters, nostr-ohttp.ts), and in all that
+ * it has open at a time.
+ */
+const ASK = { filters: 32, search: 500, openFilters: 500, openBytes: 500_000, cpuMs: 1_000 };
+/** The most tags of an event (what is honest has some dozens). */
+const MAX_TAGS = 4_000;
+/** The most that clients make this relay hold, in bytes, all together: then the one with the most goes. */
+const MAX_WAITING = 64_000_000;
+/** The most that one client has waiting to be handled, in bytes: until then no more is read from it. */
+const MAX_QUEUE = 1_000_000;
+
+interface Client {
+  ws: WebSocket;
+  /** TEST ONLY: where it came from (`inspect`). */
+  conn: { remoteAddress?: string; remotePort?: number };
+  /** What it sent that is not handled yet: one after another, each when the one before is done. */
+  queue: string[];
+  queued: number;
+  busy: boolean;
+  /** Its open questions, and how long each is. */
+  open: Map<string, { matches: ReturnType<typeof matcher>[]; bytes: number }>;
+  /** Who has the lowest comes next: the time (ms), put back by ten times what the last message took, 10 s at most. */
+  turn: number;
+}
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export interface RelayOptions {
   name: string;
@@ -12,14 +41,15 @@ export interface RelayOptions {
   /** Append accepted events here and reload them on start. */
   dataFile?: string;
   /**
-   * The most it holds, in bytes (64 MB unless said). When it is full, room is
-   * made from the day on which most arrived, the oldest of that day first:
-   * so a flood displaces itself, not what came on other days, and the relay
-   * takes new events again with nobody looking after it.
+   * The most it holds, in bytes (64 MB unless said; in memory it may be twice
+   * that). When it is full, room is made from the day on which most arrived,
+   * the oldest of that day first: so a flood displaces itself, not what came
+   * on other days, and the relay takes new events again with nobody looking
+   * after it.
    */
   maxBytes?: number;
-  /** Events that are never given up for room (a site's: those of the creators it names). */
-  lasting?: (ev: NostrEvent) => boolean;
+  /** Which events are never given up for room (a site's: those of the creators it names); asked anew each time room is made. */
+  lasting?: (ctx: { chainOf: (identity: string) => KeyChain }) => (ev: NostrEvent) => boolean;
   /** Pubkeys this relay refuses to carry: a stand-in for a relay that deplatforms someone. */
   blockedAuthors?: string[];
   /**
@@ -27,7 +57,7 @@ export interface RelayOptions {
    * Applied when an event is published, and again when events are read, so a
    * site's policy changes take effect for what it already stores.
    */
-  accept?: (ev: NostrEvent, ctx: { hasAddress: (address: string) => boolean; eventsOfKinds: (kinds: number[]) => NostrEvent[] }) => string | undefined;
+  accept?: (ev: NostrEvent, ctx: { hasAddress: (address: string) => boolean; chainOf: (identity: string) => KeyChain }) => string | undefined;
   /**
    * NIP-13: least proof of work, in bits, per event kind (kinds not listed
    * need none), or a function returning the table now (a site's policy, which
@@ -56,11 +86,24 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
   const blocked = new Set(opts.blockedAuthors ?? []);
   const store = new Map<string, NostrEvent>(); // id -> event
   const latest = new Map<string, string>(); // replace key -> id
-  const subs = new Map<WebSocket, Map<string, Filter[]>>();
+  const clients = new Set<Client>();
+  const keys = new KeyEvents();
+  /** All that is held, oldest first: put in order when it is first asked for, and kept so. */
+  let byTime: NostrEvent[] | undefined;
+  /** How many of them are no later than `t`. */
+  const upTo = (t: number) => {
+    let [from, to] = [0, byTime!.length];
+    while (from < to) {
+      const mid = (from + to) >> 1;
+      if (byTime![mid]!.created_at <= t) from = mid + 1;
+      else to = mid;
+    }
+    return from;
+  };
   const ctx = {
     hasAddress: (a: string) => latest.has(a) && store.has(latest.get(a)!),
-    /** Stored events of these kinds (e.g. key-chain events, to check who speaks for whom). */
-    eventsOfKinds: (kinds: number[]) => [...store.values()].filter((e) => kinds.includes(e.kind)),
+    /** Who speaks for an identity, as far as this relay knows. */
+    chainOf: (identity: string) => keys.chain(identity),
   };
   const refused = (ev: NostrEvent) => (blocked.has(ev.pubkey) ? 'blocked: this relay does not carry this author' : opts.accept?.(ev, ctx));
   const powTable = () => (typeof opts.minPow === 'function' ? opts.minPow() : opts.minPow) ?? {};
@@ -70,67 +113,102 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
     return min > 0 && !opts.powExempt?.(ev) ? checkPow(ev, min) : undefined;
   };
 
+  /** Key events are carried for anyone: more than a chain can need are not kept, nor (when they come: it takes a millisecond) those whose proof does not hold. */
+  const surplus = (ev: NostrEvent) => !store.has(ev.id) && keys.of(ev.kind, ev.pubkey).length >= MAX_KEY_EVENTS;
+  const unfit = (ev: NostrEvent) => {
+    if (ev.tags.length > MAX_TAGS) return 'invalid: too many tags';
+    if (surplus(ev)) return 'blocked: this relay has enough events of this kind by this key';
+    return (ev.kind === IDENTITY_KIND.migrationKey || ev.kind === IDENTITY_KIND.migrate) && !hasProof(ev) ? 'invalid: the key that it names has not agreed to it' : undefined;
+  };
+
   const FULL = 'error: this relay is full';
   const maxBytes = opts.maxBytes ?? 64_000_000;
   const today = () => Math.floor(Date.now() / 86_400_000);
-  /** What arrived on each day (0: before days were written down), in order. */
+  /** What arrived on each day, in order. */
   const days = new Map<number, { bytes: number; ids: Set<string> }>();
-  const dayOf = new Map<string, number>();
+  const placeOf = new Map<string, { day: number; bytes: number }>();
+  let held = 0;
   const remove = (ev: NostrEvent) => {
-    const n = bytesOf(ev);
-    const [day, key] = [dayOf.get(ev.id)!, replaceKey(ev)];
+    const [{ day, bytes }, key] = [placeOf.get(ev.id)!, replaceKey(ev)];
     const d = days.get(day)!;
-    d.bytes -= n;
+    d.bytes -= bytes;
     d.ids.delete(ev.id);
     if (!d.ids.size) days.delete(day);
-    dayOf.delete(ev.id);
+    placeOf.delete(ev.id);
     store.delete(ev.id);
+    keys.remove(ev);
+    byTime?.splice(byTime.lastIndexOf(ev, upTo(ev.created_at) - 1), 1);
     if (key && latest.get(key) === ev.id) latest.delete(key);
-    held -= n;
+    held -= bytes;
   };
-  /** Room for `more` bytes; false if all that is held stays. */
+  /** Room for `more` bytes; false, and all that is held stays, if there is not enough to give up. */
   const makeRoom = (more: number): boolean => {
-    if (more > maxBytes) return false;
-    if (held + more <= maxBytes) return true;
-    for (const [, d] of [...days].sort(([, a], [, b]) => b.bytes - a.bytes))
-      for (const id of d.ids) {
-        const ev = store.get(id)!;
-        if (opts.lasting?.(ev)) continue;
-        remove(ev);
-        if (held + more <= maxBytes) return true;
+    let over = held + more - maxBytes;
+    if (over <= 0) return true;
+    const stays = opts.lasting?.(ctx);
+    const left = [...days.values()].map((d) => ({ bytes: d.bytes, ids: d.ids.values() }));
+    const go: NostrEvent[] = [];
+    while (over > 0) {
+      left.sort((a, b) => b.bytes - a.bytes);
+      const [most, next] = left;
+      if (!most?.bytes) return false;
+      // (Until another day has more.)
+      while (over > 0 && most.bytes >= Math.max(next?.bytes ?? 0, 1)) {
+        const id = most.ids.next().value;
+        if (id === undefined) most.bytes = 0;
+        else {
+          const [ev, { bytes }] = [store.get(id)!, placeOf.get(id)!];
+          most.bytes -= bytes;
+          if (!stays?.(ev)) go.push(ev), (over -= bytes);
+        }
       }
-    return false;
+    }
+    go.forEach(remove);
+    return true;
   };
-  const bytesOf = (ev: NostrEvent) => JSON.stringify(ev).length;
-  let held = 0;
-  function insert(ev: NostrEvent, day = today()): string | undefined {
+  /** How long it is; or half of what it takes in memory, if that is more: thousands of short tags take twenty times what they are long. */
+  const bytesOf = (ev: NostrEvent) => Math.max(JSON.stringify(ev).length, ev.tags.reduce((n, t) => n + 32 + 16 * t.length, 300));
+  /** Takes it, and returns what undoes that; or why not. */
+  function insert(ev: NostrEvent, day = today()): string | (() => void) {
     if (store.has(ev.id)) return 'duplicate: already have this event';
     const key = replaceKey(ev);
     const old = key ? store.get(latest.get(key) ?? '') : undefined;
     if (old && old.created_at >= ev.created_at) return 'duplicate: have a newer version';
-    const n = bytesOf(ev);
-    // (A new version has the room of the old one, and its day: publishing again is no way out of a crowded day.)
-    if (old) (day = dayOf.get(old.id)!), remove(old);
-    if (!makeRoom(n)) {
-      if (old) insert(old, day);
+    const bytes = bytesOf(ev);
+    const was = old && placeOf.get(old.id)!;
+    // A new version has the day of the old one (publishing again is no way out of a crowded day), unless it is larger:
+    // small ones planted on every day could grow there later, and all else that came on those days would go.
+    if (was && bytes <= was.bytes) day = was.day;
+    if (old) remove(old);
+    if (!makeRoom(bytes)) {
+      if (old) insert(old, was!.day);
       return FULL;
     }
-    held += n;
+    held += bytes;
     if (!days.has(day)) days.set(day, { bytes: 0, ids: new Set() });
     const d = days.get(day)!;
-    d.bytes += n;
+    d.bytes += bytes;
     d.ids.add(ev.id);
-    dayOf.set(ev.id, day);
+    placeOf.set(ev.id, { day, bytes });
     if (key) latest.set(key, ev.id);
     store.set(ev.id, ev);
+    keys.add(ev);
+    byTime?.splice(upTo(ev.created_at), 0, ev);
+    return () => {
+      if (!store.has(ev.id)) return; // (a newer version is there by now)
+      remove(ev);
+      if (old) insert(old, was!.day);
+    };
   }
 
   // The file: events, and before each day's a line {"day":n}. Written anew when more than half of it is no longer held.
   let [written, writtenDay] = [0, 0];
+  /** For what was held before days were written down: the day it says it is of (all of it as one day would be the first to go). */
+  const itsDay = (ev: NostrEvent) => Math.max(today() - 1_000, Math.min(today(), Math.floor(ev.created_at / 86_400)));
   if (opts.dataFile)
     for await (const x of jsonLines<NostrEvent | { day: number }>(opts.dataFile)) {
-      if ('id' in x) insert(x, writtenDay), (written += bytesOf(x));
-      else if (Number.isInteger(x.day)) writtenDay = x.day;
+      if (isEvent(x)) surplus(x) || insert(x, writtenDay || itsDay(x)), (written += JSON.stringify(x).length);
+      else if (Number.isInteger((x as { day?: number } | null)?.day)) writtenDay = (x as { day: number }).day;
     }
   const file = opts.dataFile ? lineFile(opts.dataFile) : undefined;
   /** All that is held, day by day. */
@@ -141,16 +219,20 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
     }
   }
   const keep = async (ev: NostrEvent): Promise<void> => {
-    const day = dayOf.get(ev.id);
-    if (!file || day === undefined) return;
+    const place = placeOf.get(ev.id);
+    if (!file || !place) return;
     if (written > 2 * held + 1_000_000) {
       [written, writtenDay] = [held, -1]; // (what comes next names its day again)
-      return file.rewrite(lines());
+      try {
+        return await file.rewrite(lines());
+      } catch (e) {
+        log(`${opts.name}: its file could not be written anew, the old one goes on: ${(e as Error).message}`);
+      }
     }
-    written += bytesOf(ev);
-    if (day !== writtenDay) {
-      writtenDay = day;
-      await Promise.all([file.add({ day }), file.add(ev)]); // (asked for at once, so nothing comes between the two)
+    written += JSON.stringify(ev).length;
+    if (place.day !== writtenDay) {
+      writtenDay = place.day;
+      await Promise.all([file.add({ day: place.day }), file.add(ev)]); // (asked for at once, so nothing comes between the two)
     } else await file.add(ev);
   };
 
@@ -163,62 +245,178 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
   });
   const wss = new WebSocketServer({ server, maxPayload: 256 * 1024 });
 
+  /** What a client makes this relay hold: what it does not read, what waits to be handled, its questions with what is made of them. */
+  const weight = (c: Client) => c.ws.bufferedAmount + c.queued + 8 * [...c.open.values()].reduce((n, q) => n + q.bytes, 0);
+  let added = 0;
+  const holds = (bytes: number) => {
+    if ((added += bytes) < MAX_WAITING / 8) return;
+    const all = [...clients].map((c) => ({ c, bytes: weight(c) })).sort((a, b) => b.bytes - a.bytes);
+    let sum = all.reduce((n, x) => n + x.bytes, 0);
+    for (const { c, bytes } of all) {
+      if (sum <= MAX_WAITING) break;
+      clients.delete(c);
+      c.ws.terminate();
+      sum -= bytes;
+    }
+    added = 0;
+  };
+  const say = (c: Client, text: string) => {
+    if (c.ws.readyState !== c.ws.OPEN) return;
+    c.ws.send(text);
+    holds(text.length);
+  };
+  const send = (c: Client, msg: unknown[]) => say(c, JSON.stringify(msg));
+
+  /** How long this relay has worked (ms) since it last let go. */
+  let worked = 0;
+  let turning = false;
+  /**
+   * Clients take turns, message by message, and those who had most of its
+   * time lately come last. After work that took long the rest of the process
+   * (a whole site) has as much time: whatever strangers send, and however
+   * many, it is never held up for longer than one message takes.
+   */
+  const turn = () => {
+    turning = true;
+    while (worked < 20) {
+      let c: Client | undefined;
+      for (const x of clients) if (x.queue.length && !x.busy && (!c || x.turn < c.turn)) c = x;
+      if (!c) return void (turning = false);
+      const client = c;
+      const text = c.queue.shift()!;
+      c.queued -= text.length + 100;
+      if (c.ws.isPaused && c.queued < MAX_QUEUE / 2) c.ws.resume();
+      c.busy = true;
+      const from = performance.now();
+      // (An error here would end the process, and with it all else that runs in it: a whole site. Review 55, M6.)
+      void handle(c, text)
+        .catch((e: Error) => (log(`${opts.name}: ${e.message}`), send(client, ['NOTICE', 'error: could not handle that message'])))
+        .finally(() => {
+          client.busy = false;
+          if (!client.queue.length && client.ws.readyState === client.ws.CLOSED) clients.delete(client);
+          if (!turning) turn();
+        });
+      const now = performance.now();
+      worked += now - from;
+      c.turn = Math.min(Math.max(c.turn, now) + 10 * (now - from), now + 10_000);
+    }
+    const rest = worked > 50 ? worked : 0;
+    worked = 0;
+    setTimeout(turn, rest);
+  };
+
+  /** To all who asked for such events (a part of them at a time, if they are many). */
+  const pass = async (ev: NostrEvent) => {
+    const [text, values] = [JSON.stringify(ev), valuesByName(ev)];
+    let from = performance.now();
+    for (const c of [...clients]) {
+      for (const [id, q] of c.open) if (q.matches.some((m) => m(ev, values))) say(c, `["EVENT",${JSON.stringify(id)},${text}]`);
+      const took = performance.now() - from;
+      if (took < 20) continue;
+      await sleep(took);
+      from = performance.now();
+    }
+    worked += performance.now() - from;
+  };
+
   wss.on('connection', (ws, req) => {
     const conn = { remoteAddress: req.socket.remoteAddress, remotePort: req.socket.remotePort };
-    subs.set(ws, new Map());
-    const send = (msg: unknown[]) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(msg));
-    ws.on('close', () => subs.delete(ws));
-    // (An error here would end the process, and with it all else that runs in it: a whole site. Review 55, M6.)
-    ws.on('message', (raw) => void onMessage(raw).catch((e: Error) => (log(`${opts.name}: ${e.message}`), send(['NOTICE', 'error: could not handle that message']))));
+    const c: Client = { ws, conn, queue: [], queued: 0, busy: false, open: new Map(), turn: performance.now() };
+    clients.add(c);
+    ws.on('close', () => {
+      c.open.clear();
+      if (!c.queue.length) clients.delete(c); // (what it sent before it went is handled still)
+    });
     ws.on('error', () => ws.terminate());
-    const onMessage = async (raw: unknown) => {
-      let msg: unknown[];
-      try {
-        msg = JSON.parse(String(raw)) as unknown[];
-        if (!Array.isArray(msg)) throw new Error();
-      } catch {
-        return send(['NOTICE', 'invalid: not a JSON array']);
-      }
-      opts.inspect?.(msg, conn);
-      if (msg[0] === 'EVENT') {
-        const ev = msg[1] as NostrEvent;
-        if (!isEvent(ev) || !verifyEvent(ev)) return send(['OK', String((ev as NostrEvent | null)?.id ?? ''), false, 'invalid: bad signature or id']);
-        const no = refused(ev) ?? tooCheap(ev);
-        const dup = no || isEphemeral(ev.kind) ? undefined : insert(ev);
-        const reason = no ?? (dup === FULL ? dup : undefined);
-        opts.onSubmission?.(ev, !reason, reason ?? '');
-        if (reason) {
-          log(`${opts.name}: refused kind ${ev.kind} from ${ev.pubkey.slice(0, 8)}: ${reason}`);
-          return send(['OK', ev.id, false, reason]);
-        }
-        if (dup) return send(['OK', ev.id, true, dup]);
-        if (!isEphemeral(ev.kind)) await keep(ev);
-        send(['OK', ev.id, true, '']);
-        for (const [other, s] of subs)
-          for (const [id, filters] of s)
-            if (filters.some((f) => matchFilter(f, ev)) && other.readyState === other.OPEN) other.send(JSON.stringify(['EVENT', id, ev]));
-      } else if (msg[0] === 'REQ' && typeof msg[1] === 'string') {
-        const id = msg[1];
-        const filters = msg.slice(2) as Filter[];
-        if (!filters.every(isFilter)) return send(['CLOSED', id, 'invalid: malformed filter']);
-        subs.get(ws)?.set(id, filters);
-        const out = new Map<string, NostrEvent>();
-        for (const f of filters) {
-          const matches = [...store.values()]
-            .filter((ev) => matchFilter(f, ev) && !refused(ev))
-            .sort((a, b) => b.created_at - a.created_at)
-            .slice(0, Math.min(f.limit ?? 500, 500));
-          for (const ev of matches) out.set(ev.id, ev);
-        }
-        for (const ev of out.values()) send(['EVENT', id, ev]);
-        send(['EOSE', id]);
-      } else if (msg[0] === 'CLOSE' && typeof msg[1] === 'string') {
-        subs.get(ws)?.delete(msg[1]);
-      } else {
-        send(['NOTICE', `unsupported message ${String(msg[0])}`]);
-      }
-    };
+    ws.on('message', (raw) => {
+      const text = String(raw);
+      if (!c.queue.length) c.turn = Math.max(c.turn, performance.now());
+      c.queue.push(text);
+      if ((c.queued += text.length + 100) > MAX_QUEUE) ws.pause();
+      holds(text.length + 100);
+      if (!turning) turn();
+    });
   });
+  const handle = async (c: Client, text: string): Promise<void> => {
+    let msg: unknown[];
+    try {
+      msg = JSON.parse(text) as unknown[];
+      if (!Array.isArray(msg)) throw new Error();
+    } catch {
+      return send(c, ['NOTICE', 'invalid: not a JSON array']);
+    }
+    opts.inspect?.(msg, c.conn);
+    if (msg[0] === 'EVENT') {
+      const ev = msg[1] as NostrEvent;
+      if (!isEvent(ev) || !verifyEvent(ev)) return send(c, ['OK', String((ev as NostrEvent | null)?.id ?? ''), false, 'invalid: bad signature or id']);
+      let reason = refused(ev) ?? tooCheap(ev) ?? unfit(ev);
+      const taken = reason || isEphemeral(ev.kind) ? undefined : insert(ev);
+      if (taken === FULL) reason = FULL;
+      if (typeof taken === 'function')
+        try {
+          await keep(ev);
+        } catch (e) {
+          // (Not held either: it would be gone at the next start, and be a "duplicate" until then.)
+          taken();
+          writtenDay = -1; // (its day's line may be missing: what comes next names its day again)
+          log(`${opts.name}: could not write: ${(e as Error).message}`);
+          reason = 'error: could not be saved here just now';
+        }
+      opts.onSubmission?.(ev, !reason, reason ?? '');
+      if (reason) {
+        log(`${opts.name}: refused kind ${ev.kind} from ${ev.pubkey.slice(0, 8)}: ${reason}`);
+        return send(c, ['OK', ev.id, false, reason]);
+      }
+      if (typeof taken === 'string') return send(c, ['OK', ev.id, true, taken]);
+      send(c, ['OK', ev.id, true, '']);
+      await pass(ev);
+    } else if (msg[0] === 'REQ' && typeof msg[1] === 'string') {
+      if (c.ws.readyState === c.ws.OPEN) answer(c, msg[1], msg.slice(2) as Filter[], text.length);
+    } else if (msg[0] === 'CLOSE' && typeof msg[1] === 'string') {
+      c.open.delete(msg[1]);
+    } else {
+      send(c, ['NOTICE', `unsupported message ${String(msg[0]).slice(0, 64)}`]);
+    }
+  };
+  const answer = (c: Client, id: string, filters: Filter[], bytes: number): void => {
+    const closed = (why: string) => (c.open.delete(id), send(c, ['CLOSED', id.slice(0, 64), why]));
+    if (id.length > 64 || !filters.every(isFilter)) return closed('invalid: malformed filter');
+    if (filters.length > ASK.filters || filters.some((f) => (f.search?.length ?? 0) > ASK.search)) return closed(`invalid: at most ${ASK.filters} filters, and ${ASK.search} characters to search for`);
+    c.open.delete(id);
+    const open = [...c.open.values()];
+    if (open.reduce((n, q) => n + q.matches.length, filters.length) > ASK.openFilters || open.reduce((n, q) => n + q.bytes, bytes) > ASK.openBytes) return closed('rate-limited: too much asked at a time: close what is answered');
+    const matches = filters.map(matcher);
+    const out = new Map<string, NostrEvent>();
+    const judged = new Map<string, boolean>();
+    const cpu = process.cpuUsage();
+    let look = performance.now() + 100;
+    byTime ??= [...store.values()].sort((a, b) => a.created_at - b.created_at);
+    for (const [i, m] of matches.entries()) {
+      const { since = -Infinity, until, limit = 500 } = filters[i]!;
+      let left = Math.min(limit, 500);
+      for (let at = until === undefined ? byTime.length : upTo(until); at-- > 0 && left > 0; ) {
+        const ev = byTime[at]!;
+        if (ev.created_at < since) break;
+        // (By what this process has worked, not by the clock: the computer may have other things to do.)
+        if (!(at & 63) && performance.now() > look) {
+          const { user, system } = process.cpuUsage(cpu);
+          if (user + system > ASK.cpuMs * 1000) return closed('error: that takes too long here: ask for less');
+          look = performance.now() + 100;
+        }
+        if (!m(ev)) continue;
+        if (!judged.has(ev.id)) judged.set(ev.id, !refused(ev));
+        if (judged.get(ev.id)) out.set(ev.id, ev), left--;
+      }
+    }
+    // (What is searched for is answered from what is held, not looked for in each event that comes.)
+    c.open.set(id, { matches: matches.filter((_, i) => !filters[i]!.search), bytes });
+    holds(8 * bytes);
+    for (const ev of out.values()) {
+      if (c.ws.readyState !== c.ws.OPEN) return;
+      send(c, ['EVENT', id, ev]);
+    }
+    send(c, ['EOSE', id]);
+  };
 
   await new Promise<void>((r) => server.listen(opts.port ?? 0, opts.host ?? '127.0.0.1', r));
   const addr = server.address() as { port: number };
@@ -228,6 +426,7 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
     events: () => [...store.values()],
     close: () =>
       new Promise<void>((r) => {
+        clients.clear();
         for (const c of wss.clients) c.terminate();
         wss.close();
         server.close(() => r());

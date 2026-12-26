@@ -20,6 +20,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createHash, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { readRecord } from './file-store.ts';
 import { writeWhole } from './write-whole.ts';
 import { BHttpDecoder, BHttpEncoder } from 'bhttp-ts';
 import { KeyConfig, MediaType, OHTTPServer, isOHTTPError, padmeWithFloor, type Padding } from 'ohttp-ts';
@@ -107,15 +108,14 @@ export async function loadGatewayKeys(keyFile: string | undefined, o: { renew?: 
   let keys: StoredKey[] = [];
   let dirty = false;
   if (keyFile) {
-    const raw = await readFile(keyFile).catch(() => undefined);
+    // (New ones only where there is no file: the records of creators and sites name the old, and viewers use no others.)
+    const raw = await readFile(keyFile).catch((e: NodeJS.ErrnoException) => {
+      if (e.code !== 'ENOENT') throw new Error(`cannot read ${keyFile}, which was left as it is: ${e.message}`);
+    });
     if (raw?.length === 32) {
       keys = [{ id: 1, seed: raw.toString('hex'), expires: nowSec() + KEY_LIFETIME_DAYS * 86_400 }];
       dirty = true;
-    } else if (raw) {
-      try {
-        keys = (JSON.parse(raw.toString('utf8')) as { keys: StoredKey[] }).keys.filter((k) => Number.isInteger(k.id) && /^[0-9a-f]{64}$/.test(k.seed));
-      } catch {}
-    }
+    } else if (raw) keys = ((await readRecord<{ keys?: StoredKey[] }>(keyFile))?.keys ?? []).filter((k) => Number.isInteger(k.id) && /^[0-9a-f]{64}$/.test(k.seed));
   }
   const live = keys.filter((k) => k.expires > nowSec());
   if (live.length !== keys.length) dirty = true;
@@ -202,7 +202,10 @@ export async function ohttpGateway(o: GatewayOptions & ({ route: (url: URL) => s
   await load();
   let reloading: Promise<void> | undefined;
   const fresh = async () => {
-    if (Date.now() - current.at > 60_000 || current.keys.some((k) => k.expires <= nowSec())) await (reloading ??= load().finally(() => (reloading = undefined)));
+    if (Date.now() - current.at > 60_000 || current.keys.some((k) => k.expires <= nowSec())) await (reloading ??= load()
+      // (A file that cannot be read for a moment changes nothing: these keys go on, and it is tried again in a while.)
+      .catch(() => void (current.at = Date.now() - 50_000))
+      .finally(() => (reloading = undefined)));
     return current;
   };
   const stats: GatewayStats = { requests: 0, refused: 0, bytesIn: 0, bytesOut: 0 };

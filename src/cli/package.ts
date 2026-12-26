@@ -1,6 +1,7 @@
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { generateCreatorKeys, type CreatorKeys } from '../lib/crypto.ts';
+import { keyFile } from '../lib/key-file.ts';
 import { packageContent } from '../lib/packager.ts';
 
 const { values: a } = parseArgs({
@@ -18,15 +19,9 @@ const { values: a } = parseArgs({
   },
 });
 
-let creator: CreatorKeys;
-try {
-  creator = JSON.parse(await readFile(a['creator-key']!, 'utf8')) as CreatorKeys;
-} catch {
-  creator = generateCreatorKeys();
-  await import('node:fs/promises').then((fs) => fs.mkdir(a.out!, { recursive: true }));
-  await writeFile(a['creator-key']!, JSON.stringify(creator, null, 2), { mode: 0o600 });
-  console.log(`created creator key ${creator.publicKey} -> ${a['creator-key']}`);
-}
+await mkdir(a.out!, { recursive: true });
+const { keys: creator, made } = await keyFile<CreatorKeys>(a['creator-key']!, generateCreatorKeys);
+if (made) console.log(`created creator key ${creator.publicKey} -> ${a['creator-key']}`);
 
 const r = await packageContent({
   input: a.input,

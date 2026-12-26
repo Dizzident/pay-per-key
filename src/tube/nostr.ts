@@ -128,23 +128,41 @@ export function isEvent(e: unknown): e is NostrEvent {
   return ['id', 'pubkey', 'sig', 'content'].every((k) => typeof x[k] === 'string') && Number.isSafeInteger(x.kind) && Number.isSafeInteger(x.created_at) && Array.isArray(x.tags) && x.tags.every(strings);
 }
 
-export function matchFilter(f: Filter, ev: NostrEvent): boolean {
-  if (f.ids && !f.ids.includes(ev.id)) return false;
-  if (f.authors && !f.authors.includes(ev.pubkey)) return false;
-  if (f.kinds && !f.kinds.includes(ev.kind)) return false;
-  if (f.since !== undefined && ev.created_at < f.since) return false;
-  if (f.until !== undefined && ev.created_at > f.until) return false;
-  for (const [k, values] of Object.entries(f)) {
-    if (!k.startsWith('#') || !Array.isArray(values)) continue;
-    const name = k.slice(1);
-    if (!ev.tags.some((t) => t[0] === name && values.includes(t[1]!))) return false;
-  }
-  if (f.search) {
-    const text = searchableText(ev);
-    if (!f.search.toLowerCase().split(/\s+/).filter(Boolean).every((w) => text.includes(w))) return false;
-  }
-  return true;
+/** The values of an event's tags, by name. */
+export function valuesByName(ev: NostrEvent): Map<string, Set<string>> {
+  const by = new Map<string, Set<string>>();
+  for (const [name, value] of ev.tags) if (value !== undefined) by.get(name!)?.add(value) ?? by.set(name!, new Set([value]));
+  return by;
 }
+const meet = (a: Set<string>, b: Set<string> | undefined): boolean => {
+  if (!b) return false;
+  const [few, many] = a.size < b.size ? [a, b] : [b, a];
+  for (const x of few) if (many.has(x)) return true;
+  return false;
+};
+
+/**
+ * A filter, ready to be asked of many events (a relay's: the lists in it are
+ * as long as a stranger likes). Many filters asked of one event: with its
+ * `valuesByName`, so that long lists there cost no more either.
+ */
+export function matcher(f: Filter): (ev: NostrEvent, values?: Map<string, Set<string>>) => boolean {
+  const [ids, authors, kinds] = [f.ids && new Set(f.ids), f.authors && new Set(f.authors), f.kinds && new Set(f.kinds)];
+  const tags = Object.entries(f).flatMap(([k, v]) => (k.startsWith('#') && Array.isArray(v) ? [[k.slice(1), new Set(v as string[])] as const] : []));
+  const words = (f.search ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+  return (ev, of) => {
+    if (ids && !ids.has(ev.id)) return false;
+    if (authors && !authors.has(ev.pubkey)) return false;
+    if (kinds && !kinds.has(ev.kind)) return false;
+    if (f.since !== undefined && ev.created_at < f.since) return false;
+    if (f.until !== undefined && ev.created_at > f.until) return false;
+    if (!tags.every(([name, values]) => (of ? meet(values, of.get(name)) : ev.tags.some((t) => t[0] === name && values.has(t[1]!))))) return false;
+    if (!words.length) return true;
+    const text = searchableText(ev);
+    return words.every((w) => text.includes(w));
+  };
+}
+export const matchFilter = (f: Filter, ev: NostrEvent): boolean => matcher(f)(ev);
 
 /** 'via OHTTP': read through an OHTTP gateway (src/tube/nostr-ohttp.ts), no connection of the viewer's own. */
 export type RelayStatus = 'connecting' | 'open' | 'failed' | 'via OHTTP' | 'not contacted';

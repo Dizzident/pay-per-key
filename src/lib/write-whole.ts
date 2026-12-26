@@ -6,6 +6,13 @@
  */
 import { open, rename } from 'node:fs/promises';
 
+/** What was renamed in a folder may be undone by a power cut until the folder itself is on disk: for files that must not come back, or go, that way. */
+export async function syncFolder(path: string): Promise<void> {
+  const f = await open(path, 'r').catch(() => undefined); // (not every system opens folders, or syncs them)
+  await f?.sync().catch(() => undefined);
+  await f?.close();
+}
+
 const last = new Map<string, Promise<void>>();
 
 export function writeWhole(path: string, data: string | Uint8Array, mode = 0o600): Promise<void> {

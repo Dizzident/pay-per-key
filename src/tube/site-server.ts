@@ -10,12 +10,12 @@
 import { jsonAtMost } from '../lib/read-limit.ts';
 import { readAtMost } from './backup.ts';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { decodePaymentRequest } from '@cashu/cashu-ts';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex, sha256Hex } from '../lib/iso.ts';
-import { fileWallet } from '../lib/file-store.ts';
+import { fileWallet, readIfThere, readRecord } from '../lib/file-store.ts';
 import { jsonLines, lineFile } from '../lib/json-lines.ts';
 import { newSecpKey, secpPublicKey } from '../lib/locked.ts';
 import { verifyManifest, type Manifest, type SignedManifest } from '../lib/manifest.ts';
@@ -25,7 +25,7 @@ import { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { ChannelPayer } from '../lib/channel-payer.ts';
 import { KIND, parseVideo, pubkeyOf, sign, tagValue, type VideoInfo } from './nostr.ts';
 import { startRelay } from './relay.ts';
-import { commissionTerms, judgeVideo, powExempt, relayWritePolicy, sitePow, sponsors, type SitePolicy } from './site.ts';
+import { commissionTerms, judgeVideo, namedKeys, powExempt, relayWritePolicy, sitePow, sponsors, type SitePolicy } from './site.ts';
 import { onceMintAnswers } from '../lib/keysets.ts';
 import { restMs } from '../lib/mint-manners.ts';
 import { keyFile } from '../lib/key-file.ts';
@@ -104,12 +104,14 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
   const log = o.log ?? (() => {});
   const { secrets, pubkey } = await loadSiteIdentity(o.dir);
   const policyFile = join(o.dir, 'policy.json');
-  try {
-    await readFile(policyFile);
-  } catch {
-    await writeFile(policyFile, JSON.stringify({ ...o.initialPolicy, pubkey }, null, 2));
-  }
-  let policy = JSON.parse(await readFile(policyFile, 'utf8')) as SitePolicy;
+  // (Only if there is none: the owner's rules are in it.)
+  if ((await readIfThere(policyFile)) === null) await writeWhole(policyFile, JSON.stringify({ ...o.initialPolicy, pubkey }, null, 2), 0o644);
+  const rules = async () => {
+    const p = await readRecord<SitePolicy>(policyFile);
+    if (!p) throw new Error(`there is no ${policyFile}`); // (an editor may be putting a new one in its place)
+    return p;
+  };
+  let policy = await rules();
   // The gateway keys this site vouches for: its mirrors', its Nostr relays' (src/tube/nostr-gateway.ts), and the
   // configured gateways' (the mint's). Read once its relays are known, below.
   const ohttpKeys: Record<string, PinnedKey[]> = {};
@@ -121,10 +123,14 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
       if (pins?.length) ohttpKeys[g] = pins;
     }
   };
+  let wrong = '';
   const policyNow = async () => {
     try {
-      policy = { ...(JSON.parse(await readFile(policyFile, 'utf8')) as SitePolicy), pubkey };
-    } catch {}
+      policy = { ...(await rules()), pubkey };
+      wrong = '';
+    } catch (e) {
+      if ((e as Error).message !== wrong) log(`the rules of this site stay as they were: ${(wrong = (e as Error).message)}`);
+    }
     return policy;
   };
   setInterval(() => void policyNow(), 2000).unref();
@@ -158,10 +164,13 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
         name: `${policy.name} relay`,
         port: o.relayPort,
         dataFile: join(o.dir, 'relay.jsonl'),
-        accept: (ev, ctx) => relayWritePolicy(policy, ctx.hasAddress, ctx.eventsOfKinds)(ev),
+        accept: (ev, ctx) => relayWritePolicy(policy, ctx.hasAddress, ctx.chainOf)(ev),
         minPow: () => sitePow(policy),
         powExempt: (ev) => powExempt(policy, ev),
-        lasting: (ev) => !!policy.creators.allow?.includes(ev.pubkey) || !!policy.spam?.trusted?.includes(ev.pubkey) || !!policy.videos?.accept?.some((a) => a.split(':')[1] === ev.pubkey),
+        lasting: ({ chainOf }) => {
+          const named = namedKeys(policy, chainOf);
+          return (ev) => named.has(ev.pubkey);
+        },
         onSubmission: (ev, accepted, reason) => {
           if (ev.kind !== KIND.video) return;
           logSubmission({ at: ev.created_at, title: tagValue(ev, 'title') ?? '', author: ev.pubkey, address: `${KIND.video}:${ev.pubkey}:${tagValue(ev, 'd') ?? ''}`, accepted, reason });
@@ -301,10 +310,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
   const payoutsFile = join(o.dir, 'payouts.json');
   type Payout = { from: string; token: string; at: number; tries: number; next: number };
   /** `had`: the hashes of the last payouts that each key server handed over. */
-  const onDisk: { waiting: Payout[]; had: Record<string, string | string[]> } = await readFile(payoutsFile, 'utf8').then((t) => JSON.parse(t) as { waiting: Payout[]; had: Record<string, string | string[]> }, (e: NodeJS.ErrnoException) => {
-    if (e.code === 'ENOENT') return { waiting: [], had: {} };
-    throw e;
-  });
+  const onDisk = (await readRecord<{ waiting: Payout[]; had: Record<string, string | string[]> }>(payoutsFile)) ?? { waiting: [], had: {} };
   let payouts = onDisk.waiting;
   const savePayouts = async (next: Payout[]) => {
     payouts = next;

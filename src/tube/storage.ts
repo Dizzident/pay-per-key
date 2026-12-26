@@ -10,6 +10,7 @@ import { curvePrice, type SupplyCurve } from '../lib/market.ts';
 import { onlyEcash } from '../lib/keysets.ts';
 import { deserializeProofs, serializeProofs, type Proof, type SerializedOutputData, type Wallet } from '@cashu/cashu-ts';
 import { acceptSlots, claimSaved, restoreClaim, slotLocktime, slotState, type EndowmentTerms } from '../lib/endowment.ts';
+import { readRecord } from '../lib/file-store.ts';
 import { keyFile } from '../lib/key-file.ts';
 import { newSecpKey, secpPublicKey } from '../lib/locked.ts';
 import { writeWhole } from '../lib/write-whole.ts';
@@ -94,11 +95,6 @@ export interface StorageStats {
   endowRedirected: number;
 }
 
-const missing = (e: NodeJS.ErrnoException) => {
-  if (e.code === 'ENOENT') return [];
-  throw e;
-};
-
 /**
  * Paid storage on a host: anyone may upload a piece (addressed by its
  * sha256); the owner checks each period that the host still holds it (a few
@@ -111,7 +107,7 @@ export async function startStorage(o: StorageOptions) {
   await mkdir(dir, { recursive: true });
   const stateFile = join(o.dir, 'contracts.json');
   const contracts = new Map<string, Contract>(
-    (await readFile(stateFile, 'utf8').then((t) => JSON.parse(t) as Contract[], missing)).map((c) => [c.sha256, c]),
+    ((await readRecord<Contract[]>(stateFile)) ?? []).map((c) => [c.sha256, c]),
   );
   const stats: StorageStats = { pieces: contracts.size, bytes: 0, periodsPaid: 0, earned: 0, challengesAnswered: 0, droppedUnpaid: 0, endowClaimed: 0, endowRedirected: 0 };
   // The key endowment payments refund to: ours alone, kept with the pieces.

@@ -31,7 +31,7 @@ import { bytesToHex } from '../lib/iso.ts';
 import { CURATORS, DEMO, SITES, type SiteId } from '../tube/demo-content.ts';
 import { loadOrCreateCurator, publishList } from '../tube/curator.ts';
 import { POW, RelayPool, pubkeyOf } from '../tube/nostr.ts';
-import { creatorDir, entrustKeys, listCreators, loadOrCreateCreator, publishProfile, publishVideo, refreshOhttpPins } from '../tube/publish.ts';
+import { announceKeys, creatorDir, entrustKeys, listCreators, loadOrCreateCreator, moveUnderWay, publishProfile, publishVideo, refreshOhttpPins } from '../tube/publish.ts';
 import { OhttpClient, fetchGatewayPins, type PinnedKey } from '../lib/ohttp.ts';
 import { relayHttpUrl } from '../tube/nostr-ohttp.ts';
 import { answersOk, probe } from './probe.ts';
@@ -44,7 +44,7 @@ import { judgeVideo, type SitePolicy } from '../tube/site.ts';
 import { startSearchNode } from '../tube/dsearch/node.ts';
 import { startIndexPublisher } from '../tube/dsearch/publisher.ts';
 import { ChannelPayer } from '../lib/channel-payer.ts';
-import { fileWallet } from '../lib/file-store.ts';
+import { fileWallet, readIfThere, readRecord } from '../lib/file-store.ts';
 import { onceMintAnswers } from '../lib/keysets.ts';
 
 const { values: a } = parseArgs({
@@ -217,7 +217,7 @@ async function startKeyServers() {
   }
 }
 await startKeyServers();
-setInterval(() => void startKeyServers(), 5000).unref();
+setInterval(() => void startKeyServers().catch((e: Error) => console.error(e.message)), 5000).unref();
 
 // Two search nodes of independent operators, each on a loopback address of its
 // own: viewers reach them through the OHTTP relay, and the app never pairs a
@@ -337,7 +337,7 @@ if (!(await readFile(marker).then(() => true, () => false))) {
 // Entrust every video's keys to the release agents (once per video).
 {
   const doneFile = join(root, 'release-entrusted.json');
-  const done = new Set<string>(await readFile(doneFile, 'utf8').then((t) => JSON.parse(t) as string[], () => []));
+  const done = new Set<string>(await readRecord<string[]>(doneFile));
   const pool = new RelayPool(allRelays.map((r) => r.url));
   for (const c of await listCreators(root)) {
     const ids = await readdir(join(creatorDir(root, c.slug), 'private')).catch(() => [] as string[]);
@@ -353,6 +353,16 @@ if (!(await readFile(marker).then(() => true, () => false))) {
   }
   pool.close();
   await writeFile(doneFile, JSON.stringify([...done]));
+}
+
+// A relay may have been away when a creator moved to a new key: told again at each start.
+{
+  const pool = new RelayPool(allRelays.map((r) => r.url));
+  for (const c of await listCreators(root)) {
+    await moveUnderWay(root, c).then((x) => x && console.error(x));
+    if (c.moves) await announceKeys(c, pool, say);
+  }
+  pool.close();
 }
 
 // Pin every server's current OHTTP gateway keys in the creators' signed records
@@ -441,7 +451,7 @@ if (a.retain)
     if (wallet.balance < 100) await wallet.topUp(300);
     // What the creator asks of a seeder. Quick here; edit it while this runs.
     const policyFile = join(dir, 'retainers.json');
-    if (!(await readFile(policyFile).then(() => true, () => false))) await writeFile(policyFile, JSON.stringify({ ...DEFAULT_POLICY, budgetPerDay: 150, maxSeeders: 2, minTests: 2, testEverySec: 60, recordEverySec: 30, restSec: 300 }, null, 2));
+    if ((await readIfThere(policyFile)) === null) await writeFile(policyFile, JSON.stringify({ ...DEFAULT_POLICY, budgetPerDay: 150, maxSeeders: 2, minTests: 2, testEverySec: 60, recordEverySec: 30, restSec: 300 }, null, 2));
     retainerAgents.push(
       await startRetainerAgent({
         nostrSk: c.nostrSk, ticketSk: c.lockSk, dbFile: join(dir, 'private', 'retainers.db'), relays: new RelayPool([relayA.url, relayB.url]), wallet, checkMs: 5_000,

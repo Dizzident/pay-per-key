@@ -115,7 +115,7 @@ test('creators: one secret and a cold recovery key at creation; rotation re-anno
   const open = await startRelay({ name: 'open' });
   // An invite-only site that invited the creator's identity key (not any successor).
   const policy: SitePolicy = { name: 'Calm', pubkey: 'cc'.repeat(32), accent: '#000', topics: {}, creators: { mode: 'invite-only', allow: [] } } as unknown as SitePolicy;
-  const curated = await startRelay({ name: 'curated', accept: (ev, ctx) => relayWritePolicy(policy, ctx.hasAddress, ctx.eventsOfKinds)(ev) });
+  const curated = await startRelay({ name: 'curated', accept: (ev, ctx) => relayWritePolicy(policy, ctx.hasAddress, ctx.chainOf)(ev) });
   const pool = new RelayPool([open.url, curated.url]);
   t.after(async () => {
     pool.close();

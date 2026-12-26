@@ -35,7 +35,7 @@ describe('a relay that a stranger fills', { timeout: 60_000 }, () => {
     t.after(async () => ((Date.now = real), await rm(dir, { recursive: true, force: true })));
     const dataFile = join(dir, 'relay.jsonl');
     const named = newSk();
-    const start = () => startRelay({ name: 'R', dataFile, maxBytes: 200_000, lasting: (ev) => ev.pubkey === pubkeyOf(named) });
+    const start = () => startRelay({ name: 'R', dataFile, maxBytes: 200_000, lasting: () => (ev) => ev.pubkey === pubkeyOf(named) });
     let r = await start();
     const has = (...ds: string[]) => ds.filter((d) => r.events().some((e) => e.tags[0]![1] === d));
     await publish(r.url, [video('old-1'), video('old-2')]);

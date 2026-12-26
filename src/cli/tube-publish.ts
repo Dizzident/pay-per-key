@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { RelayPool, pubkeyOf } from '../tube/nostr.ts';
-import { loadOrCreateCreator, publishProfile, publishVideo } from '../tube/publish.ts';
+import { loadOrCreateCreator, moveUnderWay, publishProfile, publishVideo } from '../tube/publish.ts';
 
 const { values: a } = parseArgs({
   options: {
@@ -41,6 +41,11 @@ const commissionSites = a['commission-sites']!
   .map((x) => network.sites?.find((s) => s.id === x)?.pubkey ?? x);
 
 const { creator, created } = await loadOrCreateCreator(a.root!, a.name, a.about);
+const unfinished = await moveUnderWay(a.root!, creator);
+if (unfinished) {
+  console.error(unfinished);
+  process.exit(1);
+}
 if (created) console.log(`new creator ${creator.name} (npub hex ${pubkeyOf(creator.nostrSk)}); key server port ${creator.keyServerPort}`);
 const pool = new RelayPool(network.relays.map((r) => r.url));
 const blossoms = network.mirrors.map((m) => m.url);

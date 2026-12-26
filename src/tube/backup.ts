@@ -359,25 +359,30 @@ const lastStamp = new Map<string, number>();
  * With `secret`, only the creator can read it, and it does not say which video
  * it is for (it does say that this creator has a backup). Without, it is
  * public: which video, which hosts.
+ * `from`: what its piece keys come from, if that is an earlier secret of the
+ * creator's (who has moved to another key since): kept in the sealed record.
  */
-export function backupEvent(d: BackupDescriptor, sk: string, secret?: string): NostrEvent {
+export function backupEvent(d: BackupDescriptor, sk: string, secret?: string, from = secret): NostrEvent {
   const created_at = Math.max(Math.floor(Date.now() / 1000), (lastStamp.get(d.manifestSha256) ?? 0) + 1);
   lastStamp.set(d.manifestSha256, created_at);
   if (secret) {
     const name = recordName(secret, d.manifestSha256);
-    return sign({ kind: KIND.backup, content: sealRecord(secret, name, d), tags: [['d', name]], created_at }, sk);
+    return sign({ kind: KIND.backup, content: sealRecord(secret, name, from === secret ? d : { ...d, from }), tags: [['d', name]], created_at }, sk);
   }
   return sign({ kind: KIND.backup, content: JSON.stringify(d), tags: [['d', d.manifestSha256], ['x', d.manifestSha256], ['title', d.title]], created_at }, sk);
 }
 
-export function parseBackup(ev: NostrEvent, secret?: string): BackupDescriptor | undefined {
+/** What a record says, and the secret that its piece keys come from. */
+export function openBackup(ev: NostrEvent, secret?: string): { d: BackupDescriptor; secret?: string } | undefined {
   try {
-    const d = (secret && !tagValue(ev, 'x') ? openRecord(secret, tagValue(ev, 'd')!, ev.content) : JSON.parse(ev.content)) as BackupDescriptor;
-    return ev.kind === KIND.backup && d.v === 1 && d.pieces.length === d.n ? d : undefined;
+    const sealed = secret && !tagValue(ev, 'x');
+    const { from, ...d } = (sealed ? openRecord(secret, tagValue(ev, 'd')!, ev.content) : JSON.parse(ev.content)) as BackupDescriptor & { from?: string };
+    return ev.kind === KIND.backup && d.v === 1 && d.pieces.length === d.n ? { d, ...(sealed && { secret: from ?? secret }) } : undefined;
   } catch {
     return undefined;
   }
 }
+export const parseBackup = (ev: NostrEvent, secret?: string): BackupDescriptor | undefined => openBackup(ev, secret)?.d;
 
 /** The encrypted files on a disk of the creator's. */
 export interface OwnCopy {
@@ -409,8 +414,8 @@ export interface AgentOptions {
   own?: OwnCopy;
   /** Is this device online? Asked when no host at all answers, so that our own outage is not held against them. Default: does the mint answer? */
   online?: () => Promise<boolean>;
-  /** Called with the descriptor whenever it changes (e.g. to publish it on relays). */
-  publish?: (d: BackupDescriptor) => Promise<void>;
+  /** Called with the descriptor whenever it changes (e.g. to publish it on relays), and the secret that the piece keys come from. */
+  publish?: (d: BackupDescriptor, secret?: string) => Promise<void>;
   log?: (m: string) => void;
 }
 
@@ -429,6 +434,10 @@ export class BackupAgent {
 
   get descriptor() {
     return this.s.descriptor;
+  }
+  /** What the piece keys come from: the creator's secret when the backup was made (the creator may have another key now). */
+  get secret() {
+    return this.s.secret;
   }
   get report() {
     const { spent, checks, failedChecks, repairs } = this.s;
@@ -470,7 +479,7 @@ export class BackupAgent {
     }
     agent.log(`stored as ${o.n} pieces of ${(shardSize / 1024).toFixed(0)} KiB (any ${o.k} rebuild it) with ${o.n} host keys (whether they are ${o.n} different people, nobody can tell)`);
     await agent.save();
-    await o.publish?.(descriptor);
+    await o.publish?.(descriptor, agent.s.secret);
     return agent;
   }
 
@@ -850,7 +859,7 @@ export class BackupAgent {
     }
     if (moved) {
       await this.save();
-      await this.o.publish?.(d);
+      await this.o.publish?.(d, this.s.secret);
     }
     return moved;
   }
@@ -877,7 +886,7 @@ export class BackupAgent {
       } else this.log(`no new host available for piece ${p.index}`);
     }
     await this.save();
-    if (repaired) await this.o.publish?.(d);
+    if (repaired) await this.o.publish?.(d, this.s.secret);
     return repaired;
   }
 }

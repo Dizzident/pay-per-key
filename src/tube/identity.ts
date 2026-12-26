@@ -42,6 +42,8 @@ export const IDENTITY_KIND = {
 
 /** The longest a kind:260 or 261 may be, as JSON: sites carry them for anyone (site.ts), so they must stay small. */
 export const MAX_KEY_EVENT = 8_192;
+/** The most of one kind that a relay takes from one key. One is all it takes; a second, different one makes the chain contested, and a third adds nothing. */
+export const MAX_KEY_EVENTS = 4;
 
 /** NIP-D8 soft limit on keys followed per identity. */
 const MAX_KEYS = 16;
@@ -135,6 +137,54 @@ export interface KeyChain {
   pinned: Record<string, string>;
 }
 
+const agreed = new WeakMap<NostrEvent, boolean>();
+/** Has the key that a kind:260 or 261 names agreed to it? Checked once for each event: it takes a millisecond, and strangers may send thousands. */
+export function hasProof(e: NostrEvent): boolean {
+  let ok = agreed.get(e);
+  if (ok === undefined) {
+    const named = tagValue(e, 'p') ?? '';
+    agreed.set(e, (ok = HEX64.test(named) && checkOwnershipProof(tagValue(e, 'proof'), e.pubkey, named)));
+  }
+  return ok;
+}
+
+/**
+ * Key-chain events (kinds 260 and 261; others are passed over) by their
+ * author, and the chains they make. A site's relay asks for a chain for each
+ * announcement that claims to speak for someone, each time anyone reads: so a
+ * chain is worked out once, until one of these events comes or goes.
+ */
+export class KeyEvents {
+  private readonly held = new Map<string, NostrEvent[]>();
+  private readonly chains = new Map<string, KeyChain>();
+  constructor(events: Iterable<NostrEvent> = []) {
+    for (const e of events) this.add(e);
+  }
+  of(kind: number, author: string): NostrEvent[] {
+    return this.held.get(`${kind}:${author}`) ?? [];
+  }
+  add(e: NostrEvent) {
+    if (e.kind !== IDENTITY_KIND.migrationKey && e.kind !== IDENTITY_KIND.migrate) return;
+    this.held.set(`${e.kind}:${e.pubkey}`, [...this.of(e.kind, e.pubkey), e]);
+    this.chains.clear();
+  }
+  remove(e: NostrEvent) {
+    const left = this.of(e.kind, e.pubkey).filter((x) => x.id !== e.id);
+    if (left.length === this.of(e.kind, e.pubkey).length) return;
+    if (left.length) this.held.set(`${e.kind}:${e.pubkey}`, left);
+    else this.held.delete(`${e.kind}:${e.pubkey}`);
+    this.chains.clear();
+  }
+  chain(identity: string): KeyChain {
+    let c = this.chains.get(identity);
+    if (!c) {
+      if (this.chains.size >= 10_000) this.chains.clear(); // (as many as strangers care to name)
+      this.chains.set(identity, (c = resolveChain(identity, this)));
+    }
+    return c;
+  }
+}
+
 const first = <T extends NostrEvent>(evs: T[]) => [...evs].sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : 1))[0];
 
 /**
@@ -142,15 +192,14 @@ const first = <T extends NostrEvent>(evs: T[]) => [...evs].sort((a, b) => a.crea
  * relay's; each signature and proof is checked here). `pins` maps an
  * authorized key to the migration key this client saw first, uncontested.
  */
-export function resolveChain(identity: string, events: NostrEvent[], pins: Record<string, string> = {}): KeyChain {
+export function resolveChain(identity: string, events: NostrEvent[] | KeyEvents, pins: Record<string, string> = {}): KeyChain {
+  const held = events instanceof KeyEvents ? events : new KeyEvents(events);
   const keys: ChainKey[] = [];
   const pinned: Record<string, string> = {};
   let cur = identity;
   let contested: string | undefined;
   for (let i = 0; i < MAX_KEYS; i++) {
-    const designations = events.filter(
-      (e) => e.kind === IDENTITY_KIND.migrationKey && e.pubkey === cur && HEX64.test(tagValue(e, 'p') ?? '') && checkOwnershipProof(tagValue(e, 'proof'), cur, tagValue(e, 'p')!),
-    );
+    const designations = held.of(IDENTITY_KIND.migrationKey, cur).filter(hasProof);
     const migKeys = [...new Set(designations.map((e) => tagValue(e, 'p')!))];
     if (!migKeys.length) {
       keys.push({ pubkey: cur });
@@ -166,13 +215,13 @@ export function resolveChain(identity: string, events: NostrEvent[], pins: Recor
       // Two migration keys for one key: whoever made the second also holds the key. Retire it at the
       // earliest migration either one signed, follow neither.
       contested = migKeys.length > 1 ? `${migKeys.length} different migration keys were designated for ${cur.slice(0, 8)}…` : `the migration key of ${cur.slice(0, 8)}… is not the one this client saw first`;
-      const migrations = events.filter((e) => e.kind === IDENTITY_KIND.migrate && migKeys.includes(e.pubkey) && validMigration(e));
+      const migrations = migKeys.flatMap((k) => held.of(IDENTITY_KIND.migrate, k)).filter(hasProof);
       const earliest = migrations.map(asOf).sort((a, b) => a - b)[0];
       keys.push({ pubkey: cur, ...(earliest !== undefined && { until: earliest }) });
       return { identity, keys, current: undefined, contested, pinned };
     }
     pinned[cur] = mig;
-    const migrations = events.filter((e) => e.kind === IDENTITY_KIND.migrate && e.pubkey === mig && validMigration(e));
+    const migrations = held.of(IDENTITY_KIND.migrate, mig).filter(hasProof);
     const successors = [...new Set(migrations.map((e) => tagValue(e, 'p')!))];
     if (!successors.length) {
       keys.push({ pubkey: cur, migrationKey: mig });
@@ -193,10 +242,6 @@ export function resolveChain(identity: string, events: NostrEvent[], pins: Recor
   return { identity, keys, current: last.until === undefined ? last.pubkey : undefined, contested: last.until === undefined ? contested : `chain longer than ${MAX_KEYS} keys`, pinned };
 }
 
-function validMigration(e: NostrEvent): boolean {
-  const next = tagValue(e, 'p');
-  return !!next && HEX64.test(next) && checkOwnershipProof(tagValue(e, 'proof'), e.pubkey, next);
-}
 /** When the old key stops counting: `as_of` if given and not later than the migration itself, else the migration's time. */
 function asOf(e: NostrEvent): number {
   const t = Number(tagValue(e, 'as_of'));
@@ -273,14 +318,14 @@ export class IdentityBook {
       { kinds: [IDENTITY_KIND.migrationKey], authors: todo },
     ]);
     // Back: from the migrations naming our keys to the keys whose migration keys signed them, and so on.
-    let backMigs = keysIn(ofKind(firstRound, IDENTITY_KIND.migrate).filter(validMigration));
+    let backMigs = keysIn(ofKind(firstRound, IDENTITY_KIND.migrate).filter(hasProof));
     for (let step = 0; step < MAX_KEYS && backMigs.length; step++) {
       const parents = keysIn(await fetch([{ kinds: [IDENTITY_KIND.migrationKey], '#p': backMigs }])).filter((k) => !seen.has(k));
       if (!parents.length) break;
       parents.forEach((k) => seen.add(k));
       // With the parents' own designations (a second, conflicting one must be seen).
       const evs = await fetch([{ kinds: [IDENTITY_KIND.migrate], '#p': parents }, { kinds: [IDENTITY_KIND.migrationKey], authors: parents }]);
-      backMigs = keysIn(ofKind(evs, IDENTITY_KIND.migrate).filter(validMigration));
+      backMigs = keysIn(ofKind(evs, IDENTITY_KIND.migrate).filter(hasProof));
     }
     // Forward: designations, then the migrations their migration keys signed, until no new key appears.
     let fwdMigs = keysIn([...events.values()].filter((e) => e.kind === IDENTITY_KIND.migrationKey), 'p');
@@ -292,12 +337,13 @@ export class IdentityBook {
     }
     const all = [...events.values()];
     // Roots: keys nobody validly named as a successor.
-    const named = new Set(all.filter((e) => e.kind === IDENTITY_KIND.migrate && validMigration(e)).map((e) => tagValue(e, 'p')));
+    const named = new Set(all.filter((e) => e.kind === IDENTITY_KIND.migrate && hasProof(e)).map((e) => tagValue(e, 'p')));
     const pins = Object.fromEntries([...seen].map((k) => [k, this.pins?.get(`pin:${k}`) ?? '']).filter(([, v]) => v));
-    const chains = [...seen].filter((k) => !named.has(k)).map((root) => resolveChain(root, all, pins));
+    const held = new KeyEvents(all);
+    const chains = [...seen].filter((k) => !named.has(k)).map((root) => resolveChain(root, held, pins));
     for (const p of todo) {
       // The chain that actually reaches this key; else the key is its own identity.
-      const chain = chains.find((c) => c.keys.some((k) => k.pubkey === p)) ?? resolveChain(p, all, pins);
+      const chain = chains.find((c) => c.keys.some((k) => k.pubkey === p)) ?? resolveChain(p, held, pins);
       this.chains.set(chain.identity, chain);
       for (const k of chain.keys) this.byKey.set(k.pubkey, chain.identity);
       // Trust on first use: remember migration keys seen uncontested.

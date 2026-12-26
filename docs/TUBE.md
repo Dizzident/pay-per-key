@@ -237,6 +237,14 @@ site's invitations and per-video decisions all name the creator's key.
   command is interrupted, or no relay can be reached, run it again: it goes on
   with the same key (two different successors would make the chain contested).
   Every later publishing sends the `kind:261` again, for relays that were away.
+  `--status` says what is unfinished and which key each relay follows, and
+  `--announce` tells them again. `moving.json` is removed once the new key is in
+  `creator.json` on disk. If the relays know of a move that `creator.json` does
+  not (an older copy was put back), the command refuses to make a second one.
+
+  Paid backups go on under the new key: their piece keys stay as they are, and
+  the record of each video is sealed for the new key and sent again. Restart
+  `tube:backup -- --watch` afterwards.
 
   Release-agent terms name the old lock key, so they are not re-announced:
   entrust the keys again. Close the key server's channels first; they are

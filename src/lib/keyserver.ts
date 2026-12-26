@@ -11,6 +11,7 @@ import { acceptLockedProofs, lockExpiry, secpPublicKey } from './locked.ts';
 import { jsonAtMost } from './read-limit.ts';
 import { readBytes, startChannelReceiver } from './channel-receiver.ts';
 import { parsePaymentHeader } from './channel-wire.ts';
+import { readRecord } from './file-store.ts';
 import { StateDb } from './state-db.ts';
 import { restMs } from './mint-manners.ts';
 import { MintPurse, type PurseMoveResult } from './mint-purse.ts';
@@ -574,7 +575,8 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       if (known?.live && index !== undefined)
         for (let i = 0; i < 2 && known.keys[index] === undefined; i++) await refreshKeys(contentId, known);
       if (known) return known;
-      const terms = await readFile(join(opts.outDir, 'private', contentId, 'terms.json'), 'utf8').then((t) => JSON.parse(t) as ContentTerms, (): ContentTerms => ({}));
+      // (Not "no terms" when they cannot be read: these are kept, and sites would get no commission until the next start.)
+      const terms = (await readRecord<ContentTerms>(join(opts.outDir, 'private', contentId, 'terms.json'))) ?? {};
       try {
         const signed = JSON.parse(await readFile(join(opts.outDir, 'public', contentId, 'manifest.json'), 'utf8')) as SignedManifest;
         const entry: Content = { manifest: signed.manifest, keys: await readKeys(contentId), terms };

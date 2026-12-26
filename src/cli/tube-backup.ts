@@ -24,12 +24,12 @@ import { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { ChannelPayer } from '../lib/channel-payer.ts';
 import type { SignedManifest } from '../lib/manifest.ts';
 import { KIND, RelayPool, hostAttestationEvent, parseHostAttestation, parseStorageOffer, parseVideo, pubkeyOf, uploadBlob } from '../tube/nostr.ts';
-import { creatorDir, loadOrCreateCreator } from '../tube/publish.ts';
-import { BackupAgent, backupEvent, keysFrom, parseBackup, pieceBytesFor, releasable, requestBids, restore, type BackupDescriptor, type Candidate } from '../tube/backup.ts';
+import { creatorDir, loadOrCreateCreator, moveUnderWay } from '../tube/publish.ts';
+import { BackupAgent, backupEvent, keysFrom, openBackup, pieceBytesFor, releasable, requestBids, restore, type BackupDescriptor, type Candidate } from '../tube/backup.ts';
 import { backupSecret, recordName } from '../lib/piece-keys.ts';
 import { HostLedger, type HostRecord } from '../lib/market.ts';
 import { Wallet } from '@cashu/cashu-ts';
-import { fileStore, fileWallet, readIfThere } from '../lib/file-store.ts';
+import { fileStore, fileWallet, readRecord } from '../lib/file-store.ts';
 import { LeaseHeld, StateDb } from '../lib/state-db.ts';
 import { continueEndowment, endowBackup, planEndowment, type Endowed, type EndowmentDraft } from '../tube/endowment.ts';
 
@@ -83,6 +83,7 @@ if (!a.name || !a.title) {
 }
 const network = JSON.parse(await readFile(join(a.root!, 'network.json'), 'utf8')) as { mint: string; relays: { url: string }[] };
 const { creator } = await loadOrCreateCreator(a.root!, a.name);
+await moveUnderWay(a.root!, creator).then((x) => x && console.error(x));
 const pk = pubkeyOf(creator.nostrSk);
 const pool = new RelayPool(network.relays.map((r) => r.url));
 const dir = creatorDir(a.root!, creator.slug);
@@ -100,12 +101,15 @@ if (!video) {
 if (a.restore) {
   // The creator's key and the relays are enough. (Backups made for endowments, and older ones, have a public record.)
   const events = (await pool.query([{ kinds: [KIND.backup], authors: [pk], '#d': [recordName(secret, video.manifestSha256), video.manifestSha256] }])).events;
-  const d = events.sort((x, y) => y.created_at - x.created_at).map((ev) => parseBackup(ev, secret)).find((x) => !!x);
-  if (!d) {
+  // (Or this computer's own record: a backup of before the creator moved to another key, by a version that did not announce it again.)
+  const own = await readRecord<{ descriptor: BackupDescriptor; secret?: string }>(join(dir, 'backups', `${video.manifestSha256}.json`));
+  const found = events.sort((x, y) => y.created_at - x.created_at).map((ev) => openBackup(ev, secret)).find((x) => !!x) ?? (own && { d: own.descriptor, secret: own.secret });
+  if (!found) {
     console.error('no backup record for this video on the relays');
     process.exit(1);
   }
-  const blobs = await restore(d, console.log, d.unique && keysFrom(d, secret));
+  const { d } = found;
+  const blobs = await restore(d, console.log, d.unique && keysFrom(d, found.secret ?? secret));
   await written(blobs, d.title);
   if (a.to) {
     for (const [i, [h, b]] of [...blobs].entries()) await uploadBlob(a.to, b, i === 0 ? 'application/json' : 'video/mp2t', h, creator.nostrSk, i === 0 ? 'manifest' : 'segment');
@@ -160,7 +164,7 @@ const market = async (pieceBytes: number, pieces: number): Promise<Candidate[]> 
 };
 // What we know of hosts, kept across all our backups; plus records from attesters we trust.
 const ledgerFile = join(dir, 'hosts.json');
-const ledger = HostLedger.from(await readIfThere(ledgerFile));
+const ledger = HostLedger.from(await fileStore(ledgerFile).load());
 const trusted = a.trust!.split(',').map((x) => x.trim()).filter(Boolean);
 const attested = new Map<string, HostRecord[]>();
 if (trusted.length)
@@ -186,7 +190,7 @@ const opts = {
   ...(a['max-month'] && { maxMonthly: Number(a['max-month']) }),
   ...(!a['no-own-copy'] && { own: ownCopy }),
   ledger: { hosts: ledger, save: () => ledger.saveTo(fileStore(ledgerFile)) },
-  publish: async (d: BackupDescriptor) => void (await pool.publish(backupEvent(d, creator.nostrSk, d.unique && secret))),
+  publish: async (d: BackupDescriptor, from?: string) => void (await pool.publish(backupEvent(d, creator.nostrSk, d.unique && secret, from))),
 };
 
 let agent = await BackupAgent.load(opts);
@@ -217,11 +221,11 @@ if (!agent) {
 }
 
 const endowFile = join(dir, 'backups', `${video.manifestSha256}.endowment.json`);
-let endowed = await readIfThere(endowFile).then((t) => (t ? (JSON.parse(t) as { terms: { periods: number; periodSec: number; start: number; graceSec: number } }) : undefined));
+let endowed = await readRecord<{ terms: { periods: number; periodSec: number; start: number; graceSec: number } }>(endowFile);
 // An endowment under way: the only way to money that is locked already. It goes once every host and auditor has its payments.
 const draftFile = join(dir, 'backups', `${video.manifestSha256}.endowing.json`);
 // (Never begin another beside one that cannot be read.)
-let draft = await readIfThere(draftFile).then((t) => (t ? (JSON.parse(t) as EndowmentDraft) : undefined));
+let draft = await readRecord<EndowmentDraft>(draftFile);
 const keeper = {
   log: console.log,
   save: async (d: EndowmentDraft | undefined) => {
@@ -280,7 +284,7 @@ if (a.endow) {
 }
 
 if (a.release) {
-  await writeFile(a.release, JSON.stringify(releasable(agent.descriptor, secret)), { mode: 0o600 });
+  await writeFile(a.release, JSON.stringify(releasable(agent.descriptor, agent.secret ?? secret)), { mode: 0o600 });
   console.log(`written to ${a.release}: whoever has it can restore the encrypted video (watching it still takes the video's keys). A host that gets it can fake its checks from then on.`);
   pool.close();
   process.exit(0);

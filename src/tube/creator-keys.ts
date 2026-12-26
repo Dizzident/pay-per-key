@@ -64,8 +64,8 @@ export function newCreatorSecret(): { words: string; nostrSk: string; lockSk: st
 }
 
 /** A fresh cold recovery (migration) key, as words to write down and the key they give. */
-export function newRecoveryKey(): { words: string; sk: string; pubkey: string } {
-  const words = generateSeedWords();
+export const newRecoveryKey = () => recoveryKeyFrom(generateSeedWords());
+export function recoveryKeyFrom(words: string): { words: string; sk: string; pubkey: string } {
   const sk = nostrKeyFromWords(words);
   return { words, sk, pubkey: bytesToHex(secp256k1.getPublicKey(hexToBytes(sk), true).slice(1)) };
 }

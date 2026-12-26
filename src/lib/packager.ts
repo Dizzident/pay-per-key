@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { encryptSegment, newIv, newSegmentKey, sha256Hex, signManifest, type CreatorKeys } from './crypto.ts';
+import { readRecord } from './file-store.ts';
+import { writeWhole } from './write-whole.ts';
 import { computeContentId, hlsPlaylist, type Manifest, type Rendition, type RenditionSegment, type SegmentEntry, type SignedManifest } from './manifest.ts';
 
 const run = promisify(execFile);
@@ -211,6 +213,6 @@ export interface CatalogEntry {
 /** Public list of packaged content (unsigned convenience index; each manifest is signed). */
 async function addToCatalog(publicRoot: string, entry: CatalogEntry) {
   const file = join(publicRoot, 'catalog.json');
-  const list: CatalogEntry[] = await readFile(file, 'utf8').then((t) => JSON.parse(t) as CatalogEntry[], () => []);
-  await writeFile(file, JSON.stringify([...list.filter((e) => e.contentId !== entry.contentId), entry], null, 2));
+  const list = (await readRecord<CatalogEntry[]>(file)) ?? [];
+  await writeWhole(file, JSON.stringify([...list.filter((e) => e.contentId !== entry.contentId), entry], null, 2), 0o644);
 }

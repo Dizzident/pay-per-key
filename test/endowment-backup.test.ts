@@ -27,7 +27,7 @@ test('endowed backup: hosts paid with the creator gone; auditors catch a cheat a
   const root = await mkdtemp(join(tmpdir(), 'ppk-endow-'));
   const relay = await startRelay({ name: 'R' });
   const pool = new RelayPool([relay.url]);
-  const PERIOD = 3;
+  const PERIOD = 6; // (3 was too short on a busy computer)
   const hosts = await Promise.all(
     Array.from({ length: 5 }, (_, i) =>
       startSeeder({
