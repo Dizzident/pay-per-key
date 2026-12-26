@@ -127,7 +127,7 @@ describe('the agent’s money', { skip: noMint, timeout: 300_000 }, () => {
     const clean = new Cleanup();
     t.after(clean.run);
     const c = await setup(clean);
-    const hs = [await honest(c, clean), await honest(c, clean), await honest(c, clean)];
+    const hs = await Promise.all([1, 2, 3].map(() => honest(c, clean, { idleSec: 30 * 86_400 })));
     const agent = await c.agent({ budgetPerDay: 200, maxSeeders: 3, firstSegments: 20, maxSegments: 2000, minTests: 3, testEverySec: 3600, minDelivered: 10 }, { sats: 900 });
     const [real, w0] = [Date.now, agent.wallet.balance];
     let ahead = 0;
