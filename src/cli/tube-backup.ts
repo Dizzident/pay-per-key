@@ -15,7 +15,7 @@
  *     pay for 12 future periods now (locked ecash the hosts claim each period; auditors check and can move a failed host's pay); see docs/BACKUPS.md
  */
 import { writeWhole } from '../lib/write-whole.ts';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createHash } from 'node:crypto';
@@ -28,7 +28,7 @@ import { BackupAgent, backupEvent, keysFrom, parseBackup, pieceBytesFor, releasa
 import { backupSecret, recordName } from '../lib/piece-keys.ts';
 import { HostLedger, type HostRecord } from '../lib/market.ts';
 import { Wallet } from '@cashu/cashu-ts';
-import { endowBackup, planEndowment } from '../tube/endowment.ts';
+import { continueEndowment, endowBackup, planEndowment, type Endowed, type EndowmentDraft } from '../tube/endowment.ts';
 
 const { values: a } = parseArgs({
   options: {
@@ -187,7 +187,47 @@ if (!agent) {
 }
 
 const endowFile = join(dir, 'backups', `${video.manifestSha256}.endowment.json`);
-const endowed = await readFile(endowFile, 'utf8').then((t) => JSON.parse(t) as { terms: { periods: number; periodSec: number; start: number; graceSec: number } }, () => undefined);
+let endowed = await readFile(endowFile, 'utf8').then((t) => JSON.parse(t) as { terms: { periods: number; periodSec: number; start: number; graceSec: number } }, () => undefined);
+// An endowment under way: the only way to money that is locked already. It goes once every host and auditor has its payments.
+const draftFile = join(dir, 'backups', `${video.manifestSha256}.endowing.json`);
+let draft = await readFile(draftFile, 'utf8').then((t) => JSON.parse(t) as EndowmentDraft, (e: NodeJS.ErrnoException) => {
+  if (e.code === 'ENOENT') return undefined;
+  throw e; // (never begin another beside one that cannot be read)
+});
+const keeper = {
+  log: console.log,
+  save: async (d: EndowmentDraft | undefined) => {
+    draft = d;
+    await (d ? writeWhole(draftFile, JSON.stringify(d)) : rm(draftFile, { force: true }));
+  },
+};
+/** Funds it as far as that is not done, and tells whoever has not taken its payments, again and again for a while (with --watch: until all have). */
+const endow = async (o: { funder: typeof wallet; wallet: Wallet }, first?: () => Promise<Endowed>) => {
+  for (let i = 0; ; i++) {
+    const e = i || !first ? await continueEndowment({ ...o, ...keeper }, draft!) : await first();
+    if (!endowed) {
+      endowed = { terms: e.terms };
+      await writeFile(endowFile, JSON.stringify({ terms: e.terms, record: e.record, budget: e.budget }, null, 2));
+      console.log(`endowed for ${e.terms.periods} periods of ${e.terms.periodSec} s: ${e.budget.locked} sat locked in ${e.budget.slots} payments (${e.budget.net} to payees, ${e.budget.claimFees} in claim fees); any ${e.terms.threshold} of ${e.terms.auditors.length} auditors can move a failed host's pay`);
+    }
+    if (!e.refused.length) return await keeper.save(undefined), true;
+    for (const r of e.refused) console.log(`  has not taken its payments: ${r}`);
+    if (i >= 4 && !a.watch) return console.log(`they are kept in ${draftFile}, and offered again whenever this program runs`), false;
+    await new Promise((r) => setTimeout(r, Math.min(60_000, 2000 * 2 ** i)));
+  }
+};
+if (draft && !a.status) {
+  console.log('going on with the endowment begun earlier, on its own terms');
+  const mintWallet = new Wallet(network.mint, { unit: 'sat' });
+  await mintWallet.loadMint();
+  const left = draft.specs.reduce((t, s, i) => t + (draft!.funding?.proofs[i] ? 0 : s.amount), 0);
+  if (left && wallet.balance < left + 10) await wallet.topUp(left + 10 - wallet.balance); // test mint: the invoice pays itself
+  const all = await endow({ funder: wallet, wallet: mintWallet });
+  if (a.endow) {
+    pool.close();
+    process.exit(all ? 0 : 1);
+  }
+}
 if (a.endow) {
   if (endowed) throw new Error(`already endowed (${endowFile})`);
   // Pay for N periods now. The hosts claim each one as it ends; the auditors check them and, any
@@ -206,12 +246,9 @@ if (a.endow) {
   };
   const plan = await planEndowment(o);
   if (wallet.balance < plan.budget.locked + 10) await wallet.topUp(plan.budget.locked + 10 - wallet.balance); // test mint: the invoice pays itself
-  const e = await endowBackup(o, plan);
-  await writeFile(endowFile, JSON.stringify({ terms: e.terms, record: e.record, budget: e.budget }, null, 2));
-  console.log(`endowed for ${e.terms.periods} periods of ${e.terms.periodSec} s: ${e.budget.locked} sat locked in ${e.budget.slots} payments (${e.budget.net} to payees, ${e.budget.claimFees} in claim fees); any ${e.terms.threshold} of ${auditors.length} auditors can move a failed host's pay`);
-  for (const r of e.refused) console.log(`  refused: ${r}`);
+  const all = await endow(o, () => endowBackup({ ...o, ...keeper }, plan));
   pool.close();
-  process.exit(e.refused.length ? 1 : 0);
+  process.exit(all ? 0 : 1);
 }
 
 if (a.release) {

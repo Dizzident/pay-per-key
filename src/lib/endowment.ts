@@ -62,7 +62,7 @@ import * as nip44 from 'nostr-tools/nip44';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, hexToBytes } from './iso.ts';
-import { knowKeysets } from './keysets.ts';
+import { keysetRefused, knowKeysets, mintIsAway } from './keysets.ts';
 import { checkedProof, expectSignatures } from './spilman/channel.ts';
 import { restoreOwnOutputs, swapSaved } from './spilman/settle.ts';
 
@@ -254,11 +254,23 @@ export interface Funder {
   sendToOutputs(amount: number, outputs: OutputData[]): Promise<Proof[]>;
 }
 
+/** How far the funding of an endowment has come: for each slot its outputs, and its proofs once the mint has made them. */
+export interface Funding {
+  outputs: SerializedOutputData[][];
+  proofs: (string[] | null)[];
+}
+
 /**
  * Lock every slot's payment, in as few swaps as the mint allows
  * (`maxOutputs` per swap). Returns the slots with their proofs.
+ *
+ * Nobody can take back what is locked, and only these outputs lead to it: so
+ * they go to `save` before the first swap, and what is done after each. A
+ * mint that is away or limits us is waited for (some ten minutes); `saved`
+ * goes on after a failure or a crash, asking first what the mint has signed.
+ * `save(undefined)`: it failed with nothing locked.
  */
-export async function fundEndowment(funder: Funder, wallet: Wallet, t: EndowmentTerms, specs: SlotSpec[], maxOutputs = 500): Promise<Slot[]> {
+export async function fundEndowment(funder: Funder, wallet: Wallet, t: EndowmentTerms, specs: SlotSpec[], maxOutputs = 500, o: { saved?: Funding; save?: (f: Funding | undefined) => Promise<unknown>; log?: (m: string) => void } = {}): Promise<Slot[]> {
   const why = checkTerms(t);
   if (why) throw new Error(`bad endowment terms: ${why}`);
   // A host that was also an auditor would be one signature closer to taking others' pay, and its own early.
@@ -268,32 +280,62 @@ export async function fundEndowment(funder: Funder, wallet: Wallet, t: Endowment
   // A keyset the mint will retire before the last payment can be claimed would strand it (NUT-02 final_expiry).
   const last = Math.max(...specs.map((s) => slotLocktime(t, s.period)));
   if (keyset.expiry !== undefined && keyset.expiry < last + 86_400) throw new Error(`the mint's keyset expires (${keyset.expiry}) before the last payment can be claimed (${last})`);
-  const planned = slotOutputs(t, keyset, specs);
-  const bySecret = new Map<string, number>();
-  planned.forEach((x, i) => x.outputs.forEach((o) => bySecret.set(new TextDecoder().decode(o.secret), i)));
-  const slots: Slot[] = planned.map(({ spec }) => ({ period: spec.period, payee: spec.payee, role: spec.role, ...(spec.piece !== undefined && { piece: spec.piece }), ...(spec.sha && { sha: spec.sha }), proofs: [] }));
-  let batch: OutputData[] = [];
+  const make = (which: SlotSpec[]) => slotOutputs(t, wallet.getKeyset(), which).map((x) => x.outputs.map((y) => OutputData.serialize(y)));
+  const f: Funding = o.saved ?? { outputs: make(specs), proofs: specs.map(() => null) };
+  if (f.outputs.length !== specs.length || f.proofs.length !== specs.length) throw new Error('this funding is of other payments');
+  await o.save?.(f);
+  /** One swap for these slots, however often it takes. */
+  const lock = async (batch: number[]) => {
+    let renewed = false;
+    for (let tries = 0; ; tries++) {
+      const outputs = batch.flatMap((i) => f.outputs[i]!);
+      try {
+        const got = ((o.saved || tries) && (await restoreOwnOutputs(wallet, outputs))) || (await funder.sendToOutputs(batch.reduce((x, i) => x + specs[i]!.amount, 0), outputs.map((x) => OutputData.deserialize(x))));
+        const bySecret = new Map(got.map((p) => [p.secret, p]));
+        for (const i of batch) {
+          const mine = f.outputs[i]!.map((x) => bySecret.get(new TextDecoder().decode(OutputData.deserialize(x).secret)));
+          if (mine.some((p) => !p) || mine.reduce((x, p) => x + p!.amount.toNumber(), 0) !== specs[i]!.amount) throw new Error(`slot ${i} was not funded in full`);
+          f.proofs[i] = serializeProofs(mine as Proof[]);
+        }
+        return;
+      } catch (e) {
+        const again = mintIsAway(e);
+        if (!again || tries >= 12) {
+          const none = await restoreOwnOutputs(wallet, outputs).then((x) => !x, () => false);
+          if (none && keysetRefused(e) && !renewed) {
+            // The mint has changed its keyset: other outputs for all that is not locked yet.
+            await wallet.loadMint(true);
+            const left = specs.flatMap((_, i) => (f.proofs[i] ? [] : [i]));
+            make(left.map((i) => specs[i]!)).forEach((x, j) => (f.outputs[left[j]!] = x));
+            await o.save?.(f);
+            renewed = true;
+            continue;
+          }
+          if (none && !again && f.proofs.every((x) => !x)) await o.save?.(undefined);
+          throw e;
+        }
+        // (A mint that limits us counts every try: a whole minute without one.)
+        const { status, retryAfterMs } = e as { status?: number; retryAfterMs?: number };
+        const wait = status === 429 ? Math.max(retryAfterMs ?? 0, 61_000) : Math.min(60_000, 1000 * 2 ** tries);
+        o.log?.(`the mint did not lock ${batch.length} of the payments (${(e as Error).message}): once more in ${Math.ceil(wait / 1000)} s`);
+        await new Promise((r) => setTimeout(r, wait));
+      }
+    }
+  };
+  let batch: number[] = [];
   const flush = async () => {
     if (!batch.length) return;
-    const amount = batch.reduce((s, o) => s + o.blindedMessage.amount.toNumber(), 0);
-    const got = await funder.sendToOutputs(amount, batch);
-    for (const p of got) {
-      const i = bySecret.get(p.secret);
-      if (i === undefined) throw new Error('the funding swap returned a proof we did not ask for');
-      slots[i]!.proofs.push(p);
-    }
+    await lock(batch);
     batch = [];
+    await o.save?.(f);
   };
-  for (const x of planned) {
-    if (batch.length + x.outputs.length > maxOutputs) await flush();
-    batch.push(...x.outputs);
+  for (const i of specs.keys()) {
+    if (f.proofs[i]) continue;
+    if (batch.length && batch.reduce((x, j) => x + f.outputs[j]!.length, 0) + f.outputs[i]!.length > maxOutputs) await flush();
+    batch.push(i);
   }
   await flush();
-  for (const [i, s] of slots.entries()) {
-    const want = planned[i]!.spec.amount;
-    if (s.proofs.reduce((t, p) => t + p.amount.toNumber(), 0) !== want) throw new Error(`slot ${i} was not funded in full`);
-  }
-  return slots;
+  return specs.map((s, i) => ({ period: s.period, payee: s.payee, role: s.role, ...(s.piece !== undefined && { piece: s.piece }), ...(s.sha && { sha: s.sha }), proofs: deserializeProofs(f.proofs[i]!) }));
 }
 
 // ---- spending a slot (claim, or redirect)

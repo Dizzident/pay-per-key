@@ -18,9 +18,10 @@
 import { SWAP_PROOFS, inSwaps, onlyEcash, onceMintAnswers } from './keysets.ts';
 import { SPACED_MS, mayAskMint, restMs, swapInHalves } from './mint-manners.ts';
 import { randomBytes } from 'node:crypto';
-import { HttpResponseError, MeltQuoteState, MintOperationError, MintQuoteState, NetworkError, StaleKeysetError, Wallet, deserializeProofs, getEncodedToken, serializeProofs, type P2PKOptions, type Proof } from '@cashu/cashu-ts';
+import { HttpResponseError, MeltQuoteState, MintOperationError, MintQuoteState, NetworkError, OutputData, StaleKeysetError, Wallet, deserializeProofs, getEncodedToken, serializeProofs, type P2PKOptions, type Proof, type SerializedOutputData } from '@cashu/cashu-ts';
 import { StateDb, deterministicWallet } from './state-db.ts';
 import { lockExpiry } from './locked.ts';
+import { restoreOwnOutputs } from './spilman/settle.ts';
 import { mintId, normalizeMint } from './multi-mint.ts';
 
 const sum = (ps: Proof[]) => ps.reduce((t, p) => t + p.amount.toNumber(), 0);
@@ -352,19 +353,47 @@ export class MintPurse {
    * update (e.g. recording what was paid); if it throws, its writes are
    * undone and payOut throws, with the purse's change kept and the token
    * not returned. Returns undefined if the purse cannot cover it.
+   *
+   * With a lock, the outputs are on record before the mint sees them: only
+   * the payee can spend them, so one whose answer was lost (or that `also`
+   * refused) is what the next payout to that key hands out, at its own
+   * amount (`also` is told which).
    */
-  payOut(amount: number, opts: { lock?: P2PKOptions; also?: (token: string) => void } = {}): Promise<string | undefined> {
+  payOut(amount: number, opts: { lock?: P2PKOptions; also?: (token: string, amount: number) => void } = {}): Promise<string | undefined> {
     return this.serial(async () => {
+      const made = this.db.table<{ amount: number; outputs: SerializedOutputData[] }>('payouts-made');
+      const to = opts.lock && JSON.stringify(opts.lock.pubkey);
+      const before = to ? made.get(to) : undefined;
+      if (to && before) {
+        mayAskMint(this.url);
+        const proofs = await restoreOwnOutputs(this.wallet, before.outputs);
+        if (proofs) {
+          await this.findLost(true).catch(() => 0);
+          await this.dropSpent();
+          const token = getEncodedToken({ mint: this.url, unit: this.unit, proofs });
+          this.commit(this.proofs, () => {
+            opts.also?.(token, before.amount);
+            made.delete(to);
+          });
+          return token;
+        }
+        made.delete(to);
+      }
       if (this.balance < amount + this.wallet.getFeesForProofs(this.proofs).toNumber()) return undefined;
       mayAskMint(this.url);
       await this.tidy();
       const swap = async () => {
-        let op = this.wallet.ops.send(amount, this.proofs);
-        if (opts.lock) op = op.asP2PK(opts.lock);
         const at = this.dw.counters();
-        return op.includeFees(true).run().catch(async (e) => {
+        const outputs = opts.lock && this.lockedOutputs(amount, opts.lock);
+        if (to && outputs) made.put(to, { amount, outputs: outputs.map((o) => OutputData.serialize(o)) });
+        const op = outputs
+          ? this.wallet.ops.send(outputs.reduce((t, o) => t + o.blindedMessage.amount.toNumber(), 0), this.proofs).asCustom(outputs)
+          : this.wallet.ops.send(amount, this.proofs).includeFees(true);
+        return op.run().catch(async (e) => {
           // The answer lost: what came of it (all of it, but for outputs locked to the payee) is the purse's, in place of what it spent.
           const dropped = await this.dropSpent(await this.dw.afterFailure(this.wallet, at, e));
+          const send = to && outputs && (await restoreOwnOutputs(this.wallet, made.get(to)!.outputs).catch(() => undefined));
+          if (send) return { keep: this.proofs, send };
           throw Object.assign(e as Error, { dropped });
         });
       };
@@ -377,16 +406,30 @@ export class MintPurse {
       });
       const token = getEncodedToken({ mint: this.url, unit: this.unit, proofs: send });
       try {
-        this.commit(keep, () => opts.also?.(token));
+        this.commit(keep, () => {
+          opts.also?.(token, amount);
+          if (to) made.delete(to);
+        });
       } catch (e) {
         // `also` refused (its writes are undone): the token is not handed out. The swap took
-        // place, so the purse still keeps its change; `send`, locked to the payee, is lost to both.
+        // place, so the purse still keeps its change; `send`, locked to the payee, stays on record for the next payout to it.
         this.commit(keep);
         this.hooks.log(`error: a payout of ${amount} ${this.unit} was made at the mint but not recorded, and not handed out: ${(e as Error).message}`);
         throw e;
       }
       return token;
     });
+  }
+
+  /** Outputs for a payee's key that are worth `amount` once it has paid the mint's fee for spending them. */
+  private lockedOutputs(amount: number, lock: P2PKOptions): OutputData[] {
+    const keyset = this.wallet.getKeyset();
+    for (let total = amount; ; ) {
+      const outputs = OutputData.createP2PKData(lock, total, keyset);
+      const need = amount + Math.ceil((outputs.length * keyset.fee) / 1000);
+      if (total >= need) return outputs;
+      total = need;
+    }
   }
 
   // ---------------------------------------------------------------- moves between mints

@@ -878,18 +878,20 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
         // stays owed until the next close (audit S6: never one with change in it).
         await receiver?.closeIdle(() => primary.balance > sats, (opts.channels?.idleSec ?? 20) * 1000);
         let owedMsat: number | undefined;
+        let given = sats;
         try {
           const lock = new P2PKBuilder().addLockPubkey(payout).toOptions();
           const token = await primary.payOut(sats, {
             lock,
-            also: (t) => {
+            also: (t, amount) => {
               // Read again here, in the payout's transaction: credits made since the claim began stay owed.
               const r = referralNow(site);
               // And the debt must still cover it (audit RS3): if not, the transaction is undone and
               // nothing is paid or recorded (MintPurse.payOut keeps its change; the payout is not handed out).
-              if (r.owedMsat < sats * 1000) throw new Error(`the debt (${r.owedMsat} msat) no longer covers ${sats} ${unit}`);
-              r.owedMsat -= sats * 1000;
-              r.paid += sats;
+              if (r.owedMsat < amount * 1000) throw new Error(`the debt (${r.owedMsat} msat) no longer covers ${amount} ${unit}`);
+              r.owedMsat -= amount * 1000;
+              r.paid += amount;
+              given = amount; // (an earlier one whose answer was lost, perhaps: the rest is owed until the next claim)
               // The payout is kept with the debt: if this answer never reaches the
               // site, GET /referrals/<site> shows it again (only the site can spend it).
               // The last few: a claim whose answer was cut off may be followed by others before the site looks.
@@ -900,9 +902,9 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
             },
           });
           if (!token) throw new Error(`the purse holds ${primary.balance} ${unit}`);
-          stats.commissionPaid += sats;
-          log(`paid ${sats} ${unit} commission to site ${site.slice(0, 8)}, locked to its payout key`);
-          return send(200, JSON.stringify({ paid: sats, token, owedMsat: owedMsat ?? referralNow(site).owedMsat }), json);
+          stats.commissionPaid += given;
+          log(`paid ${given} ${unit} commission to site ${site.slice(0, 8)}, locked to its payout key`);
+          return send(200, JSON.stringify({ paid: given, token, owedMsat: owedMsat ?? referralNow(site).owedMsat }), json);
         } catch (e) {
           return send(503, JSON.stringify({ error: `cannot pay out yet: ${(e as Error).message}`, owedMsat: referralNow(site).owedMsat }), json);
         }

@@ -57,6 +57,7 @@ import {
   sealSlots,
   type EndowmentBudget,
   type Funder,
+  type Funding,
   type SlotSpec,
   checkRedirect,
   checkSlotProofs,
@@ -748,25 +749,65 @@ export async function planEndowment(o: Omit<EndowOptions, 'funder'>): Promise<{ 
 }
 
 /**
+ * An endowment under way, to be kept (it is secret) until every host and
+ * auditor has its payments: they are locked for good, to payees that do not
+ * know of them until they are told.
+ */
+export interface EndowmentDraft {
+  terms: EndowmentTerms;
+  specs: SlotSpec[];
+  record: EndowmentRecord;
+  budget: EndowmentBudget;
+  /** The endowment's own key, which signs its record (hex). */
+  secretKey: string;
+  auditors: { pubkey: string; url?: string }[];
+  funding?: Funding;
+  /** Hosts and auditors (by address) that have taken theirs. */
+  told: string[];
+}
+export interface Endowed {
+  terms: EndowmentTerms;
+  slots: Slot[];
+  record: EndowmentRecord;
+  budget: EndowmentBudget;
+  /** Who has not taken its payments, and why: told again by `continueEndowment` with the same draft. */
+  refused: string[];
+}
+type DraftKeeper = { save?: (d: EndowmentDraft | undefined) => Promise<unknown>; log?: (m: string) => void };
+
+/**
  * Fund an endowment for a backup and hand it out: each host its own locked
  * payments (POST /storage/<sha>/endow), each auditor with a URL the record
- * and every payment sealed to it (PUT /auditor/endowment). Returns the terms,
- * every slot, the record, what was locked, and any refusals.
+ * and every payment sealed to it (PUT /auditor/endowment). `save` is given
+ * the draft before any money is locked and at every step (undefined: it
+ * failed, and nothing was locked); `continueEndowment` goes on from it.
  */
-export async function endowBackup(o: EndowOptions, plan?: Awaited<ReturnType<typeof planEndowment>>): Promise<{ terms: EndowmentTerms; slots: Slot[]; record: EndowmentRecord; budget: EndowmentBudget; refused: string[] }> {
-  const { terms, specs, record: unsigned, budget: b, secretKey } = plan ?? (await planEndowment(o));
-  const slots = await fundEndowment(o.funder, o.wallet, terms, specs);
-  const record = signRecord(unsigned, slots, secretKey);
+export async function endowBackup(o: EndowOptions & DraftKeeper, plan?: Awaited<ReturnType<typeof planEndowment>>): Promise<Endowed> {
+  const { secretKey, ...rest } = plan ?? (await planEndowment(o));
+  return continueEndowment(o, { ...rest, secretKey: Buffer.from(secretKey).toString('hex'), auditors: o.auditors.map(({ pubkey, url }) => ({ pubkey, ...(url && { url }) })), told: [] });
+}
+
+export async function continueEndowment(o: { funder: Funder; wallet: Wallet } & DraftKeeper, d: EndowmentDraft): Promise<Endowed> {
+  const { terms, specs, budget: b } = d;
+  const slots = await fundEndowment(o.funder, o.wallet, terms, specs, undefined, { saved: d.funding, log: o.log, save: async (f) => ((d.funding = f), o.save?.(f && d)) });
+  const record = signRecord(d.record, slots, Buffer.from(d.secretKey, 'hex'));
   const refused: string[] = [];
+  const tell = async (who: string, url: string, method: string, body: unknown) => {
+    if (d.told.includes(who)) return;
+    try {
+      const r = await fetch(url, { method, body: JSON.stringify(body), signal: AbortSignal.timeout(60_000) });
+      if (!r.ok) return void refused.push(`${who}: ${r.status} ${await said(r)}`);
+    } catch (e) {
+      return void refused.push(`${who}: ${(e as Error).message}`);
+    }
+    d.told.push(who);
+    await o.save?.(d);
+  };
   for (const pl of record.placements) {
     const mine = slots.filter((s) => s.role === 'host' && s.piece === pl.piece);
-    const r = await fetch(`${pl.url}/storage/${o.descriptor.pieces[pl.piece]!.sha256}/endow`, { method: 'POST', body: JSON.stringify({ terms, slots: mine.map((s) => ({ period: s.period, proofs: serializeProofs(s.proofs) })) }) });
-    if (!r.ok) refused.push(`${pl.url}: ${r.status} ${await said(r)}`);
+    const url = `${pl.url}/storage/${record.descriptor.pieces[pl.piece]!.sha256}/endow`;
+    await tell(url, url, 'POST', { terms, slots: mine.map((s) => ({ period: s.period, proofs: serializeProofs(s.proofs) })) });
   }
-  for (const a of o.auditors) {
-    if (!a.url) continue;
-    const r = await fetch(`${a.url}/auditor/endowment`, { method: 'PUT', body: JSON.stringify({ record, box: sealSlots(slots, a.pubkey) }) });
-    if (!r.ok) refused.push(`${a.url}: ${r.status} ${await said(r)}`);
-  }
+  for (const a of d.auditors) if (a.url) await tell(a.url, `${a.url}/auditor/endowment`, 'PUT', { record, box: sealSlots(slots, a.pubkey) });
   return { terms, slots, record, budget: b, refused };
 }
