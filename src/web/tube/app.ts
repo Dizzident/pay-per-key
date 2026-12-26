@@ -1058,11 +1058,11 @@ async function watch(pk: string, d: string, live = false) {
   let retainers = await askRetainers();
   let askedRetainers = Date.now();
   if (gone()) return void stopOffers();
-  let retainedUrls: string[] = [];
+  let retained: { seller: string; url: string }[] = [];
   const useRetainers = () => {
-    retainedUrls = (retainers?.retained ?? []).filter((x) => safeUrl(x.url)).map((x) => x.url);
-    if (!retainedUrls.length) return;
-    addLog(`${retainedUrls.length === 1 ? 'a seeder is' : `${retainedUrls.length} seeders are`} paid ahead by the creator: with each key you buy comes a ticket for one segment there, which cannot be traced to the purchase`);
+    retained = (retainers?.retained ?? []).filter((x) => safeUrl(x.url)).map(({ seller, url }) => ({ seller, url }));
+    if (!retained.length) return;
+    addLog(`${retained.length === 1 ? 'a seeder is' : `${retained.length} seeders are`} paid ahead by the creator: with each key you buy comes a ticket for one segment at one of them, which cannot be traced to the purchase`);
     void pool.query([{ kinds: [KIND.deliveryRecord], authors: [pk], ...(!stream && { '#x': [v.manifestSha256] }) }]).then(({ events }) => {
       const hist = readHistory(events, pk, v.manifestSha256);
       deliveryBox.replaceChildren(
@@ -1071,20 +1071,20 @@ async function watch(pk: string, d: string, live = false) {
           const t = hist.sellers.get(x.seller);
           return h('div', { class: 'small' }, `${x.name ?? short(npubEncode(x.seller), 14)}: ${t ? `${t.delivered} segment${t.delivered === 1 ? '' : 's'} delivered for viewers’ tickets, passed ${t.passed} of ${t.tests} secret tests` : 'no record yet'}`);
         }),
-        h('div', { class: hist.complete ? 'muted small' : 'small bad' }, hist.complete ? `${hist.records.length} signed records, unbroken. The creator counts; each delivery is backed by a ticket anyone can check.` : `The record does not add up: ${hist.problems.join('; ')}.`),
+        h('div', { class: hist.complete ? 'muted small' : 'small bad' }, hist.complete ? `${hist.records.length} signed records, unbroken${hist.first ? ` since number ${hist.first} (the sums before that are the creator's word here: relays send only the newest)` : ''}. The creator counts; each delivery is backed by a ticket anyone can check.` : `The record does not add up: ${hist.problems.join('; ')}.`),
       );
     }).catch(() => undefined);
   };
   useRetainers();
   /** A stream may be joined before its creator has retained anyone: asked again when the mirrors are busy, a minute apart at least. */
   const lateRetainers = async () => {
-    if (!stream || retainedUrls.length || Date.now() - askedRetainers < 60_000) return;
+    if (!stream || retained.length || Date.now() - askedRetainers < 60_000) return;
     askedRetainers = Date.now();
     const l = await askRetainers();
     if (!l || gone() || !session) return;
     retainers = l;
     useRetainers();
-    if (retainedUrls.length) session.opts.retained = { ticketKey: l.ticketKey, sellers: retainedUrls };
+    if (retained.length) session.opts.retained = { ticketKey: l.ticketKey, sellers: retained };
   };
   const releaseEv = stream
     ? undefined
@@ -1106,7 +1106,7 @@ async function watch(pk: string, d: string, live = false) {
     sources,
     seeders: seederList,
     seederBook,
-    ...(retainedUrls.length && { retained: { ticketKey: retainers!.ticketKey, sellers: retainedUrls } }),
+    ...(retained.length && { retained: { ticketKey: retainers!.ticketKey, sellers: retained } }),
     seedPayer: channels,
     seedTokens: settings.seedTokens,
     relayed: privacy.mode !== 'off',

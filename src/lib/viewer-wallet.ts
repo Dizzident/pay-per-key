@@ -1800,19 +1800,22 @@ export class ViewerWallet {
           return false; // already spent by the payee
         }
       },
-      takeBack: async (): Promise<TakeBack> => {
-        try {
-          return { back: await this.receive(token) };
-        } catch (e) {
-          const unsure = (e as Error).message;
-          if (e instanceof StorageFull) return { unsure, idle: true, noRoom: true };
-          // The mint did not answer, or could not tell: perhaps carried out, so never "spent" (it may be ours).
-          if (!didNothing(e)) return { unsure };
-          const states = await this.wallet.checkProofsStates(send).catch(() => undefined);
-          if (states?.some((x) => x.state === 'SPENT')) return { spent: true };
-          return { unsure, idle: true, ...(states?.some((x) => x.state === 'PENDING') && { pending: true as const }) };
-        }
-      },
+      takeBack: () => this.takeBack(token, send),
     };
+  }
+
+  /** Take back a token this wallet made (`pay`), also one written down before a restart. */
+  async takeBack(token: string, proofs?: Proof[]): Promise<TakeBack> {
+    try {
+      return { back: await this.receive(token) };
+    } catch (e) {
+      const unsure = (e as Error).message;
+      if (e instanceof StorageFull) return { unsure, idle: true, noRoom: true };
+      // The mint did not answer, or could not tell: perhaps carried out, so never "spent" (it may be ours).
+      if (!didNothing(e)) return { unsure };
+      const states = await this.wallet.checkProofsStates(proofs ?? getDecodedToken(token, this.wallet.keyChain.getAllKeysetIds()).proofs).catch(() => undefined);
+      if (states?.some((x) => x.state === 'SPENT')) return { spent: true };
+      return { unsure, idle: true, ...(states?.some((x) => x.state === 'PENDING') && { pending: true as const }) };
+    }
   }
 }

@@ -58,9 +58,10 @@ export interface RetainerList {
   /** The loyalty bonus it promises: percent of the price, paid after so many days in a row. Its word: nobody can enforce it. */
   bonus?: { pct: number; days: number };
 }
-export function retainerListEvent(l: Omit<RetainerList, 'creator'>, sk: string, extraTags: string[][] = []): NostrEvent {
+/** `at`: its time, later than the last one's, which it replaces. */
+export function retainerListEvent(l: Omit<RetainerList, 'creator'>, sk: string, extraTags: string[][] = [], at?: number): NostrEvent {
   const { contentId, manifestSha256, ...rest } = l;
-  return sign({ kind: KIND.retainers, content: JSON.stringify(rest), tags: [['d', contentId], ['x', manifestSha256], ...l.retained.map((r) => ['p', r.seller]), ...extraTags] }, sk);
+  return sign({ ...(at && { created_at: at }), kind: KIND.retainers, content: JSON.stringify(rest), tags: [['d', contentId], ['x', manifestSha256], ...l.retained.map((r) => ['p', r.seller]), ...extraTags] }, sk);
 }
 /** A list, with only the entries whose receipt the seeder signed for this creator and video and which is still good. */
 export function parseRetainerList(ev: NostrEvent, at = Date.now() / 1000): RetainerList | undefined {
@@ -107,15 +108,36 @@ export interface StatRecord {
   from: number;
   to: number;
   sellers: SellerPeriod[];
+  /** What the records before this one add up to: a reader that got only the newest still knows the sums, by the creator's word. */
+  before?: Sums[];
+  /** This chain goes on from one signed with the creator's earlier key: that key, and the id of its last record. */
+  after?: { creator: string; head: string };
+}
+export interface Sums {
+  seller: string;
+  delivered: number;
+  tests: number;
+  passed: number;
+  bought: number;
+}
+/** The sums after a record, given those before it. */
+export function addUp(before: Sums[], sellers: SellerPeriod[]): Sums[] {
+  const by = new Map(before.map((x) => [x.seller, { ...x }]));
+  for (const s of sellers) {
+    const t = by.get(s.seller) ?? { seller: s.seller, delivered: 0, tests: 0, passed: 0, bought: 0 };
+    by.set(s.seller, { seller: s.seller, delivered: t.delivered + s.delivered, tests: t.tests + s.tests, passed: t.passed + s.passed, bought: t.bought + s.bought });
+  }
+  return [...by.values()];
 }
 export const recordEvent = (r: StatRecord, sk: string) => sign({ kind: KIND.deliveryRecord, content: JSON.stringify(r), tags: [['x', r.manifestSha256], ['n', String(r.seq)], ...(r.prev ? [['e', r.prev]] : [])] }, sk);
 
-function parseRecord(ev: NostrEvent): StatRecord | undefined {
+export function parseRecord(ev: NostrEvent): StatRecord | undefined {
   try {
     const r = JSON.parse(ev.content) as StatRecord;
     const ok =
       r.v === 1 && count(r.seq) && count(r.from) && count(r.to) && Array.isArray(r.sellers) &&
-      r.sellers.every((s) => HEX64.test(s.seller) && [s.delivered, s.tests, s.passed, s.bought].every(count) && (s.bonus === undefined || count(s.bonus)) && s.passed <= s.tests && (!s.delivered || HEX64.test(s.tickets ?? '')));
+      r.sellers.every((s) => HEX64.test(s.seller) && [s.delivered, s.tests, s.passed, s.bought].every(count) && (s.bonus === undefined || count(s.bonus)) && s.passed <= s.tests && (!s.delivered || HEX64.test(s.tickets ?? ''))) &&
+      (r.before === undefined || (Array.isArray(r.before) && r.before.every((s) => HEX64.test(s.seller) && [s.delivered, s.tests, s.passed, s.bought].every(count))));
     return ok ? r : undefined;
   } catch {
     return undefined;
@@ -133,8 +155,10 @@ export interface SellerTotal {
   until: number;
 }
 export interface History {
-  /** Every record from the first to the last, unbroken. */
+  /** Every record from number `first` to the last, unbroken. */
   complete: boolean;
+  /** The oldest one found. Relays send only so many: if it is not 0, the sums before it are the creator's word. */
+  first: number;
   problems: string[];
   records: { id: string; record: StatRecord }[];
   sellers: Map<string, SellerTotal>;
@@ -158,15 +182,21 @@ export function readHistory(events: NostrEvent[], creator: string, manifestSha25
   }
   const records = [...bySeq.values()].sort((a, b) => a.record.seq - b.record.seq);
   const sellers = new Map<string, SellerTotal>();
+  const first = records[0]?.record.seq ?? 0;
+  for (const { seller, ...x } of (first && records[0]!.record.before) || []) sellers.set(seller, { ...x, records: 0, since: records[0]!.record.from, until: records[0]!.record.from });
   records.forEach(({ record }, i) => {
     const before = records[i - 1];
-    if (record.seq !== i) problems.push(`record ${i} is missing`);
-    else if (record.prev !== before?.id) problems.push(`record ${record.seq} does not follow the one before it`);
+    if (before && record.seq !== before.record.seq + 1) problems.push(`record ${before.record.seq + 1} is missing`);
+    else if (i ? record.prev !== before!.id : !record.seq === !!record.prev) problems.push(`record ${record.seq} does not follow the one before it`);
     if (record.to < record.from || (before && record.from < before.record.to)) problems.push(`record ${record.seq} overlaps the one before it`);
+    if (before?.record.before && record.before) {
+      const sums = new Map(addUp(before.record.before, before.record.sellers).map((x) => [x.seller, x]));
+      if (record.before.some((x) => (['delivered', 'tests', 'passed', 'bought'] as const).some((k) => x[k] !== (sums.get(x.seller)?.[k] ?? 0)))) problems.push(`the sums in record ${record.seq} are not those of the records before it`);
+    }
     for (const s of record.sellers) {
       const t = sellers.get(s.seller) ?? { delivered: 0, tests: 0, passed: 0, bought: 0, records: 0, since: record.from, until: 0 };
       sellers.set(s.seller, { delivered: t.delivered + s.delivered, tests: t.tests + s.tests, passed: t.passed + s.passed, bought: t.bought + s.bought, records: t.records + 1, since: t.since, until: record.to });
     }
   });
-  return { complete: problems.length === 0, problems: [...new Set(problems)], records, sellers, head: records.at(-1)?.id };
+  return { complete: problems.length === 0, first, problems: [...new Set(problems)], records, sellers, head: records.at(-1)?.id };
 }

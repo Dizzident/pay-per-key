@@ -85,7 +85,10 @@ class TimeLimit extends Error {}
 const DRIP_WINDOW_MS = 10_000;
 const DRIP_MIN_BYTES = 64 * 1024;
 class TooSlow extends Error {}
-async function readSteadily(res: Response): Promise<ArrayBuffer> {
+class TooMuch extends Error {}
+/** Most taken for a segment of so many seconds: 100 Mbit/s, between 8 and 64 MB. Whoever sends more is not sending that segment. */
+const mostBytes = (seconds: number) => Math.min(64, Math.max(8, seconds * 12.5)) * 2 ** 20;
+async function readSteadily(res: Response, most: number): Promise<ArrayBuffer> {
   if (!res.body) return res.arrayBuffer();
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -103,6 +106,10 @@ async function readSteadily(res: Response): Promise<ArrayBuffer> {
       if (done) break;
       chunks.push(value);
       size += value.length;
+      if (size > most) {
+        void reader.cancel().catch(() => undefined);
+        throw new TooMuch(`more bytes than the segment can have (${Math.round(size / 2 ** 20)} MB)`);
+      }
       inWindow += value.length;
     }
   } finally {
@@ -209,7 +216,7 @@ export interface SessionOptions {
   /** What this device remembers of seeders: which to pay first, and which not at all. */
   seederBook?: SeederBook;
   /** Seeders the creator bought capacity from (docs/RETAINERS.md), from its signed list: they serve a segment for a ticket. */
-  retained?: { ticketKey: string; sellers: string[] };
+  retained?: { ticketKey: string; sellers: { seller: string; url: string }[] };
   /** Pays seeders (channel mode). */
   seedPayer?: ChannelPayer;
   /**
@@ -313,10 +320,11 @@ export class KeySession {
   private lastSeeder?: string;
   /** Seeders we opened channels to for this video: at most 2, so money is not scattered over many channels. */
   private seederChannels = new Set<string>();
-  /** Delivery tickets not used yet: in this page only. */
-  private tickets: Ticket[] = [];
-  /** Retained seeders not asked before this (ms), and the last one that served. */
+  /** Delivery tickets not used yet, by the seeder (its key) they are for: in this page only. */
+  private tickets = new Map<string, Ticket[]>();
+  /** Retained seeders not asked before this (ms), how often each did not answer, and the last one that served. */
   private ticketRest = new Map<string, number>();
+  private noAnswer = new Map<string, number>();
   private lastRetained?: string;
   /** Seeders paid by channel that have served a segment in this viewing. */
   private servedHere = new Set<string>();
@@ -499,7 +507,7 @@ export class KeySession {
     // Stay with a seeder that served us (in channel mode its channel is already open), else the given order. Nothing
     // once the viewing has ended: a segment asked for as the viewer leaves opens no channel and pays nothing (review R7).
     const offered = (payer || byToken) && !this.stopped && !this.ending ? (this.opts.seeders?.() ?? []) : [];
-    const inOrder = this.opts.seederBook?.order(offered, this.opts.retained?.sellers) ?? offered;
+    const inOrder = this.opts.seederBook?.order(offered, this.opts.retained?.sellers.map((x) => x.url)) ?? offered;
     const ordered = [...inOrder.filter((x) => x.url === this.lastSeeder), ...inOrder.filter((x) => x.url !== this.lastSeeder)];
     let unpaid: string | undefined;
     for (const sd of ordered) {
@@ -568,6 +576,12 @@ export class KeySession {
           note(false, `${probe.status} ${probe.headers.get('X-Reason') ?? ''}`.trim(), { busy: probe.status === 503 });
           return probe.status === 503 || probe.status === 404 ? 'busy' : 'refused'; // 404: it advertised the video and is still copying it
         }
+        // Anyone can post an offer with this address and a price too low: no channel for it, and nobody's loss.
+        const asks = Number(/^\d+/.exec(probe.headers.get('X-PPK-Price') ?? '')?.[0] ?? 0);
+        if (asks > sd.price) {
+          note(false, `it asks ${asks} ${this.manifest.unit}, not the ${sd.price} of this offer`);
+          return 'refused';
+        }
       }
       // The same size as any channel (its unused money is tied up until it closes).
       const capacity = channelCapacity(sd.price, this.opts.channelSegments);
@@ -587,7 +601,7 @@ export class KeySession {
       this.bandwidth += sd.price;
       let bytes: ArrayBuffer;
       try {
-        bytes = await readSteadily(res);
+        bytes = await readSteadily(res, mostBytes(segmentAt(this.manifest, level, index)!.duration));
       } catch (e) {
         // Too slow, or cut off. The first time it may be the line: backed off. Then it is not paid again.
         const again = this.lostTo.has(sd.url);
@@ -731,7 +745,7 @@ export class KeySession {
         await timed(
           async (signal) => {
             res = await fetch(url, { headers: { 'X-Cashu': token }, signal });
-            if (res.status === 200) bytes = await readSteadily(res);
+            if (res.status === 200) bytes = await readSteadily(res, mostBytes(segmentAt(this.manifest, level, index)!.duration));
             else error = `${res.status} ${await res.text().catch(() => '')}`.trim();
           },
           limitMs,
@@ -1020,16 +1034,20 @@ export class KeySession {
    * or not, so asking says nothing about where the viewer gets its bytes.
    */
   private askTicket(): { headers: Record<string, string>; open?: (answer: string) => void } {
-    const key = this.opts.retained?.ticketKey;
-    if (!key) return { headers: {} };
-    const t = requestTicket();
+    const { ticketKey: key, sellers } = this.opts.retained ?? {};
+    if (!key || !sellers?.length) return { headers: {} };
+    // For one of them at random, which the server cannot see; not one that failed here, if there is another.
+    const good = sellers.filter((x) => !this.badSeeders.has(x.url));
+    const from = good.length ? good : sellers;
+    const { seller } = from[Math.floor(Math.random() * from.length)]!;
+    const t = requestTicket(seller);
     return {
       headers: { 'X-PPK-Blind': t.blinded },
       open: (answer) => {
         const got = answer ? t.open(answer, key) : undefined;
-        if (got) this.tickets.push(got);
-        // (Signed with another key: a mark this server would know again. It is thrown away, and none is asked for again.)
-        else if (answer) this.opts.retained = undefined;
+        // (Signed with another key: a mark this server would know again. It is thrown away. Tickets are asked for as
+        // before: a viewer that stopped would be marked by that.)
+        if (got) this.tickets.set(seller, [...(this.tickets.get(seller) ?? []), got]);
       },
     };
   }
@@ -1037,26 +1055,28 @@ export class KeySession {
   /** One segment from a seeder the creator retains, for a ticket: no money moves. */
   private async segmentByTicket(index: number, level: number, cipherSha256: string): Promise<ArrayBuffer | 'busy' | undefined> {
     let busy = false;
-    const now = Date.now();
-    const sellers = [...(this.opts.retained?.sellers ?? [])].map((url) => ({ url, r: url === this.lastRetained ? -1 : Math.random() })).sort((a, b) => a.r - b.r);
-    for (const { url: seeder } of sellers) {
-      if (this.badSeeders.has(seeder) || (this.ticketRest.get(seeder) ?? 0) > now) continue;
-      const t = this.tickets.pop();
-      if (!t) return busy ? 'busy' : undefined;
+    const { ticketKey, sellers = [] } = this.opts.retained ?? {};
+    const inOrder = sellers.map((x) => ({ ...x, r: x.url === this.lastRetained ? -1 : Math.random() })).sort((a, b) => a.r - b.r);
+    for (const { seller, url: seeder } of inOrder) {
+      if (this.badSeeders.has(seeder) || (this.ticketRest.get(seeder) ?? 0) > Date.now()) continue;
+      const mine = this.tickets.get(seller) ?? [];
+      // Any of them: the newest would point to the purchase just made.
+      const t = mine.splice(Math.floor(Math.random() * mine.length), 1)[0];
+      if (!t) continue;
       const url = `${seeder}/${cipherSha256}`;
       const note = (ok: boolean, detail?: string, isBusy = false) => this.opts.onEvent({ type: 'mirror', index, url, ok, ...(detail && { detail }), ...(isBusy && { busy: true }), how: 'ticket' });
       const t0 = performance.now();
       try {
-        const res = await fetch(url, { headers: { 'X-PPK-Ticket': ticketHeader(t) }, signal: AbortSignal.timeout(this.paidLimitMs(index, level)) });
+        const res = await fetch(url, { headers: { 'X-PPK-Ticket': ticketHeader(t, ticketKey!) }, signal: AbortSignal.timeout(this.paidLimitMs(index, level)) });
         if (!res.ok) {
           void res.body?.cancel();
           note(false, `${res.status} ${res.headers.get('X-Reason') ?? ''}`.trim(), res.status === 503);
           if (res.status === 503 || res.status === 404) busy = true;
-          if (res.status !== 400) this.tickets.push(t); // not taken
-          this.ticketRest.set(seeder, now + (res.status === 503 ? 2_000 : res.status === 404 && this.opts.live ? 500 : 30_000)); // (a stream's newest segment may be a moment away)
+          if (res.status !== 400) mine.push(t); // not taken
+          this.ticketRest.set(seeder, Date.now() + (res.status === 503 ? 2_000 : res.status === 404 && this.opts.live ? 500 : 30_000)); // (a stream's newest segment may be a moment away)
           continue;
         }
-        const bytes = await readSteadily(res);
+        const bytes = await readSteadily(res, mostBytes(segmentAt(this.manifest, level, index)!.duration));
         if ((await sha256Hex(bytes)) !== cipherSha256) {
           this.badSeeders.add(seeder);
           note(false, 'bytes do not match the manifest hash; not used again in this viewing');
@@ -1068,8 +1088,11 @@ export class KeySession {
         this.ciphers.set(`${level}:${index}`, bytes);
         return bytes;
       } catch (e) {
-        this.ticketRest.set(seeder, now + 30_000);
-        note(false, `unreachable (${(e as Error).message})`);
+        const times = (this.noAnswer.get(seeder) ?? 0) + 1;
+        this.noAnswer.set(seeder, times);
+        if (times >= 2 || e instanceof TooMuch) this.badSeeders.add(seeder);
+        this.ticketRest.set(seeder, Date.now() + 30_000);
+        note(false, `no segment (${(e as Error).message})${this.badSeeders.has(seeder) ? '; not used again in this viewing' : ''}`);
       }
     }
     return busy ? 'busy' : undefined;

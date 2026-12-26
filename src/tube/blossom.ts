@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server } from 'node:http';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { verifyEvent } from 'nostr-tools/pure';
@@ -119,7 +119,9 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
       'Access-Control-Allow-Methods': 'GET, HEAD, PUT, OPTIONS',
       'Access-Control-Expose-Headers': 'X-Reason, Allow, Content-Length, Content-Range, Accept-Ranges',
     };
+    const onDisk = (sha: string) => stat(join(opts.dir, sha)).then(() => true, () => false);
     const fail = (status: number, reason: string) => {
+      if (res.headersSent) return void res.destroy();
       res.writeHead(status, { ...headers, 'X-Reason': reason, 'Content-Type': 'text/plain' });
       res.end(reason);
     };
@@ -149,7 +151,7 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
         const meta: Meta = prev
           ? { ...prev, uploaders: [...new Set([...prev.uploaders, auth.pubkey])] }
           : { type, size: body.length, uploaded: now(), uploaders: [auth.pubkey] };
-        if (!prev) await writeFile(join(opts.dir, sha), body);
+        if (!prev || !(await onDisk(sha))) await writeFile(join(opts.dir, sha), body);
         await writeFile(metaFile, JSON.stringify(meta));
         const desc: BlobDescriptor = { url: `${base}/${sha}${extFor(meta.type)}`, sha256: sha, size: meta.size, type: meta.type, uploaded: meta.uploaded };
         res.writeHead(prev ? 200 : 201, { ...headers, 'Content-Type': 'application/json' });
@@ -159,7 +161,8 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
       if ((req.method === 'GET' || req.method === 'HEAD') && m) {
         const sha = m[1]!;
         const meta = await readFile(join(opts.dir, `${sha}.json`), 'utf8').then((t) => JSON.parse(t) as Meta, () => undefined);
-        if (!meta) return fail(404, 'blob not found');
+        // (Its description may be here and the file gone, after a disk fault: then it is not here.)
+        if (!meta || !(await onDisk(sha))) return fail(404, 'blob not found');
         if (meta.uploaders.every((u) => takenDown.has(u))) {
           log(`${opts.name}: refused ${sha.slice(0, 8)} (uploader taken down)`);
           return fail(451, 'removed by this host');
@@ -185,10 +188,11 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
           res.writeHead(206, { ...common, 'Content-Range': `bytes ${start}-${end}/${meta.size}`, 'Content-Length': String(body.length) });
           return res.end(body);
         }
+        const whole = req.method === 'HEAD' ? undefined : await readFile(join(opts.dir, sha)); // (read before the headers go: a failure is still a 500)
         res.writeHead(200, { ...common, 'Content-Length': String(meta.size) });
-        if (req.method === 'HEAD') return res.end();
+        if (!whole) return res.end();
         stats.served++;
-        return res.end(await readFile(join(opts.dir, sha)));
+        return res.end(whole);
       }
       if (path === '/') {
         res.writeHead(200, { ...headers, 'Content-Type': 'text/plain' });

@@ -802,7 +802,7 @@ export function parseSeedOffer(ev: NostrEvent, at = now()): SeedOffer | undefine
     mint: tagValue(ev, 'mint') ?? '',
     expires: Number(tagValue(ev, 'expiration') ?? 0),
   };
-  if (!/^[0-9a-f]{64}$/.test(o.manifestSha256) || !/^https?:\/\//.test(o.url) || !(o.price >= 0) || o.expires <= at) return undefined;
+  if (!/^[0-9a-f]{64}$/.test(o.manifestSha256) || !/^https?:\/\//.test(o.url) || !(Number.isSafeInteger(o.price) && o.price >= 0) || o.expires <= at) return undefined;
   return o;
 }
 

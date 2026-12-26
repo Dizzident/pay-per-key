@@ -355,6 +355,11 @@ export class OhttpClient {
    * A signer's pins add up across its records (a rotation overlaps), keeping
    * the MAX_KEYS that expire last.
    */
+  /** Another client like this one that knows these keys and no others: whoever else signs keys for the same gateway has no say. */
+  withKeys(keys: Record<string, PinnedKey[]>): OhttpClient {
+    return new OhttpClient({ ...this.opts, keys });
+  }
+
   pin(gateway: string, keys: PinnedKey[], from: string) {
     const byFrom = this.claims.get(gateway) ?? new Map<string, PinnedKey[]>();
     const all = [...(byFrom.get(from) ?? []), ...keys.filter((k) => !(byFrom.get(from) ?? []).some((x) => x.config === k.config))];
