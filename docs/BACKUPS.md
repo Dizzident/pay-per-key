@@ -93,6 +93,9 @@ npm run tube:backup -- --name "Ada Lattice" --title "Conway" --leave 30 --checke
 npm run tube:backup -- --name "Ada Lattice" --title "Conway" --back
 ```
 
+One program at a time has a wallet open. A creator's backups share one; a second
+run beside `--watch` gives its video a wallet of its own, which that video keeps.
+
 ### Checkers: while the creator is away
 
 A creator who will be offline can leave a backup to **checkers**

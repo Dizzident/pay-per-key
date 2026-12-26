@@ -320,7 +320,11 @@ export class StateDb {
       StateDb.counters.commits++;
       return r;
     } catch (e) {
-      this.db.exec('ROLLBACK');
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        /* a commit that failed (the disk is full) has rolled back already */
+      }
       throw e;
     }
   }

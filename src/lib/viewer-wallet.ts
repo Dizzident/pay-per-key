@@ -830,7 +830,18 @@ export class ViewerWallet {
     await this.settleInterrupted().catch(() => 0);
     this.leftTries = this.interrupted.size ? this.leftTries + 1 : 0;
     this.leftNext = this.interrupted.size ? Date.now() + Math.min(300_000, 2000 * 2 ** this.leftTries) : 0;
+    if (this.interrupted.size) this.settleSoon();
   }
+  /** Also with no payment to come: a program may look at its balance first, and find too little. */
+  private settleSoon() {
+    if (this.leftTimer) return;
+    this.leftTimer = setTimeout(() => {
+      this.leftTimer = undefined;
+      void this.serial(async () => undefined).catch(() => undefined);
+    }, Math.max(2000, this.leftNext - Date.now() + 50));
+    (this.leftTimer as { unref?: () => void }).unref?.();
+  }
+  private leftTimer?: ReturnType<typeof setTimeout>;
   private leftTries = 0;
   private leftNext = 0;
   /** (Within `serial`.) */
@@ -1004,7 +1015,10 @@ export class ViewerWallet {
     if (this.unwritten.has(op)) this.scheduleRetry();
     const e = this.store?.entries;
     const rec = e?.sole ? readOps(e).get(opEntry(op)) : undefined;
-    if (rec) this.interrupted.set(opEntry(op), { rec, inputs });
+    if (rec) {
+      this.interrupted.set(opEntry(op), { rec, inputs });
+      this.settleSoon();
+    }
     const gone = new Set(inputs.map((p) => p.secret));
     this.proofs = this.proofs.filter((p) => !gone.has(p.secret));
     for (const s of gone) this.baseProofs.delete(s);
@@ -1371,9 +1385,12 @@ export class ViewerWallet {
   }
 
   private saveEntries(e: Entries) {
-    return e.together ? e.together(() => this.writeEntries(e)) : this.writeEntries(e);
+    // (What this wallet takes for stored changes only once all of it is: a full disk may show at the end, as the writes are committed.)
+    const stored = e.together ? e.together(() => this.writeEntries(e)) : this.writeEntries(e);
+    stored();
   }
-  private writeEntries(e: Entries) {
+  /** Writes the changes; the function returned notes in memory that they are stored. */
+  private writeEntries(e: Entries): () => void {
     const mine = new Set(this.proofs.map((p) => p.secret));
     const myMelts = new Set(this.pendingMelts.map((m) => m.quote));
     const added = this.proofs.filter((p) => !this.baseProofs.has(p.secret));
@@ -1408,17 +1425,17 @@ export class ViewerWallet {
     // spendable without it.
     for (const s of this.baseProofs) if (!mine.has(s)) e.remove(proofEntry(s));
     for (const q of this.baseMelts) if (!myMelts.has(q)) e.remove(meltEntry(q));
-    for (const id of done) {
-      e.remove(opEntry(id));
-      this.unwritten.delete(id);
-    }
-    this.baseProofs = mine;
-    this.baseMelts = myMelts;
-    for (const id of done) {
-      void letGo(e, id, this.ops.get(id)?.release);
-      this.ops.delete(id);
-    }
-    this.done.clear();
+    for (const id of done) e.remove(opEntry(id));
+    return () => {
+      this.baseProofs = mine;
+      this.baseMelts = myMelts;
+      for (const id of done) {
+        this.unwritten.delete(id);
+        void letGo(e, id, this.ops.get(id)?.release);
+        this.ops.delete(id);
+      }
+      this.done.clear();
+    };
   }
 
   private merged(current: string | null): Merged {

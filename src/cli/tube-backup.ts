@@ -15,6 +15,7 @@
  *     pay for 12 future periods now (locked ecash the hosts claim each period; auditors check and can move a failed host's pay); see docs/BACKUPS.md
  */
 import { writeWhole } from '../lib/write-whole.ts';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, rename, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -29,6 +30,7 @@ import { backupSecret, recordName } from '../lib/piece-keys.ts';
 import { HostLedger, type HostRecord } from '../lib/market.ts';
 import { Wallet } from '@cashu/cashu-ts';
 import { fileWallet } from '../lib/file-store.ts';
+import { LeaseHeld } from '../lib/state-db.ts';
 import { continueEndowment, endowBackup, planEndowment, type Endowed, type EndowmentDraft } from '../tube/endowment.ts';
 
 const { values: a } = parseArgs({
@@ -115,11 +117,24 @@ if (a.restore) {
 
 const fileStore = (f: string) => ({ load: () => readFile(f, 'utf8').catch(() => null), save: (d: string) => writeWhole(f, d) });
 await mkdir(join(dir, 'backups'), { recursive: true });
-// (--status only looks, and may do so while another run keeps watch: that one has the wallet.)
-const wallet = await ViewerWallet.open(network.mint, a.status ? {} : { store: await fileWallet(join(dir, 'backup-wallet.json')) });
+// One program at a time has a wallet: while another run (--watch) has the creator's, this video gets one of its own, and keeps it.
+const purseFor = async () => {
+  const [all, own] = [join(dir, 'backup'), join(dir, 'backups', video.manifestSha256)];
+  if (existsSync(`${own}.wallet.json.db`)) return { path: `${own}.`, store: await fileWallet(`${own}.wallet.json`) };
+  try {
+    return { path: `${all}-`, store: await fileWallet(`${all}-wallet.json`) };
+  } catch (e) {
+    if (!(e instanceof LeaseHeld)) throw e;
+    console.log('another run has this creator’s backup wallet open: this video is paid from a wallet of its own');
+    return { path: `${own}.`, store: await fileWallet(`${own}.wallet.json`) };
+  }
+};
+// (--status only looks: it opens neither. Loading the channels would sweep their change into a wallet that ends with it.)
+const purse = a.status ? undefined : await purseFor();
+const wallet = await ViewerWallet.open(network.mint, purse ? { store: purse.store } : {});
 if (!a.status && wallet.balance < 100) await wallet.topUp(200); // test mint: the invoice pays itself
 // A run ends long before a change sweep's later moment (10 min to 12 h), and its timers do not keep it alive: swept at the close.
-const payer = await ChannelPayer.load(wallet, fileStore(join(dir, 'backup-channels.json')), { changeDelaySec: [0, 0] });
+const payer = await ChannelPayer.load(wallet, purse ? fileStore(`${purse.path}channels.json`) : { load: async () => null, save: async () => undefined }, { changeDelaySec: [0, 0] });
 const store = fileStore(join(dir, 'backups', `${video.manifestSha256}.json`));
 // The market: hosts' standing offers, plus quotes made for this request (a host's quote wins over its list price).
 const market = async (pieceBytes: number, pieces: number): Promise<Candidate[]> => {
