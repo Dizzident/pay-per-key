@@ -459,9 +459,8 @@ describe('audit: round 4 check (needs the test mint)', { skip: !mintUp && `no mi
     it('B4: a second "Take it back", in another renderer, landing as the first lets the lock go, neither asks the mint again nor writes back what the first took back and spent (another page writing to storage meanwhile)', { timeout: 600_000 }, async () => {
       const funder = await ViewerWallet.open(MINT);
       await funder.topUp(800);
-      const ctx = await browser.newContext();
+      let ctx = await browser.newContext();
       try {
-        const [p, b, c, f] = [await tab(ctx), await tab(ctx), await tab(ctx), await tab(ctx)];
       /** What a page loaded now reads (a new tab's copy is the browser's). */
       const fresh = async (key: string) => {
         const d = await tab(ctx);
@@ -479,6 +478,10 @@ describe('audit: round 4 check (needs the test mint)', { skip: !mintUp && `no mi
         let held: Proof[] = [];
         while (tries < 15 && late.back === 0) {
           tries++;
+          // (New tabs each time: the browser keeps about 2 GB of the writes below for the tabs that hear of them.)
+          await ctx.close();
+          ctx = await browser.newContext();
+          const [p, b, c, f] = [await tab(ctx), await tab(ctx), await tab(ctx), await tab(ctx)];
           const key = `audit:b4-${tries}`;
           const { token } = await funder.pay(30);
           assert.equal(await call<number>(p, 'leaveOne', key, token), 1, 'precondition: one operation left behind');

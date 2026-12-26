@@ -34,7 +34,7 @@ import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { mkdir, open, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { PaymentRequest, Wallet, getTokenMetadata } from '@cashu/cashu-ts';
+import { PaymentRequest, Wallet, getTokenMetadata, type Proof } from '@cashu/cashu-ts';
 import { readBody } from '../../lib/channel-receiver.ts';
 import { startChannelReceiver, type ChannelStats } from '../../lib/channel-receiver.ts';
 import { StateDb, deterministicWallet } from '../../lib/state-db.ts';
@@ -43,6 +43,7 @@ import { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import { attachOhttpGateway } from '../../lib/ohttp-gateway.ts';
 import { startOhttpRelay } from '../../lib/ohttp-relay.ts';
 import { ChannelPayer, ShortOfFunds } from '../../lib/channel-payer.ts';
+import { fileStore, fileWallet } from '../../lib/file-store.ts';
 import { pinTags } from '../../lib/ohttp.ts';
 import { pubkeyOf, sign, type NostrEvent, type RelayPool } from '../nostr.ts';
 import { startStorage } from '../storage.ts';
@@ -159,26 +160,49 @@ export async function startSearchNode(o: SearchNodeOptions) {
   let holding = 0;
 
   // Ecash taken for answers, and the storage channels' earnings, both land here.
-  const purse = await onceMintAnswers(() => ViewerWallet.open(o.mintUrl, { unit }), (m) => log(`${o.name}: ${m}`));
+  const purseStore = await fileWallet(join(o.dir, 'wallet.json'));
+  const purse = await onceMintAnswers(() => ViewerWallet.open(o.mintUrl, { unit, store: purseStore }), (m) => log(`${o.name}: ${m}`));
   const db = new StateDb(join(o.dir, 'state.db'), { groupCommitMs: 2 });
   const dw = deterministicWallet(db);
   const collector = new Wallet(o.mintUrl, { unit, ...dw.options });
   await onceMintAnswers(() => collector.loadMint(), (m) => log(`${o.name}: ${m}`));
+  /** Into the purse. While that holds it in memory only (the disk is full), the mint is asked for it again. */
+  const intoPurse = async (got: Proof[]) => {
+    await purse.add(got);
+    if (purse.allStored) dw.markSaved();
+    else dw.notSaved();
+  };
+  let collecting: Promise<unknown> = Promise.resolve();
+  /** One use of the collector at a time. */
+  const collect = <T>(fn: () => Promise<T>): Promise<T> => {
+    const p = collecting.then(fn);
+    collecting = p.catch(() => undefined);
+    return p;
+  };
+  /** Earnings whose answer from the mint was lost, or that a crash kept from being saved. */
+  const askAgain = (first = false) =>
+    collect(async () => {
+      const found = await (first ? dw.recover(collector, new Set()) : dw.askAgain(collector, new Set()));
+      if (!found.length) return;
+      await intoPurse(found);
+      log(`${o.name}: recovered ${sum(found)} ${unit} of earnings whose answer from the mint was lost`);
+    }).catch(() => undefined);
+  await askAgain(true);
   const receiver = startChannelReceiver({
     db, wallet: collector, mintUrl: o.mintUrl, unit, privkey: o.channelSk, stats, items: 'storage periods', maxLifetime: 86_400,
     log: (m) => log(`${o.name}: ${m}`),
-    collect: async (proofs, privkey) => {
-      stats.mintRedemptions++;
-      const at = dw.counters();
-      const got = await collector.receive(proofs as never, { privkey }).catch(async (e) => {
-        const found = await dw.afterFailure(collector, at, e);
-        if (!found.length) throw e;
-        return found;
-      });
-      await purse.add(got);
-      dw.markSaved();
-      return sum(got);
-    },
+    collect: (proofs, privkey) =>
+      collect(async () => {
+        stats.mintRedemptions++;
+        const at = dw.counters();
+        const got = await collector.receive(proofs as never, { privkey }).catch(async (e) => {
+          const found = await dw.afterFailure(collector, at, e);
+          if (!found.length) throw e;
+          return found;
+        });
+        await intoPurse(got);
+        return sum(got);
+      }),
   });
   const storage = await startStorage({
     ...o.storage, dir: join(o.dir, 'storage'), unit, mintUrl: o.mintUrl,
@@ -606,7 +630,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
      * node owes it waits for the next batch, and the batch goes on.
      */
     settleRelays: async (offers: { url: string; event: NostrEvent }[]): Promise<{ relay: string; paid: number }[]> => {
-      payer ??= await ChannelPayer.load(purse);
+      payer ??= await ChannelPayer.load(purse, fileStore(join(o.dir, 'channels.json')));
       const out: { relay: string; paid: number }[] = [];
       for (const [addr, owed] of credits) {
         const amount = Math.floor(owed + 1e-9);
@@ -646,7 +670,10 @@ export async function startSearchNode(o: SearchNodeOptions) {
       await work.drain();
       await receiver.stop();
       await work.drain();
+      await collecting;
+      await purse.idle();
       db.close();
+      purseStore.close();
       await endConnections(server, listening);
     },
   };

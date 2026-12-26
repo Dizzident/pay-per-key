@@ -13,6 +13,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { PaymentRequest, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { startChannelReceiver, type ChannelStats } from '../lib/channel-receiver.ts';
 import { ChannelPayer } from '../lib/channel-payer.ts';
+import { fileStore, fileWallet } from '../lib/file-store.ts';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { LIVE_WINDOW, liveStaleSeconds, verifyLiveEnd, verifyLiveEntry, verifyLiveStart, type LiveStart, type LiveWindow, type Signed } from '../lib/live.ts';
 import { levelCount, segmentAt, verifyManifest, type SignedManifest } from '../lib/manifest.ts';
@@ -192,8 +193,9 @@ export async function startSeeder(o: SeederOptions) {
   const ttl = o.offerTtlSec ?? 300;
   await mkdir(o.dir, { recursive: true });
 
-  const vw = o.wallet ?? (await onceMintAnswers(() => ViewerWallet.open(o.mintUrl, { unit }), (m) => log(`${o.name}: ${m}`)));
-  const payer = await ChannelPayer.load(vw);
+  const ownStore = o.wallet ? undefined : await fileWallet(join(o.dir, 'wallet.json'));
+  const vw = o.wallet ?? (await onceMintAnswers(() => ViewerWallet.open(o.mintUrl, { unit, store: ownStore }), (m) => log(`${o.name}: ${m}`)));
+  const payer = await ChannelPayer.load(vw, fileStore(join(o.dir, 'channels.json')));
   const myPubkey = pubkeyOf(o.nostrSk);
   const stats: SeederStats = {
     channelsOpened: 0,
@@ -235,10 +237,15 @@ export async function startSeeder(o: SeederOptions) {
   if (before) runs.put(before, dw.counters(), now() + 120 * 86_400);
   lastRun.put('id', run);
   await onceMintAnswers(() => collector.loadMint(), (m) => log(`${o.name}: ${m}`));
+  /** Earnings are the wallet's. While it holds them in memory only (its disk is full), the mint is asked for them again: a crash before it can write them loses nothing. */
+  const intoWallet = async (got: Proof[]) => {
+    await vw.add(got);
+    if (vw.allStored) dw.markSaved();
+    else dw.notSaved();
+  };
   const recovered = await dw.recover(collector, new Set()).catch(() => []); // vw.add skips proofs it already holds
   if (recovered.length) {
-    await vw.add(recovered);
-    dw.markSaved();
+    await intoWallet(recovered);
     log(`${o.name}: recovered ${recovered.reduce((t, p) => t + p.amount.toNumber(), 0)} ${unit} of earnings the mint had paid but we had not saved`);
   }
   let collecting: Promise<unknown> = Promise.resolve();
@@ -248,8 +255,7 @@ export async function startSeeder(o: SeederOptions) {
       .then(async () => {
         const found = await dw.askAgain(collector, new Set());
         if (!found.length) return;
-        await vw.add(found);
-        dw.markSaved();
+        await intoWallet(found);
         log(`${o.name}: recovered ${found.reduce((t, p) => t + p.amount.toNumber(), 0)} ${unit} of earnings whose answer from the mint was lost`);
       })
       .catch(() => undefined));
@@ -272,8 +278,7 @@ export async function startSeeder(o: SeederOptions) {
           if (!found.length) throw e;
           return found;
         });
-        await vw.add(got); // earnings become working capital
-        dw.markSaved();
+        await intoWallet(got); // earnings become working capital
         return got;
       });
       collecting = run.catch(() => undefined);
@@ -432,8 +437,7 @@ export async function startSeeder(o: SeederOptions) {
       if (!found.length) throw e;
       got = found;
     }
-    await vw.add(got); // earnings become working capital
-    dw.markSaved();
+    await intoWallet(got); // earnings become working capital
     if (o.earningsFile) await appendFile(o.earningsFile, JSON.stringify(serializeProofs(got)) + '\n', { mode: 0o600 });
     // Split over the tokens: each at its worth alone; what the shared fee saved goes with the first.
     let extra = got.reduce((t, p) => t + p.amount.toNumber(), 0);
@@ -925,8 +929,14 @@ export async function startSeeder(o: SeederOptions) {
       })
     : () => undefined;
 
+  // Channels to other seeders that an earlier run left open, or whose close failed: tried now, and once an hour while nothing is copied.
+  let settledAt = 0;
   async function tick() {
     if (dw.unsure()) void askAgain();
+    if (!fetching.size && Date.now() - settledAt > 3_600_000 && payer.list().length) {
+      settledAt = Date.now();
+      void payer.settle().catch(() => undefined);
+    }
     await storage?.tick();
     void announceStorage();
     if (repriceForDemand()) for (const v of seeded.values()) await publishOffer(v, now() + ttl).catch(() => undefined);
@@ -1121,7 +1131,10 @@ export async function startSeeder(o: SeederOptions) {
       await work.drain();
       await receiver.stop();
       await work.drain();
+      await collecting;
+      await vw.idle();
       db.close();
+      ownStore?.close();
       await endConnections(server, listening);
     },
   };

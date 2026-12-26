@@ -164,8 +164,8 @@ export class MintPurse {
         this.dw.markSaved();
       });
     } catch (e) {
-      // Not written (the disk is full): held here until it can be, with the next change. A later one would mark these as saved.
-      if (!also) this.proofs = next;
+      // Not written (the disk is full): the mint is asked for them once something can be. A later save would mark these as saved.
+      this.dw.notSaved();
       throw e;
     }
     this.proofs = next;

@@ -379,6 +379,17 @@ export function deterministicWallet(db: StateDb) {
   const settled = new Set<string>();
   /** When each of them is asked for again. */
   const asked = new Map<string, { times: number; next: number }>();
+  /** Swaps the mint did whose proofs could not be written (a full disk): how far, per keyset. On record as lost as soon as anything can be written. */
+  const failed = new Map<string, number>();
+  /** (In a transaction.) As `recover` does at a start: later saves do not pass over them. */
+  const failedOnRecord = () => {
+    for (const [keysetId, n] of failed) {
+      const from = saved.get(keysetId) ?? 0;
+      if (n <= from) continue;
+      lost.put(`${keysetId}:${from}`, { keysetId, start: from, count: n - from, at: Date.now() });
+      saved.put(keysetId, n);
+    }
+  };
   const counterSource: CounterSource = {
     // Each reservation is on disk before the wallet sends the outputs to the mint.
     reserve: async (keysetId: string, n: number): Promise<CounterRange> => {
@@ -416,10 +427,16 @@ export function deterministicWallet(db: StateDb) {
     /** Everything reserved so far has been stored. */
     markSaved: () => {
       db.atomic(() => {
+        failedOnRecord();
         next.all().forEach(([k, v]) => saved.put(k, v));
         for (const k of settled) lost.delete(k);
       });
       settled.clear();
+      failed.clear();
+    },
+    /** Proofs of a swap could not be written (a full disk). Call it when that write has failed. */
+    notSaved: () => {
+      for (const [k, n] of next.all()) if (n > (saved.get(k) ?? 0)) failed.set(k, n);
     },
     /**
      * A swap begun at counters `at` failed with `e`. Refused by the mint: it
@@ -484,6 +501,7 @@ export function deterministicWallet(db: StateDb) {
     async askAgain(wallet: Wallet, have: Set<string>, all = false): Promise<Proof[]> {
       const found: Proof[] = [];
       let n = 0;
+      if (failed.size) (db.atomic(failedOnRecord), failed.clear());
       for (const [k, h] of lost.all()) {
         if (!all && n === 3) break;
         const t = asked.get(k) ?? { times: 0, next: 0 };
@@ -500,7 +518,7 @@ export function deterministicWallet(db: StateDb) {
       return found;
     },
     /** Swaps whose outcome is not known yet. */
-    unsure: () => lost.size(),
+    unsure: () => lost.size() + failed.size,
     /** The next counter per keyset now (record it before an operation whose outputs may need restoring later). */
     counters: (): Record<string, number> => Object.fromEntries(next.all()),
     /**

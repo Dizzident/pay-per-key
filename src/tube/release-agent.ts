@@ -129,12 +129,18 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
     chain = p.catch(() => undefined);
     return p;
   };
-  const store = (got: Proof[], also?: () => void) =>
-    db.atomic(() => {
-      also?.();
-      serializeProofs(got).forEach((v, i) => purseT.put(got[i]!.secret, v));
-      dw.markSaved();
-    });
+  const store = (got: Proof[], also?: () => void) => {
+    try {
+      db.atomic(() => {
+        also?.();
+        serializeProofs(got).forEach((v, i) => purseT.put(got[i]!.secret, v));
+        dw.markSaved();
+      });
+    } catch (e) {
+      dw.notSaved();
+      throw e;
+    }
+  };
   const have = () => new Set(purseT.all().map(([k]) => k));
   const recovered = await dw.recover(wallet, have());
   if (recovered.length) store(recovered);
