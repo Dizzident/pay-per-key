@@ -67,6 +67,8 @@ const SEEDER_PAID_MAX_MS = 280_000;
 const SEEDER_RATE_BPS = 1_000_000;
 const SEEDER_RATE_RELAYED_BPS = 500_000;
 const ASSUMED_BITRATE = 5_000_000;
+/** For asking again with a token already redeemed: long enough for the bytes, short enough not to hold the viewing's one token slot. */
+const SEEDER_REPEAT_MS = 30_000;
 /** A take-back at the mint, and a question about a token's state (NUT-07). */
 const TAKE_BACK_MS = 30_000;
 /** What `timed` throws when the time is up (the work may still finish). */
@@ -638,21 +640,26 @@ export class KeySession {
     let bytes: ArrayBuffer | undefined;
     let error = '';
     let slow = false;
-    try {
-      await timed(
-        async (signal) => {
-          res = await fetch(url, { headers: { 'X-Cashu': token }, signal });
-          if (res.status === 200) bytes = await readSteadily(res);
-          else error = `${res.status} ${await res.text().catch(() => '')}`.trim();
-        },
-        this.paidLimitMs(index, level),
-        'no answer',
-      );
-    } catch (e) {
-      slow = e instanceof TimeLimit || e instanceof TooSlow;
-      const r = res as Response | undefined;
-      error = r ? `${r.status}, but ${e instanceof TimeLimit ? `the bytes did not all come ${(e as Error).message.replace(/^no answer /, '')}` : (e as Error).message}` : `no answer (${(e as Error).message})`;
-    }
+    const ask = async (limitMs: number) => {
+      res = bytes = undefined;
+      slow = false;
+      try {
+        await timed(
+          async (signal) => {
+            res = await fetch(url, { headers: { 'X-Cashu': token }, signal });
+            if (res.status === 200) bytes = await readSteadily(res);
+            else error = `${res.status} ${await res.text().catch(() => '')}`.trim();
+          },
+          limitMs,
+          'no answer',
+        );
+      } catch (e) {
+        slow = e instanceof TimeLimit || e instanceof TooSlow;
+        const r = res as Response | undefined;
+        error = r ? `${r.status}, but ${e instanceof TimeLimit ? `the bytes did not all come ${(e as Error).message.replace(/^no answer /, '')}` : (e as Error).message}` : `no answer (${(e as Error).message})`;
+      }
+    };
+    await ask(this.paidLimitMs(index, level));
     if (bytes && (await sha256Hex(bytes)) === cipherSha256) {
       this.spent += cost;
       this.bandwidth += price;
@@ -664,6 +671,22 @@ export class KeySession {
     if (badBytes) error = 'bytes do not match the manifest hash';
     const cut = (res as Response | undefined)?.status === 200 && !bytes && !slow; // answered 200, then the bytes stopped
     const { r: tb, underWay } = await takeBackWithin(takeBack);
+    // The mint says the seeder has the money, and its bytes never came: the answer may have been lost on the way. So the
+    // same token is sent once more, for the same segment (SEEDING.md, "Asking again"). Only now: a token the seeder has
+    // not redeemed comes back instead, and is never sent twice. Not if wrong bytes came, or the right ones too slowly.
+    if ('spent' in tb && !badBytes && !(slow && res) && !this.ending) {
+      const first = { res, error, slow };
+      await ask(Math.min(this.paidLimitMs(index, level), SEEDER_REPEAT_MS));
+      if (bytes && (await sha256Hex(bytes)) === cipherSha256) {
+        this.spent += cost;
+        this.bandwidth += price;
+        this.seedFees += cost - price;
+        note(true, `its first answer was lost (${first.error}): asked again with the same token, not paid twice`, { paid: price });
+        return bytes;
+      }
+      ({ res, error, slow } = first); // judged by its first answer
+      bytes = undefined;
+    }
     if ('back' in tb) {
       const fees = cost - tb.back;
       this.spent += fees;

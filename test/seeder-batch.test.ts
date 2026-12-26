@@ -65,7 +65,7 @@ describe('a seeder paid by many tokens at once (needs the test mint)', { skip: !
 
   it('among them, a spent token and one sent twice at once: only those are refused, and nothing is served twice', { timeout: 120_000 }, async () => {
     const [spent, twice, ...good] = await tokens(12);
-    assert.equal((await send(spent!)).status, 200);
+    await wallet.receive(spent!); // spent at the mint, not at this seeder (which would serve a repeat)
     const at = { sold: seeder.stats.segmentsSold, held: seeder.balance };
     const got = await Promise.all([good[0]!, spent!, twice!, twice!, ...good.slice(1)].map(send));
     const s = got.map((r) => r.status);

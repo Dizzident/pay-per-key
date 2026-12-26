@@ -968,7 +968,7 @@ async function watch(pk: string, d: string, live = false) {
         if (!(e.busy && s.refused > 1)) addLog(`segment ${e.index}: ${mirrorName(e.url)} refused (${e.detail}); trying the next source`, 'bad'); // busy: said once
       }
       mirrorStats.set(b, s);
-      if (e.ok) addLog(`segment ${e.index}: encrypted bytes from ${mirrorName(e.url)}${e.paid ? `, bought for ${e.paid} sat ${e.how === 'token' ? 'with a fresh ecash token' : 'by channel signature'}` : ''}, hash ok`, e.paid ? 'ok' : '');
+      if (e.ok) addLog(`segment ${e.index}: encrypted bytes from ${mirrorName(e.url)}${e.paid ? `, bought for ${e.paid} sat ${e.how === 'token' ? 'with a fresh ecash token' : 'by channel signature'}` : ''}${e.detail ? `; ${e.detail}` : ''}, hash ok`, e.paid ? 'ok' : '');
     } else if (e.type === 'sponsor-declined') {
       addLog(`${site.name} stopped paying (${e.reason}); you pay from here`, 'bad');
       status.textContent = `${site.name} stopped paying: ${e.reason}. Your wallet pays from here.`;

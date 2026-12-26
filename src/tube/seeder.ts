@@ -130,6 +130,8 @@ export interface SeederStats extends ChannelStats {
   tokenPayments: number;
   /** Tokens refused: another mint or unit, too little after the mint's fee, malformed, or refused by the mint (spent already). */
   tokensRefused: number;
+  /** Segments served again for a token already redeemed (its answer was lost). */
+  repeats: number;
   busy: number;
   earned: number;
   dropped: number;
@@ -180,7 +182,7 @@ export async function startSeeder(o: SeederOptions) {
     segmentsBought: 0,
     unpaid: 0,
     tokenPayments: 0,
-    tokensRefused: 0,
+    tokensRefused: 0, repeats: 0,
     busy: 0,
     earned: 0,
     dropped: 0,
@@ -242,6 +244,24 @@ export async function startSeeder(o: SeederOptions) {
     demand.set(t, (demand.get(t) ?? 0) + 1);
     if (t !== windowStart) [windowStart, inWindow] = [t, 0];
     return ++inWindow > o.perSecond;
+  };
+  /**
+   * What tokens have bought lately: a hash of the token, and the segment. The
+   * answer may be lost on its way, and the viewer cannot take a redeemed token
+   * back, so the same token buys the same segment again: twice at most (it is
+   * not a pass to hand around), for five minutes, in memory only.
+   */
+  const bought = new Map<string, { sha: string; left: number; until: number }>();
+  const tokenHash = (token: string) => sha256(new TextEncoder().encode(token));
+  const repeatOf = (token: string, sha: string) => {
+    const b = bought.get(tokenHash(token));
+    if (!b || b.sha !== sha || b.left < 1 || Date.now() > b.until) return false;
+    b.left--;
+    return true;
+  };
+  const remember = (token: string, sha: string) => {
+    for (const [k, b] of bought) if (Date.now() > b.until || bought.size >= 10_000) bought.delete(k); else break; // (oldest first)
+    bought.set(tokenHash(token), { sha, left: 2, until: Date.now() + 300_000 });
   };
   /** Its capacity for this second is used up (asked by a free check, which does not count against it). */
   const busyNow = () => !!o.perSecond && Math.floor(Date.now() / 1000) === windowStart && inWindow >= o.perSecond;
@@ -346,8 +366,9 @@ export async function startSeeder(o: SeederOptions) {
    * timeout, a dropped connection, on a mint without NUT-19 retries) is
    * checked by asking the mint for this swap's outputs (NUT-09 restore)
    * before the token is refused: the viewer could no longer take it back.
-   * Nothing of the token is kept: no list of tokens or proofs seen, no log
-   * line; only the counts in `stats`.
+   * Nothing of the token is written down: no list of tokens or proofs seen, no
+   * log line; only the counts in `stats`, and in memory, for five minutes, a
+   * hash of it, so that a lost answer can be asked for again (`bought`).
    */
   async function takeToken(token: string): Promise<{ charge: number } | { error: string }> {
     const refuse = (error: string) => (stats.tokensRefused++, { error });
@@ -618,7 +639,9 @@ export async function startSeeder(o: SeederOptions) {
         const header = req.headers['x-ppk-channel'];
         const cashu = req.headers['x-cashu'];
         const token = typeof header !== 'string' && typeof cashu === 'string' && cashu ? cashu : undefined;
-        if ((typeof header === 'string' || token) && overCapacity()) {
+        // Paid for already, its answer lost: owed, busy or not (it counts against the capacity all the same).
+        const repeat = !!token && repeatOf(token, sha);
+        if ((typeof header === 'string' || token) && overCapacity() && !repeat) {
           // Refused before the payment is looked at: the payer takes it back (a token is not redeemed).
           stats.busy++;
           return send(503, 'busy: over upload capacity');
@@ -635,11 +658,13 @@ export async function startSeeder(o: SeederOptions) {
           return send(402, `payment required: ${price} ${unit} per segment, by payment channel or a fresh ecash token`, { 'X-Cashu': request.toEncodedCreqA(), 'X-PPK-Channels': '/channel/info', 'X-PPK-Price': `${price} ${unit}` });
         }
         let charge = price;
-        let retry = false;
-        if (token) {
+        let retry = repeat;
+        if (repeat) stats.repeats++;
+        else if (token) {
           const took = await takeToken(token);
           if ('error' in took) return send(400, took.error);
           charge = took.charge;
+          remember(token, sha);
         } else {
           let paid = await receiver.pay(header as string, path, sha, charge);
           if (paid.error?.startsWith('balance must cover') && Date.now() < previous.until && previous.price < price) {
@@ -650,7 +675,7 @@ export async function startSeeder(o: SeederOptions) {
           retry = paid.retry;
         }
         stats.bytesServed += bytes.length;
-        // An exact retry of the latest channel payment (its answer was lost) gets the bytes again, and is not a sale.
+        // An exact retry of the latest channel payment, or of a token's (its answer was lost), gets the bytes again, and is not a sale.
         if (!retry) {
           stats.segmentsSold++;
           v.sales++;
