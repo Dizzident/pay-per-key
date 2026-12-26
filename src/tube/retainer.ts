@@ -1,0 +1,438 @@
+/**
+ * A creator's retainers, run without the creator (docs/RETAINERS.md). For
+ * each video, over and over: find the seeders that offer it, test them as a
+ * viewer would, buy capacity ahead from those that meet the creator's
+ * policy, tell viewers who they are, count what they deliver by the tickets
+ * viewers gave them, buy more from those that are used, and drop those that
+ * fail. The creator sets the policy and the budget; nothing else needs a
+ * decision.
+ */
+import { createHash, randomBytes, randomInt } from 'node:crypto';
+import { decodePaymentRequest } from '@cashu/cashu-ts';
+import { effectivePrice, failureChance } from '../lib/market.ts';
+import { readFile, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { levelCount, segmentAt, verifyManifest, type Manifest, type SignedManifest } from '../lib/manifest.ts';
+import { StateDb } from '../lib/state-db.ts';
+import { checkOwnTicket, ownTicket, packTickets, ticketHeader, ticketPublic, ticketSecret, type Ticket } from '../lib/tickets.ts';
+import type { ViewerWallet } from '../lib/viewer-wallet.ts';
+import { authHeader } from '../lib/http-auth.ts';
+import { defaultGateway, pinScope, pinsFromTags, type OhttpClient } from '../lib/ohttp.ts';
+import { readAtMost } from './backup.ts';
+import type { CapacityOrder, ServedTicket } from './capacity.ts';
+import { KIND, parseSeedOffer, pubkeyOf, uploadBlob, type NostrEvent, type RelayPool } from './nostr.ts';
+import { parseReceipt, parseRetainerList, recordEvent, retainerListEvent, type SellerPeriod } from './retainer-events.ts';
+
+/** What a creator asks of a seeder, and how much it will pay. */
+export interface RetainerPolicy {
+  /** Most spent in any 24 hours, on capacity and tests together, over all videos. */
+  budgetPerDay: number;
+  /** Seeders retained for each video. */
+  maxSeeders: number;
+  /** Most paid per segment. */
+  maxPrice: number;
+  /** Segments bought the first time; doubled each time they are used up, to at most `maxSegments`. */
+  firstSegments: number;
+  maxSegments: number;
+  /** How long bought capacity is good for (days). */
+  days: number;
+  /** Mean time between tests of one seeder (seconds); each comes at a random moment. */
+  testEverySec: number;
+  /** Tests before a first retainer, and the least share of the last 20 that must pass. */
+  minTests: number;
+  minPass: number;
+  /** Slowest acceptable median answer (ms). */
+  maxMs: number;
+  /** Segments delivered to viewers (by their tickets) before it gets more than `firstSegments`. */
+  minDelivered: number;
+  /** Other creators (Nostr keys) whose retainers count here as endorsements: each stands for one test, and for passed ones in the score. */
+  trust: string[];
+  /** Trusted creators that must retain a seeder before this one does (0: none). */
+  minEndorsements: number;
+  /** Time between records (seconds). */
+  recordEverySec: number;
+  /** How long one that failed is left alone (seconds). */
+  restSec: number;
+}
+export const DEFAULT_POLICY: RetainerPolicy = {
+  budgetPerDay: 200, maxSeeders: 3, maxPrice: 2, firstSegments: 20, maxSegments: 2000, days: 7, testEverySec: 3600, minTests: 3, minPass: 0.9, maxMs: 8000,
+  minDelivered: 10, trust: [], minEndorsements: 0, recordEverySec: 86_400, restSec: 86_400,
+};
+
+/** The policy, if every number in it makes sense; an error that says what does not. */
+export function checkPolicy(p: RetainerPolicy): RetainerPolicy {
+  for (const [k, v] of Object.entries(DEFAULT_POLICY)) {
+    const x = p[k as keyof RetainerPolicy];
+    if (Array.isArray(v) ? !Array.isArray(x) || !x.every((y) => /^[0-9a-f]{64}$/.test(y)) : !(typeof x === 'number' && Number.isFinite(x) && x >= 0)) throw new Error(`${k}: ${Array.isArray(v) ? 'a list of public keys (hex)' : 'a number, zero or more'}`);
+  }
+  return Object.fromEntries(Object.keys(DEFAULT_POLICY).map((k) => [k, p[k as keyof RetainerPolicy]])) as unknown as RetainerPolicy;
+}
+
+export interface RetainedVideo {
+  manifest: Manifest;
+  manifestSha256: string;
+  /** Mirrors that hold it, by base address: where a seeder gets it, and where ticket files go. */
+  sources: string[];
+}
+/** The videos in a creator's folder. */
+export async function ownVideos(creatorDir: string, sources: string[]): Promise<RetainedVideo[]> {
+  const out: RetainedVideo[] = [];
+  for (const id of await readdir(join(creatorDir, 'public')).catch(() => [] as string[])) {
+    const raw = await readFile(join(creatorDir, 'public', id, 'manifest.json')).catch(() => undefined);
+    const check = raw && verifyManifest(JSON.parse(raw.toString('utf8')) as SignedManifest);
+    if (check && check.ok) out.push({ manifest: check.manifest, manifestSha256: createHash('sha256').update(raw).digest('hex'), sources });
+  }
+  return out;
+}
+
+interface Test {
+  ok: boolean;
+  ms: number;
+}
+interface Seller {
+  name?: string;
+  url: string;
+  price: number;
+  offerUntil: number;
+  recent: Test[];
+  nextTest: number;
+  /** Set while it holds capacity bought from us. */
+  retained?: { since: number; receipt: NostrEvent; bought: number; left: number; until: number; at: number };
+  /** Being paid: kept until its receipt is here or the money is back. */
+  order?: CapacityOrder & { cost: number; tries: number };
+  restUntil: number;
+  /** Tickets read from it so far, and delivered to viewers in all. */
+  cursor: number;
+  delivered: number;
+  /** Since the last record. */
+  tests: number;
+  passed: number;
+  times: number[];
+  bought: number;
+}
+interface VideoState {
+  seq: number;
+  head?: string;
+  recordedAt: number;
+  sellers: Record<string, Seller>;
+  /** A record signed and not yet on a relay: sent again as it is, never made anew (two with one number would be two stories). */
+  sending?: NostrEvent;
+  listed?: string;
+  listedAt: number;
+}
+const RECENT = 20;
+const median = (a: number[]) => (a.length ? [...a].sort((x, y) => x - y)[Math.floor((a.length - 1) / 2)]! : undefined);
+
+export async function startRetainerAgent(o: {
+  nostrSk: string;
+  /** The secret the key server signs tickets with (KeyServerOptions.ticketSk). */
+  ticketSk: string;
+  dbFile: string;
+  relays: RelayPool;
+  wallet: ViewerWallet;
+  /**
+   * How the tests are sent: through the OHTTP relay, as viewers' requests go
+   * with the keys from each seeder's signed offer. Without it, straight from
+   * here, and then a seeder that knows this address, from the orders it gets,
+   * can tell a test from a viewer.
+   */
+  testVia?: OhttpClient;
+  videos: () => Promise<RetainedVideo[]>;
+  /** Or where to read it: asked before every round, so the creator can change it at any time. */
+  policy?: Partial<RetainerPolicy> | (() => Promise<Partial<RetainerPolicy>>);
+  /** Housekeeping interval; 0: only when `tick()` is called. */
+  checkMs?: number;
+  log?: (m: string) => void;
+}) {
+  const policy: RetainerPolicy = { ...DEFAULT_POLICY };
+  const readPolicy = async () => void Object.assign(policy, checkPolicy({ ...DEFAULT_POLICY, ...(typeof o.policy === 'function' ? await o.policy() : o.policy) }));
+  await readPolicy();
+  const log = o.log ?? (() => undefined);
+  const me = pubkeyOf(o.nostrSk);
+  const db = new StateDb(o.dbFile);
+  const videosDb = db.table<VideoState>('retainer-videos');
+  const seen = db.table<1>('retainer-tickets'); // nonces counted, or made by us for tests
+  const pending = db.table<Ticket>('retainer-pending'); // contentId:seller:nonce, delivered since the last record
+  const spending = db.table<number>('retainer-spent'); // time:random -> amount
+  const nowSec = () => Math.floor(Date.now() / 1000);
+  const spentToday = () => spending.all().reduce((t, [k, v]) => t + (Number(k.split(':')[0]) > nowSec() - 86_400 ? v : 0), 0);
+  const spend = (amount: number) => void (amount && spending.put(`${nowSec()}:${randomBytes(4).toString('hex')}`, amount, nowSec() + 90_000));
+  /** Exponential gaps: when the last test was says nothing about when the next will be. */
+  const gap = () => policy.testEverySec * -Math.log(1 - Math.random());
+
+  const secretly = (url: string, init: RequestInit) => (o.testVia ? o.testVia.fetch(url, init) : fetch(url, init));
+  /** Buy one random segment as any viewer does, or, once retained, for a ticket like a viewer's. */
+  async function test(v: RetainedVideo, s: Seller, sk: Uint8Array): Promise<Test | 'skip'> {
+    const m = v.manifest;
+    const seg = segmentAt(m, randomInt(levelCount(m)), randomInt(m.segments.length))!;
+    const url = `${s.url}/${seg.cipherSha256}`;
+    const fresh = !!s.retained && nowSec() - s.retained.at < 120; // it may still be copying the video
+    const signal = () => AbortSignal.timeout(30_000);
+    const right = async (res: Response) => {
+      const b = await readAtMost(res, 64 << 20);
+      return !!b && createHash('sha256').update(b).digest('hex') === seg.cipherSha256;
+    };
+    try {
+      if (s.retained && s.retained.left > 0) {
+        const t = ownTicket(sk);
+        seen.put(t.nonce, 1);
+        const t0 = performance.now();
+        const res = await secretly(url, { headers: { 'X-PPK-Ticket': ticketHeader(t) }, signal: signal() });
+        if (res.status === 404 && fresh) return 'skip';
+        return { ok: res.status === 200 && (await right(res)), ms: performance.now() - t0 };
+      }
+      const ask = await secretly(url, { signal: signal() });
+      void ask.body?.cancel();
+      if (ask.status === 503 || ask.status === 404) return 'skip'; // busy, or still copying: it has taken no money for this
+      const pr = ask.status === 402 ? decodePaymentRequest(ask.headers.get('X-Cashu') ?? '') : undefined;
+      const price = pr?.amount?.toNumber() ?? NaN;
+      if (!pr || pr.unit !== m.unit || (pr.mints && !pr.mints.includes(o.wallet.mintUrl)) || !(price > 0 && price <= Math.min(s.price, policy.maxPrice))) return { ok: false, ms: 0 };
+      if (spentToday() + price + 2 > policy.budgetPerDay) return 'skip';
+      const { token, cost, takeBack } = await o.wallet.pay(price);
+      spend(cost);
+      const t0 = performance.now();
+      let ok = false;
+      try {
+        const res = await secretly(url, { headers: { 'X-Cashu': token }, signal: signal() });
+        ok = res.status === 200 && (await right(res));
+      } finally {
+        const r = ok ? undefined : await takeBack().catch(() => undefined);
+        if (r && 'back' in r) spend(-r.back);
+      }
+      return { ok, ms: performance.now() - t0 };
+    } catch {
+      return { ok: false, ms: 0 };
+    }
+  }
+
+  const headers = (method: string, url: string, body?: string) => ({ Authorization: authHeader(method, url, o.nostrSk, body === undefined ? [] : [['payload', createHash('sha256').update(body).digest('hex')]]) });
+
+  /** Send an order, or send it again: the seeder takes the money of one id once. */
+  async function place(s: Seller, id: string) {
+    const x = s.order!;
+    x.tries++;
+    const { cost, tries, ...order } = x;
+    const body = JSON.stringify(order);
+    const url = `${s.url}/capacity`;
+    let res: Response | undefined;
+    try {
+      res = await fetch(url, { method: 'POST', headers: { ...headers('POST', url, body), 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(60_000) });
+      const answer = await readAtMost(res, 1 << 20);
+      if (res.ok && answer) {
+        const ev = JSON.parse(new TextDecoder().decode(answer)) as NostrEvent;
+        const r = parseReceipt(ev);
+        if (r && ev.pubkey === id && r.id === x.id && r.segments === x.segments && r.creator === me && r.manifestSha256 === x.manifestSha256 && r.until === x.until) {
+          const was = s.retained;
+          s.retained = { since: was?.since ?? nowSec(), receipt: ev, bought: x.segments, left: (was?.left ?? 0) + x.segments, until: x.until, at: nowSec() };
+          s.bought += x.segments;
+          s.order = undefined;
+          log(`${was ? 'more' : 'retained:'} ${s.name ?? id.slice(0, 8)}, ${x.segments} segments ahead for ${cost} ${o.wallet.unit}`);
+          return;
+        }
+      }
+    } catch {
+      // no answer: below
+    }
+    if (tries < 5 && (!res || res.status >= 500)) return; // the same order again at the next look
+    // Refused, or no receipt: the money back if it was not taken.
+    const back = await o.wallet.receive(x.token).then(() => true, () => false);
+    s.order = undefined;
+    if (back) spend(-cost);
+    s.restUntil = nowSec() + (back ? Math.min(600, policy.restSec) : policy.restSec);
+    log(`${s.name ?? id.slice(0, 8)} sold no capacity (${res ? res.status : 'no answer'}); ${back ? 'the money is back' : `${cost} ${o.wallet.unit} lost`}`);
+  }
+
+  async function buyAhead(v: RetainedVideo, id: string, s: Seller, sk: Uint8Array) {
+    const r = s.retained;
+    const used = r ? 1 - Math.max(0, r.left) / Math.max(1, r.bought) : 0;
+    const last = r?.bought ?? 0;
+    const segments = !r ? policy.firstSegments : s.delivered >= policy.minDelivered && used >= 0.75 ? Math.min(policy.maxSegments, last * 2) : Math.min(last, policy.maxSegments);
+    const amount = segments * s.price;
+    if (spentToday() + amount + 2 > policy.budgetPerDay || o.wallet.balance < amount + 4) return;
+    const { token, cost } = await o.wallet.pay(amount);
+    spend(cost);
+    s.order = {
+      id: randomBytes(16).toString('hex'), contentId: v.manifest.contentId, manifestSha256: v.manifestSha256, sources: v.sources.slice(0, 8), ticketKey: ticketPublic(sk),
+      segments, price: s.price, until: nowSec() + Math.round(policy.days * 86_400), token, cost, tries: 0,
+    };
+  }
+
+  /** The tickets it served for, checked and counted once, whoever shows them. */
+  async function collect(contentId: string, id: string, s: Seller, sk: Uint8Array) {
+    for (;;) {
+      const url = `${s.url}/capacity/tickets/${contentId}`;
+      const res = await fetch(`${url}?after=${s.cursor}`, { headers: headers('GET', url), signal: AbortSignal.timeout(20_000) });
+      const raw = res.ok ? await readAtMost(res, 4 << 20) : undefined;
+      if (!raw) return;
+      const got = JSON.parse(new TextDecoder().decode(raw)) as { tickets: ServedTicket[]; left: number };
+      if (!Array.isArray(got.tickets) || !got.tickets.length) return;
+      for (const t of got.tickets) {
+        if (t.n !== s.cursor + 1) return;
+        s.cursor++;
+        if (s.retained) s.retained.left--;
+        if (seen.has(String(t.nonce)) || !checkOwnTicket(t, sk)) continue; // ours, counted before, or made up
+        seen.put(t.nonce, 1);
+        pending.put(`${contentId}:${id}:${t.nonce}`, { nonce: t.nonce, sig: t.sig });
+        s.delivered++;
+      }
+    }
+  }
+
+  const passRate = (s: Seller) => (s.recent.length ? s.recent.filter((t) => t.ok).length / s.recent.length : 0);
+  const speed = (s: Seller) => median(s.recent.filter((t) => t.ok).map((t) => t.ms)) ?? Infinity;
+
+  async function look(v: RetainedVideo, endorsed: Map<string, number>) {
+    const contentId = v.manifest.contentId;
+    const sk = ticketSecret(o.ticketSk, contentId);
+    const st: VideoState = videosDb.get(contentId) ?? { seq: 0, recordedAt: nowSec(), sellers: {}, listedAt: 0 };
+    const save = () => videosDb.put(contentId, st);
+    // Who offers it. (Offers are free to post: only so many are looked at, the cheapest first, those trusted creators retain before others.)
+    const found = (await o.relays.query([{ kinds: [KIND.seedOffer], '#d': [v.manifestSha256] }])).events;
+    if (o.testVia) for (const ev of found) for (const [origin, keys] of pinsFromTags(ev.tags, pinScope(ev))) o.testVia.pin(defaultGateway(origin), keys, ev.pubkey);
+    const offers = found
+      .map((e) => parseSeedOffer(e))
+      .filter((x) => !!x && x.unit === v.manifest.unit && x.mint === o.wallet.mintUrl && x.price > 0 && x.price <= policy.maxPrice)
+      .map((x) => x!)
+      .sort((a, b) => (endorsed.get(b.seller) ?? 0) - (endorsed.get(a.seller) ?? 0) || a.price - b.price);
+    for (const x of offers) {
+      const s = st.sellers[x.seller];
+      if (s) Object.assign(s, { url: x.url, price: x.price, offerUntil: x.expires, name: x.name });
+      else if (Object.values(st.sellers).filter((y) => !y.retained && y.offerUntil > nowSec()).length < 4 * policy.maxSeeders)
+        st.sellers[x.seller] = { name: x.name, url: x.url, price: x.price, offerUntil: x.expires, recent: [], nextTest: 0, restUntil: 0, cursor: 0, delivered: 0, tests: 0, passed: 0, times: [], bought: 0 };
+    }
+    save();
+    await Promise.all(
+      Object.entries(st.sellers).map(async ([id, s]) => {
+        if (s.order) await place(s, id);
+        if (s.retained) await collect(contentId, id, s, sk).catch(() => undefined);
+        if (s.retained && (s.retained.left <= 0 || s.retained.until <= nowSec()) && s.offerUntil <= nowSec()) s.retained = undefined;
+        if (Date.now() / 1000 < s.nextTest || nowSec() < s.restUntil || (!s.retained && s.offerUntil <= nowSec())) return;
+        const t = await test(v, s, sk);
+        // The first tests come sooner, so that a new seeder is not kept waiting for days.
+        s.nextTest = Date.now() / 1000 + (s.recent.length < policy.minTests ? gap() / 10 : gap());
+        if (t === 'skip') return;
+        s.recent = [...s.recent, t].slice(-RECENT);
+        s.tests++;
+        if (t.ok) s.passed++, s.times.push(Math.round(t.ms));
+        // Two failures among the last tests and below the bar: no longer endorsed, whatever is left of its capacity.
+        if (s.recent.filter((x) => !x.ok).length >= 2 && passRate(s) < policy.minPass) {
+          if (s.retained) log(`${s.name ?? id.slice(0, 8)} dropped: passed ${Math.round(passRate(s) * 100)}% of its last ${s.recent.length} tests`);
+          Object.assign(s, { retained: undefined, recent: [], restUntil: nowSec() + policy.restSec });
+        }
+      }),
+    );
+    save();
+
+    // Who qualifies, the best first: price against how likely it is to fail, which passed tests and endorsements lower.
+    const good = Object.entries(st.sellers)
+      .filter(([id, s]) => {
+        const e = endorsed.get(id) ?? 0;
+        return s.offerUntil > nowSec() && s.restUntil <= nowSec() && s.recent.length >= Math.max(1, policy.minTests - e) && passRate(s) >= policy.minPass && speed(s) <= policy.maxMs && e >= policy.minEndorsements;
+      })
+      .map(([id, s]) => {
+        const passed = s.recent.filter((t) => t.ok).length;
+        const e = 5 * (endorsed.get(id) ?? 0);
+        const fail = failureChance([{ checks: s.recent.length + e, failures: s.recent.length - passed, firstSeen: 0, lastSeen: 0 }], { failure: 0.2, weight: 5 });
+        return { id, s, score: effectivePrice(s.price, fail) * (s.retained ? 0.8 : 1) }; // (kept for being a little worse: no flapping)
+      })
+      .sort((a, b) => a.score - b.score)
+      .slice(0, policy.maxSeeders);
+    for (const { id, s } of good) {
+      const r = s.retained;
+      if (s.order || (r && r.left > r.bought / 4 && r.until - nowSec() > policy.days * 8640)) continue;
+      await buyAhead(v, id, s, sk);
+      save(); // the money is written down before it goes
+      if (s.order) await place(s, id);
+      save();
+    }
+    await record(v, st, sk);
+    await publishList(v, st, sk);
+    save();
+  }
+
+  /** The next record of the chain, if anything happened and it is time; the tickets behind it go to the mirrors first. */
+  async function record(v: RetainedVideo, st: VideoState, sk: Uint8Array) {
+    const contentId = v.manifest.contentId;
+    const send = async () => {
+      const ok = [...(await o.relays.publish(st.sending!)).values()].some((r) => r.ok);
+      if (ok) st.sending = undefined;
+      return ok;
+    };
+    if (st.sending && !(await send())) return;
+    if (nowSec() - st.recordedAt < policy.recordEverySec) return;
+    const sellers: SellerPeriod[] = [];
+    const counted: string[] = [];
+    for (const [id, s] of Object.entries(st.sellers)) {
+      const mine = pending.all().filter(([k]) => k.startsWith(`${contentId}:${id}:`));
+      if (!mine.length && !s.tests && !s.bought) continue;
+      let tickets: string | undefined;
+      if (mine.length) {
+        const file = packTickets(mine.map(([, t]) => t));
+        tickets = createHash('sha256').update(file).digest('hex');
+        const up = await Promise.allSettled(v.sources.map((m) => uploadBlob(m, file, 'application/octet-stream', tickets!, o.nostrSk, 'delivery tickets', 15_000)));
+        if (!up.some((r) => r.status === 'fulfilled')) return; // no numbers without what backs them
+      }
+      sellers.push({ seller: id, delivered: mine.length, ...(tickets && { tickets }), tests: s.tests, passed: s.passed, ...(s.times.length && { medianMs: median(s.times)! }), bought: s.bought });
+      counted.push(...mine.map(([k]) => k));
+    }
+    if (!sellers.length) return;
+    const to = nowSec();
+    const ev = recordEvent({ v: 1, contentId, manifestSha256: v.manifestSha256, ticketKey: ticketPublic(sk), seq: st.seq, ...(st.head && { prev: st.head }), from: st.recordedAt, to, sellers }, o.nostrSk);
+    Object.assign(st, { sending: ev, seq: st.seq + 1, head: ev.id, recordedAt: to });
+    for (const s of Object.values(st.sellers)) Object.assign(s, { tests: 0, passed: 0, times: [], bought: 0 });
+    db.atomic(() => {
+      videosDb.put(contentId, st);
+      for (const k of counted) pending.delete(k);
+    });
+    await send();
+  }
+
+  async function publishList(v: RetainedVideo, st: VideoState, sk: Uint8Array) {
+    const retained = Object.entries(st.sellers)
+      .filter(([, s]) => s.retained && s.retained.left > 0 && s.retained.until > nowSec())
+      .map(([seller, s]) => ({ seller, ...(s.name && { name: s.name }), url: s.url, since: s.retained!.since, receipt: s.retained!.receipt }));
+    const now = JSON.stringify(retained);
+    if (now === (st.listed ?? '[]') && (nowSec() - st.listedAt < 6 * 3600 || !retained.length)) return;
+    const ev = retainerListEvent({ contentId: v.manifest.contentId, manifestSha256: v.manifestSha256, ticketKey: ticketPublic(sk), retained }, o.nostrSk);
+    if ([...(await o.relays.publish(ev)).values()].some((r) => r.ok)) Object.assign(st, { listed: now, listedAt: nowSec() });
+  }
+
+  /** How many trusted creators retain each seeder now, for any video. */
+  async function endorsements(): Promise<Map<string, number>> {
+    const by = new Map<string, Set<string>>();
+    if (policy.trust.length) {
+      const { events } = await o.relays.query([{ kinds: [KIND.retainers], authors: policy.trust }]);
+      for (const ev of events) for (const r of (policy.trust.includes(ev.pubkey) ? parseRetainerList(ev)?.retained : undefined) ?? []) by.set(r.seller, (by.get(r.seller) ?? new Set()).add(ev.pubkey));
+    }
+    return new Map([...by].map(([k, s]) => [k, s.size]));
+  }
+
+  let running: Promise<void> = Promise.resolve();
+  let stopped = false;
+  const tick = () =>
+    (running = running
+      .catch(() => undefined)
+      .then(async () => {
+        if (stopped) return;
+        db.prune();
+        await readPolicy().catch((e: Error) => log(`the policy cannot be read (${e.message}): the last good one stays`));
+        const endorsed = await endorsements();
+        for (const v of await o.videos()) if (!stopped) await look(v, endorsed).catch((e: Error) => log(`retainers for ${v.manifest.title}: ${e.message}`));
+      }));
+  const timer = o.checkMs === 0 ? undefined : setInterval(() => void tick(), o.checkMs ?? 60_000);
+  timer?.unref();
+
+  return {
+    pubkey: me,
+    policy,
+    tick,
+    spentToday,
+    state: (contentId: string) => videosDb.get(contentId),
+    close: async () => {
+      stopped = true;
+      clearInterval(timer);
+      await running.catch(() => undefined);
+      db.close();
+    },
+  };
+}

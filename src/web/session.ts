@@ -1,4 +1,5 @@
 import { decodePaymentRequest } from '@cashu/cashu-ts';
+import { requestTicket, ticketHeader, type Ticket } from '../lib/tickets.ts';
 import type { SeederBook } from './seeder-book.ts';
 import { bytesToHex, hexToBytes } from '../lib/iso.ts';
 
@@ -153,7 +154,7 @@ export type SessionEvent =
       detail?: string;
       paid?: number;
       busy?: boolean;
-      how?: 'channel' | 'token';
+      how?: 'channel' | 'token' | 'ticket';
       /** About an earlier attempt's token, taken back later (a request to the mint for this viewing, as a payment is): no new attempt. */
       later?: boolean;
     }
@@ -207,6 +208,8 @@ export interface SessionOptions {
   seeders?: () => { url: string; price: number }[];
   /** What this device remembers of seeders: which to pay first, and which not at all. */
   seederBook?: SeederBook;
+  /** Seeders the creator bought capacity from (docs/RETAINERS.md), from its signed list: they serve a segment for a ticket. */
+  retained?: { ticketKey: string; sellers: string[] };
   /** Pays seeders (channel mode). */
   seedPayer?: ChannelPayer;
   /**
@@ -310,6 +313,11 @@ export class KeySession {
   private lastSeeder?: string;
   /** Seeders we opened channels to for this video: at most 2, so money is not scattered over many channels. */
   private seederChannels = new Set<string>();
+  /** Delivery tickets not used yet: in this page only. */
+  private tickets: Ticket[] = [];
+  /** Retained seeders not asked before this (ms), and the last one that served. */
+  private ticketRest = new Map<string, number>();
+  private lastRetained?: string;
   /** Seeders paid by channel that have served a segment in this viewing. */
   private servedHere = new Set<string>();
   /** The turn of the others: one purchase at a time. */
@@ -475,6 +483,12 @@ export class KeySession {
         attempt(false, `unreachable (${(e as Error).message})`);
       }
     }
+    // A seeder the creator paid ahead: before any the viewer would pay.
+    if (this.opts.retained && !this.ending && !this.stopped) {
+      const got = await this.segmentByTicket(index, level, seg.cipherSha256);
+      if (got instanceof ArrayBuffer) return got;
+      if (got === 'busy') busy = true;
+    }
     if (busy) this.opts.onEvent({ type: 'busy', index });
     const freeBusy = busy;
     busy = false;
@@ -485,7 +499,7 @@ export class KeySession {
     // Stay with a seeder that served us (in channel mode its channel is already open), else the given order. Nothing
     // once the viewing has ended: a segment asked for as the viewer leaves opens no channel and pays nothing (review R7).
     const offered = (payer || byToken) && !this.stopped && !this.ending ? (this.opts.seeders?.() ?? []) : [];
-    const inOrder = this.opts.seederBook?.order(offered) ?? offered;
+    const inOrder = this.opts.seederBook?.order(offered, this.opts.retained?.sellers) ?? offered;
     const ordered = [...inOrder.filter((x) => x.url === this.lastSeeder), ...inOrder.filter((x) => x.url !== this.lastSeeder)];
     let unpaid: string | undefined;
     for (const sd of ordered) {
@@ -990,6 +1004,67 @@ export class KeySession {
     }
   }
 
+  /**
+   * With each key bought, a delivery ticket if the creator retains seeders
+   * (lib/tickets.ts). Asked for with every purchase, whether one will be used
+   * or not, so asking says nothing about where the viewer gets its bytes.
+   */
+  private askTicket(): { headers: Record<string, string>; open?: (answer: string) => void } {
+    const key = this.opts.retained?.ticketKey;
+    if (!key) return { headers: {} };
+    const t = requestTicket();
+    return {
+      headers: { 'X-PPK-Blind': t.blinded },
+      open: (answer) => {
+        const got = answer ? t.open(answer, key) : undefined;
+        if (got) this.tickets.push(got);
+        // (Signed with another key: a mark this server would know again. It is thrown away, and none is asked for again.)
+        else if (answer) this.opts.retained = undefined;
+      },
+    };
+  }
+
+  /** One segment from a seeder the creator retains, for a ticket: no money moves. */
+  private async segmentByTicket(index: number, level: number, cipherSha256: string): Promise<ArrayBuffer | 'busy' | undefined> {
+    let busy = false;
+    const now = Date.now();
+    const sellers = [...(this.opts.retained?.sellers ?? [])].map((url) => ({ url, r: url === this.lastRetained ? -1 : Math.random() })).sort((a, b) => a.r - b.r);
+    for (const { url: seeder } of sellers) {
+      if (this.badSeeders.has(seeder) || (this.ticketRest.get(seeder) ?? 0) > now) continue;
+      const t = this.tickets.pop();
+      if (!t) return busy ? 'busy' : undefined;
+      const url = `${seeder}/${cipherSha256}`;
+      const note = (ok: boolean, detail?: string, isBusy = false) => this.opts.onEvent({ type: 'mirror', index, url, ok, ...(detail && { detail }), ...(isBusy && { busy: true }), how: 'ticket' });
+      const t0 = performance.now();
+      try {
+        const res = await fetch(url, { headers: { 'X-PPK-Ticket': ticketHeader(t) }, signal: AbortSignal.timeout(this.paidLimitMs(index, level)) });
+        if (!res.ok) {
+          void res.body?.cancel();
+          note(false, `${res.status} ${res.headers.get('X-Reason') ?? ''}`.trim(), res.status === 503);
+          if (res.status === 503 || res.status === 404) busy = true;
+          if (res.status !== 400) this.tickets.push(t); // not taken
+          this.ticketRest.set(seeder, now + (res.status === 503 ? 2_000 : 30_000));
+          continue;
+        }
+        const bytes = await readSteadily(res);
+        if ((await sha256Hex(bytes)) !== cipherSha256) {
+          this.badSeeders.add(seeder);
+          note(false, 'bytes do not match the manifest hash; not used again in this viewing');
+          continue;
+        }
+        this.lastRetained = seeder;
+        note(true);
+        this.fetchTimes.set(`${level}:${index}`, performance.now() - t0);
+        this.ciphers.set(`${level}:${index}`, bytes);
+        return bytes;
+      } catch (e) {
+        this.ticketRest.set(seeder, now + 30_000);
+        note(false, `unreachable (${(e as Error).message})`);
+      }
+    }
+    return busy ? 'busy' : undefined;
+  }
+
   private async purchase(index: number): Promise<ArrayBuffer> {
     if (this.stopped) throw new Error(this.stopped);
     if (this.ending) throw new ViewingEnded();
@@ -1039,6 +1114,7 @@ export class KeySession {
     // 2b. HTTP 402 challenge, or release agents if the key server is unreachable (or preferred).
     const rel = this.opts.release;
     // Channel mode, terms already known: pay straight away, no 402 round trip.
+    const ticket = this.askTicket();
     const known = this.terms;
     if (known?.channels && known.price <= seg.price && this.opts.mode === 'channel' && this.opts.channels && !this.channelRefused && !rel?.prefer && this.spent + known.price <= this.opts.budget) {
       const ref = this.opts.referral;
@@ -1049,7 +1125,7 @@ export class KeySession {
       try {
         await this.holdLive();
         if (this.ending) throw new ViewingEnded();
-        r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope, total: this.viewingTotal(index, price) }, refHeaders);
+        r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope, total: this.viewingTotal(index, price) }, { ...refHeaders, ...ticket.headers });
       } catch (e) {
         if (e instanceof ViewingEnded) throw e;
         if (e instanceof ShortOfFunds && this.paidByChannel) return fail(SHORT_MIDWAY);
@@ -1062,7 +1138,7 @@ export class KeySession {
         if (r.opened) this.opts.onEvent({ type: 'channel', capacity: r.opened.capacity });
         this.paidByChannel = true;
         this.spent += price;
-        if (r.res.status === 200) return this.accept(index, r.res, price, cipher, t0, 'by channel signature');
+        if (r.res.status === 200) return this.accept(index, r.res, price, cipher, t0, 'by channel signature', ticket.open);
         this.terms = undefined;
         return fail(`key server refused the channel payment (${r.res.status}: ${await r.res.text()})`);
       }
@@ -1090,7 +1166,7 @@ export class KeySession {
       try {
         await this.holdLive();
         if (this.ending) throw new ViewingEnded();
-        const r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope, total: this.viewingTotal(index, price) }, refHeaders);
+        const r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope, total: this.viewingTotal(index, price) }, { ...refHeaders, ...ticket.headers });
         res = r.res;
         if (r.opened) this.opts.onEvent({ type: 'channel', capacity: r.opened.capacity });
         this.paidByChannel = true;
@@ -1104,7 +1180,7 @@ export class KeySession {
       if (res) {
         this.spent += price; // signed over: the key server can claim it whatever happens next
         if (res.status !== 200) return fail(`key server refused the channel payment (${res.status}: ${await res.text()})`);
-        return this.accept(index, res, price, cipher, t0, 'by channel signature');
+        return this.accept(index, res, price, cipher, t0, 'by channel signature', ticket.open);
       }
     }
 
@@ -1130,14 +1206,14 @@ export class KeySession {
       token = paid.token;
       reclaim = paid.refund;
     }
-    const res = await fetch(this.keyUrl(index), { headers: { 'X-Cashu': token, ...refHeaders } });
+    const res = await fetch(this.keyUrl(index), { headers: { 'X-Cashu': token, ...refHeaders, ...ticket.headers } });
     if (res.status !== 200) {
       const back = await reclaim!();
       if (!back) this.spent += price;
       return fail(`key server refused payment (${res.status}: ${await res.text()})`);
     }
     this.spent += price;
-    return this.accept(index, res, price, cipher, t0);
+    return this.accept(index, res, price, cipher, t0, undefined, ticket.open);
   }
 
   /** Buy a key as shares from release agents, each share checked only as part of the whole (the manifest hash). */
@@ -1182,7 +1258,7 @@ export class KeySession {
   }
 
   /** 4. Check a bought key before hls.js uses it. */
-  private async accept(index: number, res: Response, price: number, cipher: Cipher, t0: number, how?: string): Promise<ArrayBuffer> {
+  private async accept(index: number, res: Response, price: number, cipher: Cipher, t0: number, how?: string, openTicket?: (answer: string) => void): Promise<ArrayBuffer> {
     this.commissionMsat += Number(res.headers.get('X-PPK-Commission-Credited') ?? 0);
     this.opts.onEvent({ type: 'ledger' });
     const key = await res.arrayBuffer();
@@ -1193,6 +1269,7 @@ export class KeySession {
       throw new Error(reason);
     }
     this.keys.set(index, key);
+    openTicket?.(res.headers.get('X-PPK-Ticket') ?? '');
     this.opts.onEvent({ type: 'segment', index, state: 'verified', detail: `${price} ${this.manifest.unit}${how ? ` ${how}` : ''}`, ms: performance.now() - t0 });
     return key;
   }

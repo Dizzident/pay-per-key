@@ -1,0 +1,168 @@
+/**
+ * What a creator publishes about the seeders it retains (docs/RETAINERS.md),
+ * and how anyone reads it. No Node code: the app uses it too.
+ *
+ * - The list (addressable, one per video): the video's ticket key and the
+ *   seeders holding capacity the creator has paid for, each with the
+ *   seeder's own signed receipt. Being on it is the creator's endorsement.
+ * - Records (ordinary events, which relays keep and nobody can replace): the
+ *   video's statistics, one after another, each naming the one before by its
+ *   id, which is a hash of all of it. Changing or dropping one breaks every
+ *   later one, and two different records with the same number are proof,
+ *   signed by the creator, that it told two stories.
+ */
+import { verifyEvent } from 'nostr-tools/pure';
+import { KIND, sign, tagValue, type NostrEvent } from './nostr.ts';
+
+const HEX64 = /^[0-9a-f]{64}$/;
+const count = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
+
+/** A seeder's receipt for capacity bought in advance: segments it owes for tickets. */
+export interface Receipt {
+  id: string;
+  contentId: string;
+  manifestSha256: string;
+  creator: string;
+  segments: number;
+  /** Paid per segment, after the mint's fee. */
+  price: number;
+  unit: string;
+  until: number;
+}
+export const receiptEvent = (r: Receipt, sk: string) => sign({ kind: KIND.capacityReceipt, content: JSON.stringify(r), tags: [['p', r.creator], ['x', r.manifestSha256]] }, sk);
+export function parseReceipt(ev: NostrEvent): (Receipt & { seller: string }) | undefined {
+  try {
+    if (ev.kind !== KIND.capacityReceipt || !verifyEvent(ev)) return undefined;
+    const r = JSON.parse(ev.content) as Receipt;
+    if (!HEX64.test(r.manifestSha256) || !HEX64.test(r.creator) || !count(r.segments) || !(r.price >= 0) || !count(r.until)) return undefined;
+    return { ...r, seller: ev.pubkey };
+  } catch {
+    return undefined;
+  }
+}
+
+export interface Retained {
+  seller: string;
+  name?: string;
+  url: string;
+  /** Retained without a break since (unix seconds). */
+  since: number;
+  receipt: NostrEvent;
+}
+export interface RetainerList {
+  creator: string;
+  contentId: string;
+  manifestSha256: string;
+  ticketKey: string;
+  retained: Retained[];
+}
+export function retainerListEvent(l: Omit<RetainerList, 'creator'>, sk: string, extraTags: string[][] = []): NostrEvent {
+  const { contentId, manifestSha256, ...rest } = l;
+  return sign({ kind: KIND.retainers, content: JSON.stringify(rest), tags: [['d', contentId], ['x', manifestSha256], ...l.retained.map((r) => ['p', r.seller]), ...extraTags] }, sk);
+}
+/** A list, with only the entries whose receipt the seeder signed for this creator and video and which is still good. */
+export function parseRetainerList(ev: NostrEvent, at = Date.now() / 1000): RetainerList | undefined {
+  try {
+    if (ev.kind !== KIND.retainers) return undefined;
+    const c = JSON.parse(ev.content) as Pick<RetainerList, 'ticketKey' | 'retained'>;
+    const contentId = tagValue(ev, 'd') ?? '';
+    const manifestSha256 = tagValue(ev, 'x') ?? '';
+    if (!/^[0-9a-f]{32}$/.test(contentId) || !HEX64.test(manifestSha256) || !/^[0-9a-f]{192}$/.test(c.ticketKey) || !Array.isArray(c.retained)) return undefined;
+    const retained = c.retained.slice(0, 20).filter((r) => {
+      const got = r && typeof r.url === 'string' && /^https?:\/\//.test(r.url) && r.receipt ? parseReceipt(r.receipt) : undefined;
+      return got && got.seller === r.seller && got.creator === ev.pubkey && got.manifestSha256 === manifestSha256 && got.until > at;
+    });
+    return { creator: ev.pubkey, contentId, manifestSha256, ticketKey: c.ticketKey, retained };
+  } catch {
+    return undefined;
+  }
+}
+
+/** One seeder's part of a record. All counts are since the record before. */
+export interface SellerPeriod {
+  seller: string;
+  /** Segments served for viewers' tickets, each backed by a ticket in the file `tickets` (its sha256; on the creator's mirrors). */
+  delivered: number;
+  tickets?: string;
+  /** The creator's test purchases: made, and passed (it answered in time with the right bytes). */
+  tests: number;
+  passed: number;
+  /** Median time of the passed ones, ms. */
+  medianMs?: number;
+  /** Segments the creator paid for in advance. */
+  bought: number;
+}
+export interface StatRecord {
+  v: 1;
+  contentId: string;
+  manifestSha256: string;
+  ticketKey: string;
+  seq: number;
+  /** Id of record seq − 1 (none for the first). */
+  prev?: string;
+  from: number;
+  to: number;
+  sellers: SellerPeriod[];
+}
+export const recordEvent = (r: StatRecord, sk: string) => sign({ kind: KIND.deliveryRecord, content: JSON.stringify(r), tags: [['x', r.manifestSha256], ['n', String(r.seq)], ...(r.prev ? [['e', r.prev]] : [])] }, sk);
+
+function parseRecord(ev: NostrEvent): StatRecord | undefined {
+  try {
+    const r = JSON.parse(ev.content) as StatRecord;
+    const ok =
+      r.v === 1 && count(r.seq) && count(r.from) && count(r.to) && Array.isArray(r.sellers) &&
+      r.sellers.every((s) => HEX64.test(s.seller) && [s.delivered, s.tests, s.passed, s.bought].every(count) && s.passed <= s.tests && (!s.delivered || HEX64.test(s.tickets ?? '')));
+    return ok ? r : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface SellerTotal {
+  delivered: number;
+  tests: number;
+  passed: number;
+  bought: number;
+  /** Records it appears in, and the first and last time. */
+  records: number;
+  since: number;
+  until: number;
+}
+export interface History {
+  /** Every record from the first to the last, unbroken. */
+  complete: boolean;
+  problems: string[];
+  records: { id: string; record: StatRecord }[];
+  sellers: Map<string, SellerTotal>;
+  head?: string;
+}
+
+/** Read a video's records as anyone finds them on relays: checked for signature, order, gaps and double stories. */
+export function readHistory(events: NostrEvent[], creator: string, manifestSha256: string): History {
+  const problems: string[] = [];
+  const bySeq = new Map<number, { id: string; record: StatRecord }>();
+  let ticketKey: string | undefined;
+  for (const ev of events) {
+    if (ev.kind !== KIND.deliveryRecord || ev.pubkey !== creator || !verifyEvent(ev)) continue; // (someone else's)
+    const record = parseRecord(ev);
+    if (!record || record.manifestSha256 !== manifestSha256) continue;
+    const had = bySeq.get(record.seq);
+    if (had && had.id !== ev.id) problems.push(`two different records number ${record.seq}, both signed by the creator`);
+    else bySeq.set(record.seq, { id: ev.id, record });
+    if (ticketKey && ticketKey !== record.ticketKey) problems.push('the ticket key changed');
+    ticketKey ??= record.ticketKey;
+  }
+  const records = [...bySeq.values()].sort((a, b) => a.record.seq - b.record.seq);
+  const sellers = new Map<string, SellerTotal>();
+  records.forEach(({ record }, i) => {
+    const before = records[i - 1];
+    if (record.seq !== i) problems.push(`record ${i} is missing`);
+    else if (record.prev !== before?.id) problems.push(`record ${record.seq} does not follow the one before it`);
+    if (record.to < record.from || (before && record.from < before.record.to)) problems.push(`record ${record.seq} overlaps the one before it`);
+    for (const s of record.sellers) {
+      const t = sellers.get(s.seller) ?? { delivered: 0, tests: 0, passed: 0, bought: 0, records: 0, since: record.from, until: 0 };
+      sellers.set(s.seller, { delivered: t.delivered + s.delivered, tests: t.tests + s.tests, passed: t.passed + s.passed, bought: t.bought + s.bought, records: t.records + 1, since: t.since, until: record.to });
+    }
+  });
+  return { complete: problems.length === 0, problems: [...new Set(problems)], records, sellers, head: records.at(-1)?.id };
+}

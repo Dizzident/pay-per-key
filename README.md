@@ -35,6 +35,7 @@ Read [docs/CONCEPT.md](docs/CONCEPT.md) for the idea, [docs/FINDINGS.md](docs/FI
   - every viewer finished, and the creator still sold every key.
 
   See [docs/SEEDING.md](docs/SEEDING.md), which also maps the other roles that can be paid.
+- **Creators can pay seeders ahead, and that is a seeder's reputation:** an agent tests them, buys capacity from those that pass, and publishes who they are and what they delivered, counted by blind tickets that viewers get with each key. See [docs/RETAINERS.md](docs/RETAINERS.md).
 - **Creators can pay to keep videos nobody is watching (experimental: keep your own copy; not safe as the only one yet):**
   - the video is stored as erasure-coded pieces with different hosts, each paid per period only after proving by random chunk checks that it still holds its piece;
   - each piece is encrypted under a key of its own, so hosts cannot share or fetch one instead of storing it;

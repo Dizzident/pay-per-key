@@ -10,6 +10,7 @@
  *     for viewers who turn on "Search the whole index".
  * Publishes the demo videos the first time. Needs the test mint running.
  */
+import { DEFAULT_POLICY, ownVideos, startRetainerAgent, type RetainerPolicy } from '../tube/retainer.ts';
 import { writeWhole } from '../lib/write-whole.ts';
 import { rm, mkdir, writeFile, readFile, readdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -30,7 +31,7 @@ import { CURATORS, DEMO, SITES, type SiteId } from '../tube/demo-content.ts';
 import { loadOrCreateCurator, publishList } from '../tube/curator.ts';
 import { POW, RelayPool, pubkeyOf } from '../tube/nostr.ts';
 import { creatorDir, entrustKeys, listCreators, loadOrCreateCreator, publishProfile, publishVideo, refreshOhttpPins } from '../tube/publish.ts';
-import { fetchGatewayPins, type PinnedKey } from '../lib/ohttp.ts';
+import { OhttpClient, fetchGatewayPins, type PinnedKey } from '../lib/ohttp.ts';
 import { relayHttpUrl } from '../tube/nostr-ohttp.ts';
 import { answersOk, probe } from './probe.ts';
 import { startReleaseAgent } from '../tube/release-agent.ts';
@@ -62,6 +63,8 @@ const { values: a } = parseArgs({
     'mirror-capacity': { type: 'string' },
     /** Run without the OHTTP relay and the gateways (GAPS V1): every server and Nostr relay then sees viewers' addresses. */
     'no-ohttp': { type: 'boolean', default: false },
+    /** Each creator buys capacity ahead from the seeders that pass its tests (docs/RETAINERS.md), with test money. */
+    retain: { type: 'boolean', default: false },
     /** Added to every port here (not the mint's), so that a second demo, with a --root of its own, can run beside the first. */
     'port-offset': { type: 'string', default: '0' },
   },
@@ -198,6 +201,7 @@ async function startKeyServers() {
         ...(a['max-per-mint'] ? { maxPerMint: Number(a['max-per-mint']), overflow: a['move-excess'] ? ('move' as const) : ('refuse' as const) } : {}),
         port: c.keyServerPort,
         earningsFile: join(creatorDir(root, c.slug), 'earnings.jsonl'),
+        ...(a.retain && { ticketSk: c.lockSk }),
         locked: { privkey: c.lockSk, retired: c.retiredLockSks, flushMs: 15_000 },
         // closeAbove bounds what one channel can hold, and so what a payer who
         // blocks the close (a NUT-XX ordinary-mode flaw) can take.
@@ -431,7 +435,30 @@ for (const [i, name] of hostNames.entries()) {
 
 console.log(`Paid seeders (watching the relays for videos in demand): ${seeders.slice(0, 2).map((x) => x.url).join(', ')}\nStorage hosts (backups, npm run tube:backup): ${seeders.map((x) => x.url).join(', ')}${a['mirror-capacity'] ? `\nMirrors serve at most ${a['mirror-capacity']} segments a second, then say "busy"` : ''}`);
 console.log(`Release agents (any 2 of 3 release a key): ${releaseAgents.map((x) => x.url).join(', ')}`);
+// Each creator's retainers (docs/RETAINERS.md), with --retain: capacity bought ahead from the seeders that pass its tests.
+const retainerAgents: Awaited<ReturnType<typeof startRetainerAgent>>[] = [];
+const testVia = ohttp && new OhttpClient({ relay: ohttp.relay, gateways: ohttp.gateways, keys: ohttp.keys });
+if (a.retain)
+  for (const c of await listCreators(root)) {
+    const dir = creatorDir(root, c.slug);
+    const wallet = await ViewerWallet.open(mint, { store: fileStore(join(dir, 'private', 'retainer-wallet.json')) });
+    if (wallet.balance < 100) await wallet.topUp(300);
+    // What the creator asks of a seeder. Quick here; edit it while this runs.
+    const policyFile = join(dir, 'retainers.json');
+    if (!(await readFile(policyFile).then(() => true, () => false))) await writeFile(policyFile, JSON.stringify({ ...DEFAULT_POLICY, budgetPerDay: 150, maxSeeders: 2, minTests: 2, testEverySec: 60, recordEverySec: 30, restSec: 300 }, null, 2));
+    retainerAgents.push(
+      await startRetainerAgent({
+        nostrSk: c.nostrSk, ticketSk: c.lockSk, dbFile: join(dir, 'private', 'retainers.db'), relays: new RelayPool([relayA.url, relayB.url]), wallet, checkMs: 5_000,
+        ...(testVia && { testVia }),
+        policy: async () => JSON.parse(await readFile(policyFile, 'utf8')) as Partial<RetainerPolicy>,
+        videos: () => ownVideos(dir, mirrors.map((x) => x.url)),
+        log: (m) => console.log(`[${c.name}'s retainers] ${m}`),
+      }),
+    );
+  }
+
 const shutdown = async () => {
+  for (const x of retainerAgents) await x.close();
   await indexPublisher?.close();
   for (const x of [...seeders, ...searchNodes]) await x.close();
   for (const x of releaseAgents) await x.close();

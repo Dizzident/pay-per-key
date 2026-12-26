@@ -284,3 +284,8 @@ What payment amounts and coin denominations show the mint and the key server, in
 - ✅ Channel payments follow the token rules: wrong or stopped bytes are paid once (one fake was paid for every segment before).
 - ✅ A device-only record of seeders: those that served come first, fakes are refused for a while, four losses a day at most (SEEDING.md, "Fake seeders").
 - ✅ Ctrl-C ends a live stream properly on a busy computer (npm scripts start node directly).
+
+## Phase 19: Retainers (2026-12-25)
+- ✅ Delivery tickets, signed blind, one for each key sold; capacity bought ahead; the creator's signed list and chained records (docs/RETAINERS.md).
+- ✅ An agent that finds, tests, pays, endorses, renews and drops seeders by the creator's policy; the video page and the demo (`--retain`).
+- **Left:** a loyalty bonus; seeders for videos nobody has asked for yet; storage hosts; time stamps for the records; live streams.

@@ -58,6 +58,12 @@ export const KIND = {
   hostAttestation: 30067,
   /** pay-per-key (non-standard), addressable per video (d = contentId): which release agents hold shares of its keys, and the prices. */
   keyRelease: 30068,
+  /** pay-per-key (non-standard), addressable per video (d = contentId): the video's ticket key and the seeders whose capacity the creator has bought ahead (docs/RETAINERS.md). */
+  retainers: 30069,
+  /** pay-per-key (non-standard), an ordinary event (relays keep it, nothing replaces it): one record of a video's delivery statistics, naming the one before. */
+  deliveryRecord: 4069,
+  /** pay-per-key (non-standard): a seeder's receipt for capacity bought ahead. Carried inside the creator's list. */
+  capacityReceipt: 4070,
 } as const;
 
 /**

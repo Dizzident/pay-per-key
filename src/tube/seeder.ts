@@ -1,3 +1,4 @@
+import { NO_CAPACITY, startCapacity } from './capacity.ts';
 import { createServer, type Server } from 'node:http';
 import { mkdir, readFile, rm, writeFile, appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -72,6 +73,8 @@ export interface SeederOptions {
    * are not refused.
    */
   priceCeiling?: number;
+  /** Most segments sold ahead to creators at once (default 100,000; 0 sells none). */
+  maxPrepaid?: number;
   /** Most videos held at once (the least recently useful one is dropped). */
   maxVideos?: number;
   checkMs?: number;
@@ -133,6 +136,8 @@ export interface SeederStats extends ChannelStats {
   tokensRefused: number;
   /** Segments served again for a token already redeemed (its answer was lost). */
   repeats: number;
+  /** Segments served for tickets, against capacity bought ahead (not in segmentsSold). */
+  prepaidServed: number;
   busy: number;
   earned: number;
   dropped: number;
@@ -178,6 +183,7 @@ export async function startSeeder(o: SeederOptions) {
     unsoldCopies: 0,
     fetched: 0,
     segmentsSold: 0,
+    prepaidServed: 0,
     bytesServed: 0,
     spentUpstream: 0,
     segmentsBought: 0,
@@ -244,12 +250,20 @@ export async function startSeeder(o: SeederOptions) {
   let inWindow = 0;
   /** Paid requests per second over the last 30 s (served and turned away): demand. */
   const demand = new Map<number, number>();
-  const overCapacity = () => {
+  /**
+   * `prepaid`: for a ticket, against capacity a creator bought ahead. While
+   * any is owed, other buyers may use only 70% of each second, so that what
+   * was paid for is there when it is asked for.
+   */
+  const limit = (prepaid = false) => (prepaid || !capacity?.any() ? o.perSecond! : Math.max(1, Math.floor(o.perSecond! * 0.7)));
+  const overCapacity = (prepaid = false) => {
     if (!o.perSecond) return false;
     const t = Math.floor(Date.now() / 1000);
     demand.set(t, (demand.get(t) ?? 0) + 1);
     if (t !== windowStart) [windowStart, inWindow] = [t, 0];
-    return ++inWindow > o.perSecond;
+    if (inWindow >= limit(prepaid)) return true;
+    inWindow++;
+    return false;
   };
   /**
    * What tokens have bought lately: a hash of the token, and the segment. The
@@ -270,7 +284,7 @@ export async function startSeeder(o: SeederOptions) {
     bought.set(tokenHash(token), { sha, left: 2, until: Date.now() + 300_000 });
   };
   /** Its capacity for this second is used up (asked by a free check, which does not count against it). */
-  const busyNow = () => !!o.perSecond && Math.floor(Date.now() / 1000) === windowStart && inWindow >= o.perSecond;
+  const busyNow = () => !!o.perSecond && Math.floor(Date.now() / 1000) === windowStart && inWindow >= limit();
   /** Price per segment now; it moves with demand (see priceCeiling). */
   let price = o.price;
   /** The price before the last change, accepted until `until` (ms). */
@@ -375,7 +389,7 @@ export async function startSeeder(o: SeederOptions) {
    * log line; only the counts in `stats`, and in memory, for five minutes, a
    * hash of it, so that a lost answer can be asked for again (`bought`).
    */
-  async function takeToken(token: string): Promise<{ charge: number } | { error: string }> {
+  async function takeToken(token: string, exact?: number): Promise<{ charge: number } | { error: string }> {
     const refuse = (error: string) => (stats.tokensRefused++, { error });
     let proofs: Proof[];
     try {
@@ -389,8 +403,8 @@ export async function startSeeder(o: SeederOptions) {
     const fee = collector.getFeesForProofs(proofs).toNumber();
     const net = proofs.reduce((t, p) => t + p.amount.toNumber(), 0) - fee;
     // Paid at the price it last saw advertised, within the grace period after a change (as for channels).
-    const charge = net >= price ? price : Date.now() < previous.until && net >= previous.price ? previous.price : undefined;
-    if (charge === undefined) return refuse(`insufficient: ${price} ${unit} per segment after the mint's fee of ${fee} for taking the token in`);
+    const charge = exact !== undefined ? (net >= exact ? exact : undefined) : net >= price ? price : Date.now() < previous.until && net >= previous.price ? previous.price : undefined;
+    if (charge === undefined) return refuse(exact !== undefined ? `insufficient: ${exact} ${unit} after the mint's fee of ${fee}` : `insufficient: ${price} ${unit} per segment after the mint's fee of ${fee} for taking the token in`);
     let worth: number;
     try {
       worth = await redeem(proofs);
@@ -398,7 +412,7 @@ export async function startSeeder(o: SeederOptions) {
       return refuse(`payment rejected: ${(e as Error).message}`);
     }
     stats.earned += worth;
-    stats.tokenPayments++;
+    if (exact === undefined) stats.tokenPayments++;
     return { charge };
   }
 
@@ -488,7 +502,8 @@ export async function startSeeder(o: SeederOptions) {
       if (m.unit !== unit) throw new Error(`video priced in ${m.unit}, this seeder sells in ${unit}`);
       // Make room.
       while (seeded.size >= (o.maxVideos ?? 20)) {
-        const oldest = [...seeded.values()].sort((a, b) => a.lastUseful - b.lastUseful)[0]!;
+        const oldest = [...seeded.values()].filter((v) => !capacity.holds(v.manifestSha256)).sort((a, b) => a.lastUseful - b.lastUseful)[0];
+        if (!oldest) throw new Error('every video held was paid for ahead');
         await drop(oldest, 'making room');
       }
       const v: Seeded = { manifestSha256: manifestSha, title: m.title, blobs: new Set([manifestSha]), bytes: raw.length, since: Date.now(), lastUseful: Date.now(), sales: 0, earned: 0, offeredUntil: 0, onDemand, lastSale: 0 };
@@ -523,6 +538,17 @@ export async function startSeeder(o: SeederOptions) {
       fetching.delete(manifestSha);
     }
   }
+
+  /** Capacity creators bought ahead (capacity.ts). */
+  const capacity = startCapacity({
+    db, sk: o.nostrSk, unit, url: () => base, price: () => price, maxOwed: o.maxPrepaid ?? 100_000,
+    take: async (token, amount) => {
+      const got = await takeToken(token, amount);
+      return 'error' in got ? got.error : undefined;
+    },
+    hold: (sha, sources) => void work.track(seed(sha, sources)),
+    log: (m) => log(`${o.name}: ${m}`),
+  });
 
   async function drop(v: Seeded, why: string, failed = false) {
     seeded.delete(v.manifestSha256);
@@ -610,9 +636,11 @@ export async function startSeeder(o: SeederOptions) {
     if (repriceForDemand()) for (const v of seeded.values()) await publishOffer(v, now() + ttl).catch(() => undefined);
     for (const v of [...seeded.values()]) {
       if (fetching.has(v.manifestSha256)) continue; // still copying (it has its own deadline)
-      if (Date.now() - v.lastUseful > idleMs) await drop(v, v.sales ? `no sales for ${Math.round(idleMs / 1000)} s` : `wanted, but nobody bought a segment in ${Math.round(idleMs / 1000)} s`);
+      if (Date.now() - v.lastUseful > idleMs && !capacity.holds(v.manifestSha256)) await drop(v, v.sales ? `no sales for ${Math.round(idleMs / 1000)} s` : `wanted, but nobody bought a segment in ${Math.round(idleMs / 1000)} s`);
       else if (v.offeredUntil - now() < ttl / 2) await publishOffer(v, now() + ttl).catch(() => undefined);
     }
+    // Paid for ahead and not here (a restart, or a copy that failed): fetched again.
+    for (const x of capacity.videos()) if (!seeded.has(x.manifest)) void work.track(seed(x.manifest, x.sources));
     demandBook.prune();
     for (const [sha, w] of wantSources) if (Date.now() - w.at > windowMs) wantSources.delete(sha);
   }
@@ -622,7 +650,7 @@ export async function startSeeder(o: SeederOptions) {
   const server: Server = createServer(work.serve(async (req, res) => {
     const headers: Record<string, string> = {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Headers': 'X-PPK-Channel, X-Cashu, X-PPK-Bid, Content-Type',
+      'Access-Control-Allow-Headers': 'X-PPK-Channel, X-Cashu, X-PPK-Ticket, X-PPK-Bid, Authorization, Content-Type',
       'Access-Control-Allow-Methods': 'GET, PUT, POST, OPTIONS',
       'Access-Control-Expose-Headers': 'X-Reason, X-PPK-Channels, X-PPK-Price, X-Cashu',
     };
@@ -637,6 +665,7 @@ export async function startSeeder(o: SeederOptions) {
       if (req.method === 'OPTIONS') return send(204, '');
       if (path.startsWith('/channel/') && (await receiver.route(req, path, send))) return;
       if (path.startsWith('/storage/') && storage && (await storage.route(req, path, send))) return;
+      if (path === '/capacity' || path.startsWith('/capacity/')) return await capacity.route(req, path, new URL(req.url ?? '/', 'http://x').searchParams, send);
       if (path === '/stats') {
         const videos = [...seeded.values()].map((v) => ({ manifestSha256: v.manifestSha256, title: v.title, sales: v.sales, earned: v.earned, bytes: v.bytes }));
         return send(200, JSON.stringify({ name: o.name, pubkey: myPubkey, price, unit, ...stats, held: vw.balance, videos, storage: storage && { ...storage.stats, listPrice: storage.listPrice(), capacityBytes: storage.capacity } }), { 'Content-Type': 'application/json' });
@@ -650,6 +679,20 @@ export async function startSeeder(o: SeederOptions) {
         const bytes = await readFile(join(o.dir, sha));
         // The manifest is free (it is small and lets the viewer check everything else).
         if (sha === v.manifestSha256) return send(200, bytes, { 'Content-Type': 'application/json' });
+        const ticket = req.headers['x-ppk-ticket'];
+        if (typeof ticket === 'string') {
+          // Paid for by the creator, ahead. (The same ticket gets the same segment again if its answer was lost.)
+          if (!repeatOf(ticket, sha)) {
+            if (overCapacity(true)) return (stats.busy++, send(503, 'busy: over upload capacity'));
+            const bad = capacity.spend(owner!, ticket);
+            if (bad) return send(bad === NO_CAPACITY ? 409 : 400, bad); // (409: the ticket is still good elsewhere)
+            remember(ticket, sha);
+            stats.prepaidServed++;
+          }
+          stats.bytesServed += bytes.length;
+          v.lastUseful = Date.now();
+          return send(200, bytes, { 'Content-Type': 'video/mp2t', 'Content-Length': String(bytes.length) });
+        }
         const header = req.headers['x-ppk-channel'];
         const cashu = req.headers['x-cashu'];
         const token = typeof header !== 'string' && typeof cashu === 'string' && cashu ? cashu : undefined;

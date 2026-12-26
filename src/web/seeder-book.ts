@@ -77,10 +77,10 @@ export class SeederBook {
 
   private static proven = (e: Entry | undefined) => !!e && e.ok >= PROVEN;
 
-  /** Cheapest first, an unproven one counted at twice its price; the given order among equals. */
-  order<T extends { url: string; price: number }>(offers: T[]): T[] {
+  /** Cheapest first, an unproven one counted at twice its price; the given order among equals. `endorsed`: those the video's creator retains, unproven or not. */
+  order<T extends { url: string; price: number }>(offers: T[], endorsed: string[] = []): T[] {
     const d = this.read();
-    const cost = (o: T) => o.price * (SeederBook.proven(d.seeders[o.url]) ? 1 : UNPROVEN_FACTOR);
+    const cost = (o: T) => o.price * (SeederBook.proven(d.seeders[o.url]) || endorsed.includes(o.url) ? 1 : UNPROVEN_FACTOR);
     return [...offers].sort((a, b) => cost(a) - cost(b));
   }
 

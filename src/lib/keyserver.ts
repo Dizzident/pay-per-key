@@ -1,3 +1,4 @@
+import { signBlinded, ticketSecret } from './tickets.ts';
 import { AUTH_WINDOW, authHeader, httpAuth } from './http-auth.ts';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { appendFile, mkdir, readFile, readdir, stat } from 'node:fs/promises';
@@ -51,6 +52,8 @@ export interface KeyServerOptions {
    * (Phase 2). Without it, every token is redeemed at the mint before the key
    * is released.
    */
+  /** Give each key's buyer a blind-signed delivery ticket (lib/tickets.ts); the videos' ticket keys come from this secret (hex). */
+  ticketSk?: string;
   locked?: { privkey: string; /** Lock keys of before a rotation: payments locked to them are still redeemed. */ retired?: string[]; minLockSeconds?: number; batchSize?: number; flushMs?: number };
   /**
    * Accept payment channels (docs/CHANNELS.md): the viewer locks funds once,
@@ -168,9 +171,9 @@ export interface ContentTerms {
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'X-Cashu, X-PPK-Channel, X-PPK-Referrer, X-PPK-Commission, Authorization, Content-Type',
+  'Access-Control-Allow-Headers': 'X-Cashu, X-PPK-Channel, X-PPK-Referrer, X-PPK-Commission, X-PPK-Blind, Authorization, Content-Type',
   // (Date: a viewer's locked proofs count their locktime from it, not from the viewer's clock.)
-  'Access-Control-Expose-Headers': 'X-Cashu, X-PPK-Channels, X-PPK-Commission-Credited, Date',
+  'Access-Control-Expose-Headers': 'X-Cashu, X-PPK-Channels, X-PPK-Commission-Credited, X-PPK-Ticket, Date',
 };
 
 /** A P2PK secret's locktime (unix seconds), or a week from now if it has none. */
@@ -740,6 +743,14 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       // on a sale: a retry pays nothing, so it credits nothing and names no
       // channel referrer.
       const extra: Record<string, string> = {};
+      // One delivery ticket for one key sold (docs/RETAINERS.md), signed blind. Not for a retry, nor for a key given away:
+      // tickets count as evidence of sales. (A malformed request costs the buyer its ticket, not its key.)
+      const blind = req.headers['x-ppk-blind'];
+      if (opts.ticketSk && !retry && seg.price > 0 && typeof blind === 'string' && /^[0-9a-f]{96}$/.test(blind)) {
+        try {
+          extra['X-PPK-Ticket'] = signBlinded(blind, ticketSecretOf(m[1]!));
+        } catch {}
+      }
       const referrer = String(req.headers['x-ppk-referrer'] ?? '');
       const asked = Number(req.headers['x-ppk-commission'] ?? 0);
       const terms = content.terms.commission;
@@ -766,6 +777,13 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       let keyBytes = Buffer.from(key, 'hex');
       if (opts.cheatFromSegment !== undefined && index >= opts.cheatFromSegment) keyBytes = randomBytes(16);
       return send(200, keyBytes, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', ...extra });
+    }
+
+    const ticketSecrets = new Map<string, Uint8Array>();
+    function ticketSecretOf(contentId: string) {
+      let sk = ticketSecrets.get(contentId);
+      if (!sk) ticketSecrets.set(contentId, (sk = ticketSecret(opts.ticketSk!, contentId)));
+      return sk;
     }
 
     /** Claims run one at a time per site: each reads what is owed after the last one has debited it. */
