@@ -63,7 +63,9 @@ describe('a key server that was away while 21 channels ran out, whose viewers to
       t.after(clean.run);
       const mint = await front(clean);
       const s = await server(clean, mint.url, 8);
-      const old = await Promise.all(Array.from({ length: many }, () => viewer(mint.url, 12)));
+      // (A few at a time: the test mint's SQLite answers "database is locked" to many at once.)
+      const old: Awaited<ReturnType<typeof viewer>>[] = [];
+      while (old.length < many) old.push(...(await Promise.all(Array.from({ length: Math.min(4, many - old.length) }, () => viewer(mint.url, 12)))));
       const late = await Promise.all([0, 1, 2].map(() => viewer(mint.url, 30)));
       await s.start({ minLifetime: 1, closeMarginSec: 2, checkMs: 3_600_000 }); // (channels of 12 s, not to wait for an hour)
       clean.add(() => s.ks.close());

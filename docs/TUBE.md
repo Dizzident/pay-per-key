@@ -234,8 +234,9 @@ site's invitations and per-video decisions all name the creator's key.
      `kind:10019` naming the new lock key.
 
   The new key is in `moving.json` before the first of these is sent. If the
-  command is interrupted, or no relay can be reached, run it again: it goes on
-  with the same key (two different successors would make the chain contested).
+  command is interrupted, run it again: it goes on with the same key (two
+  different successors would make the chain contested). While no relay can be
+  reached it begins nothing, as it could not see whether there was a move before.
   Every later publishing sends the `kind:261` again, for relays that were away.
   `--status` says what is unfinished and which key each relay follows, and
   `--announce` tells them again. `moving.json` is removed once the new key is in
