@@ -1,4 +1,4 @@
-import { withKeysFor } from './keysets.ts';
+import { onlyEcash, withKeysFor } from './keysets.ts';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import {
@@ -162,14 +162,6 @@ export function lockExpiry(secret: string): number {
   }
 }
 
-/** What the sender added to a proof besides the ecash itself: not ours to hand on (the mint refuses a witness that is too long). */
-export function dropWitness(proofs: Proof[]): void {
-  for (const p of proofs as { witness?: unknown; p2pk_e?: unknown }[]) {
-    delete p.witness;
-    delete p.p2pk_e;
-  }
-}
-
 export type LockedCheck = { ok: true; amount: number } | { ok: false; reason: string };
 
 /** Offline acceptance of proofs locked to `creatorPubkey`. Records accepted secrets in `seen`. */
@@ -180,7 +172,7 @@ export async function acceptLockedProofs(
 ): Promise<LockedCheck> {
   const now = Math.floor(Date.now() / 1000);
   const inThis = new Set<string>();
-  dropWitness(proofs);
+  onlyEcash(proofs);
   for (const p of proofs) {
     // Twice in one payment would count twice here; the mint would only take it once.
     if (opts.seen.has(p.secret) || inThis.has(p.secret)) return { ok: false, reason: 'proof already presented' };

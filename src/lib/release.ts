@@ -19,12 +19,12 @@
  *
  * Isomorphic: used by the agent (Node) and the player (browser).
  */
-import { withKeysFor } from './keysets.ts';
+import { onlyEcash, withKeysFor } from './keysets.ts';
 import { textAtMost } from './read-limit.ts';
 import { split, combine } from 'shamir-secret-sharing';
 import { P2PKBuilder, getEncodedToken, verifyMintSignatures, type Proof, type Wallet } from '@cashu/cashu-ts';
 import { bytesToHex, hexToBytes } from './iso.ts';
-import { dropWitness, lockUntil, newSecpKey, readLock, type LockingWallet } from './locked.ts';
+import { lockUntil, newSecpKey, readLock, type LockingWallet } from './locked.ts';
 
 export interface ReleaseAgentRef {
   /** Base URL of the agent's HTTP service. */
@@ -197,7 +197,7 @@ export async function checkSharePayment(
   const creatorPart: Proof[] = [];
   const fee: Proof[] = [];
   const inThis = new Set<string>();
-  dropWitness(proofs);
+  onlyEcash(proofs);
   for (const p of proofs) {
     if (o.seen.has(p.secret) || inThis.has(p.secret)) return { ok: false, reason: 'proof already presented' };
     inThis.add(p.secret);

@@ -15,6 +15,7 @@
  * quote there. Every step is recorded before the mint is asked, so a crash
  * at any point is resumed by resumeMoves().
  */
+import { inSwaps, onlyEcash, refusedByMint } from './keysets.ts';
 import { randomBytes } from 'node:crypto';
 import { HttpResponseError, MeltQuoteState, MintOperationError, MintQuoteState, NetworkError, Wallet, deserializeProofs, getEncodedToken, serializeProofs, type P2PKOptions, type Proof } from '@cashu/cashu-ts';
 import { StateDb, deterministicWallet } from './state-db.ts';
@@ -75,7 +76,7 @@ export interface PurseMoveResult {
 }
 
 /** A failure to reach the mint, or of the mint itself, rather than its refusal of what it was sent. */
-const isTransient = (e: unknown) => !(e instanceof MintOperationError) && (e instanceof NetworkError || e instanceof HttpResponseError);
+const isTransient = (e: unknown) => !refusedByMint(e) && (e instanceof NetworkError || e instanceof HttpResponseError);
 
 export class MintPurse {
   readonly id: string;
@@ -99,7 +100,7 @@ export class MintPurse {
     this.purseT = db.table<string>('purse');
     this.queueT = db.table<string>('locked-queue');
     this.proofs = deserializeProofs(this.purseT.all().map(([, v]) => v));
-    this.queue = deserializeProofs(this.queueT.all().map(([, v]) => v));
+    this.queue = onlyEcash(deserializeProofs(this.queueT.all().map(([, v]) => v)));
   }
 
   /** Open the purse for `mintUrl` in `db` (the primary mint keeps the unprefixed tables) and recover anything a crash left unsaved. */
@@ -244,10 +245,16 @@ export class MintPurse {
     const batch = left.filter(due);
     if (this.tooSmall(batch)) return this.queue.push(...batch), 0; // (worth no more than the mint's fee: they wait for others)
     // In another order each time, so that a good one is not refused for ever beside the same bad one.
-    return this.flushBatch(batch.map((p) => [Math.random(), p] as const).sort((a, b) => a[0] - b[0]).map(([, p]) => p), privkey);
+    let amount = 0;
+    const odd = this.stuck >= 3;
+    for (const part of inSwaps(batch.map((p) => [Math.random(), p] as const).sort((a, b) => a[0] - b[0]).map(([, p]) => p))) amount += await this.flushBatch(part, privkey, odd);
+    if (amount) this.stuck = 0;
+    return amount;
   }
   private tooSmall = (ps: Proof[]) => sum(ps) <= this.wallet.getFeesForProofs(ps).toNumber();
-  private async flushBatch(batch: Proof[], privkey: string | string[]): Promise<number> {
+  /** Times in a row that a batch failed while the mint answered other questions: from the third on that counts as a refusal (`odd`), whatever it says. */
+  private stuck = 0;
+  private async flushBatch(batch: Proof[], privkey: string | string[], odd = false): Promise<number> {
     if (!batch.length) return 0;
     try {
       const amount = await this.redeem(batch, privkey);
@@ -261,12 +268,14 @@ export class MintPurse {
       if (spent.size) this.db.atomic(() => spent.forEach((sec) => this.queueT.delete(sec)));
       this.hooks.log(`error: batch redemption at ${this.url} failed${spent.size ? ` (${spent.size} proofs already spent, dropped)` : ''}: ${(e as Error).message}`);
       const left = batch.filter((p) => !spent.has(p.secret));
+      if (states.length && isTransient(e)) this.stuck++;
+      const refused = !isTransient(e) || (odd && states.length > 0);
       // The mint answers, yet refused them together: in halves, so that one it will not take holds up no other (review 55, H3).
-      if (states.length && batch.length > 1 && (spent.size || !isTransient(e))) {
+      if (states.length && batch.length > 1 && (spent.size || refused)) {
         const half = Math.ceil(left.length / 2);
-        return (await this.flushBatch(left.slice(0, half), privkey)) + (await this.flushBatch(left.slice(half), privkey));
+        return (await this.flushBatch(left.slice(0, half), privkey, odd)) + (await this.flushBatch(left.slice(half), privkey, odd));
       }
-      if (!isTransient(e)) {
+      if (refused) {
         for (const p of left) {
           const times = (this.refused.get(p.secret)?.times ?? 0) + 1;
           this.refused.set(p.secret, { times, next: Date.now() + Math.min(60_000 * 2 ** times, 86_400_000) });

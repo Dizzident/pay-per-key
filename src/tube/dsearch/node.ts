@@ -27,7 +27,7 @@
  * manifest; the node cannot add, drop or change an entry or a document
  * unnoticed, only refuse.
  */
-import { tokenProofs } from '../../lib/keysets.ts';
+import { newKeysets, tokenProofs } from '../../lib/keysets.ts';
 import { said } from '../../lib/read-limit.ts';
 import { writeWhole } from '../../lib/write-whole.ts';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
@@ -327,10 +327,18 @@ export async function startSearchNode(o: SearchNodeOptions) {
    */
   /** Whether a token decodes, as takePayment decodes it (the mint is asked for its keysets at most). */
   async function decodes(token: string): Promise<boolean> {
+    const ok = () => {
+      try {
+        getTokenMetadata(token);
+        purse.wallet.decodeToken(token);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    // (Another mint's token decodes: it is refused by takePayment, padded and held like any answer.)
     try {
-      getTokenMetadata(token);
-      await tokenProofs(purse.wallet, token);
-      return true;
+      return ok() || ((await newKeysets(purse.wallet)) && ok());
     } catch {
       return false;
     }

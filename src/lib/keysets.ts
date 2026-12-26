@@ -17,12 +17,33 @@ export function newKeysets(wallet: Wallet, ageMs = 10_000): Promise<boolean> {
   return (r.going = wallet.loadMint(true).then(() => true, () => false).finally(() => (r.going = undefined)));
 }
 
+/**
+ * Leaves in each proof only what makes it ecash. Whatever else its sender
+ * put there would go to the mint with it, and a mint may refuse a whole swap
+ * for one field it does not expect (a witness too long, one of its own).
+ */
+export function onlyEcash(proofs: Proof[]): Proof[] {
+  for (const p of proofs) {
+    for (const k of Object.keys(p) as (keyof Proof)[]) if (!['id', 'amount', 'secret', 'C', 'dleq'].includes(k)) delete p[k];
+    if (p.dleq) p.dleq = { e: p.dleq.e, s: p.dleq.s, ...(p.dleq.r !== undefined && { r: p.dleq.r }) };
+  }
+  return proofs;
+}
+
+/** Most proofs in one swap of ours: mints take so many at once (Nutshell 1000), and refuse a swap of more whole. */
+export const SWAP_PROOFS = 250;
+/** In as few parts of at most that many as will do, all about the same size. */
+export function inSwaps<T>(all: T[]): T[][] {
+  const n = Math.ceil(all.length / SWAP_PROOFS);
+  return Array.from({ length: n }, (_, i) => all.slice(Math.floor((i * all.length) / n), Math.floor(((i + 1) * all.length) / n)));
+}
+
 /** A token's proofs, all of keysets the mint has; throws if it is malformed or names another. */
 export async function tokenProofs(wallet: Wallet, token: string): Promise<Proof[]> {
   const decode = () => {
     const { proofs } = wallet.decodeToken(token);
     wallet.getFeesForProofs(proofs); // (throws for a keyset not known here)
-    return proofs;
+    return onlyEcash(proofs);
   };
   try {
     return decode();

@@ -11,13 +11,13 @@
  *   GET  /release/<author>/<contentId>/share/<i>        402 with the price; with X-Cashu: the share (hex)
  *   GET  /release/owed/<creatorPubkey>                  the creator's co-signed proofs, until they are spent or expire
  */
-import { tokenProofs } from '../lib/keysets.ts';
+import { inSwaps, onlyEcash, refusedByMint, tokenProofs } from '../lib/keysets.ts';
 import { authHeader, httpAuth } from '../lib/http-auth.ts';
 import { readBody } from '../lib/channel-receiver.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { MintOperationError, Wallet, deserializeProofs, getTokenMetadata, serializeProofs, signP2PKProof, type Proof } from '@cashu/cashu-ts';
+import { Wallet, deserializeProofs, getTokenMetadata, serializeProofs, signP2PKProof, type Proof } from '@cashu/cashu-ts';
 import { verifyEvent, type Event as NostrEvent } from 'nostr-tools/pure';
 import { StateDb, deterministicWallet } from '../lib/state-db.ts';
 import { InFlight, endConnections } from '../lib/in-flight.ts';
@@ -98,7 +98,9 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
   /** Worth no more than the mint's own fee: such wait for others. */
   const tooSmall = (ps: Proof[]) => ps.reduce((t, p) => t + p.amount.toNumber(), 0) <= wallet.getFeesForProofs(ps).toNumber();
   /** Redeem fees in one swap, or in halves when the mint refuses that, so that one it will not take holds up no other. */
-  async function redeemFees(fees: Proof[]): Promise<void> {
+  /** Times in a row that it failed while the mint answered other questions: from the third on that counts as a refusal (`odd`). */
+  let stuck = 0;
+  async function redeemFees(fees: Proof[], odd = false): Promise<void> {
     if (!fees.length) return;
     const drop = (ps: Proof[]) => ps.forEach((p) => (feeQueue.delete(p.secret), refused.delete(p.secret)));
     try {
@@ -108,6 +110,7 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
         if (!found.length) throw e;
         return found;
       });
+      stuck = 0;
       store(got, () => drop(fees));
       stats.feesEarned += got.reduce((t, p) => t + p.amount.toNumber(), 0);
       log(`redeemed ${fees.length} fee proofs in one swap`);
@@ -116,11 +119,11 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
       db.atomic(() => drop(fees.filter((_, i) => states[i]?.state === 'SPENT')));
       const left = fees.filter((_, i) => states[i]?.state !== 'SPENT');
       // (Worth no more than the mint's fee, what is left after halving is refused before the mint is asked: counted as refused too.)
-      if (!(e instanceof MintOperationError) && !tooSmall(fees)) return log(`error: redeeming fees: ${(e as Error).message}`);
+      if (!refusedByMint(e) && !tooSmall(fees) && !(odd && states.length)) return void (states.length && stuck++), log(`error: redeeming fees: ${(e as Error).message}`);
       if (fees.length > 1) {
         const half = Math.ceil(left.length / 2);
-        await redeemFees(left.slice(0, half));
-        return redeemFees(left.slice(half));
+        await redeemFees(left.slice(0, half), odd);
+        return redeemFees(left.slice(half), odd);
       }
       for (const p of left) {
         const times = (refused.get(p.secret)?.times ?? 0) + 1;
@@ -137,8 +140,11 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
       const lost = await dw.askAgain(wallet, have());
       if (lost.length) store(lost);
       // (In another order each time, so that a good one is not refused for ever beside the same bad one.)
-      const due = deserializeProofs(feeQueue.all().map(([, v]) => v)).filter((p) => (refused.get(p.secret)?.next ?? 0) <= Date.now()).map((p) => [Math.random(), p] as const).sort((a, b) => a[0] - b[0]).map(([, p]) => p);
-      if (due.length && !tooSmall(due)) await redeemFees(due);
+      const due = onlyEcash(deserializeProofs(feeQueue.all().map(([, v]) => v))).filter((p) => (refused.get(p.secret)?.next ?? 0) <= Date.now()).map((p) => [Math.random(), p] as const).sort((a, b) => a[0] - b[0]).map(([, p]) => p);
+      if (due.length && !tooSmall(due)) {
+        const odd = stuck >= 3;
+        for (const part of inSwaps(due)) await redeemFees(part, odd);
+      }
       const rows = owed.all();
       if (rows.length) {
         const proofs = deserializeProofs(rows.map(([, v]) => v.proof));

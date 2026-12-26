@@ -63,14 +63,15 @@ describe('a seeder paid by many tokens at once (needs the test mint)', { skip: !
     assert.ok(swaps <= 6, `${swaps} mint swaps for 24 tokens`);
   });
 
-  it('among them, a spent token and one sent twice at once: only those are refused, and nothing is served twice', { timeout: 120_000 }, async () => {
+  it('among them, a spent token and one sent twice at once: the first is refused, the other sold once', { timeout: 120_000 }, async () => {
     const [spent, twice, ...good] = await tokens(12);
     await wallet.receive(spent!); // spent at the mint, not at this seeder (which would serve a repeat)
-    const at = { sold: seeder.stats.segmentsSold, held: seeder.balance };
+    const at = { sold: seeder.stats.segmentsSold, held: seeder.balance, repeats: seeder.stats.repeats };
     const got = await Promise.all([good[0]!, spent!, twice!, twice!, ...good.slice(1)].map(send));
     const s = got.map((r) => r.status);
     assert.equal(s[1], 400, 'the spent token');
-    assert.deepEqual([s[2], s[3]].sort(), [200, 400], 'the token sent twice buys once');
+    assert.deepEqual([s[2], s[3]], [200, 200], 'the token sent twice for one segment gets it twice, as when asking again');
+    assert.equal(seeder.stats.repeats - at.repeats, 1, '…and buys it once');
     assert.ok([s[0], ...s.slice(4)].every((x) => x === 200), `every good token buys its segment: ${s}`);
     assert.equal(seeder.stats.segmentsSold - at.sold, 11);
     assert.ok(seeder.balance - at.held >= 11, `and is money held: ${seeder.balance - at.held}`);
