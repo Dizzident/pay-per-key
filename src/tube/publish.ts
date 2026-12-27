@@ -13,6 +13,7 @@ import { sha256Hex, type CreatorKeys } from '../lib/crypto.ts';
 import { secpPublicKey } from '../lib/locked.ts';
 import type { LockingWallet } from '../lib/locked.ts';
 import { splitKeys, type ReleaseTerms } from '../lib/release.ts';
+import { noEndSlashes } from '../lib/end-slashes.ts';
 import { packageContent } from '../lib/packager.ts';
 import { KIND, RelayPool, keyReleaseEvent, newestVersions, parseVideo, pubkeyOf, sign, tagValue, tagValues, uploadBlob, videoEvent, type NostrEvent, publishWorked } from './nostr.ts';
 import { backupEvent, openBackup, type BackupDescriptor } from './backup.ts';
@@ -394,7 +395,7 @@ export async function publishVideo(c: Creator, o: PublishVideoOptions): Promise<
  */
 export async function entrustKeys(
   c: Creator,
-  o: { root: string; contentId: string; agents: { url: string }[]; threshold: number; sharePrice: number; mint: string; unit?: string; relays: RelayPool; log?: Log; /** Pays for the video's place at each agent (`earnPlace`); without it, a full agent lets go of the video if nobody has bought from it. */ wallet?: LockingWallet },
+  o: { root: string; contentId: string; agents: { url: string }[]; threshold: number; sharePrice: number; mint: string; /** Every mint this creator takes: an agent is named for those that it takes too. */ mints?: string[]; unit?: string; relays: RelayPool; log?: Log; /** Pays for the video's place at each agent (`earnPlace`); without it, a full agent lets go of the video if nobody has bought from it. */ wallet?: LockingWallet },
 ): Promise<ReleaseTerms> {
   const log = o.log ?? (() => {});
   const keysFile = join(creatorDir(o.root, c.slug), 'private', o.contentId, 'keys.json');
@@ -402,8 +403,11 @@ export async function entrustKeys(
   if (!keys) throw new Error(`no keys in ${keysFile}`);
   const agents = await Promise.all(
     o.agents.map(async (a) => {
-      const info = (await (await fetch(`${a.url}/release/info`)).json()) as { pubkey: string; fee: number };
-      return { url: a.url, pubkey: info.pubkey, fee: info.fee };
+      const info = (await (await fetch(`${a.url}/release/info`)).json()) as { pubkey: string; fee: number; mint: string; mints?: string[] };
+      const its = (info.mints ?? [info.mint]).map(noEndSlashes);
+      const mints = [...new Set([o.mint, ...(o.mints ?? [])].map(noEndSlashes))].filter((m) => its.includes(m));
+      if (!mints.length) throw new Error(`release agent ${a.url} takes ecash of ${its.join(', ')} only`);
+      return { url: a.url, pubkey: info.pubkey, fee: info.fee, ...((mints.length > 1 || mints[0] !== noEndSlashes(o.mint)) && { mints }) };
     }),
   );
   const terms: ReleaseTerms = { contentId: o.contentId, threshold: o.threshold, agents, sharePrice: o.sharePrice, creatorPubkey: secpPublicKey(c.lockSk), mint: o.mint, unit: o.unit ?? 'sat' };

@@ -26,7 +26,7 @@ import { LIVE_TAIL, LIVE_WINDOW, liveManifest, type LiveStart, type LiveWindow, 
 export interface KeyServerOptions {
   /** Root written by the packager (`<out>`), containing public/ and private/. */
   outDir: string;
-  /** The mint this creator accepts ecash from (the primary one: release agents, commission payouts and the watchtower use it). */
+  /** The mint this creator accepts ecash from (the primary one: named first, and used where only one can be). */
   mintUrl: string;
   /** With several mints: how long one must not answer, while another does, until it is taken for gone (ms, default a day). It is not offered then, and the first is not waited for at the start. */
   mintGoneMs?: number;
@@ -361,7 +361,6 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     /** Is this mint's money taken now? */
     const taken = (p: MintPurse) => mintUrls.includes(p.url) && !gone.has(p.url);
     const isFirst = (p: MintPurse) => p.url === firstUrl;
-    const firstPurse = () => purses.find(isFirst);
     /** The mint for whoever names none. */
     const mainPurse = () => purses.filter(taken).sort((a, b) => Number(isFirst(b)) - Number(isFirst(a)))[0];
     const purseAt = (mint: string) => purses.find((p) => p.url === normalizeMint(mint));
@@ -520,36 +519,34 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     // ---- payment channels (shared with any service that sells per request)
     const channelSk = opts.channels ? (opts.channels.privkey ?? opts.locked?.privkey) : undefined;
     if (opts.channels && !channelSk) throw new Error('channels need a receiver key (channels.privkey or locked.privkey)');
-    /** Pay a watchtower's fee from the primary purse (undefined if the purse cannot cover it). */
-    const payTowerFee = async (amount: number) => {
-      const token = await firstPurse()?.payOut(amount);
-      if (token) log(`paid a watchtower ${amount} ${unit} to watch a channel`);
-      return token;
-    };
-    /**
-     * Take back a watchtower fee token that will not be used (its upload got no answer, and the fee has changed or
-     * the channel closed since): into the primary purse, or found spent (the tower received it). Throws if the mint
-     * cannot tell: the receiver keeps it for its next round.
-     */
-    const takeBackTowerFee = async (token: string) => {
-      const primary = firstPurse();
-      if (!primary) throw new Error(`the mint ${firstUrl} does not answer`);
-      try {
-        const back = await primary.redeem(token, undefined, { income: false });
-        log(`took back an unused watchtower fee (${back} ${unit})`);
-      } catch (e) {
-        const proofs = getDecodedToken(token, (await primary.wallet.keyChain.getKeysets()).map((k) => k.id)).proofs;
-        const states = await primary.wallet.checkProofsStates(proofs);
-        if (!states.length || !states.every((x) => x.state === 'SPENT')) throw e;
-        return 'spent' as const;
-      }
-    };
-    const watchtower = opts.channels?.watchtower && { ...opts.channels.watchtower, payFee: payTowerFee, takeBack: takeBackTowerFee };
-    /**
-     * One channel receiver per mint, each with its own tables (the primary's
-     * keep the old names). Only the primary's channels are handed to the
-     * watchtower, which closes at one mint.
-     */
+    /** The watchtower, for the channels at one mint: paid from the purse there, in the ecash of that mint. */
+    const towerFor = (p: MintPurse) =>
+      opts.channels?.watchtower && {
+        ...opts.channels.watchtower,
+        /** Its fee (undefined if the purse cannot cover it). */
+        payFee: async (amount: number) => {
+          const token = await p.payOut(amount);
+          if (token) log(`paid a watchtower ${amount} ${unit} to watch a channel`);
+          return token;
+        },
+        /**
+         * Take back a fee token that will not be used (its upload got no answer, and the fee has changed or the channel
+         * closed since): into the purse, or found spent (the tower received it). Throws if the mint cannot tell: the
+         * receiver keeps it for its next round.
+         */
+        takeBack: async (token: string) => {
+          try {
+            const back = await p.redeem(token, undefined, { income: false });
+            log(`took back an unused watchtower fee (${back} ${unit})`);
+          } catch (e) {
+            const proofs = getDecodedToken(token, (await p.wallet.keyChain.getKeysets()).map((k) => k.id)).proofs;
+            const states = await p.wallet.checkProofsStates(proofs);
+            if (!states.length || !states.every((x) => x.state === 'SPENT')) throw e;
+            return 'spent' as const;
+          }
+        },
+      };
+    /** One channel receiver per mint, each with its own tables (the primary's keep the old names). */
     const receivers = new Map<string, ReturnType<typeof startChannelReceiver>>();
     const takeChannelsAt = (p: MintPurse) =>
       opts.channels && channelSk
@@ -558,7 +555,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
             startChannelReceiver({
               ...opts.channels!,
               sweepDelaySec: opts.channels!.sweepDelaySec ?? [600, 43_200],
-              watchtower: isFirst(p) ? watchtower : undefined,
+              watchtower: towerFor(p),
               wallet: p.wallet,
               mintUrl: p.url,
               unit,

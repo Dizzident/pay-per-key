@@ -80,6 +80,13 @@ Tests:
   Tor).
 - **Shares are fixed at splitting.** Replacing an agent means splitting
   afresh. The old agents' shares still combine with one another.
+- **Several mints.** An agent can take the ecash of several (`mints`), and the
+  signed terms say for each agent which of the creator's mints it takes
+  (`agents[i].mints`; without it, the `mint` of the terms). A viewer asks only
+  agents that take its own mint's ecash (`termsAt`), so at a mint that fewer
+  than the threshold take, no key is released. The key server redeems each
+  payment at the mint that made it, and an agent goes on at the others while
+  one is away (`test/several-mints.test.ts`).
 - **The creator should collect before the refund locktime** (an hour in the
   player): after it the viewer could take the payment back too. The player
   never does, as its purse goes with the page, so an agent keeps what it holds

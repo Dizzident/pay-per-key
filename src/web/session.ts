@@ -10,7 +10,7 @@ import { levelCount, segmentAt, type Manifest, type SegmentEntry } from '../lib/
 import type { TakeBack, ViewerWallet } from '../lib/viewer-wallet.ts';
 import { ChannelRefused, ShortOfFunds, ViewingEnded, unanswered, type ChannelPayer } from '../lib/channel-payer.ts';
 import { holdViewing } from '../lib/viewing-lock.ts';
-import { agentClock, buyKeyFromAgents, prepayAgent, releaseKeyPrice, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../lib/release.ts';
+import { agentClock, buyKeyFromAgents, prepayAgent, releaseKeyPrice, termsAt, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../lib/release.ts';
 
 /** Verified encrypted bytes of one segment at one quality level. */
 type Cipher = { index: number; level: number; bytes: ArrayBuffer };
@@ -1321,8 +1321,8 @@ export class KeySession {
   /** Buy a key as shares from release agents, each share checked only as part of the whole (the manifest hash). */
   private async viaAgents(index: number, cipher: Cipher, t0: number, reason: string): Promise<ArrayBuffer> {
     const rel = this.opts.release!;
-    const t = rel.terms;
-    if (t.contentId !== this.manifest.contentId || t.unit !== this.manifest.unit || t.mint.replace(/\/$/, '') !== this.wallet.mintUrl.replace(/\/$/, '')) throw new Error('release terms for another video, unit or mint');
+    const t = termsAt(rel.terms, this.wallet.mintUrl);
+    if (!t || t.contentId !== this.manifest.contentId || t.unit !== this.manifest.unit) throw new Error('release terms for another video, unit or mint');
     const price = releaseKeyPrice(t);
     if (this.spent + price > this.opts.budget) throw new Error(`budget of ${this.opts.budget} ${this.manifest.unit} reached`);
     if (!this.releaseBuyer) {

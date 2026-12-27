@@ -23,6 +23,7 @@ import { onlyEcash, withKeysFor } from './keysets.ts';
 import { textAtMost } from './read-limit.ts';
 import { split, combine } from 'shamir-secret-sharing';
 import { P2PKBuilder, getEncodedToken, verifyMintSignatures, type Proof, type Wallet } from '@cashu/cashu-ts';
+import { noEndSlashes } from './end-slashes.ts';
 import { bytesToHex, hexToBytes } from './iso.ts';
 import { lockUntil, newSecpKey, readLock, type LockingWallet } from './locked.ts';
 
@@ -33,6 +34,8 @@ export interface ReleaseAgentRef {
   pubkey: string;
   /** Its fee per share, in `unit`. */
   fee: number;
+  /** The mints whose ecash it takes for this video (without this: `mint` of the terms). */
+  mints?: string[];
 }
 
 /** What a creator publishes (signed) for one video: who holds the shares and what each costs. */
@@ -45,8 +48,19 @@ export interface ReleaseTerms {
   sharePrice: number;
   /** The creator's secp256k1 key that, with the agent's, unlocks the creator's part. */
   creatorPubkey: string;
+  /** The mint of every agent that names none (`mints` of its entry). */
   mint: string;
   unit: string;
+}
+
+/**
+ * The same terms for a viewer whose ecash is of this mint: only the agents that take it. Undefined if they are too few
+ * to release a key.
+ */
+export function termsAt(t: ReleaseTerms, mintUrl: string): ReleaseTerms | undefined {
+  const mint = noEndSlashes(mintUrl);
+  const agents = t.agents.filter((a) => (a.mints ?? [t.mint]).some((m) => noEndSlashes(m) === mint));
+  return agents.length < t.threshold ? undefined : { ...t, mint: mintUrl, agents };
 }
 
 /** Split hex keys among `n` agents, any `threshold` of whom can rebuild each. Returns shares[agent][segment] (hex). */
@@ -62,6 +76,8 @@ export async function combineShares(shares: string[]): Promise<Uint8Array> {
   return combine(shares.map((s) => hexToBytes(s)));
 }
 
+const mintsOk = (x: unknown) => x === undefined || (Array.isArray(x) && x.length > 0 && x.length <= 20 && x.every((m) => typeof m === 'string' && m.length <= 300 && URL.canParse(m)));
+
 /** Check terms for sense before relying on them (the signature is checked by whoever fetched them). */
 export function checkTerms(t: ReleaseTerms): string | undefined {
   if (!/^[0-9a-f]{32}$/.test(t.contentId)) return 'bad contentId';
@@ -69,7 +85,7 @@ export function checkTerms(t: ReleaseTerms): string | undefined {
   if (!Number.isInteger(t.sharePrice) || t.sharePrice < 1) return 'bad share price';
   if (!/^0[23][0-9a-f]{64}$/.test(t.creatorPubkey)) return 'bad creator key';
   if (new Set(t.agents.map((a) => a.pubkey)).size !== t.agents.length) return 'an agent is listed twice';
-  for (const a of t.agents) if (!/^0[23][0-9a-f]{64}$/.test(a.pubkey) || !Number.isInteger(a.fee) || a.fee < 0) return 'bad agent entry';
+  for (const a of t.agents) if (!/^0[23][0-9a-f]{64}$/.test(a.pubkey) || !Number.isInteger(a.fee) || a.fee < 0 || !mintsOk(a.mints)) return 'bad agent entry';
   return undefined;
 }
 

@@ -33,8 +33,9 @@ async function scene(t: TestContext) {
       return new Promise<T>(() => {});
     };
     const take = (ev: NostrEvent, k: number) => void (at[k]!.some((e) => e.id === ev.id) || at[k]!.push(ev));
-    const relays = {
+    const relays: RelayPool = {
       urls: URLS,
+      queryAll: (filter: Filter) => relays.query([filter]),
       query: (filters: Filter[]) => call(() => ({ events: newestVersions(at.flat().filter((e) => filters.some((f) => matchFilter(f, e)))), seenOn: new Map(), errors: new Map() })),
       publish: (ev: NostrEvent) => call(() => new Map(URLS.map((u, k) => (take(ev, k), [u, { ok: true, message: '' }]))), () => { for (let k = 0; k < reached; k++) take(ev, k); }),
     } as unknown as RelayPool;

@@ -6,12 +6,12 @@
  * spend: the creator's part is locked to the creator and the agent together;
  * the agent co-signs it and keeps it until the creator collects.
  *
- *   GET  /release/info                                  its key, fee, mint
+ *   GET  /release/info                                  its key, fee, mints
  *   PUT  /release/<author>/<contentId>                  a creator hands over shares: { terms (signed Nostr event), shares }, signed over the body (entrustShares)
  *   GET  /release/<author>/<contentId>/share/<i>        402 with the price; with X-Cashu: the share (hex)
  *   GET  /release/owed/<creatorPubkey>                  the creator's co-signed proofs, until they are spent
  */
-import { inSwaps, onlyEcash, tokenProofs, onceMintAnswers } from '../lib/keysets.ts';
+import { inSwaps, mintIsAway, onlyEcash, tokenProofs } from '../lib/keysets.ts';
 import { SPACED_MS, restMs, swapInHalves } from '../lib/mint-manners.ts';
 import { authHeader, httpAuth } from '../lib/http-auth.ts';
 import { readBody } from '../lib/channel-receiver.ts';
@@ -25,7 +25,9 @@ import { InFlight, endConnections } from '../lib/in-flight.ts';
 import { createHash } from 'node:crypto';
 import { lockExpiry, secpPublicKey, type LockingWallet } from '../lib/locked.ts';
 import { jsonAtMost } from '../lib/read-limit.ts';
-import { checkSharePayment, payShare, prepayAgent, type ReleaseAgentRef, type ReleaseTerms } from '../lib/release.ts';
+import { mintTables, openEach } from '../lib/mint-tables.ts';
+import { noEndSlashes } from '../lib/end-slashes.ts';
+import { checkSharePayment, payShare, prepayAgent, termsAt, type ReleaseAgentRef, type ReleaseTerms } from '../lib/release.ts';
 import { parseKeyRelease } from './nostr.ts';
 import { attachOhttpGateway } from '../lib/ohttp-gateway.ts';
 
@@ -33,6 +35,8 @@ export interface ReleaseAgentOptions {
   name: string;
   dir: string;
   mintUrl: string;
+  /** Other mints whose ecash it takes too: for videos whose terms name them (`mints` of its entry), and for viewers who use them. */
+  mints?: string[];
   unit?: string;
   /** secp256k1 secret key (hex): co-signs creators' parts, owns the fees. */
   sk: string;
@@ -91,9 +95,6 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
   await mkdir(o.dir, { recursive: true, mode: 0o700 });
   const db = new StateDb(join(o.dir, 'state.db'));
   db.prune();
-  const dw = deterministicWallet(db);
-  const wallet = new Wallet(o.mintUrl, { unit, ...dw.options });
-  await onceMintAnswers(() => wallet.loadMint(), log);
   const held = db.table<{ terms: ReleaseTerms; index: number; shares: string[]; at?: number }>('held');
   /**
    * For each video held: how long its row is, since when, and what the agent
@@ -128,9 +129,7 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
   const seenT = db.table<1>('seen');
   const seen = { has: (s: string) => seenT.has(s), add: (s: string) => seenT.put(s, 1, lockExpiry(s) + 86_400) };
   /** Co-signed creator parts, by secret; kept until spent (OWED_AFTER). */
-  const owed = db.table<{ creator: string; proof: string; /** The address the creator knows this agent by. */ origin?: string }>('owed');
-  const feeQueue = db.table<string>('fee-queue');
-  const purseT = db.table<string>('purse');
+  const owed = db.table<{ creator: string; proof: string; /** The address the creator knows this agent by. */ origin?: string; /** Of which mint (none: the one of the plain tables). */ mint?: string }>('owed');
   const stats = { sharesSold: 0, rejected: 0, feesEarned: 0, owedNow: 0 };
   let chain: Promise<unknown> = Promise.resolve();
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -138,62 +137,68 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
     chain = p.catch(() => undefined);
     return p;
   };
-  const store = (got: Proof[], also?: () => void) => {
-    try {
-      db.atomic(() => {
-        also?.();
-        serializeProofs(got).forEach((v, i) => purseT.put(got[i]!.secret, v));
-        dw.markSaved();
-      });
-    } catch (e) {
-      dw.notSaved();
-      throw e;
-    }
-  };
-  const have = () => new Set(purseT.all().map(([k]) => k));
-  const recovered = await dw.recover(wallet, have());
-  if (recovered.length) store(recovered);
-  /** Fees that the mint refused, each by itself: how often, and when it is asked again. */
-  const refused = new Map<string, { times: number; next: number }>();
-  /** Worth no more than the mint's own fee: such wait for others. */
-  const tooSmall = (ps: Proof[]) => ps.reduce((t, p) => t + p.amount.toNumber(), 0) <= wallet.getFeesForProofs(ps).toNumber();
-  /** Rounds in a row that brought nothing for no reason of the fees' (`odd`, lib/mint-manners.ts). */
-  let stuck = 0;
-  let nextRound = 0;
-  async function redeemFees(fees: Proof[], odd: boolean) {
-    const drop = (ps: Proof[]) => ps.forEach((p) => (feeQueue.delete(p.secret), refused.delete(p.secret)));
-    const r = await swapInHalves(fees, {
-      odd,
-      states: (ps) => wallet.checkProofsStates(ps),
-      swap: async (ps) => {
-        const at = dw.counters();
-        const got = await wallet.receive({ mint: o.mintUrl, unit, proofs: ps }, { privkey: o.sk }).catch(async (e) => {
-          const found = await dw.afterFailure(wallet, at, e);
-          if (!found.length) throw e;
-          return found;
+  const tables = mintTables(db, [o.mintUrl, ...(o.mints ?? [])], held.all()[0]?.[1].terms.mint);
+  /** The fees at one mint: each mint has its own ecash, and is asked and waited for by itself. */
+  async function openTill(url: string) {
+    const its = tables.of(url);
+    const feeQueue = its.table<string>('fee-queue');
+    const purseT = its.table<string>('purse');
+    const dw = deterministicWallet(its);
+    const wallet = new Wallet(url, { unit, ...dw.options });
+    await wallet.loadMint();
+    const store = (got: Proof[], also?: () => void) => {
+      try {
+        db.atomic(() => {
+          also?.();
+          serializeProofs(got).forEach((v, i) => purseT.put(got[i]!.secret, v));
+          dw.markSaved();
         });
-        store(got, () => drop(ps));
-        const amount = got.reduce((t, p) => t + p.amount.toNumber(), 0);
-        stats.feesEarned += amount;
-        log(`redeemed ${ps.length} fee proofs in one swap`);
-        return amount;
-      },
-    });
-    if (r.error) log(`error: redeeming fees: ${r.error.message}`);
-    db.atomic(() => drop(r.spent));
-    for (const p of [...r.refused, ...r.alone]) {
-      const times = (refused.get(p.secret)?.times ?? 0) + 1;
-      refused.set(p.secret, { times, next: r.alone.includes(p) ? 0 : Date.now() + Math.min(60_000 * 2 ** times, 86_400_000) });
-      if (lockExpiry(p.secret) + 86_400 < Date.now() / 1000) db.atomic(() => drop([p]));
+      } catch (e) {
+        dw.notSaved();
+        throw e;
+      }
+    };
+    const have = () => new Set(purseT.all().map(([k]) => k));
+    const recovered = await dw.recover(wallet, have());
+    if (recovered.length) store(recovered);
+    /** Fees that the mint refused, each by itself: how often, and when it is asked again. */
+    const refused = new Map<string, { times: number; next: number }>();
+    /** Worth no more than the mint's own fee: such wait for others. */
+    const tooSmall = (ps: Proof[]) => ps.reduce((t, p) => t + p.amount.toNumber(), 0) <= wallet.getFeesForProofs(ps).toNumber();
+    /** Rounds in a row that brought nothing for no reason of the fees' (`odd`, lib/mint-manners.ts). */
+    let stuck = 0;
+    let nextRound = 0;
+    async function redeemFees(fees: Proof[], odd: boolean) {
+      const drop = (ps: Proof[]) => ps.forEach((p) => (feeQueue.delete(p.secret), refused.delete(p.secret)));
+      const r = await swapInHalves(fees, {
+        odd,
+        states: (ps) => wallet.checkProofsStates(ps),
+        swap: async (ps) => {
+          const at = dw.counters();
+          const got = await wallet.receive({ mint: url, unit, proofs: ps }, { privkey: o.sk }).catch(async (e) => {
+            const found = await dw.afterFailure(wallet, at, e);
+            if (!found.length) throw e;
+            return found;
+          });
+          store(got, () => drop(ps));
+          const amount = got.reduce((t, p) => t + p.amount.toNumber(), 0);
+          stats.feesEarned += amount;
+          log(`redeemed ${ps.length} fee proofs in one swap`);
+          return amount;
+        },
+      });
+      if (r.error) log(`error: redeeming fees: ${r.error.message}`);
+      db.atomic(() => drop(r.spent));
+      for (const p of [...r.refused, ...r.alone]) {
+        const times = (refused.get(p.secret)?.times ?? 0) + 1;
+        refused.set(p.secret, { times, next: r.alone.includes(p) ? 0 : Date.now() + Math.min(60_000 * 2 ** times, 86_400_000) });
+        if (lockExpiry(p.secret) + 86_400 < Date.now() / 1000) db.atomic(() => drop([p]));
+      }
+      return r;
     }
-    return r;
-  }
 
-  /** Redeem queued fees in one swap; forget owed proofs that are spent (the creator has collected them, or the viewer took them back). */
-  let nextOld = 0;
-  const flush = (last = false) =>
-    serial(async () => {
-      if (restMs(o.mintUrl)) return;
+    /** Redeem queued fees in one swap. */
+    async function flushFees(last: boolean) {
       const lost = await dw.askAgain(wallet, have());
       if (lost.length) store(lost);
       // (In another order each time, so that a good one is not refused for ever beside the same bad one.)
@@ -209,16 +214,30 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
         stuck = odd && !amount ? stuck + 1 : 0;
         nextRound = stuck > 3 ? Date.now() + SPACED_MS : 0;
       }
+    }
+    return { wallet, feeQueue, flush: flushFees, balance: () => purseT.all().reduce((t, [, v]) => t + deserializeProofs([v])[0]!.amount.toNumber(), 0) };
+  }
+  const { at: tills, retry } = await openEach(tables, openTill, mintIsAway, log);
+  const named = () => tables.named.filter((url) => tills.has(url));
+  const mintOf = (v: { mint?: string }) => v.mint ?? tables.plain;
+  let nextOld = 0;
+  /** Redeem queued fees; forget owed proofs that are spent (the creator has collected them, or the viewer took them back). */
+  const flush = (last = false) =>
+    serial(async () => {
       // (What is past its locktime may lie there for long: asked about once an hour.)
       const now = Math.floor(Date.now() / 1000);
       const old = Date.now() >= nextOld;
       if (old) nextOld = Date.now() + 3_600_000;
-      const rows = owed.all().filter(([secret]) => old || lockExpiry(secret) >= now);
-      if (rows.length) {
+      await Promise.all([...tills].map(async ([url, till]) => {
+        if (restMs(url)) return;
+        await till.flush(last);
+        const rows = owed.all().filter(([secret, v]) => mintOf(v) === url && (old || lockExpiry(secret) >= now));
+        if (!rows.length) return;
         const proofs = deserializeProofs(rows.map(([, v]) => v.proof));
-        const states = await wallet.checkProofsStates(proofs).catch(() => []);
+        const states = await till.wallet.checkProofsStates(proofs).catch(() => []);
         db.atomic(() => proofs.forEach((p, i) => (states[i]?.state === 'SPENT' || lockExpiry(p.secret) + OWED_AFTER < now) && owed.delete(p.secret)));
-      }
+      }));
+      if (!last && tills.size < tables.all.length) void work.job('looking for a mint that was away', retry)();
       stats.owedNow = owed.size();
     });
   const timer = setInterval(work.job('redeeming fees', () => flush()), o.flushMs ?? 65_000);
@@ -234,7 +253,7 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
     const json = (status: number, v: unknown, headers: Record<string, string> = {}) => send(status, JSON.stringify(v), { 'Content-Type': 'application/json', ...headers });
     if (req.method === 'OPTIONS') return send(204, '');
     const path = new URL(req.url ?? '/', 'http://x').pathname;
-    if (path === '/release/info') return json(200, { name: o.name, pubkey, fee: o.fee, mint: o.mintUrl, unit, ...stats, videos: held.size() });
+    if (path === '/release/info') return json(200, { name: o.name, pubkey, fee: o.fee, mint: named()[0] ?? tables.named[0], mints: named(), unit, ...stats, videos: held.size() });
 
     const up = /^\/release\/([0-9a-f]{64})\/([0-9a-f]{32})$/.exec(path);
     if (up && req.method === 'PUT') {
@@ -251,16 +270,17 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
       }
       const t = x?.terms && verifyEvent(x.terms) ? parseKeyRelease(x.terms) : undefined;
       if (!t || t.author !== up[1] || t.contentId !== up[2]) return send(400, 'terms must be a valid release event by this author for this video');
-      if (t.mint.replace(/\/$/, '') !== o.mintUrl.replace(/\/$/, '') || t.unit !== unit) return send(400, `this agent takes ${unit} from ${o.mintUrl}`);
       const index = t.agents.findIndex((a) => a.pubkey === pubkey);
       if (index < 0) return send(400, 'these terms do not name this agent');
+      const theirs = (t.agents[index]!.mints ?? [t.mint]).map(noEndSlashes);
+      if (t.unit !== unit || !theirs.every((url) => tables.named.includes(url))) return send(400, `this agent takes ${unit} from ${tables.named.join(', ')}`);
       // Signed for this agent's address, as the terms have it: else another agent could pass its own upload on to us.
       const origin = originOf(t.agents[index]!.url);
       if (!origin || originOf(auth.tags.find((g) => g[0] === 'u')?.[1]) !== origin) return send(401, 'signed for another agent');
       if (t.agents[index]!.fee < o.fee) return send(400, `this agent's fee is ${o.fee} ${unit} a share`);
       if (!Array.isArray(x.shares) || !x.shares.every((s) => typeof s === 'string' && /^[0-9a-f]{2,128}$/.test(s))) return send(400, 'bad shares');
       // (Only what terms have: whatever else is in them would be kept with them.)
-      const terms: ReleaseTerms = { contentId: t.contentId, threshold: t.threshold, agents: t.agents.map((a) => ({ url: a.url, pubkey: a.pubkey, fee: a.fee })), sharePrice: t.sharePrice, creatorPubkey: t.creatorPubkey, mint: t.mint, unit: t.unit };
+      const terms: ReleaseTerms = { contentId: t.contentId, threshold: t.threshold, agents: t.agents.map((a) => ({ url: a.url, pubkey: a.pubkey, fee: a.fee, ...(a.mints && { mints: a.mints }) })), sharePrice: t.sharePrice, creatorPubkey: t.creatorPubkey, mint: t.mint, unit: t.unit };
       const id = `${up[1]}/${up[2]}`;
       const before = held.get(id);
       if (before?.at !== undefined && x.terms.created_at < before.at) return send(409, 'newer terms are held for this video');
@@ -300,19 +320,25 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
     const h = held.get(`${m[1]}/${m[2]}`);
     const share = h?.shares[Number(m[3])];
     if (!h || !share) return send(404, 'unknown video or segment');
-    const price = { sharePrice: h.terms.sharePrice, fee: o.fee, creatorPubkey: h.terms.creatorPubkey, agentPubkey: pubkey, mint: o.mintUrl, unit, index: h.index };
+    /** The mints that the creator's terms name for us, as far as they are there now. */
+    const takes = (h.terms.agents[h.index]!.mints ?? [h.terms.mint]).map(noEndSlashes).filter((url) => tables.named.includes(url) && tills.has(url));
+    const price = { sharePrice: h.terms.sharePrice, fee: o.fee, creatorPubkey: h.terms.creatorPubkey, agentPubkey: pubkey, mint: takes[0] ?? tables.named[0]!, mints: takes, unit, index: h.index };
     const token = req.headers['x-cashu'];
     if (typeof token !== 'string') return json(402, { error: 'payment required', ...price }, { 'X-PPK-Release': JSON.stringify(price) });
     let proofs: Proof[];
+    let till: Awaited<ReturnType<typeof openTill>>;
+    let mint: string;
     try {
       const d = getTokenMetadata(token);
-      if (d.mint.replace(/\/$/, '') !== o.mintUrl.replace(/\/$/, '') || (d.unit ?? 'sat') !== unit) return send(400, 'token from another mint or unit');
-      proofs = await tokenProofs(wallet, token);
+      mint = noEndSlashes(d.mint);
+      if (!takes.includes(mint) || (d.unit ?? 'sat') !== unit) return send(400, 'token from another mint or unit');
+      till = tills.get(mint)!;
+      proofs = await tokenProofs(till.wallet, token);
     } catch {
       stats.rejected++;
       return send(400, 'malformed token');
     }
-    const check = await checkSharePayment(wallet, proofs, { terms: h.terms, agentPubkey: pubkey, fee: o.fee, minLockSeconds: o.minLockSeconds ?? 600, seen });
+    const check = await checkSharePayment(till.wallet, proofs, { terms: h.terms, agentPubkey: pubkey, fee: o.fee, minLockSeconds: o.minLockSeconds ?? 600, seen });
     if (!check.ok) {
       stats.rejected++;
       return send(400, check.reason);
@@ -327,8 +353,8 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
       place.last = Date.now();
     }
     db.atomic(() => {
-      serializeProofs(cosigned).forEach((v, i) => owed.put(cosigned[i]!.secret, { creator: h.terms.creatorPubkey, proof: v, origin: originOf(h.terms.agents[h.index]!.url) }, lockExpiry(cosigned[i]!.secret) + OWED_AFTER));
-      serializeProofs(check.fee).forEach((v, i) => feeQueue.put(check.fee[i]!.secret, v));
+      serializeProofs(cosigned).forEach((v, i) => owed.put(cosigned[i]!.secret, { creator: h.terms.creatorPubkey, proof: v, origin: originOf(h.terms.agents[h.index]!.url), mint }, lockExpiry(cosigned[i]!.secret) + OWED_AFTER));
+      serializeProofs(check.fee).forEach((v, i) => till.feeQueue.put(check.fee[i]!.secret, v));
       if (place) placeT.put(id, place);
     });
     stats.sharesSold++;
@@ -348,7 +374,7 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
     pubkey,
     stats,
     flush,
-    purse: () => purseT.all().reduce((t, [, v]) => t + deserializeProofs([v])[0]!.amount.toNumber(), 0),
+    purse: () => [...tills.values()].reduce((t, x) => t + x.balance(), 0),
     /** Take nothing new; wait for what is in flight; redeem the fees queued; then close the db. */
     close: async () => {
       work.stop();
@@ -375,12 +401,13 @@ export function entrustShares(agentUrl: string, terms: NostrEvent, shares: strin
  * takes: the creator's part of each comes back to it, the fee is the price.
  */
 export async function earnPlace(wallet: LockingWallet, terms: ReleaseTerms, author: string, agent: ReleaseAgentRef, shares: string[]): Promise<number> {
+  const here = termsAt(terms, wallet.mintUrl) ?? { ...terms, mint: wallet.mintUrl };
   const n = agent.fee > 0 ? Math.ceil(placeSize(JSON.stringify({ terms, shares }).length + 1_000) / KEEP_BYTES / agent.fee) : 0;
   if (!n) return 0;
-  const purse = await prepayAgent(wallet, terms, agent, n);
+  const purse = await prepayAgent(wallet, here, agent, n);
   let bought = 0;
   for (let i = 0; i < n; i++) {
-    const r = await fetch(`${agent.url}/release/${author}/${terms.contentId}/share/0`, { headers: { 'X-Cashu': payShare(purse, terms)! }, signal: AbortSignal.timeout(30_000) }).catch(() => undefined);
+    const r = await fetch(`${agent.url}/release/${author}/${terms.contentId}/share/0`, { headers: { 'X-Cashu': payShare(purse, here)! }, signal: AbortSignal.timeout(30_000) }).catch(() => undefined);
     await r?.arrayBuffer().catch(() => undefined);
     if (r?.ok) bought++;
   }

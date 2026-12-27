@@ -171,13 +171,13 @@ for (const [i, name] of ['Agent Ash', 'Agent Birch', 'Agent Cedar'].entries()) {
   const dir = join(root, 'release-agents', `agent-${i + 1}`);
   await mkdir(dir, { recursive: true });
   const id = (await keyFile(join(dir, 'identity.json'), () => ({ sk: newSecpKey().sk }))).keys;
-  releaseAgents.push(await startReleaseAgent({ name, dir, mintUrl: mint, sk: id.sk, fee: [1, 1, 2][i]!, port: P(7401 + i), flushMs: 20_000, log: (m) => console.log(`[${name}] ${m}`) }));
+  releaseAgents.push(await startReleaseAgent({ name, dir, mintUrl: mint, mints: extraMints, sk: id.sk, fee: [1, 1, 2][i]!, port: P(7401 + i), flushMs: 20_000, log: (m) => console.log(`[${name}] ${m}`) }));
 }
 
 // A watchtower: each key server hands it the latest signed close of every
 // channel (fee 1 sat per channel), and it closes them before expiry if the
 // key server is down then (docs/CHANNELS.md).
-const tower = await startWatchtower({ name: 'Night Watch', dir: join(root, 'watchtower'), mintUrl: mint, fee: 1, port: P(7411), log: (m) => console.log(`[Night Watch] ${m}`) });
+const tower = await startWatchtower({ name: 'Night Watch', dir: join(root, 'watchtower'), mintUrl: mint, mints: extraMints, fee: 1, port: P(7411), log: (m) => console.log(`[Night Watch] ${m}`) });
 console.log(`watchtower: ${tower.url}`);
 
 /** Each creator's account key at the watchtower (only identifies their uploads). */
@@ -345,7 +345,7 @@ if (!(await readFile(marker).then(() => true, () => false))) {
     for (const contentId of ids.filter((x) => /^[0-9a-f]{32}$/.test(x) && !done.has(x))) {
       try {
         const m = JSON.parse(await readFile(join(creatorDir(root, c.slug), 'public', contentId, 'manifest.json'), 'utf8')) as SignedManifest;
-        await entrustKeys(c, { root, contentId, agents: releaseAgents, threshold: 2, sharePrice: Math.max(1, Math.ceil(m.manifest.segments[0]!.price / 2)), mint, relays: pool, log: say });
+        await entrustKeys(c, { root, contentId, agents: releaseAgents, threshold: 2, sharePrice: Math.max(1, Math.ceil(m.manifest.segments[0]!.price / 2)), mint, mints: extraMints, relays: pool, log: say });
         done.add(contentId);
       } catch (e) {
         console.error(`could not entrust ${contentId}: ${(e as Error).message}`);

@@ -984,6 +984,20 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     towerHold = Date.now() + 3_600_000;
     o.log(`error: the watchtower took its fee for channel ${id.slice(0, 8)} and not the channel: no fee is paid to it for an hour`);
   }
+  /**
+   * Does the tower watch channels at our mint, and is it to be told which that is? (One that lists no `mints` is of
+   * before there could be several.) Asked once an hour.
+   */
+  let towerAt: { at: number; here: boolean; named: boolean } | undefined;
+  async function towerTakes(): Promise<NonNullable<typeof towerAt>> {
+    if (towerAt && Date.now() - towerAt.at < 3_600_000) return towerAt;
+    const info = await jsonAtMost<{ mint?: unknown; mints?: unknown }>(await fetch(`${tower!.url.replace(/\/$/, '')}/tower/info`, { signal: AbortSignal.timeout(10_000) }));
+    const ours = normalizeMint(o.mintUrl);
+    const its = (Array.isArray(info.mints) ? info.mints : [info.mint]).filter((x): x is string => typeof x === 'string').map(normalizeMint);
+    const here = !its.length || its.includes(ours);
+    if (!here && towerAt?.here !== false) o.log(`watchtower: it does not watch channels at ${ours} (it works at ${its.join(', ')}): those there are closed by this program alone`);
+    return (towerAt = { at: Date.now(), here, named: Array.isArray(info.mints) });
+  }
   async function uploadToTower() {
     if (!tower) return;
     const now = Math.floor(Date.now() / 1000);
@@ -1010,7 +1024,9 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       if (!idle && closeBy - now > (tower.nearSec ?? 600)) continue;
       try {
         const { balance, swap } = rcv.closeSwapRequest(id);
-        const body = JSON.stringify(signTowerUpload(tower.accountSk, id, { balance, closeBy, swap }));
+        const at = await towerTakes();
+        if (!at.here) return;
+        const body = JSON.stringify(signTowerUpload(tower.accountSk, id, { balance, closeBy, swap, ...(at.named && { mint: normalizeMint(o.mintUrl) }) }));
         const post = (headers: Record<string, string> = {}) =>
           fetch(`${tower.url.replace(/\/$/, '')}/tower/${towerAcct}/${id}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body, signal: AbortSignal.timeout(10_000) });
         let res = await post();
