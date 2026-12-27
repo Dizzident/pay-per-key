@@ -21,7 +21,7 @@ export function clock(clean: Cleanup) {
   return c;
 }
 /** A key server, and the mint as it sees it. */
-export async function shop(clean: Cleanup, channels: { sweepDelaySec?: [number, number] } = {}) {
+export async function shop(clean: Cleanup, channels: { sweepDelaySec?: [number, number]; fullWithinSec?: number } = {}) {
   const mint = await front(clean);
   const out = await mkdtemp(join(tmpdir(), 'ppk-maxreview11-'));
   clean.add(() => rm(out, { recursive: true, force: true }));

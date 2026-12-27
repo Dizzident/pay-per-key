@@ -66,6 +66,8 @@ export interface ReceiverPolicy {
    * rerandomized channel still needs a mint that advertises it).
    */
   requireRerandomized?: boolean;
+  /** Is there time to close one more channel that ends then? (Asked for new ones only; not said: always.) */
+  hasRoom?: (expiry: number) => boolean;
   /**
    * Detect a sender blocking the close of an ORDINARY channel (see the module
    * comment). Without it, everything is checked offline, as in the draft.
@@ -285,6 +287,7 @@ export class SpilmanReceiver {
       if (existing.funding.some((f) => given.get(f.secret) !== f.C)) throw new SpilmanError('replay', 'channel already open with other funding');
       return existing;
     }
+    if (pol.hasRoom && !pol.hasRoom(p.expiry_timestamp)) throw new SpilmanError('full', 'no time to close another channel before it ends: pay one by one');
     if (ch.stage1.refund === ch.stage1.sender) throw new SpilmanError('bad_funding', 'refund key equals data key');
     const funding = ch.verifyFunding(open.funding, keyset).map(proofToJSON);
 

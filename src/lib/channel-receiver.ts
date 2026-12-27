@@ -97,6 +97,8 @@ export interface ChannelReceiverOptions {
   privkey: string;
   minLifetime?: number;
   maxLifetime?: number;
+  /** At a mint that limits us, no channel is offered while all the times for closing one of this lifetime are taken (seconds, default 3600: what viewers ask for). */
+  fullWithinSec?: number;
   maxCapacity?: number;
   /** Close a channel this long before its expiry (after that the payer could take it all back). */
   closeMarginSec?: number;
@@ -343,6 +345,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       // The first payment is checked after its item goes out (see pay()).
       outputCheck: { maxUnverifiedIncrease: o.maxUnverifiedIncrease, deferFirst: true },
       requireRerandomized: o.requireRerandomized,
+      hasRoom: (expiry) => roomFor(expiry - Date.now() / 1000) > 0,
     },
     { channels: restored },
     { persist: writeRow },
@@ -379,7 +382,8 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       input_fee_ppk: ks.fee,
       maximum_amount_for_one_output: 0,
       min_lifetime: o.minLifetime ?? 600,
-      max_lifetime: o.maxLifetime ?? 7 * 86400,
+      // (0: no channel for now. Payers go by it before they put money in one, and pay one by one.)
+      max_lifetime: isFull() ? 0 : (o.maxLifetime ?? 7 * 86400),
       max_capacity: o.maxCapacity ?? 1_000_000,
       commitment_modes: o.requireRerandomized ? (rr ? ['rerandomized'] : []) : rr ? ['rerandomized', 'ordinary'] : ['ordinary'],
     };
@@ -624,6 +628,51 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     closeAgain.set(rec.channel_id, { refused: was.refused + Number(refusedAs(e)), times, next: times < 3 ? 0 : Date.now() + Math.min(3_600_000, 15_000 * 2 ** times) });
   }
 
+  /** The last of the places for closing (`dueNow`) of a channel that ends in so many seconds. */
+  const lastPlace = (left: number) => 4 + Math.max(0, Math.floor((left - closeMargin) / 30));
+  /** Places for closing. `take`: the latest one that is still free up to this one, or -1. */
+  function closingPlaces() {
+    /** Of each place that is taken: which one to look at next. (Quick also with ten thousand channels.) */
+    const next = new Map<number, number>();
+    const take = (last: number): number => {
+      let place = last;
+      while (next.has(place)) place = next.get(place)!;
+      for (let p = last; p !== place; ) {
+        const to = next.get(p)!;
+        next.set(p, place);
+        p = to;
+      }
+      if (place >= 0) next.set(place, place - 1);
+      return place;
+    };
+    return { take, taken: (place: number) => next.has(place) };
+  }
+  /**
+   * How many more channels of this lifetime could be closed in time, if the mint limits us. All that are open count,
+   * also those that nothing was bought on yet: something may be at any time. One that could not be closed is taken
+   * back by its payer, who then has had its keys for nothing. (A mint that has not limited us is not known to: the
+   * first rush of closings shows it.)
+   */
+  function roomFor(lifetime: number): number {
+    if (!limitsUs(o.mintUrl)) return Infinity;
+    const [now, { take, taken }] = [Date.now() / 1000, closingPlaces()];
+    for (const rec of unclosed()) if (rec.params.expiry_timestamp > now) take(lastPlace(rec.params.expiry_timestamp - now));
+    let free = 0;
+    for (let p = lastPlace(lifetime); p >= 0; p--) free += Number(!taken(p));
+    return free;
+  }
+  /** For the offer, which anyone may ask for as often as they like: worked out once in two seconds. Full a little before it is, for those who were told that there is room. */
+  let [full, fullAt, fullOf] = [false, -Infinity, -1];
+  function isFull(): boolean {
+    if (performance.now() - fullAt < 2000 && fullOf === usage.size) return full;
+    const within = Math.min(o.fullWithinSec ?? 3600, o.maxLifetime ?? 7 * 86400);
+    const was = full;
+    full = roomFor(within) <= Math.ceil(lastPlace(within) / 20);
+    [fullAt, fullOf] = [performance.now(), usage.size];
+    if (full !== was) o.log(full ? `no more channels are offered for now: ${o.mintUrl} takes too few swaps a minute to close them all in time (payers pay one by one)` : 'channels are offered again');
+    return full;
+  }
+
   /**
    * Those of these channels that are to be closed now, the most valuable first: if there is no time for all, the
    * others are lost (their payers take all of it back), and a payer may let cheap ones end just before its dear one.
@@ -640,23 +689,12 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     if (!takesMore(o.mintUrl)) {
       const done = (rec: ReceiverChannelRecord, u = usage.get(rec.channel_id)) => Number(!!u?.payerAsked || (u?.consumed ?? 0) >= rec.params.capacity);
       const places = new Map<number, ReceiverChannelRecord>();
-      /** Of each place that is taken: which one to look at next. (Quick also with ten thousand channels.) */
-      const next = new Map<number, number>();
-      const freeUpTo = (last: number): number => {
-        let place = last;
-        while (next.has(place)) place = next.get(place)!;
-        for (let p = last; p !== place; ) {
-          const to = next.get(p)!;
-          next.set(p, place);
-          p = to;
-        }
-        return place;
-      };
+      const { take } = closingPlaces();
       let early = false;
       for (const rec of live.filter((r) => r.signature).sort((a, b) => done(a) - done(b) || byWorth(a, b))) {
-        const place = freeUpTo(4 + Math.max(0, Math.floor((left(rec) - closeMargin) / 30)));
+        const place = take(lastPlace(left(rec)));
         if (place < 0) due.add(rec);
-        else places.set(place, rec), next.set(place, place - 1);
+        else places.set(place, rec);
         early ||= place <= 0;
       }
       for (const [place, rec] of places) if (place === 0 || (early && !limitsUs(o.mintUrl) && place < 21)) due.add(rec);
@@ -972,7 +1010,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
         return await send(200, JSON.stringify({ channel_id: rec.channel_id }), json), true;
       } catch (e) {
         o.stats.rejected++;
-        const status = e instanceof SpilmanError ? (e.code === 'replay' ? 409 : 400) : 503;
+        const status = e instanceof SpilmanError && e.code !== 'full' ? (e.code === 'replay' ? 409 : 400) : 503;
         return await send(status, JSON.stringify({ error: errorText(e) }), json), true;
       }
     }
