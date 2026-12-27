@@ -55,7 +55,8 @@ describe('a network made by its parts, one command each', { skip: noMint, timeou
 
     const creator = start('creator', '--name', 'Ada', '--join', at, '--port', String(ports + 7));
     await creator.says(/Put videos in: /);
-    assert.match(creator.said(), /creator\.json[^]*recovery\.json/, 'told what to keep safe');
+    assert.match(creator.said(), /Keep a copy of \S+/, 'told what to keep safe: the whole folder');
+    assert.match(creator.said(), /Keep this file apart from it: \S+recovery\.json/);
     const folder = join(root, 'creator', 'videos');
     await mkdir(folder, { recursive: true });
     await writeFile(join(folder, 'waves.json'), JSON.stringify({ title: 'Waves at dusk', price: 2, tags: ['nature'] }));
