@@ -46,7 +46,7 @@ export class InFlight {
     return () => {
       if (this.stopping_ || running) return;
       running = true;
-      void this.track(fn())
+      void this.track((async () => fn())()) // (what fails at once is caught too)
         .catch((e: Error) => this.log(`error: ${what}: ${e?.message ?? e}`))
         .finally(() => (running = false));
     };

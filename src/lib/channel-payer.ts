@@ -725,7 +725,8 @@ export class ChannelPayer {
   private async tell(s: Stored, sender: SpilmanSender): Promise<void> {
     const send = () => this.ksFetch(`${s.keyServer}/channel/open`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(sender.openMessage()) });
     const later = () => new Promise((r) => setTimeout(r, 500));
-    let res = await send().catch(() => later().then(send));
+    // (Not after a time-out: payments to others wait for this.)
+    let res = await send().catch((e: Error) => (e?.name === 'TimeoutError' ? Promise.reject(e) : later().then(send)));
     if (!res.ok) {
       const read = async (r: Response) => {
         const why = await said(r);
@@ -858,8 +859,17 @@ export class ChannelPayer {
           // Its opening never arrived (or the receiver has lost its records): it is paid for, so it is told again.
           if (s && !told && /unknown channel/.test(why)) {
             told = true;
-            await this.serial(() => this.tell(s, this.sender(s)));
-            attempt--;
+            const known = await this.serial(async () => {
+              if (s.state !== 'open') return false; // (its viewing ended meanwhile)
+              await this.tell(s, this.sender(s));
+              return true;
+            }, true).catch((e: Error) => {
+              // (Not taken, too near its end, say: another one, as for any that is closed under us.)
+              if (s.state === 'open' || e instanceof ChannelRefused) throw e;
+              closedUnder = s.channel_id;
+              return false;
+            });
+            if (known) attempt--;
             continue;
           }
           if (s) {

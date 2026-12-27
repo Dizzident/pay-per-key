@@ -1930,15 +1930,19 @@ export class ViewerWallet {
       });
     // The melt runs outside the wallet's queue: over real Lightning a payment
     // can stay in flight for minutes, and the wallet must stay usable meanwhile.
+    this.onTheirWay.add(q.quote);
     const answer = this.wallet.completeMelt(preview).then((r) => ({ r }), (e: Error) => ({ e }));
     let timer: Parameters<typeof clearTimeout>[0];
     const first = await Promise.race([answer, new Promise<undefined>((res) => (timer = setTimeout(res, opts.waitMs ?? 60_000)))]);
     clearTimeout(timer);
-    if (first) return apply(first);
+    if (first) return apply(first).finally(() => this.onTheirWay.delete(q.quote));
     // Still in flight: answer now, and apply the mint's answer (with its change) when it comes.
-    void answer.then(apply).catch(() => undefined);
+    void answer.then(apply).catch(() => undefined).finally(() => this.onTheirWay.delete(q.quote));
     return { ...base, state: 'pending', fee: 0, detail: 'payment in flight' };
   }
+
+  /** Payments sent from here whose answer is still waited for: the mint may not have them yet, and says 'unpaid' then. */
+  private onTheirWay = new Set<string>();
 
   /** The change of a payment that was made, asked for again: with its quote, or as outputs that the mint signed (NUT-09). */
   private async changeOf(m: PendingMelt): Promise<Proof[]> {
@@ -1946,7 +1950,7 @@ export class ViewerWallet {
     const outs = m.change.map((x) => OutputData.deserialize(x));
     let sigs = (await this.wallet.checkMeltQuoteBolt11(m.quote)).change ?? [];
     let to = outs;
-    if (!sigs.length) {
+    if (!sigs.length && this.wallet.getMintInfo().isSupported(9).supported) {
       const found = await this.wallet.mint.restore({ outputs: outs.map((o) => o.blindedMessage) });
       to = found.outputs.map((o) => outs.find((x) => x.blindedMessage.B_ === o.B_)!);
       sigs = found.signatures;
@@ -1956,14 +1960,21 @@ export class ViewerWallet {
     return this.wallet.createMeltChangeProofs(to, sigs);
   }
 
+  /** Those of these proofs that are still good; undefined while the mint does not say, or is at work on one. */
+  private async unspentOf(proofs: Proof[]): Promise<Proof[] | undefined> {
+    const states = await this.wallet.checkProofsStates(proofs).catch(() => []);
+    if (states.length !== proofs.length || states.some((x) => x.state === 'PENDING')) return undefined;
+    return proofs.filter((_, i) => states[i]!.state === 'UNSPENT');
+  }
+
   /** Ask the mint about Lightning payments still in flight: failed ones give their proofs back. Returns how many were resolved. */
   settlePending(): Promise<number> {
     return this.serial(async () => {
       let resolved = 0;
-      for (const m of [...this.pendingMelts]) {
+      for (const m of this.pendingMelts.filter((x) => !this.onTheirWay.has(x.quote))) {
         const q = await this.wallet.checkMeltQuoteBolt11(m.quote).catch(() => undefined);
         if (!q || q.state === MeltQuoteState.PENDING) continue;
-        const back = q.state === MeltQuoteState.UNPAID ? deserializeProofs(m.proofs) : await this.changeOf(m).catch(() => undefined);
+        const back = q.state === MeltQuoteState.UNPAID ? await this.unspentOf(deserializeProofs(m.proofs)) : await this.changeOf(m).catch(() => undefined);
         if (!back) continue; // (paid; its change is asked for again the next time)
         this.pendingMelts.splice(this.pendingMelts.indexOf(m), 1);
         this.proofs.push(...back);

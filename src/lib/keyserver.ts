@@ -484,11 +484,13 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     flushTimer?.unref();
     // Swaps whose answers were lost: the mint is asked again, so that the money does not wait for the next start.
     const askLost = atEach('asking for lost answers', (p) => p.recoverLost());
+    // (What is written down with an end goes at its end, also if this program is never started again. A database that is
+    // busy or full is tried again an hour later.)
+    const prune = work.job('dropping rows that are over', async () => db.prune());
     let pruned = Date.now();
     const lostTimer = setInterval(() => {
       askLost();
-      // (What is written down with an end goes at its end, also if this program is never started again.)
-      if (Date.now() - pruned > 3_600_000) (db.prune(), (pruned = Date.now()));
+      if (Date.now() - pruned > 3_600_000) ((pruned = Date.now()), prune());
     }, 15_000);
     lostTimer.unref();
     started.push(() => clearInterval(lostTimer));
@@ -1065,7 +1067,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     const server = createServer(work.serve(handle, CORS));
     httpServer = server;
     const stopTimers = () => {
-      for (const t of [flushTimer, movesTimer, releaseTimer, awayTimer]) if (t) clearInterval(t);
+      for (const t of [flushTimer, lostTimer, movesTimer, releaseTimer, awayTimer]) if (t) clearInterval(t);
     };
     // Another key server took the lease (this one was taken for gone): stop serving and writing, at once.
     halt = () => {

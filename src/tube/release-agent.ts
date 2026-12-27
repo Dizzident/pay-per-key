@@ -244,11 +244,12 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
     await Promise.all(tables.all.map((url) => flushOnce(url, last)));
   };
   const jobs = tables.all.map((url) => work.job(`redeeming fees at ${url}`, () => flushOnce(url)));
+  // (What is written down with an end goes at its end, also if this program is never started again.)
+  const prune = work.job('dropping rows that are over', async () => db.prune());
   let pruned = Date.now();
   const timer = setInterval(() => {
     [...jobs, again].forEach((f) => f());
-    // (What is written down with an end goes at its end, also if this program is never started again.)
-    if (Date.now() - pruned > 3_600_000) (db.prune(), (pruned = Date.now()));
+    if (Date.now() - pruned > 3_600_000) ((pruned = Date.now()), prune());
   }, o.flushMs ?? 65_000);
   timer.unref();
 

@@ -229,13 +229,18 @@ export class MintPurse {
       }).catch(async (e) => {
         for (let i = 0; ; i++) {
           const found = await this.dw.afterFailure(this.wallet, at, e);
-          // Outputs that the mint signed before (11003) for another payment: this is an older copy of the purse, put back.
-          // What is found is ours all the same; this payment is still to be taken, with outputs further on.
-          if (i < 200 && e instanceof MintOperationError && e.code === 11003 && (await this.unspent(token))) {
+          // Spent or signed before (11001, 11003), and not by a request of ours that was sent twice: what is found belongs to
+          // other payments. This is an older copy of the purse, put back. It is ours all the same, but does not pay for this.
+          if (e instanceof MintOperationError && (e.code === 11001 || e.code === 11003) && (!found.length || !this.dw.resentSince(at))) {
             if (found.length) {
               this.commit([...this.proofs, ...found]);
               this.hooks.log(`recovered ${sum(found)} ${this.unit} at ${this.url} that came in after this copy of the purse was made`);
             }
+            if (e.code === 11001) throw e;
+            const state = await this.stateOf(token);
+            if (state === 'spent') throw new MintOperationError(11001, 'Token already spent.');
+            // (Still to be taken, with outputs further on: now, or at the next try.)
+            if (state === 'unknown' || i >= 200) throw new NetworkError('the mint does not say what became of this payment');
             at = this.dw.counters();
             try {
               return await answered();
@@ -260,14 +265,15 @@ export class MintPurse {
     });
   }
 
-  /** Does the mint say of every proof of this payment that it is not spent? */
-  private async unspent(token: Parameters<Wallet['receive']>[0]): Promise<boolean> {
+  /** Where this payment is, says the mint: 'spent' if any of its proofs is. */
+  private async stateOf(token: Parameters<Wallet['receive']>[0]): Promise<'unspent' | 'spent' | 'unknown'> {
     try {
       const { proofs } = typeof token === 'string' ? this.wallet.decodeToken(token) : Array.isArray(token) ? { proofs: token } : token;
       const states = await this.wallet.checkProofsStates(proofs);
-      return states.length === proofs.length && states.every((x) => x.state === 'UNSPENT');
+      if (states.some((x) => x.state === 'SPENT')) return 'spent';
+      return states.length === proofs.length && states.every((x) => x.state === 'UNSPENT') ? 'unspent' : 'unknown';
     } catch {
-      return false;
+      return 'unknown';
     }
   }
 
@@ -590,7 +596,8 @@ export class MintPurse {
     if (q?.state === MeltQuoteState.PAID) {
       // Paid; our change outputs were deterministic, so the mint re-signs them (NUT-09).
       const have = new Set(this.proofs.map((p) => p.secret));
-      const change = await (r.change ? this.dw.recoverRange(this.wallet, have, r.change.keysetId, r.change.start, r.change.count) : this.dw.recover(this.wallet, have, r.counters)).catch(() => [] as Proof[]);
+      const change = await (r.change ? this.dw.recoverRange(this.wallet, have, r.change.keysetId, r.change.start, r.change.count) : this.dw.recover(this.wallet, have, r.counters)).catch(() => (this.wallet.getMintInfo().isSupported(9).supported ? undefined : ([] as Proof[])));
+      if (!change) return false; // (it does not say now: asked again later)
       r.state = 'minting';
       r.fee = sum(sent) - sum(change) - r.amount;
       this.commit([...this.proofs, ...change], () => moves.put(id, r));

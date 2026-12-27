@@ -128,7 +128,7 @@ async function mintWith(mints: string[], id: string, log: (m: string) => void): 
       fetch(`${noEndSlashes(url)}/v1/keysets`, { signal: AbortSignal.timeout(10_000) }).then(async (r) => (r.ok ? (await jsonAtMost<{ keysets: { id: string }[] }>(r)).keysets.some((k) => k.id === id) : undefined)).catch(() => undefined)));
     if (has.includes(true)) return mints[has.indexOf(true)];
     if (!has.includes(undefined)) return undefined;
-    if (i % 60 === 0) log(`waiting for ${mints.filter((_, k) => has[k] === undefined).join(', ')}: closes are held from before several mints were named, and one of these must say that they are its own`);
+    if (i % 60 === 0) log(`error: not started yet: waiting for an answer of ${mints.filter((_, k) => has[k] === undefined).join(', ')}, as closes are held from before several mints were named, and it must be known whose they are. If that mint is gone for good, so is what they would bring in: start with another folder, or without naming that mint`);
     await new Promise((r) => setTimeout(r, Math.min(30_000, 1000 * 1.5 ** Math.min(i, 9))));
   }
 }
@@ -246,8 +246,9 @@ export async function startWatchtower(o: WatchtowerOptions) {
     return p;
   };
   const again = everyOne(tables.all.map((url) => work.job(`looking for the mint ${url}, which was away`, () => retry(url))));
+  const prune = work.job('dropping closes that are over', async () => (watched.prune(), [...sizes.keys()].forEach(count)));
   const chores = () => {
-    if (Date.now() - pruned > 3_600_000) (watched.prune(), [...sizes.keys()].forEach(count), (pruned = Date.now()));
+    if (Date.now() - pruned > 3_600_000) ((pruned = Date.now()), prune());
     if (purses.size < tables.all.length) again();
   };
   const tick = async () => (chores(), void (await Promise.all(tables.all.map(lookOnce))));

@@ -273,7 +273,8 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
       perViewer.set(viewerKey, window);
       money.sponsoredByDay.set(day, (money.sponsoredByDay.get(day) ?? 0) + n);
       money.sponsoredSpent += n;
-      void writeWhole(spentFile, JSON.stringify({ day, spent: money.sponsoredByDay.get(day) })).catch((e: Error) => log(`error: ${spentFile}: ${e.message}`));
+      const now = new Date().toISOString().slice(0, 10); // (what comes back after midnight is yesterday's)
+      void writeWhole(spentFile, JSON.stringify({ day: now, spent: money.sponsoredByDay.get(now) ?? 0 })).catch((e: Error) => log(`error: ${spentFile}: ${e.message}`));
     };
     count(seg.price);
     const keyUrl = `${m.keyServer}/content/${m.contentId}/key/${seg.index}`;

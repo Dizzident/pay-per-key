@@ -544,6 +544,8 @@ export function deterministicWallet(db: StateDb) {
       }
       return found;
     },
+    /** Has a request been sent again by itself since `at` (`counters`)? */
+    resentSince: (at: Record<string, number>) => resends.n !== resentAt.get(at),
     /** Swaps whose outcome is not known yet. */
     unsure: () => lost.size() + failed.size,
     /** The next counter per keyset now (record it before an operation whose outputs may need restoring later). */
