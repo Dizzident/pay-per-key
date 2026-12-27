@@ -44,18 +44,11 @@ export interface PublisherOptions {
 const PAGE = 500;
 const AUTHORS = 200;
 
-/** Everything one relay holds for a filter, page by page. Throws if it does not answer in full. */
+/** All of it, or an error: a relay that did not answer in full must not look like videos taken down. */
 async function readAll(pool: RelayPool, filter: Filter): Promise<NostrEvent[]> {
-  const all = new Map<string, NostrEvent>();
-  for (let until: number | undefined; ; ) {
-    const { events, errors } = await pool.query([{ ...filter, limit: PAGE, ...(until !== undefined && { until }) }], 10_000);
-    for (const [url, why] of errors) throw new Error(`${url}: ${why}`);
-    const had = all.size;
-    for (const e of events) all.set(e.id, e);
-    if (!events.length || all.size === had) return [...all.values()];
-    // (Again from the oldest second itself: others of that second may have been cut off.)
-    until = Math.min(...events.map((e) => e.created_at));
-  }
+  const { events, errors } = await pool.queryAll(filter);
+  for (const [url, why] of errors) throw new Error(`${url}: ${why}`);
+  return events;
 }
 
 export async function startIndexPublisher(o: PublisherOptions) {

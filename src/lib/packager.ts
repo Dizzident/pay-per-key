@@ -10,6 +10,20 @@ import { computeContentId, hlsPlaylist, type Manifest, type Rendition, type Rend
 
 const run = promisify(execFile);
 
+/**
+ * Largest encrypted segment. The private way to a mirror carries 16 MiB at most in one answer, headers and padding
+ * included (OHTTP_MAX_MESSAGE): a viewer could fetch a larger one only by showing the mirror their address.
+ */
+export const MAX_SEGMENT = 15 << 20;
+/** ffmpeg arguments that keep segments of this length below MAX_SEGMENT: 4 s at 22 Mbit/s, far above what 1080p takes. */
+export const rateLimit = (seconds: number) => {
+  const kbps = Math.floor((MAX_SEGMENT * 8 * 0.9) / 1000 / (seconds + 1));
+  return ['-maxrate', `${kbps}k`, '-bufsize', `${kbps}k`];
+};
+export const checkSize = (bytes: number, index: number) => {
+  if (bytes > MAX_SEGMENT) throw new Error(`segment ${index} is ${(bytes / 1e6).toFixed(1)} MB, and viewers can fetch ${(MAX_SEGMENT / 1e6).toFixed(1)} MB at most: use shorter segments`);
+};
+
 export interface PackageOptions {
   /** Input media file. If omitted, a synthetic test pattern of `generateSeconds` is used. */
   input?: string;
@@ -60,7 +74,7 @@ async function segment(opts: PackageOptions, workDir: string, scale?: { height: 
     '-hide_banner', '-loglevel', 'error', '-y',
     ...inputArgs,
     '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
-    ...(scale ? ['-vf', `scale=-2:${scale.height}`, '-b:v', `${scale.videoKbps}k`, '-maxrate', `${scale.videoKbps * 1.5}k`, '-bufsize', `${scale.videoKbps * 2}k`] : []),
+    ...(scale ? ['-vf', `scale=-2:${scale.height}`, '-b:v', `${scale.videoKbps}k`, '-maxrate', `${scale.videoKbps * 1.5}k`, '-bufsize', `${scale.videoKbps * 2}k`] : rateLimit(S)),
     '-force_key_frames', `expr:gte(t,n_forced*${S})`,
     '-c:a', 'aac', '-b:a', scale ? '64k' : '96k',
     '-f', 'hls', '-hls_time', String(S), '-hls_playlist_type', 'vod',
@@ -110,6 +124,7 @@ export async function packageContent(opts: PackageOptions): Promise<PackageResul
       const key = newSegmentKey();
       const iv = newIv();
       const cipher = encryptSegment(plain, key, iv);
+      checkSize(cipher.length, i);
       keys.push(hex(key));
       ciphers.push(cipher);
       entries.push({

@@ -162,6 +162,15 @@ export class MintPurse {
     }
   }
 
+  /** Is this proof of one of this mint's keysets? */
+  knows(p: Pick<Proof, 'id'>): boolean {
+    try {
+      return this.wallet.getFeesForProofs([p as Proof]), true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Redeemed ecash held here. */
   get balance(): number {
     return sum(this.proofs);

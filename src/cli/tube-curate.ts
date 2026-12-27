@@ -43,7 +43,7 @@ if (a.claim) {
   const named = new Set(lists.flatMap((l) => l.videos));
   const keyServers = all.filter((v) => named.has(v.address)).map((v) => v.keyServer);
   const wallet = await ViewerWallet.open(network.mint, { store: await fileWallet(join(a.root!, 'curators', `${curator.slug}.wallet.json`)) });
-  const r = await claimCommission(curator, keyServers, wallet);
+  const r = await claimCommission(curator, keyServers, wallet, join(a.root!, 'curators', `${curator.slug}.payouts.json`));
   console.log(`${curator.name}: received ${r.received} sat from ${new Set(keyServers).size} key server(s); ${r.owedMsat} msat still owed (below 1 sat, or not yet visible: key servers show commission once per epoch); wallet ${wallet.balance} sat`);
   for (const e of r.errors) console.log(`  ${e}`);
 } else {

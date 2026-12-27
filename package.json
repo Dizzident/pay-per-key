@@ -35,6 +35,7 @@
     "tube:live": "node --import tsx src/cli/tube-live.ts",
     "tube:backup": "node --import tsx src/cli/tube-backup.ts",
     "tube:curate": "node --import tsx src/cli/tube-curate.ts",
+    "tube:pins": "node --import tsx src/cli/tube-pins.ts",
     "tube:rotate": "node --import tsx src/cli/tube-rotate.ts",
     "tube:auditor": "node --import tsx src/cli/tube-auditor.ts",
     "tube:checker": "node --import tsx src/cli/tube-checker.ts"

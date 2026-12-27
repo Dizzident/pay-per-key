@@ -319,7 +319,6 @@ export class OhttpClient {
   /** Consistency checks, by gateway and pinned keys. */
   private readonly checks = new Map<string, Check>();
   private readonly clients = new Map<string, OHTTPClient>();
-  private readonly failed = new Map<string, string>();
   /** Request sizes known for gateways whose keys may come without one (a Nostr gateway's: a constant). */
   private readonly sizes = new Map<string, number>();
   /** Nostr relays' NIP-11 documents, as this page last read them (see fetch). */
@@ -409,10 +408,9 @@ export class OhttpClient {
   /** What the network panel shows for a gateway. */
   state(gateway: string): GatewayState {
     const p = this.pinned(gateway);
-    const failed = this.failed.get(gateway);
     if (p.keys.length) {
       const c = this.checks.get(`${gateway} ${p.keys.map((k) => k.config).join(' ')}`);
-      return { key: 'pinned', from: p.from, check: this.opts.check === 'off' ? 'off' : failed ? 'failed' : (c?.done ?? 'pending'), reason: failed ?? c?.why };
+      return { key: 'pinned', from: p.from, check: this.opts.check === 'off' ? 'off' : (c?.done ?? 'pending'), reason: c?.why };
     }
     if (this.fetched.has(gateway)) return { key: 'relay', from: [], check: 'off', reason: 'unauthenticated: the key came from the relay' };
     return { key: 'none', from: p.from, check: 'off', reason: p.conflict ? 'signed records pin different keys' : 'no pinned key' };
@@ -473,6 +471,8 @@ export class OhttpClient {
   private consistent(gateway: string, pins: PinnedKey[], again = false) {
     const id = `${gateway} ${pins.map((k) => k.config).join(' ')}`;
     const prev = this.checks.get(id);
+    // (One that failed stays so for these pins. Those of another signed record are judged by themselves.)
+    if (prev?.done === 'failed') return prev;
     if (prev && !(again && prev.done === 'unknown') && Date.now() - prev.at < (prev.done === 'unknown' ? 5_000 : (this.opts.keysTtlMs ?? 3_600_000))) return prev;
     const entry: Check = { at: Date.now(), served: new Set(), result: Promise.resolve('unknown' as const) };
     entry.result = this.relayKeys(gateway).then(
@@ -487,7 +487,6 @@ export class OhttpClient {
         entry.why = why;
         entry.done = why ? 'failed' : 'ok';
         if (why) {
-          this.failed.set(gateway, why);
           this.opts.onEvent?.({ origin: originOf(gateway), route: 'direct', reason: `refused: ${why}` });
         }
         return entry.done;
@@ -504,8 +503,6 @@ export class OhttpClient {
    * 'first'); a gateway whose check failed is not used again.
    */
   async keysFor(gateway: string): Promise<{ clients: OHTTPClient[]; pinned: boolean } | { reason: string }> {
-    const failed = this.failed.get(gateway);
-    if (failed) return { reason: failed };
     const p = this.pinned(gateway);
     let keys = p.keys;
     const check = this.opts.check ?? 'first';
@@ -520,9 +517,9 @@ export class OhttpClient {
           c = this.consistent(gateway, keys, true);
           done = await c.result;
         }
-        if (done === 'failed') return { reason: this.failed.get(gateway)! };
-        if (done !== 'ok') return { reason: 'its key could not be checked against the one everyone gets' };
+        if (done === 'unknown') return { reason: 'its key could not be checked against the one everyone gets' };
       }
+      if (c.done === 'failed') return { reason: c.why! };
       if (c.done === 'ok') keys = [...keys.filter((k) => c.served.has(k.config)), ...keys.filter((k) => !c.served.has(k.config))];
     }
     const clients = keys.map((k) => this.clientOf(k.config, k.requestSize ?? this.sizes.get(gateway))).filter((c): c is OHTTPClient => !!c);

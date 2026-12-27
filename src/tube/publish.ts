@@ -179,7 +179,7 @@ export async function withFreshPins(kind: number, tags: string[][], own?: { root
  */
 export async function refreshOhttpPins(root: string, c: Creator, relays: RelayPool, log: Log = () => {}): Promise<number> {
   const me = pubkeyOf(c.nostrSk);
-  const res = await relays.query([{ kinds: [KIND.video, KIND.blossomServers, KIND.keyRelease], authors: [me] }]);
+  const res = await relays.queryAll({ kinds: [KIND.video, KIND.blossomServers, KIND.keyRelease], authors: [me] });
   const key = (tags: string[][]) => JSON.stringify(tags.filter((t) => t[0] === PIN_TAG).map((t) => t.slice(1, 3)).sort());
   let n = 0;
   for (const ev of newestVersions(res.events)) {
@@ -511,34 +511,61 @@ export async function rotateCreator(
   if (![...took.values()].some((r) => r.ok)) throw new Error('no relay took the move to the new key, so this creator still has the old one: run this again when a relay can be reached');
   reportPublish(log, `${c.name}: kind ${next.migration!.kind}`, await publishWorked(o.relays, next.migration!, next.nostrSk));
 
-  // Re-announce what the old key published before asOf, under the new key.
-  const res = await o.relays.query([{ kinds: [KIND.profile, KIND.blossomServers, KIND.video], authors: [oldPub], until: asOf - 1 }]);
+  // Announce again under the new key what this creator had: every video as this computer has it, then what only the relays
+  // know. Relays keep the newest version alone, which may be of after asOf (these programs sign again now and then, and so
+  // may a thief): so of such a one only what agrees with the files here counts (review 55, M11; review 12).
+  const said = await o.relays.queryAll({ kinds: [KIND.profile, KIND.blossomServers, KIND.video, KIND.deletion], authors: [oldPub] });
+  const newest = newestVersions(said.events.filter((e) => e.kind !== KIND.deletion));
+  const before = (e: { created_at: number }) => e.created_at < asOf;
   let reannounced = 0;
-  for (const ev of newestVersions(res.events)) {
-    // Whoever stole the old key can date an edit back to before it was retired: only what agrees with this creator's own
-    // files is signed again (review 55, M11).
-    if (ev.kind === KIND.profile) ev.content = JSON.stringify({ name: c.name, about: c.about });
-    if (ev.kind === KIND.video) {
-      const v = parseVideo(ev);
-      const own = v && (await readFile(join(creatorDir(root, c.slug), 'public', tagValue(ev, 'd') ?? '', 'manifest.json')).catch(() => undefined));
-      const why = !v ? 'it cannot be read' : v.keyServer !== keyServerUrl(c) ? `it names another key server, ${v.keyServer}` : !own ? "it is not in this creator's folder here" : createHash('sha256').update(own).digest('hex') !== v.manifestSha256 ? 'its manifest is not the one made here' : undefined;
-      if (why) {
-        log(`${c.name}: NOT announced again: ${tagValue(ev, 'title') ?? ev.id} (${why}). If it is yours, publish it again.`);
-        continue;
-      }
-      // What it says besides (title, tags, addresses) as it was announced from here; of an older video, at least the title it was made with.
-      const id = tagValue(ev, 'd')!;
-      const made = await readFile(join(creatorDir(root, c.slug), 'private', id, 'announced.json'), 'utf8').then((x) => JSON.parse(x) as { content: string; tags: string[][] }, () => undefined);
-      if (made && tagValue({ ...ev, tags: made.tags }, 'd') === id) Object.assign(ev, { content: made.content, tags: made.tags });
-      else {
-        const { title } = (JSON.parse(own!.toString('utf8')) as SignedManifest).manifest;
-        ev.tags = ev.tags.map((x) => (x[0] === 'title' ? ['title', title] : x));
-      }
-    }
-    if (ev.kind === KIND.blossomServers) log(`${c.name}: mirrors announced again: ${tagValues(ev, 'server').join(', ')} (check that they are yours)`);
+  const again = async (ev: { kind: number; content: string; tags: string[][] }) => {
     const tags = [...ev.tags.filter((t) => t[0] !== '='), ...onBehalfOf(identity, successor)];
     reportPublish(log, `${c.name}: re-announce kind ${ev.kind}`, await publishWorked(o.relays, sign({ kind: ev.kind, content: ev.content, tags }, next.nostrSk), next.nostrSk));
     reannounced++;
+  };
+  if (newest.some((e) => e.kind === KIND.profile)) await again({ kind: KIND.profile, content: JSON.stringify({ name: c.name, about: c.about }), tags: [] });
+
+  const folder = creatorDir(root, c.slug);
+  const onRelays = new Map(newest.filter((e) => e.kind === KIND.video).map((e) => [tagValue(e, 'd') ?? '', e]));
+  const ours = new Set<string>(); // (the servers that this computer's own records name)
+  const deleted = new Set(said.events.filter((e) => e.kind === KIND.deletion && before(e)).flatMap((e) => tagValues(e, 'a')).map((a) => a.split(':').slice(2).join(':')));
+  const here = (await readdir(join(folder, 'private')).catch(() => [] as string[])).filter((id) => /^[0-9a-f]{32}$/.test(id));
+  for (const id of [...new Set([...here, ...onRelays.keys()])]) {
+    const made = await readFile(join(folder, 'private', id, 'announced.json'), 'utf8').then((x) => JSON.parse(x) as { content: string; tags: string[][] }, () => undefined);
+    const relays = onRelays.get(id);
+    const ev = made && tagValue({ tags: made.tags } as NostrEvent, 'd') === id ? { kind: KIND.video, content: made.content, tags: made.tags } : relays && { kind: KIND.video, content: relays.content, tags: relays.tags };
+    if (!ev) continue; // (never announced from here)
+    const title = tagValue(ev as NostrEvent, 'title') ?? id;
+    if (deleted.has(id) && !relays) {
+      log(`${c.name}: not announced again: ${title} (deleted)`);
+      continue;
+    }
+    const v = parseVideo({ ...(relays ?? { id: '', pubkey: oldPub, created_at: asOf - 1, sig: '' }), ...ev } as NostrEvent);
+    const own = v && (await readFile(join(folder, 'public', id, 'manifest.json')).catch(() => undefined));
+    const why = !v ? 'it cannot be read' : v.keyServer !== keyServerUrl(c) ? `it names another key server, ${v.keyServer}` : !own ? "it is not in this creator's folder here" : createHash('sha256').update(own).digest('hex') !== v.manifestSha256 ? 'its manifest is not the one made here' : undefined;
+    if (why) {
+      log(`${c.name}: NOT announced again: ${title} (${why}). If it is yours, publish it again.`);
+      continue;
+    }
+    if (ev.tags === made?.tags) for (const u of v!.manifestUrls) ours.add(new URL(u).origin);
+    else {
+      // Of an older video, whose announcement was not kept: at least the title it was made with.
+      const { title: its } = (JSON.parse(own!.toString('utf8')) as SignedManifest).manifest;
+      ev.tags = ev.tags.map((x) => (x[0] === 'title' ? ['title', its] : x));
+      if (!before(relays!)) log(`${c.name}: ${its} is announced as it was signed on ${new Date(relays!.created_at * 1000).toISOString()}, after the old key stopped counting: check its description and price`);
+    }
+    await again(ev);
+  }
+  const list = newest.find((e) => e.kind === KIND.blossomServers);
+  if (list) {
+    // (One signed since then may be a thief's: of that, the mirrors that this creator's own videos name.)
+    const [all, trusted] = [tagValues(list, 'server'), (u: string) => before(list) || (URL.canParse(u) && ours.has(new URL(u).origin))];
+    const mirrors = all.filter(trusted);
+    if (mirrors.length < all.length) log(`${c.name}: mirrors NOT announced again: ${all.filter((u) => !trusted(u)).join(', ')} (in a list signed after the old key stopped counting, and in no video made here)`);
+    if (mirrors.length) {
+      log(`${c.name}: mirrors announced again: ${mirrors.join(', ')} (check that they are yours)`);
+      await again({ kind: list.kind, content: list.content, tags: list.tags.filter((t) => t[0] !== 'server' || mirrors.includes(t[1]!)) });
+    }
   }
   if (o.mints?.length) {
     const info = nutzapInfoEvent({ mints: o.mints, p2pkPubkey: secpPublicKey(next.lockSk), identity }, next.nostrSk);
@@ -552,7 +579,7 @@ export async function rotateCreator(
     const own = await readRecord<{ descriptor: BackupDescriptor; secret?: string }>(join(kept, f));
     if (own) backups.set(own.descriptor.manifestSha256, { d: own.descriptor, secret: own.secret });
   }
-  for (const ev of (await o.relays.query([{ kinds: [KIND.backup], authors: [oldPub], until: asOf - 1 }])).events) {
+  for (const ev of (await o.relays.queryAll({ kinds: [KIND.backup], authors: [oldPub], until: asOf - 1 })).events) {
     const b = openBackup(ev, was);
     if (b && !backups.has(b.d.manifestSha256)) backups.set(b.d.manifestSha256, b);
   }

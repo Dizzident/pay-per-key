@@ -229,16 +229,19 @@ async function grant(origin: string, id: string, amount: number, perDay?: number
   // what those before it took (withinAllowance), not only against what was taken before they all arrived. Given
   // back if the withdrawal fails.
   const giveBack = record(origin, amount, perDay);
+  let token: string | undefined;
   try {
-    const token = await wallet.withdraw(amount);
+    token = await wallet.withdraw(amount);
     const key = crypto.randomUUID();
     localStorage.setItem(GIVEN + key, JSON.stringify({ token, at: Date.now() }));
     waiting.set(`${origin} ${id}`, key);
-    unconfirmed.set(key, { back: giveBack, timer: setTimeout(() => void reclaim(key, token).finally(closeSoon), CONFIRM_MS) });
+    unconfirmed.set(key, { back: giveBack, timer: setTimeout(() => void reclaim(key, token!).finally(closeSoon), CONFIRM_MS) });
     reply(origin, { id, ok: true, token, amount });
     note = `Gave ${amount} ${unit} to ${origin}.`;
   } catch (e) {
     giveBack();
+    // (Withdrawn, and no room to note it: nobody else has it.)
+    if (token) await wallet.takeBack(token).catch(() => undefined);
     // (Not the wallet's own words: they say what it holds, which is not the site's to know.)
     const short = /insufficient balance/.test((e as Error).message);
     if (short) problem = (e as Error).message;

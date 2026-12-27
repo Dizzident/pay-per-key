@@ -11,6 +11,7 @@
  * by then. On stop (or the end of the input), the last segment, then the
  * signed end record.
  */
+import { rateLimit } from './packager.ts';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
@@ -127,7 +128,7 @@ export async function startLive(opts: LiveOptions): Promise<LiveStream> {
   const ffArgs = [
       '-hide_banner', '-loglevel', 'error', '-y',
       ...input,
-      '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p', ...rateLimit(S),
       '-force_key_frames', `expr:gte(t,n_forced*${S})`,
       '-c:a', 'aac', '-b:a', '96k',
       '-f', 'hls', '-hls_time', String(S), '-hls_list_size', '0', '-hls_playlist_type', 'event',

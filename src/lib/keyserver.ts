@@ -6,7 +6,6 @@ import { appendFile, mkdir, readFile, readdir, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { P2PKBuilder, PaymentRequest, Wallet, deserializeProofs, getDecodedToken, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
-import { verifyEvent, type Event as NostrEvent } from 'nostr-tools/pure';
 import { acceptLockedProofs, lockExpiry, secpPublicKey } from './locked.ts';
 import { jsonAtMost } from './read-limit.ts';
 import { readBytes, startChannelReceiver } from './channel-receiver.ts';
@@ -251,13 +250,13 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     };
     const mintUrls = [...new Set([opts.mintUrl, ...(opts.mints ?? [])].map(normalizeMint))];
     const purses: MintPurse[] = [];
-    /** Is there a mint at this address? (One that asks us to wait is; the page of whoever has the address now is not.) */
+    /** Is there a mint at this address, that does more than show its /v1/info? (One that asks us to wait is; the page of whoever has the address now is not.) */
     const answers = async (url: string) => {
       if (restMs(url)) return true;
       try {
-        const res = await fetch(`${url}/v1/info`, { signal: AbortSignal.timeout(10_000) });
+        const res = await fetch(`${url}/v1/keysets`, { signal: AbortSignal.timeout(10_000) });
         if (!res.ok) return void res.body?.cancel(), res.status === 429;
-        return typeof (await jsonAtMost<{ nuts?: unknown }>(res)).nuts === 'object';
+        return Array.isArray((await jsonAtMost<{ keysets?: unknown }>(res)).keysets);
       } catch {
         return false;
       }
@@ -483,16 +482,26 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     // ---- what release agents sold for us
     const collectedT = db.table<1>('release-collected');
     async function collectRelease() {
-      const at = firstPurse(); // (agents are paid at the first mint, and keep what they owe us while it is away)
-      if (!opts.releaseAgents || !opts.locked || !lockedPubkey || !at || !taken(at)) return;
+      if (!opts.releaseAgents || !opts.locked || !lockedPubkey) return;
       for (const url of opts.releaseAgents.urls()) {
         try {
           const r = await jsonAtMost<{ proofs: string[] }>(await fetch(`${url}/release/owed/${lockedPubkey}`, { headers: { Authorization: authHeader('GET', `${url}/release/owed/${lockedPubkey}`, opts.locked.privkey) }, signal: AbortSignal.timeout(30_000) }), 8 << 20);
           const proofs = deserializeProofs(r.proofs).filter((p) => !collectedT.has(p.secret));
           if (!proofs.length) continue;
-          const { amount, done, refused } = await at.redeemEach(proofs, [opts.locked.privkey, ...(opts.locked.retired ?? [])]);
+          // Each at the mint that made it, first or not (an agent keeps what it owes us while that one is away).
+          let amount = 0;
+          const [done, refused]: [Proof[], Proof[]] = [[], []];
+          for (const p of purses) {
+            const its = proofs.filter((x) => p.knows(x));
+            if (!its.length || restMs(p.url)) continue;
+            const r = await p.redeemEach(its, [opts.locked.privkey, ...(opts.locked.retired ?? [])]);
+            amount += r.amount;
+            done.push(...r.done);
+            refused.push(...r.refused);
+          }
           db.atomic(() => {
-            done.forEach((p) => collectedT.put(p.secret, 1, lockExpiry(p.secret) + 86_400));
+            // (For longer than an agent keeps them: OWED_AFTER there.)
+            done.forEach((p) => collectedT.put(p.secret, 1, lockExpiry(p.secret) + 90 * 86_400));
             // What the mint refuses by itself is asked for again tomorrow.
             refused.forEach((p) => collectedT.put(p.secret, 1, Math.floor(Date.now() / 1000) + 86_400));
           });

@@ -80,8 +80,11 @@ Tests:
   Tor).
 - **Shares are fixed at splitting.** Replacing an agent means splitting
   afresh. The old agents' shares still combine with one another.
-- **The creator must collect before the refund locktime** (an hour in the
-  player). An agent that goes down holding payments costs the creator those
+- **The creator should collect before the refund locktime** (an hour in the
+  player): after it the viewer could take the payment back too. The player
+  never does, as its purse goes with the page, so an agent keeps what it holds
+  for a creator until the mint says that it is spent (60 days at most). An
+  agent that goes down for good holding payments costs the creator those
   payments.
 - **Unused prepaid shares are lost to the viewer.** A purse (its proofs and
   refund key) lives only in the page. So shares prepaid and not used are

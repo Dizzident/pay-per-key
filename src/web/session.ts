@@ -214,7 +214,8 @@ export interface SessionOptions {
    * Paid seeders holding this video (cheapest first): tried when no free
    * source could serve a segment. Their bytes are checked like any mirror's.
    * In channel mode a seeder is paid through a payment channel, per segment;
-   * in `online` mode, with `seedTokens`, by a fresh ecash token per segment.
+   * in `online` mode, with `seedTokens`, by a fresh ecash token per segment
+   * (so is, with `seedTokens`, a seeder that has no channel for now).
    */
   seeders?: () => { url: string; price: number }[];
   /** What this device remembers of seeders: which to pay first, and which not at all. */
@@ -358,6 +359,8 @@ export class KeySession {
   private terms?: { price: number; channels: boolean };
   /** This viewing's channels (to the key server and to seeders): opened for it, settled at its end. */
   readonly scope: string;
+  /** Seeders that had no channel for this viewing (ChannelRefused). */
+  private readonly noChannelAt = new Set<string>();
   /** Why the key server's channel was refused (ChannelRefused): this viewing pays per key instead. */
   channelRefused?: string;
   /**
@@ -509,17 +512,18 @@ export class KeySession {
     // No free source: buy the bytes from a seeder. In channel mode by channel, which the viewer chose knowing what
     // a channel links; in "Per segment" mode only with a fresh token per segment (seedTokens), never a channel (review R4).
     const payer = this.opts.mode === 'channel' ? this.opts.seedPayer : undefined;
-    const byToken = this.opts.mode === 'online' && !!this.opts.seedTokens;
+    const byTokens = this.opts.mode === 'online' && !!this.opts.seedTokens;
     // Stay with a seeder that served us (in channel mode its channel is already open), else the given order. Nothing
     // once the viewing has ended: a segment asked for as the viewer leaves opens no channel and pays nothing (review R7).
-    const offered = (payer || byToken) && !this.stopped && !this.ending ? (this.opts.seeders?.() ?? []) : [];
+    const offered = (payer || byTokens) && !this.stopped && !this.ending ? (this.opts.seeders?.() ?? []) : [];
     const inOrder = this.opts.seederBook?.order(offered, this.opts.retained?.sellers.map((x) => x.url)) ?? offered;
     const ordered = [...inOrder.filter((x) => x.url === this.lastSeeder), ...inOrder.filter((x) => x.url !== this.lastSeeder)];
     let unpaid: string | undefined;
     for (const sd of ordered) {
       if (this.spent + sd.price > this.opts.budget) break;
       const url = `${sd.url}/${seg.cipherSha256}`;
-      if (byToken) {
+      // (A seeder with no channel for now is paid as in "Per segment" mode, if the viewer has allowed that: seedTokens.)
+      if (byTokens || (this.opts.seedTokens && this.noChannelAt.has(sd.url))) {
         let got: Awaited<ReturnType<KeySession['segmentByToken']>>;
         const t0 = performance.now();
         try {
@@ -557,6 +561,7 @@ export class KeySession {
       if (got instanceof ArrayBuffer) return got;
       if (got === 'busy') busy = true;
       if (got === 'tampered') tampered = true;
+      if (got === 'refused' && this.opts.seedTokens && this.noChannelAt.has(sd.url)) busy = true; // (asked again, with a token)
       if (got === 'skip') {
         unpaid = this.opts.seederBook?.refuses(sd.url) ?? unpaid;
         if (this.tookForNothing() >= MAX_BAD_SEEDERS) unpaid = `two seeders took money for nothing in this viewing: no more seeders are paid until the next`;
@@ -641,6 +646,7 @@ export class KeySession {
         return 'refused';
       }
       if ((e as Error).name === 'TimeoutError') this.backOff(sd.url, index);
+      if (e instanceof ChannelRefused) this.noChannelAt.add(sd.url);
       note(false, `could not pay: ${(e as Error).message}`);
       return 'refused';
     }

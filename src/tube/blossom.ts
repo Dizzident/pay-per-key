@@ -154,7 +154,8 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
 
       if (req.method === 'PUT' && path === '/upload') {
         const claimed = req.headers['x-sha-256'];
-        const early = checkAuth(req.headers.authorization, typeof claimed === 'string' ? claimed.toLowerCase() : undefined);
+        // (For which blob is asked once it is here: a hash in the header that is not the body's is a 409, whatever was signed.)
+        const early = checkAuth(req.headers.authorization, undefined);
         if (typeof early === 'string') {
           // (Its body is dropped as it comes, for a while, so that the refusal reaches a client still sending.)
           setTimeout(() => req.destroy(), 30_000).unref();

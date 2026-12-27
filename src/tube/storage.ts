@@ -268,18 +268,26 @@ export async function startStorage(o: StorageOptions) {
   const looked = new Map<string, number>();
   const lookEvery = Math.max(3_600_000, (o.periodSec * 1000) / 2);
   let looking = false;
-  /** A disk does not say when it loses something: every piece is read again now and then, one at a time, in the background. */
-  function lookAtOne() {
+  /**
+   * A disk does not say when it loses something: every piece is read again now and then, one at a time, in the background,
+   * for a second at each tick: as many as that is enough for, and one at least.
+   */
+  async function lookAgain() {
     if (looking) return;
-    for (const sha of looked.keys()) if (!contracts.has(sha)) looked.delete(sha);
-    const at = (c: Contract) => looked.get(c.sha256) ?? 0;
-    let next: Contract | undefined;
-    for (const c of contracts.values()) if (Date.now() - at(c) > lookEvery && (!next || at(c) < at(next))) next = c;
-    if (!next) return;
-    looked.set(next.sha256, Date.now());
     looking = true;
-    // (Gone altogether, or unreadable: whoever asks for it is told.)
-    void makeTree(next).catch(() => undefined).finally(() => (looking = false));
+    try {
+      for (const sha of looked.keys()) if (!contracts.has(sha)) looked.delete(sha);
+      const at = (c: Contract) => looked.get(c.sha256) ?? 0;
+      const until = performance.now() + 1000;
+      for (const c of [...contracts.values()].filter((c) => Date.now() - at(c) > lookEvery).sort((a, b) => at(a) - at(b))) {
+        looked.set(c.sha256, Date.now());
+        // (Gone altogether, or unreadable: whoever asks for it is told.)
+        if (contracts.has(c.sha256)) await makeTree(c).catch(() => undefined);
+        if (performance.now() > until) break;
+      }
+    } finally {
+      looking = false;
+    }
   }
 
   async function drop(c: Contract, why: string) {
@@ -656,7 +664,7 @@ export async function startStorage(o: StorageOptions) {
 
   /** Claim endowment payments that are due; delete pieces nobody paid for within a period plus the grace time. */
   async function tick() {
-    lookAtOne();
+    void lookAgain();
     await claimDue();
     await dropMoved();
     for (const c of [...contracts.values()]) {

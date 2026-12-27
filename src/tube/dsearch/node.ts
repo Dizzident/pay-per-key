@@ -48,7 +48,7 @@ import { startOhttpRelay } from '../../lib/ohttp-relay.ts';
 import { ChannelRefused, ChannelPayer } from '../../lib/channel-payer.ts';
 import { fileWallet } from '../../lib/file-store.ts';
 import { pinTags } from '../../lib/ohttp.ts';
-import { pubkeyOf, sign, type NostrEvent, type RelayPool, publishWorked } from '../nostr.ts';
+import { tagValue, pubkeyOf, sign, type NostrEvent, type RelayPool, publishWorked } from '../nostr.ts';
 import { startStorage } from '../storage.ts';
 import {
   IndexView, KIND_SEARCH_NODE, MAX_TERM, compareKeys, decodeHeader, decodePiece, manifestBytes, parseIndexEvent, pathOf, recordKey, sha256Hex, shardOf, splitRecords, treeLevels,
@@ -149,8 +149,9 @@ interface Served {
 const b64 = (b: Uint8Array) => Buffer.from(b).toString('base64');
 const sum = (ps: { amount: { toNumber(): number } }[]) => ps.reduce((t, p) => t + p.amount.toNumber(), 0);
 
-/** Most indexes a node serves at once. */
+/** Most indexes a node serves at once (by signer and name), and versions of each: a client may still hold the manifest of the one before. */
 const MAX_SERVED = 32;
+const VERSIONS = 3;
 /** The largest index taken in: the manifest of one of a million videos is 2.7 MB. */
 const MAX_MANIFEST = 16 << 20;
 
@@ -221,6 +222,12 @@ export async function startSearchNode(o: SearchNodeOptions) {
   const served = new Map<string, Served>();
   const servedFile = join(o.dir, 'served.json');
   for (const s of (await readRecord<Served[]>(servedFile)) ?? []) served.set(s.manifestSha, s);
+  const nameOf = (s: { event: NostrEvent }) => `${s.event.pubkey}:${tagValue(s.event, 'd') ?? ''}`;
+  /** The newest versions of this index, and of no other. (A version is made of the pieces of the one before: they stay while any names them.) */
+  const trim = (name: string) => {
+    const all = [...served.values()].filter((s) => nameOf(s) === name).sort((a, b) => b.event.created_at - a.event.created_at);
+    for (const s of all.slice(VERSIONS)) served.delete(s.manifestSha), views.delete(s.manifestSha);
+  };
   /** Which packs an index names. (Worked out once: it may name very many, and as many pieces may be stored here.) */
   const named = new WeakMap<Manifest, Set<string>>();
   const packsOf = (m: Manifest) => {
@@ -452,7 +459,8 @@ export async function startSearchNode(o: SearchNodeOptions) {
       if (!held(body.manifest).size) return send(409, 'store at least one of its packs here first');
       if (!served.has(c.manifestSha)) {
         for (const [sha, x] of served) if (!held(x.manifest).size) served.delete(sha), views.delete(sha); // their pieces are gone: nobody pays for them
-        if (served.size >= MAX_SERVED) return send(503, 'serving as many indexes as it can');
+        const names = new Set([...served.values()].map(nameOf));
+        if (!names.has(nameOf(body)) && names.size >= MAX_SERVED) return send(503, 'serving as many indexes as it can');
         try {
           new IndexView(body.manifest);
         } catch {
@@ -460,6 +468,8 @@ export async function startSearchNode(o: SearchNodeOptions) {
         }
       }
       served.set(c.manifestSha, { manifest: body.manifest, manifestSha: c.manifestSha, event: body.event });
+      trim(nameOf(body));
+      if (!served.has(c.manifestSha)) return send(409, 'newer versions of this index are served here');
       await writeWhole(servedFile, JSON.stringify([...served.values()]));
       await announce();
       return send(200, JSON.stringify({ x: c.manifestSha, packs: [...held(body.manifest)] }), json);

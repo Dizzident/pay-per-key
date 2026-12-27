@@ -127,6 +127,37 @@ describe('token-paid seeders (needs the test mint)', { skip: !up && `no mint at 
     assert.ok(cost <= 6 * n, `fees bounded: ${cost} sat for ${n} keys and ${n} segments`);
   });
 
+  it('in channel mode, a seeder that has no channel for now is paid with tokens if the viewer allows those, and with nothing if not', { timeout: 120_000 }, async (t) => {
+    const m = video.signed.manifest;
+    // The seeder, but for the longest channel it takes: none (what a full one says).
+    const front = createServer((req, res) => {
+      void (async () => {
+        const r = await fetch(seeder.url + req.url, { headers: Object.fromEntries(Object.entries(req.headers).filter(([k]) => k.startsWith('x-'))) as Record<string, string> });
+        const body = req.url!.startsWith('/channel/info') ? Buffer.from(JSON.stringify({ ...((await r.json()) as object), max_lifetime: 0, long_lifetimes: undefined })) : Buffer.from(await r.arrayBuffer());
+        res.writeHead(r.status, Object.fromEntries([...r.headers].filter(([k]) => k.startsWith('x-')))).end(body);
+      })().catch(() => res.destroy());
+    });
+    await new Promise<void>((done) => front.listen(0, '127.0.0.1', done));
+    t.after(() => front.close());
+    const url = `http://127.0.0.1:${(front.address() as { port: number }).port}`;
+    for (const seedTokens of [true, false]) {
+      const wallet = await ViewerWallet.open(MINT);
+      await wallet.topUp(300);
+      const payer = await ChannelPayer.load(wallet);
+      const events: SessionEvent[] = [];
+      const s = new KeySession(m, manifestUrl, wallet, {
+        budget: 100, mode: 'channel', channels: payer, seedPayer: payer, seedTokens, patienceMs: 3000, onEvent: (e) => events.push(e),
+        sources: (i) => [`http://127.0.0.1:1/${m.segments[i]!.cipherSha256}`],
+        seeders: () => [{ url, price: 1 }],
+      });
+      if (seedTokens) for (let i = 0; i < m.segments.length; i++) await s.buyKey(i);
+      else await assert.rejects(s.buyKey(0));
+      const paid = events.filter((e) => e.type === 'mirror' && e.ok && e.paid);
+      assert.equal(paid.length, seedTokens ? m.segments.length : 0);
+      assert.ok(paid.every((e) => e.type === 'mirror' && e.how === 'token'));
+    }
+  });
+
   it('what a segment bought from a seeder with a token costs the viewer, against one from a free mirror (mint fees: 1 sat per redemption on this mint)', { timeout: 120_000 }, async () => {
     const m = video.signed.manifest;
     const n = m.segments.length;

@@ -246,7 +246,8 @@ for (const [i, name] of ['Finder North', 'Finder South'].entries()) {
 // The sites. The app is the same static files for each, branded by its policy.
 const { tube, vault } = await buildWeb();
 // The viewer's wallet on its own origin (V5): sites ask it for money; it never runs their code.
-await writeFile(join(vault, 'config.json'), JSON.stringify({ mint, ...(ohttp ? { ohttp } : {}) }));
+const writeVaultConfig = () => writeFile(join(vault, 'config.json'), JSON.stringify({ mint, ...(ohttp ? { ohttp } : {}) }));
+await writeVaultConfig();
 const vaultServer = createServer(async (req, res) => {
   const path = URL.canParse(req.url ?? '/', 'http://x') ? new URL(req.url ?? '/', 'http://x').pathname.replace(/^\/$/, '/index.html') : '';
   const types: Record<string, string> = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.map': 'application/json' };
@@ -369,13 +370,22 @@ if (!(await readFile(marker).then(() => true, () => false))) {
 // (GAPS V1): records made before keys were pinned, or since a key server,
 // mirror or release agent rotated its key, are re-signed. Viewers encrypt to
 // these keys only, so the relay cannot swap in its own.
-if (ohttp) {
+async function refreshPins() {
   const pool = new RelayPool(allRelays.map((r) => r.url));
   for (const c of await listCreators(root)) {
     const n = await refreshOhttpPins(root, c, pool).catch((e: Error) => (console.error(`could not refresh ${c.name}'s OHTTP pins: ${e.message}`), 0));
     if (n) say(`${c.name}: re-signed ${n} record(s) with the current OHTTP gateway keys of its servers`);
   }
   pool.close();
+}
+if (ohttp) {
+  await refreshPins();
+  // Gateways change their keys by themselves, and a pin is good for 90 days: once a day here, and the wallet page's every ten minutes.
+  setInterval(() => void refreshPins().catch((e: Error) => console.error(`OHTTP pins: ${e.message}`)), 86_400_000).unref();
+  setInterval(() => {
+    const { gateways, keys } = ohttp!;
+    void Promise.all(Object.values(gateways).map(async (g) => (keys[g] = await fetchGatewayPins(g).catch(() => keys[g]!)))).then(writeVaultConfig).catch(() => undefined);
+  }, 600_000).unref();
 }
 
 // Commons publishes an index of everything it carries, and looks for changes twice a minute here, at demo speed.

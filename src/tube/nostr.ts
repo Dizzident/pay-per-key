@@ -311,6 +311,35 @@ export class RelayPool {
   }
 
   /**
+   * Everything that matches, page by page: a relay gives a few hundred events in one answer (500, most of them). Each
+   * relay is read by itself, as the pages of each end elsewhere.
+   */
+  async queryAll(filter: Filter, timeoutMs = 10_000): Promise<QueryResult> {
+    const byId = new Map<string, NostrEvent>();
+    const seenOn = new Map<string, string[]>();
+    const errors = new Map<string, string>();
+    await Promise.all(this.urls.map(async (url) => {
+      const one = this.urls.length === 1 ? this : new RelayPool([url]);
+      const got = new Set<string>();
+      for (let until = filter.until; ; ) {
+        const r = await one.query([{ ...filter, limit: 500, ...(until !== undefined && { until }) }], timeoutMs);
+        for (const [u, why] of r.errors) errors.set(u, why);
+        const had = got.size;
+        for (const e of r.events) {
+          if (!got.has(e.id)) seenOn.set(e.id, [...(seenOn.get(e.id) ?? []), url]);
+          got.add(e.id);
+          byId.set(e.id, e);
+        }
+        if (r.errors.size || !r.events.length || got.size === had) break;
+        // (Again from the oldest second itself: others of that second may have been cut off.)
+        until = Math.min(...r.events.map((e) => e.created_at));
+      }
+      if (one !== this) one.close();
+    }));
+    return { events: [...byId.values()], seenOn, errors } as QueryResult;
+  }
+
+  /**
    * Ask every relay, wait for each one's end-of-stored-events (or a timeout), merge and verify.
    * (QueryOptions: `pages`, through OHTTP only; `onAuthors`, a lookup that follows.)
    */

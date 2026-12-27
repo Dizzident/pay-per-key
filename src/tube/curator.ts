@@ -8,16 +8,17 @@
  * it a running total, updated once per epoch (an hour by default), not which
  * video or when (keyserver.ts, referralEpochSec).
  */
-import { jsonAtMost } from '../lib/read-limit.ts';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex } from '../lib/iso.ts';
 import { keyFile } from '../lib/key-file.ts';
-import { newSecpKey, secpPublicKey } from '../lib/locked.ts';
+import { newSecpKey } from '../lib/locked.ts';
 import type { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { curationTemplate, type ListSpec } from './curation.ts';
 import { KIND, POW, pubkeyOf, sign, signWithPow, type NostrEvent, type RelayPool, publishWorked } from './nostr.ts';
+import { noEndSlashes } from '../lib/end-slashes.ts';
+import { Payouts } from './payouts.ts';
 
 export interface Curator {
   name: string;
@@ -52,20 +53,20 @@ export async function publishList(c: Curator, spec: ListSpec & { about?: string 
  * Ask each key server for the commission owed to this curator and receive it
  * (locked to the curator's payout key, so only it can spend it). Returns what
  * was received and what is still owed (below a whole unit, or not yet visible).
+ * `file`: where a payout is kept that the mint could not take in yet; the next
+ * call takes it.
  */
-export async function claimCommission(c: Curator, keyServers: string[], wallet: ViewerWallet): Promise<{ received: number; owedMsat: number; errors: string[] }> {
-  let received = 0;
+export async function claimCommission(c: Curator, keyServers: string[], wallet: ViewerWallet, file?: string): Promise<{ received: number; owedMsat: number; errors: string[] }> {
   let owedMsat = 0;
   const errors: string[] = [];
-  for (const ks of new Set(keyServers)) {
+  const payouts = await Payouts.open({ wallet, nostrSk: c.nostrSk, payoutSk: c.payoutSk, file });
+  let received = await payouts.take();
+  for (const ks of new Set(keyServers.map(noEndSlashes))) {
     try {
-      const url = `${ks.replace(/\/$/, '')}/referrals/claim`;
-      const auth = sign({ kind: 27235, content: '', tags: [['u', url], ['method', 'POST'], ['payout', secpPublicKey(c.payoutSk)], ['mint', wallet.mintUrl]] }, c.nostrSk);
-      const res = await fetch(url, { method: 'POST', headers: { Authorization: `Nostr ${Buffer.from(JSON.stringify(auth)).toString('base64')}` } });
-      const r = await jsonAtMost<{ paid?: number; token?: string; owedMsat?: number; error?: string }>(res);
-      if (r.error) throw new Error(r.error);
+      const r = await payouts.claim(ks);
+      received += r.received;
       owedMsat += r.owedMsat ?? 0;
-      if (r.token) received += await wallet.receive(r.token, c.payoutSk);
+      if (r.error) errors.push(`${ks}: ${r.error}`);
     } catch (e) {
       errors.push(`${ks}: ${(e as Error).message}`);
     }

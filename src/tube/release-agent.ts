@@ -9,7 +9,7 @@
  *   GET  /release/info                                  its key, fee, mint
  *   PUT  /release/<author>/<contentId>                  a creator hands over shares: { terms (signed Nostr event), shares }, signed over the body (entrustShares)
  *   GET  /release/<author>/<contentId>/share/<i>        402 with the price; with X-Cashu: the share (hex)
- *   GET  /release/owed/<creatorPubkey>                  the creator's co-signed proofs, until they are spent or expire
+ *   GET  /release/owed/<creatorPubkey>                  the creator's co-signed proofs, until they are spent
  */
 import { inSwaps, onlyEcash, tokenProofs, onceMintAnswers } from '../lib/keysets.ts';
 import { SPACED_MS, restMs, swapInHalves } from '../lib/mint-manners.ts';
@@ -59,6 +59,11 @@ const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers
 /** One fee of 1 (sat) keeps this much, for a year from the last fee: for good, some 16,000 sat would fill an agent for ever. */
 const KEEP_BYTES = 64 << 10;
 const KEEP_MS = 365 * 86_400_000;
+/**
+ * What is held for a creator stays until the mint says that it is spent: after its locktime the viewer could take it back,
+ * but the creator still can take it too, and may have been away. This long at most (seconds).
+ */
+const OWED_AFTER = 60 * 86_400;
 /** A video counts as this much at least (its row, and its place in memory). */
 const placeSize = (bytes: number) => Math.max(bytes, 16 << 10);
 interface Place {
@@ -122,7 +127,7 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
   };
   const seenT = db.table<1>('seen');
   const seen = { has: (s: string) => seenT.has(s), add: (s: string) => seenT.put(s, 1, lockExpiry(s) + 86_400) };
-  /** Co-signed creator parts, by secret; kept until spent or past their locktime (then only the viewer can use them). */
+  /** Co-signed creator parts, by secret; kept until spent (OWED_AFTER). */
   const owed = db.table<{ creator: string; proof: string; /** The address the creator knows this agent by. */ origin?: string }>('owed');
   const feeQueue = db.table<string>('fee-queue');
   const purseT = db.table<string>('purse');
@@ -184,7 +189,8 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
     return r;
   }
 
-  /** Redeem queued fees in one swap; forget owed proofs the creator has collected (spent) or that expired. */
+  /** Redeem queued fees in one swap; forget owed proofs that are spent (the creator has collected them, or the viewer took them back). */
+  let nextOld = 0;
   const flush = (last = false) =>
     serial(async () => {
       if (restMs(o.mintUrl)) return;
@@ -203,12 +209,15 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
         stuck = odd && !amount ? stuck + 1 : 0;
         nextRound = stuck > 3 ? Date.now() + SPACED_MS : 0;
       }
-      const rows = owed.all();
+      // (What is past its locktime may lie there for long: asked about once an hour.)
+      const now = Math.floor(Date.now() / 1000);
+      const old = Date.now() >= nextOld;
+      if (old) nextOld = Date.now() + 3_600_000;
+      const rows = owed.all().filter(([secret]) => old || lockExpiry(secret) >= now);
       if (rows.length) {
         const proofs = deserializeProofs(rows.map(([, v]) => v.proof));
         const states = await wallet.checkProofsStates(proofs).catch(() => []);
-        const now = Math.floor(Date.now() / 1000);
-        db.atomic(() => proofs.forEach((p, i) => (states[i]?.state === 'SPENT' || lockExpiry(p.secret) < now) && owed.delete(p.secret)));
+        db.atomic(() => proofs.forEach((p, i) => (states[i]?.state === 'SPENT' || lockExpiry(p.secret) + OWED_AFTER < now) && owed.delete(p.secret)));
       }
       stats.owedNow = owed.size();
     });
@@ -318,7 +327,7 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
       place.last = Date.now();
     }
     db.atomic(() => {
-      serializeProofs(cosigned).forEach((v, i) => owed.put(cosigned[i]!.secret, { creator: h.terms.creatorPubkey, proof: v, origin: originOf(h.terms.agents[h.index]!.url) }, lockExpiry(cosigned[i]!.secret) + 86_400));
+      serializeProofs(cosigned).forEach((v, i) => owed.put(cosigned[i]!.secret, { creator: h.terms.creatorPubkey, proof: v, origin: originOf(h.terms.agents[h.index]!.url) }, lockExpiry(cosigned[i]!.secret) + OWED_AFTER));
       serializeProofs(check.fee).forEach((v, i) => feeQueue.put(check.fee[i]!.secret, v));
       if (place) placeT.put(id, place);
     });
