@@ -112,6 +112,16 @@ describe('a creator who moved to a new key can restore a backup', { skip: noMint
     assert.equal(after.good, after.all);
   });
 
+  it('from this computer’s own record, when the relays have lost everything', async (t) => {
+    const s = await scene(t);
+    const empty = await startRelay({ name: 'empty' });
+    t.after(() => empty.close());
+    await writeFile(join(s.root, 'network.json'), JSON.stringify({ mint: MINT, relays: [{ url: empty.url }] }));
+    const after = await s.restore();
+    t.diagnostic(`${after.good} of ${after.all} files (${after.why || 'all well'})`);
+    assert.equal(after.good, after.all);
+  });
+
   it('or give everyone its piece keys (--release)', async (t) => {
     const s = await scene(t);
     await s.move();

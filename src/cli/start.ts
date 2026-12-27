@@ -8,6 +8,7 @@
  * `--join` is the address of any site: it says which mint, relays and mirrors its network uses. What is given once is kept
  * in the folder (`--dir`), so the next start needs no options. Everything listens on this machine only.
  */
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, readdir, stat } from 'node:fs/promises';
 import { basename, extname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -206,7 +207,7 @@ if (role === 'creator') {
         const at = about.price ?? price;
         if (!Number.isInteger(at) || at < 1) throw new Error('its price must be a whole number of sat, 1 at least');
         tell(`\npublishing "${title}" (this takes a while for a long video)…`);
-        const of = JSON.stringify([s.size, s.mtimeMs, title, at]);
+        const of = JSON.stringify([s.size, s.mtimeMs, title, at, net.mints]);
         const packaged = half[f]?.of === of && (await packagedVideo(dir, creator, half[f]!.id)) ? half[f]!.id : undefined;
         const r = await publishVideo(creator, {
           packaged, onPackaged: (id) => ((half[f] = { id, of }), writeWhole(halfFile, JSON.stringify(half, null, 2))),
@@ -242,9 +243,7 @@ ${name} is up, and holds ${earned} sat.
   A video's title, price and tags: a file beside it (film.mp4: film.json), such as {"title": "My film", "price": 2, "tags": ["music"]}
   ${created ? 'NEW KEYS. ' : ''}Keep a copy of ${dir}, made while this is not running, and a new one now and then:
     who you are, the money you earned and the keys of your videos are there and nowhere else.
-  Keep this file apart from it: ${words}
-    (with it and creator.json you can move to new keys if somebody steals the first: npm run tube:rotate)
-  Keep this running: viewers buy keys from it.
+${existsSync(words) ? `  First write down the twelve words in this file and delete it, so that they are in no copy: ${words}\n    (with them you can move to new keys if somebody steals the first: docs/guide/creator.md)\n` : ''}  Keep this running: viewers buy keys from it.
 Ctrl+C ends it. The next start needs only: npm run start:creator${given.dir ? ` -- --dir ${given.dir}` : ''}`);
 }
 

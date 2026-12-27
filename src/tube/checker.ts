@@ -16,9 +16,10 @@
  */
 import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readRecord } from '../lib/file-store.ts';
+import { writeWhole } from '../lib/write-whole.ts';
 import { attachOhttpGateway } from '../lib/ohttp-gateway.ts';
 import { challengeHost, type HostCheck } from './backup.ts';
 
@@ -90,8 +91,7 @@ export async function startChecker(o: CheckerOptions) {
   let writing = Promise.resolve();
   const save = () =>
     (writing = writing.catch(() => undefined).then(async () => {
-      await writeFile(`${file}.new`, JSON.stringify([...jobs.values()]), { mode: 0o600 });
-      await rename(`${file}.new`, file);
+      await writeWhole(file, JSON.stringify([...jobs.values()])); // (on the disk, whole: pay is in it)
     }));
 
   async function look(j: Held, i: number) {

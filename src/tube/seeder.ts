@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { pendingAtMint, refusedByMint, tokenProofs, onceMintAnswers } from '../lib/keysets.ts';
 import { Resting, restMs } from '../lib/mint-manners.ts';
 import { httpAuth } from '../lib/http-auth.ts';
-import { mayAsk, plainAddress, saysPrivate } from './address.ts';
+import { fetchAllowed, mayAsk, plainAddress, saysPrivate } from './address.ts';
 import { NO_CAPACITY, startCapacity, type NotTaken } from './capacity.ts';
 import { createServer, type Server } from 'node:http';
 import { mkdir, readFile, rm, writeFile, appendFile } from 'node:fs/promises';
@@ -561,7 +561,7 @@ export async function startSeeder(o: SeederOptions) {
         const whole = setTimeout(() => stop.abort(), ctx.ordered ? Math.min(left, FILE_MS * 2 ** Math.min(3, failed.get(s) ?? 0)) : left);
         const head = ctx.ordered ? setTimeout(() => stop.abort(), Math.min(HEAD_MS, Math.max(500, left / 3))) : undefined;
         try {
-          const res = await fetch(`${s.replace(/\/$/, '')}/${sha}${ext}`, { headers: { 'X-PPK-Replicate': '1' }, ...(ctx.ordered && { redirect: 'error' as const }), signal: AbortSignal.any([stop.signal, following.signal]) });
+          const res = await fetchAllowed(`${s.replace(/\/$/, '')}/${sha}${ext}`, { headers: { 'X-PPK-Replicate': '1' }, signal: AbortSignal.any([stop.signal, following.signal]) }, async (u) => !ctx.ordered && plainAddress(new URL(u).origin) && (await mayAsk(u, local())));
           clearTimeout(head);
           const bytes = res.ok ? await readAtMost(res, ext ? MAX_MANIFEST : MAX_SEGMENT) : undefined;
           if (bytes && sha256(bytes) === sha) {
@@ -583,7 +583,7 @@ export async function startSeeder(o: SeederOptions) {
       if (ctx.ordered && ext && round >= 1) break;
       // The free sources are busy: buy it from a seeder that already has it.
       for (const up of ext || ctx.budget.left <= 0 ? [] : await upstreamOffers(ctx.manifestSha)) {
-        if (up.price > ctx.budget.left || up.price > vw.balance + payer.lockedRemaining) continue;
+        if (up.price > ctx.budget.left || up.price > vw.balance + payer.lockedRemaining || !(await mayAsk(up.url, local()))) continue;
         try {
           const { res } = await payer.buy(up.url, `${up.url}/${sha}`, up.price, { capacity: up.price * ctx.segments, lifetime: 3600 });
           if (!res.ok) continue;

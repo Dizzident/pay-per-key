@@ -38,6 +38,8 @@ export interface ServerInfo {
 
 export interface SiteOptions {
   dir: string;
+  /** How often what is known of sponsored viewings (address and video, for an hour's limit) is looked through for what is over. Default a minute. */
+  forgetEveryMs?: number;
   /** URL of the viewer wallet on its own origin (V5), offered to the app. */
   vault?: string;
   /**
@@ -237,7 +239,17 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
   }
 
   // ---- sponsorship: the site buys the key and hands it to the viewer
+  const HOUR = 3_600_000;
   const perViewer = new Map<string, { spent: number; since: number }>();
+  /** Who watched what is forgotten once it is not needed. */
+  const forget = setInterval(() => {
+    for (const [k, v] of perViewer) if (Date.now() - v.since >= HOUR) perViewer.delete(k);
+  }, o.forgetEveryMs ?? 60_000);
+  forget.unref();
+  /** What sponsoring took today, over a restart. */
+  const spentFile = join(o.dir, 'sponsored-today.json');
+  const spentBefore = await readRecord<{ day: string; spent: number }>(spentFile);
+  if (spentBefore) money.sponsoredByDay.set(spentBefore.day, spentBefore.spent);
   async function sponsor(body: { address?: string; index?: number }, ip: string) {
     const p = await policyNow();
     const v = body.address ? carriedVideo(body.address) : undefined;
@@ -251,7 +263,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     if (today + seg.price > p.sponsor!.dailyBudget) return { status: 402, body: { error: `${p.name}'s sponsorship budget for today is used up` } };
     const viewerKey = `${ip}|${v.address}`;
     const pv = perViewer.get(viewerKey);
-    const window = pv && Date.now() - pv.since < 3_600_000 ? pv : { spent: 0, since: Date.now() };
+    const window = pv && Date.now() - pv.since < HOUR ? pv : { spent: 0, since: Date.now() };
     if (window.spent + seg.price > p.sponsor!.maxPerView) return { status: 402, body: { error: `${p.name} pays at most ${p.sponsor!.maxPerView} sat per viewing` } };
 
     // Counted before it is paid: the key server is the creator's, who may take the money and answer anything, or nothing.
@@ -261,6 +273,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
       perViewer.set(viewerKey, window);
       money.sponsoredByDay.set(day, (money.sponsoredByDay.get(day) ?? 0) + n);
       money.sponsoredSpent += n;
+      void writeWhole(spentFile, JSON.stringify({ day, spent: money.sponsoredByDay.get(day) })).catch((e: Error) => log(`error: ${spentFile}: ${e.message}`));
     };
     count(seg.price);
     const keyUrl = `${m.keyServer}/content/${m.contentId}/key/${seg.index}`;
@@ -410,6 +423,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     close: async () => {
       clearInterval(claimTimer);
       clearInterval(channelTimer);
+      clearInterval(forget);
       clearInterval(keysTimer);
       await relay?.close();
       await new Promise<void>((r) => server.close(() => r()));

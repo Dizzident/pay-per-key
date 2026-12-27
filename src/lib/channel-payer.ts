@@ -713,28 +713,45 @@ export class ChannelPayer {
         throw e;
       }
     }
-    const res = await this.ksFetch(`${keyServer}/channel/open`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(sender.openMessage()),
-    });
+    await this.tell(s, sender);
+    return s;
+  }
+
+  /**
+   * Tell the receiver of a channel that is paid for. It takes the same message twice (the answer may have been lost), so a
+   * broken line, or a receiver just stopping, is tried again at once; if that fails too, the channel stays ours to use, and
+   * `buy` tells the receiver again when it says that it does not know it.
+   */
+  private async tell(s: Stored, sender: SpilmanSender): Promise<void> {
+    const send = () => this.ksFetch(`${s.keyServer}/channel/open`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(sender.openMessage()) });
+    const later = () => new Promise((r) => setTimeout(r, 500));
+    let res = await send().catch(() => later().then(send));
     if (!res.ok) {
+      const read = async (r: Response) => {
+        const why = await said(r);
+        try {
+          return { why, no: ((JSON.parse(why) as object | null) ?? {}) as { full?: unknown; cancel?: unknown; error?: unknown } };
+        } catch {
+          return { why, no: undefined }; // (not from a key server, or an older one)
+        }
+      };
+      let { why, no } = await read(res);
+      // (Not a word of the receiver's about this channel: it is stopping, or something in front of it answers.)
+      if (res.status >= 500 && !no) {
+        await later();
+        res = await send();
+        if (res.ok) return;
+        ({ why, no } = await read(res));
+        if (res.status >= 500 && !no) throw new Error(`the key server does not answer now (${res.status}): the channel is kept for the next try`);
+      }
       // Not usable: settle() takes it back with the receiver's signature, if it gave one, or refunds it after expiry.
       s.state = 'closed-remote';
-      const why = await said(res);
-      let no: { full?: unknown; cancel?: unknown } = {};
-      try {
-        no = JSON.parse(why) as typeof no;
-      } catch {
-        // (not from a key server, or an older one)
-      }
       if (typeof no?.cancel === 'string') s.cancel = no.cancel;
       await this.save();
       // (It filled up while this channel was being funded.)
       if (no?.full === true) throw new ChannelRefused(`the key server has no channel for now: paying per key${s.cancel ? '' : ' (what is locked in this one comes back after its end)'}`);
       throw new Error(`key server refused the channel: ${why} (the funding is refundable after expiry)`);
     }
-    return s;
   }
 
   private async payNow(keyServer: string, price: number, want: ChannelWant, path?: string) {
@@ -818,6 +835,7 @@ export class ChannelPayer {
     /** A channel the receiver closed under us: its change is collected before this purchase returns (review R6). */
     let closedUnder: string | undefined;
     const path = new URL(keyUrl).pathname;
+    let told = false;
     for (let attempt = 0; ; attempt++) {
       const p = await this.pay(keyServer, price, want, path);
       opened ??= p.opened;
@@ -837,6 +855,13 @@ export class ChannelPayer {
           // That last payment bought nothing: take it back, and stop using the channel.
           await p.undo();
           const s = this.channels.find((c) => c.channel_id === p.channelId && c.state === 'open');
+          // Its opening never arrived (or the receiver has lost its records): it is paid for, so it is told again.
+          if (s && !told && /unknown channel/.test(why)) {
+            told = true;
+            await this.serial(() => this.tell(s, this.sender(s)));
+            attempt--;
+            continue;
+          }
           if (s) {
             s.state = 'closed-remote';
             closedUnder = s.channel_id;

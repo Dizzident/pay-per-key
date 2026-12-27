@@ -453,27 +453,43 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       if (opts.overflow === 'move' && opts.maxPerMint !== undefined && purses.some((p) => p.held >= opts.maxPerMint!)) work.job('moving the excess between mints', rebalance)();
     };
 
-    let afterRest: ReturnType<typeof setTimeout> | undefined;
-    started.push(() => clearTimeout(afterRest));
+    /** A timer's work at each mint by itself: one that is slow or hangs holds up only its own. */
+    const atEach = (what: string, fn: (p: MintPurse) => Promise<unknown>) => {
+      const jobs = new Map<MintPurse, () => void>();
+      return () => {
+        for (const p of purses) {
+          if (!jobs.has(p)) jobs.set(p, work.job(`${what} at ${p.url}`, () => fn(p)));
+          jobs.get(p)!();
+        }
+      };
+    };
+    const afterRest = new Map<MintPurse, ReturnType<typeof setTimeout>>();
+    started.push(() => afterRest.forEach((t) => clearTimeout(t)));
     /** Redeem queued locked proofs, one swap per mint. Must run well before their refund locktimes. */
-    async function flush(last = false) {
+    async function flushAt(p: MintPurse, last = false): Promise<void> {
       if (!opts.locked) return;
-      for (const p of purses) await p.flushLocked([opts.locked.privkey, ...(opts.locked.retired ?? [])], last);
+      await p.flushLocked([opts.locked.privkey, ...(opts.locked.retired ?? [])], last);
       // A mint that limits us is asked as soon as it may be again, before others use the limit up.
-      const rest = Math.max(...purses.filter((p) => p.pendingCount).map((p) => restMs(p.url)), 0);
-      if (rest && !last && !afterRest) {
-        afterRest = setTimeout(() => ((afterRest = undefined), work.job('redeeming locked proofs', flush)()), rest + 50);
-        afterRest.unref();
+      const rest = p.pendingCount ? restMs(p.url) : 0;
+      if (rest && !last && !afterRest.has(p)) {
+        const t = setTimeout(() => (afterRest.delete(p), work.job('redeeming locked proofs', () => flushAt(p))()), rest + 50);
+        t.unref();
+        afterRest.set(p, t);
       }
       stats.pendingLocked = pendingCount();
       afterIncome();
     }
-    const flushTimer = opts.locked ? setInterval(work.job('redeeming locked proofs', flush), opts.locked.flushMs ?? 65_000) : undefined;
+    const flush = async (last = false) => void (await Promise.all([...purses].map((p) => flushAt(p, last))));
+    const flushTimer = opts.locked ? setInterval(atEach('redeeming locked proofs', (p) => flushAt(p)), opts.locked.flushMs ?? 65_000) : undefined;
     flushTimer?.unref();
     // Swaps whose answers were lost: the mint is asked again, so that the money does not wait for the next start.
-    const lostTimer = setInterval(work.job('asking for lost answers', async () => {
-      for (const p of purses) await p.recoverLost();
-    }), 15_000);
+    const askLost = atEach('asking for lost answers', (p) => p.recoverLost());
+    let pruned = Date.now();
+    const lostTimer = setInterval(() => {
+      askLost();
+      // (What is written down with an end goes at its end, also if this program is never started again.)
+      if (Date.now() - pruned > 3_600_000) (db.prune(), (pruned = Date.now()));
+    }, 15_000);
     lostTimer.unref();
     started.push(() => clearInterval(lostTimer));
     started.push(() => flushTimer && clearInterval(flushTimer));
@@ -517,15 +533,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       }
     }
     const collectRelease = async () => void (await Promise.all([...purses].map(collectAt)));
-    const collectors = new Map<MintPurse, () => void>();
-    const releaseTimer = opts.releaseAgents
-      ? setInterval(() => {
-          for (const p of purses) {
-            if (!collectors.has(p)) collectors.set(p, work.job(`collecting from release agents at ${p.url}`, () => collectAt(p)));
-            collectors.get(p)!();
-          }
-        }, opts.releaseAgents.everyMs ?? 60_000)
-      : undefined;
+    const releaseTimer = opts.releaseAgents ? setInterval(atEach('collecting from release agents', collectAt), opts.releaseAgents.everyMs ?? 60_000) : undefined;
     releaseTimer?.unref();
     started.push(() => releaseTimer && clearInterval(releaseTimer));
 
@@ -1083,7 +1091,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
         await work.drain();
         for (const r of receivers.values()) await r.stop();
         await work.drain();
-        clearTimeout(afterRest);
+        afterRest.forEach((t) => clearTimeout(t));
         await flush(true).catch((e: Error) => log(`error: redeeming locked proofs: ${e.message}`));
         await settling;
         for (const p of purses) await p.idle();

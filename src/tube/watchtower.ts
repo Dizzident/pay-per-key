@@ -34,7 +34,7 @@ import { InFlight, endConnections } from '../lib/in-flight.ts';
 import { aboutPayment, limitedBy, restMs } from '../lib/mint-manners.ts';
 import { MintPurse } from '../lib/mint-purse.ts';
 import { jsonAtMost } from '../lib/read-limit.ts';
-import { mintTables, openEach } from '../lib/mint-tables.ts';
+import { everyOne, mintTables, openEach } from '../lib/mint-tables.ts';
 import { mintIsAway } from '../lib/keysets.ts';
 import { noEndSlashes } from '../lib/end-slashes.ts';
 
@@ -121,11 +121,16 @@ function final(status: number, text: string): boolean {
   }
 }
 
-/** Which of these mints has this keyset. */
-async function mintWith(mints: string[], id: string): Promise<string | undefined> {
-  const has = await Promise.all(mints.map((url) =>
-    fetch(`${noEndSlashes(url)}/v1/keysets`, { signal: AbortSignal.timeout(10_000) }).then(async (r) => ((await jsonAtMost<{ keysets: { id: string }[] }>(r)).keysets.some((k) => k.id === id)), () => false).catch(() => false)));
-  return mints[has.indexOf(true)];
+/** Which of these mints has this keyset. Waits until one says that it does, or all that they do not: the answer is written down for good. */
+async function mintWith(mints: string[], id: string, log: (m: string) => void): Promise<string | undefined> {
+  for (let i = 0; ; i++) {
+    const has = await Promise.all(mints.map((url) =>
+      fetch(`${noEndSlashes(url)}/v1/keysets`, { signal: AbortSignal.timeout(10_000) }).then(async (r) => (r.ok ? (await jsonAtMost<{ keysets: { id: string }[] }>(r)).keysets.some((k) => k.id === id) : undefined)).catch(() => undefined)));
+    if (has.includes(true)) return mints[has.indexOf(true)];
+    if (!has.includes(undefined)) return undefined;
+    if (i % 60 === 0) log(`waiting for ${mints.filter((_, k) => has[k] === undefined).join(', ')}: closes are held from before several mints were named, and one of these must say that they are its own`);
+    await new Promise((r) => setTimeout(r, Math.min(30_000, 1000 * 1.5 ** Math.min(i, 9))));
+  }
 }
 
 export async function startWatchtower(o: WatchtowerOptions) {
@@ -173,7 +178,7 @@ export async function startWatchtower(o: WatchtowerOptions) {
   /** The fees it earned. */
   const named = [o.mintUrl, ...(o.mints ?? [])];
   const before = named.length > 1 && !db.scoped('fees:').table('mints').keys().length ? [...waiting].find(([, r]) => !r.mint)?.[0] : undefined;
-  const whose = before && (await mintWith(named, String((watched.get(before)!.swap.inputs as { id: string }[])[0]!.id)));
+  const whose = before && (await mintWith(named, String((watched.get(before)!.swap.inputs as { id: string }[])[0]!.id), log));
   if (before && !whose) log(`error: closes are held from before several mints were named, and none of these says that they are its own: taken for closes at ${o.mintUrl}`);
   const tables = mintTables(db.scoped('fees:'), named, () => whose);
   const { at: purses, retry } = await openEach(
@@ -240,7 +245,7 @@ export async function startWatchtower(o: WatchtowerOptions) {
     looking.set(url, p);
     return p;
   };
-  const again = work.job('looking for a mint that was away', retry);
+  const again = everyOne(tables.all.map((url) => work.job(`looking for the mint ${url}, which was away`, () => retry(url))));
   const chores = () => {
     if (Date.now() - pruned > 3_600_000) (watched.prune(), [...sizes.keys()].forEach(count), (pruned = Date.now()));
     if (purses.size < tables.all.length) again();

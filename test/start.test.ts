@@ -56,7 +56,7 @@ describe('a network made by its parts, one command each', { skip: noMint, timeou
     const creator = start('creator', '--name', 'Ada', '--join', at, '--port', String(ports + 7));
     await creator.says(/Put videos in: /);
     assert.match(creator.said(), /Keep a copy of \S+/, 'told what to keep safe: the whole folder');
-    assert.match(creator.said(), /Keep this file apart from it: \S+recovery\.json/);
+    assert.match(creator.said(), /write down the twelve words in this file and delete it[^]*?: \S+recovery\.json/);
     const folder = join(root, 'creator', 'videos');
     await mkdir(folder, { recursive: true });
     await writeFile(join(folder, 'waves.json'), JSON.stringify({ title: 'Waves at dusk', price: 2, tags: ['nature'] }));
@@ -64,6 +64,15 @@ describe('a network made by its parts, one command each', { skip: noMint, timeou
     await promisify(execFile)('ffmpeg', ['-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=10', '-f', 'lavfi', '-i', 'sine', '-t', '8', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-f', 'mp4', join(folder, 'waves.part')]);
     await rename(join(folder, 'waves.part'), join(folder, 'waves.mp4'));
     await creator.says(/published "Waves at dusk": 2 sat/);
+
+    // A seeder whose money is of another mint does not start here, and its folder stays as it is.
+    await mkdir(join(root, 'elsewhere'));
+    const theirs = JSON.stringify({ name: 'Eve', join: at, ecashOf: 'http://127.0.0.1:1' });
+    await writeFile(join(root, 'elsewhere', 'settings.json'), theirs);
+    const elsewhere = start('seeder', '--dir', join(root, 'elsewhere'));
+    assert.equal(await elsewhere.over, 1);
+    assert.match(elsewhere.said(), /ecash of the mint http:\/\/127\.0\.0\.1:1/);
+    assert.equal(await readFile(join(root, 'elsewhere', 'settings.json'), 'utf8'), theirs);
 
     // A viewer finds it on the network's relay, and buys a key.
     const pool = new RelayPool(config.relays.map((r) => r.url));

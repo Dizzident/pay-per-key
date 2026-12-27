@@ -101,3 +101,16 @@ export async function askable(url: string, local: boolean): Promise<'yes' | 'no'
   return !ips ? 'unknown' : ips.length > 0 && !ips.some(isInside) ? 'yes' : 'no';
 }
 export const mayAsk = async (url: string, local: boolean): Promise<boolean> => (await askable(url, local)) === 'yes';
+
+/** Fetch what an address, checked by the caller, has; where it sends us on to is asked only if `allow` says so (a mirror may keep its files elsewhere). */
+export async function fetchAllowed(url: string, init: RequestInit, allow: (url: string) => Promise<boolean>): Promise<Response> {
+  for (let hops = 0; hops < 4; hops++) {
+    const res = await fetch(url, { ...init, redirect: 'manual' });
+    const to = res.headers.get('location');
+    if (res.status < 300 || res.status > 399 || !to) return res;
+    void res.body?.cancel().catch(() => undefined);
+    url = new URL(to, url).href;
+    if (!(await allow(url))) throw new Error(`sent on to ${new URL(url).origin}, which may not be asked`);
+  }
+  throw new Error('sent on too many times');
+}

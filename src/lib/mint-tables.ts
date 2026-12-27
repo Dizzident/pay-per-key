@@ -34,7 +34,7 @@ const OTHERS_MS = 3000;
  * Open every one of them, each by itself: those that do not answer later (`retry`, now and then). Waits until one that is
  * named now is open: without any there is nothing to work with.
  */
-export async function openEach<T>(t: MintTables, open: (url: string) => Promise<T>, away: (e: unknown) => boolean, log: (m: string) => void): Promise<{ at: Map<string, T>; retry: () => Promise<void> }> {
+export async function openEach<T>(t: MintTables, open: (url: string) => Promise<T>, away: (e: unknown) => boolean, log: (m: string) => void): Promise<{ at: Map<string, T>; /** Try one again, unless it is open. */ retry: (url: string) => Promise<void> }> {
   const at = new Map<string, T>();
   const said = new Set<string>();
   const opening = new Map<string, Promise<void>>();
@@ -51,18 +51,26 @@ export async function openEach<T>(t: MintTables, open: (url: string) => Promise<
       said.add(url);
     }
   };
-  /** (One that hangs does not keep the others from being tried again.) */
-  const once = (url: string) => {
+  const retry = (url: string): Promise<void> => {
+    if (at.has(url)) return Promise.resolve();
     const p = opening.get(url) ?? tryIt(url).finally(() => opening.delete(url));
     opening.set(url, p);
     return p;
   };
-  const retry = async () => void (await Promise.all(t.all.filter((url) => !at.has(url)).map(once)));
   const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-  for (let i = 0; ; i++) {
-    const round = retry();
-    await Promise.race([round, oneOpen.then(() => sleep(OTHERS_MS)), ...(i ? [sleep(60_000)] : [])]);
-    if (t.named.some((url) => at.has(url))) return { at, retry };
-    await sleep(Math.min(60_000, 1000 * 1.5 ** Math.min(i, 12)));
-  }
+  let started = false;
+  const keepTrying = async (url: string) => {
+    for (let i = 0; !started; i++) {
+      await retry(url);
+      if (at.has(url)) return;
+      await sleep(Math.min(60_000, 1000 * 1.5 ** Math.min(i, 12)));
+    }
+  };
+  // (Each by itself: one that hangs does not keep another, which comes up later, from being found.)
+  await Promise.race([oneOpen, Promise.all(t.all.map(keepTrying)).then(() => oneOpen)]);
+  started = true;
+  await Promise.race([Promise.allSettled([...opening.values()]), sleep(OTHERS_MS)]);
+  return { at, retry };
 }
+/** Several jobs begun together. */
+export const everyOne = (jobs: (() => void)[]) => () => jobs.forEach((f) => f());

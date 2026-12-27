@@ -288,13 +288,20 @@ export interface PublishVideoOptions {
   log?: Log;
 }
 
-/** A video that was encrypted before, if all of it is in the creator's folder. */
+/** A video that was encrypted before, if all of it is in the creator's folder, whole. */
 export async function packagedVideo(root: string, c: Creator, contentId: string): Promise<PackageResult | undefined> {
   const [publicDir, privateDir] = ['public', 'private'].map((x) => join(creatorDir(root, c.slug), x, contentId)) as [string, string];
-  const signed = await readRecord<SignedManifest>(join(publicDir, 'manifest.json'));
-  const there = (f: string) => stat(f).then(() => true, () => false);
-  if (!signed || !(await there(join(privateDir, 'keys.json'))) || !(await there(join(publicDir, 'thumb.jpg')))) return undefined;
-  return { contentId, publicDir, privateDir, signed, thumbnail: join(publicDir, 'thumb.jpg') };
+  try {
+    const signed = JSON.parse(await readFile(join(publicDir, 'manifest.json'), 'utf8')) as SignedManifest;
+    const m = signed.manifest;
+    const { keys } = JSON.parse(await readFile(join(privateDir, 'keys.json'), 'utf8')) as { keys: string[] };
+    if (m.contentId !== contentId || keys.length !== m.segments.length) return undefined;
+    for (const x of [...m.segments, ...(m.renditions ?? []).flatMap((r) => r.segments)]) if (sha256Hex(await readFile(join(publicDir, x.uri))) !== x.cipherSha256) return undefined;
+    const thumbnail = join(publicDir, 'thumb.jpg');
+    return (await stat(thumbnail)).size ? { contentId, publicDir, privateDir, signed, thumbnail } : undefined;
+  } catch {
+    return undefined; // (missing, or cut short: it is made anew)
+  }
 }
 
 export interface PublishResult {

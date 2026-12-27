@@ -216,7 +216,7 @@ export class MintPurse {
     return this.serial(async () => {
       mayAskMint(this.url, typeof token === 'string');
       this.hooks.stats.mintRedemptions++;
-      const at = this.dw.counters();
+      let at = this.dw.counters();
       const answered = async () => {
         const got = await this.wallet.receive(token, privkey ? { privkey } : undefined);
         if (this.hooks.answerLost?.()) throw new Error('simulated: the mint carried the swap out and its answer was lost');
@@ -227,9 +227,26 @@ export class MintPurse {
         if (e instanceof StaleKeysetError && e.repaired) return answered();
         throw e;
       }).catch(async (e) => {
-        const found = await this.dw.afterFailure(this.wallet, at, e);
-        if (!found.length) throw e;
-        return found;
+        for (let i = 0; ; i++) {
+          const found = await this.dw.afterFailure(this.wallet, at, e);
+          // Outputs that the mint signed before (11003) for another payment: this is an older copy of the purse, put back.
+          // What is found is ours all the same; this payment is still to be taken, with outputs further on.
+          if (i < 200 && e instanceof MintOperationError && e.code === 11003 && (await this.unspent(token))) {
+            if (found.length) {
+              this.commit([...this.proofs, ...found]);
+              this.hooks.log(`recovered ${sum(found)} ${this.unit} at ${this.url} that came in after this copy of the purse was made`);
+            }
+            at = this.dw.counters();
+            try {
+              return await answered();
+            } catch (again) {
+              e = again;
+              continue;
+            }
+          }
+          if (!found.length) throw e;
+          return found;
+        }
       });
       if (this.hooks.crashNow?.()) throw new Error('simulated crash after the mint answered');
       // (The mint answers: the moment to ask for what an earlier lost answer left there.)
@@ -241,6 +258,17 @@ export class MintPurse {
       await this.hooks.onRedeemed?.(received);
       return amount;
     });
+  }
+
+  /** Does the mint say of every proof of this payment that it is not spent? */
+  private async unspent(token: Parameters<Wallet['receive']>[0]): Promise<boolean> {
+    try {
+      const { proofs } = typeof token === 'string' ? this.wallet.decodeToken(token) : Array.isArray(token) ? { proofs: token } : token;
+      const states = await this.wallet.checkProofsStates(proofs);
+      return states.length === proofs.length && states.every((x) => x.state === 'UNSPENT');
+    } catch {
+      return false;
+    }
   }
 
   /** Ask the mint for what lost answers left there (run now and then, not only at start-up). Returns what came in. */
@@ -569,7 +597,9 @@ export class MintPurse {
       return true;
     }
     if (q?.state === MeltQuoteState.UNPAID) {
+      // (Final, so only once the mint says of each where it is: one whose melt it has begun after all is PENDING.)
       const states = await this.wallet.checkProofsStates(sent).catch(() => []);
+      if (states.length !== sent.length || states.some((x) => x.state === 'PENDING')) return false;
       const unspent = sent.filter((_, i) => states[i]?.state === 'UNSPENT');
       r.state = 'failed';
       this.commit([...this.proofs, ...unspent], () => moves.put(id, r));

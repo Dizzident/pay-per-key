@@ -16,7 +16,7 @@
  */
 import { writeWhole } from '../lib/write-whole.ts';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rename, writeFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createHash } from 'node:crypto';
@@ -93,16 +93,26 @@ const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 const video = (await pool.query([{ kinds: [KIND.video], authors: [pk] }])).events
   .map((e) => parseVideo(e))
   .find((v) => v && v.title.toLowerCase().includes(a.title!.toLowerCase()));
-if (!video) {
+type OwnRecord = { descriptor: BackupDescriptor; secret?: string };
+/** This computer's own record of a backup, by the video's title: when the relays have lost everything, a backup is wanted most. */
+async function ownRecord(title: string): Promise<OwnRecord | undefined> {
+  for (const f of (await readdir(join(dir, 'backups')).catch(() => [] as string[])).filter((x) => /^[0-9a-f]{64}\.json$/.test(x))) {
+    const own = await readRecord<OwnRecord>(join(dir, 'backups', f)).catch(() => undefined);
+    if (own?.descriptor?.title.toLowerCase().includes(title.toLowerCase())) return own;
+  }
+  return undefined;
+}
+const wanted = video?.manifestSha256 ?? (a.restore ? (await ownRecord(a.title))?.descriptor.manifestSha256 : undefined);
+if (!video && !wanted) {
   console.error(`no video by ${creator.name} matching "${a.title}" on the relays`);
   process.exit(1);
 }
 
 if (a.restore) {
   // The creator's key and the relays are enough. (Backups made for endowments, and older ones, have a public record.)
-  const events = (await pool.query([{ kinds: [KIND.backup], authors: [pk], '#d': [recordName(secret, video.manifestSha256), video.manifestSha256] }])).events;
+  const events = (await pool.query([{ kinds: [KIND.backup], authors: [pk], '#d': [recordName(secret, wanted!), wanted!] }])).events;
   // (Or this computer's own record: a backup of before the creator moved to another key, by a version that did not announce it again.)
-  const own = await readRecord<{ descriptor: BackupDescriptor; secret?: string }>(join(dir, 'backups', `${video.manifestSha256}.json`));
+  const own = await readRecord<{ descriptor: BackupDescriptor; secret?: string }>(join(dir, 'backups', `${wanted!}.json`));
   const found = events.sort((x, y) => y.created_at - x.created_at).map((ev) => openBackup(ev, secret)).find((x) => !!x) ?? (own && { d: own.descriptor, secret: own.secret });
   if (!found) {
     console.error('no backup record for this video on the relays');
@@ -119,6 +129,7 @@ if (a.restore) {
   process.exit(0);
 }
 
+if (!video) process.exit(1); // (said above)
 await mkdir(join(dir, 'backups'), { recursive: true });
 // One run at a time looks after a video: each keeps the whole record of its backup (<video>.json, the refund keys of what
 // is locked included) and writes all of it, so two would overwrite each other's.

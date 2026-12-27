@@ -25,7 +25,7 @@ import { InFlight, endConnections } from '../lib/in-flight.ts';
 import { createHash } from 'node:crypto';
 import { lockExpiry, secpPublicKey, type LockingWallet } from '../lib/locked.ts';
 import { jsonAtMost } from '../lib/read-limit.ts';
-import { mintTables, openEach } from '../lib/mint-tables.ts';
+import { everyOne, mintTables, openEach } from '../lib/mint-tables.ts';
 import { noEndSlashes } from '../lib/end-slashes.ts';
 import { checkSharePayment, payShare, prepayAgent, termsAt, type ReleaseAgentRef, type ReleaseTerms } from '../lib/release.ts';
 import { parseKeyRelease } from './nostr.ts';
@@ -46,7 +46,7 @@ export interface ReleaseAgentOptions {
   host?: string;
   /** Refuse payments whose refund locktime is sooner than this (the creator needs time to collect). Default 600 s. */
   minLockSeconds?: number;
-  /** Redeem fees and drop spent or expired owed proofs this often. Default 30 s. */
+  /** Redeem fees and drop spent or expired owed proofs this often. Default 65 s. */
   flushMs?: number;
   /** Serve an Oblivious HTTP gateway (RFC 9458) so viewers buy shares through a relay without showing their address. Default true. */
   ohttp?: boolean;
@@ -238,13 +238,18 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
     chains.set(url, p.catch(() => undefined));
     return p;
   };
-  const again = work.job('looking for a mint that was away', async () => void (tills.size < tables.all.length && (await retry())));
+  const again = everyOne(tables.all.map((url) => work.job(`looking for the mint ${url}, which was away`, () => retry(url))));
   const flush = async (last = false) => {
     again();
     await Promise.all(tables.all.map((url) => flushOnce(url, last)));
   };
   const jobs = tables.all.map((url) => work.job(`redeeming fees at ${url}`, () => flushOnce(url)));
-  const timer = setInterval(() => [...jobs, again].forEach((f) => f()), o.flushMs ?? 65_000);
+  let pruned = Date.now();
+  const timer = setInterval(() => {
+    [...jobs, again].forEach((f) => f());
+    // (What is written down with an end goes at its end, also if this program is never started again.)
+    if (Date.now() - pruned > 3_600_000) (db.prune(), (pruned = Date.now()));
+  }, o.flushMs ?? 65_000);
   timer.unref();
 
   const body = (req: IncomingMessage) => readBody(req, 4_000_000);

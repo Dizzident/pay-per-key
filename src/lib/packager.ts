@@ -1,11 +1,11 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { encryptSegment, newIv, newSegmentKey, sha256Hex, signManifest, type CreatorKeys } from './crypto.ts';
 import { readRecord } from './file-store.ts';
-import { writeWhole } from './write-whole.ts';
+import { syncFolder, writeWhole } from './write-whole.ts';
 import { computeContentId, hlsPlaylist, type Manifest, type Rendition, type RenditionSegment, type SegmentEntry, type SignedManifest } from './manifest.ts';
 
 const run = promisify(execFile);
@@ -197,6 +197,8 @@ export async function packageContent(opts: PackageOptions): Promise<PackageResul
       await run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', join(work, mid.file), '-frames:v', '1', '-vf', 'scale=480:-2:out_range=full,format=yuvj420p', '-q:v', '4', thumbnail]);
     }
     await writeFile(join(privateDir, 'keys.json'), JSON.stringify({ contentId: manifest.contentId, keys }, null, 2), { mode: 0o600 });
+    // (On the disk, before anything says that this video is made.)
+    for (const dir of [publicDir, privateDir]) await syncAll(dir);
     await addToCatalog(join(opts.outDir, 'public'), {
       contentId: manifest.contentId,
       title: manifest.title,
@@ -211,6 +213,19 @@ export async function packageContent(opts: PackageOptions): Promise<PackageResul
   } finally {
     await rm(work, { recursive: true, force: true });
   }
+}
+
+/** Every file in a folder, and the folder itself. */
+async function syncAll(dir: string): Promise<void> {
+  for (const f of await readdir(dir, { withFileTypes: true })) {
+    if (f.isDirectory()) await syncAll(join(dir, f.name));
+    else {
+      const h = await open(join(dir, f.name), 'r+');
+      await h.sync().finally(() => h.close());
+    }
+  }
+  await syncFolder(dir);
+  await syncFolder(dirname(dir));
 }
 
 export { hlsPlaylist } from './manifest.ts';
