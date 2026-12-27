@@ -42,7 +42,7 @@ try {
   await page.waitForSelector('#topup');
   expect(true, 'a site without videos opens');
   await page.screenshot({ path: join(shots, 'start-empty.png') });
-  execFileSync('ffmpeg', ['-loglevel', 'error', '-f', 'lavfi', '-i', 'mandelbrot=size=640x360:rate=25', '-f', 'lavfi', '-i', 'sine', '-t', '16', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', join(root, 'creator', 'videos', 'Down the set.mp4')]);
+  execFileSync('ffmpeg', ['-loglevel', 'error', '-f', 'lavfi', '-i', 'mandelbrot=size=1920x1080:rate=25,noise=alls=10:allf=t', '-f', 'lavfi', '-i', 'sine', '-t', '24', '-c:v', 'libx264', '-preset', 'ultrafast', '-b:v', '5M', '-pix_fmt', 'yuv420p', join(root, 'creator', 'videos', 'Down the set.mp4')]);
   await creator(/published "Down the set"/);
   await page.reload();
   await page.locator('.grid .card', { hasText: 'Down the set' }).waitFor({ timeout: 20_000 });
@@ -54,12 +54,14 @@ try {
   await page.evaluate(() => {
     const v = document.querySelector('video')!;
     v.muted = true;
-    v.playbackRate = 2;
+    v.addEventListener('resize', () => (v.dataset.best = String(Math.max(Number(v.dataset.best ?? 0), v.videoHeight))));
     return v.play();
   });
   await page.waitForFunction(() => document.querySelector('video')!.ended || document.querySelector('.status')!.classList.contains('bad'), null, { timeout: 60_000 });
   const status = await page.locator('.status').innerText();
   expect(status.startsWith('Finished'), `watched to the end: ${status}`);
+  const best = await page.evaluate(() => document.querySelector('video')!.dataset.best);
+  expect(best === '1080', `it begins in 240p, and goes up to what the line carries (${best}p)`);
   await page.screenshot({ path: join(shots, 'start-watched.png') });
   await creator(/you hold [1-9]\d* sat/);
   expect(true, 'and the creator was paid');

@@ -17,6 +17,18 @@ const debug = (msg: string) => {
   if (globalThis.localStorage?.getItem('ppkDebug') === '1') console.log(`[ppk] ${msg}`);
 };
 
+/**
+ * hls.js takes the speed of the line from the time between asking for a segment and having parsed it, and parses it only
+ * once its key is here too: with keys that are bought, the time to pay counted as a slow line, and a viewer with 35 Mbit/s
+ * was shown the lowest quality for ever. So the wait between the segment's arrival and its parsing is left out.
+ */
+export function leaveOutPaying(hls: Hls) {
+  hls.on(Hls.Events.FRAG_PARSED, (_e, { frag }) => {
+    const { loading, parsing } = frag.stats;
+    if (parsing.start > loading.end && loading.end > 0) parsing.end = loading.end + Math.max(0, parsing.end - parsing.start);
+  });
+}
+
 type LoaderCtor = new (config: HlsConfig) => Loader<LoaderContext>;
 
 /**

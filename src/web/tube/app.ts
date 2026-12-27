@@ -18,7 +18,7 @@ import { hlsMaster, hlsPlaylist, levelCount, segmentAt, verifyManifest, type Man
 import { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import { CHANGE_LATER, ChannelPayer } from '../../lib/channel-payer.ts';
 import { CHANNEL_SEGMENTS, KeySession, type SessionEvent } from '../session.ts';
-import { payingLoader } from '../paying-loader.ts';
+import { leaveOutPaying, payingLoader } from '../paying-loader.ts';
 import { redeemAllKept, takeFromVault, vaultRequest } from '../vault-client.ts';
 import {
   KIND,
@@ -1173,6 +1173,7 @@ async function watch(pk: string, d: string, live = false) {
       status.classList.add('bad');
     }
   });
+  leaveOutPaying(hls);
   hls.loadSource(playlist);
   hls.attachMedia(video);
   if (variants.length > 1) {
