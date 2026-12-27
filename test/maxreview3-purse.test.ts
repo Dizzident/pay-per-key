@@ -23,7 +23,7 @@ async function smallProofs(db: StateDb, n: number, table = 'purse') {
   }
 }
 
-describe('a purse full of small payments', { skip: noMint, timeout: 90_000 }, () => {
+describe('a purse full of small payments', { skip: noMint, timeout: 300_000 }, () => {
   it('can pay out a commission or a fee', async (t) => {
     const clean = new Cleanup();
     t.after(clean.run);

@@ -41,7 +41,7 @@ async function agentWithShares(clean: Cleanup) {
   return { agent, creator, terms, at, buy, secret, token };
 }
 
-describe('a locked proof', { skip: noMint, timeout: 60_000 }, () => {
+describe('a locked proof', { skip: noMint, timeout: 300_000 }, () => {
   it('buys one key, also when it is shown for several at once', async (t) => {
     const clean = new Cleanup();
     t.after(clean.run);

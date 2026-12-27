@@ -22,7 +22,7 @@ Offers are free to post and names cost nothing, so:
 - **Money goes only to an address that passed the tests,** and an order names the seeder it is for. An honest seeder refuses an order meant for another before it looks at the money. A new address is tested anew: `minTests` tests in a row must pass there, which come quickly (not if it moved less than six hours before), before it is on the list again with what it was paid for. Tests it failed before stay on its account, or whoever fails would only need a new address each time.
 - **A seeder never holds much more than it has earned.** What it was paid for and has not served yet never exceeds the first purchase plus what its deliveries have left the creator (the key's price less what was paid for each, at the price of that time). So using its own tickets gains it about a first purchase at most. One that leaves after real deliveries can take what those earned the creator, and no more.
 - **A segment never costs more than its key sells for.**
-- **All seeders that have delivered nothing yet share half of the budget** (always enough for one first purchase).
+- **All seeders that have delivered nothing yet share half of the budget** (always enough for one first purchase). So do those that have not passed a test for tickets since they were first paid, or dropped: the tickets they show may be ones they took and gave nothing for.
 - **Places for untested seeders are given at random,** for a day at most, and freed by a failed test.
 - **A payment that came to nothing is asked back** until the mint says it is back or spent, also when its video has left the folder. Fees count against the budget.
 - **A seeder that has no room leaves its place to the next best,** and is asked again later.

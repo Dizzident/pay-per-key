@@ -112,7 +112,8 @@ describe('left alone for weeks, the agent', { skip: noMint, timeout: 300_000 }, 
     }
     const s = st()!;
     t.diagnostic(`segments served to viewers, day by day: ${days.join(', ')}. The last order was for ${s.retained?.bought}; spent in the last 24 hours: ${agent.spentToday()} of 60; in the wallet: ${agent.wallet.balance}`);
-    assert.ok(Number(days[0]) >= 25, 'control: it was used on the first day');
+    // (No test for tickets on the first day: until it has passed one it shares half of the budget with all that are new.)
+    assert.ok(Number(days[0]) >= 20, 'control: it was used on the first day');
     assert.ok(got > 0, `an order is twice the one before; once that is more than a day's budget it is never placed, and no smaller one is`);
   });
 

@@ -395,7 +395,9 @@ describe('a seeder that runs for months', { skip: noMint, timeout: 240_000 }, ()
     assert.equal((await send(s.url, me, order)).status, 200, 'control: it finds that out, and takes the order');
     const later = await buyCapacity(s.url, newSk(), video, w, { segments: 10 });
     assert.equal(later.status, 200, 'control: another order');
-    await sleep(3000); // (ten rounds of housekeeping)
+    // (Ten rounds of housekeeping, and more on a busy computer.)
+    await sleep(3000);
+    for (let i = 0; i < 170 && own.balance < 50; i++) await sleep(100);
     const has = own.balance;
     await s.close();
     s = await seeder(root, pool, o);

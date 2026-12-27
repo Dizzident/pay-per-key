@@ -177,6 +177,8 @@ interface Seller {
   lasted?: number;
   /** It passed a test for tickets since the last purchase. */
   checked?: boolean;
+  /** It passed one at all since it was first paid, or dropped. Until then it counts as new, whatever tickets it shows: it may have taken them and given nothing. */
+  servesTickets?: boolean;
   /** Looks in a row that gave no result. */
   skips?: number;
   /** Set while it holds capacity bought from us. `bought`: all it held after the last purchase. */
@@ -341,10 +343,12 @@ export async function startRetainerAgent(o: {
   const BONUS_PART = 1 / 3;
   const spent = (kinds?: Kind[]) => spending.all().reduce((t, [k, v]) => (Number(k.split(':')[0]) > nowSec() - DAY && (!kinds || kinds.includes((k.split(':')[2] ?? 'known') as Kind)) ? t + v : t), 0);
   const spentToday = () => spent();
+  /** Has it delivered? Its tickets alone do not say so. */
+  const known = (s: Seller) => s.delivered > 0 && !!s.servesTickets;
   /**
    * Set an amount aside, before the money moves: undefined if the budget has
-   * no room for it. Names cost nothing, so all seeders that have delivered
-   * nothing share half of it (always enough for one first purchase).
+   * no room for it. Names cost nothing, so all seeders that are not `known`
+   * share half of it (always enough for one first purchase).
    */
   /** The most that `reserve` would set aside for this kind now. */
   const allowed = (kind: Kind) => {
@@ -541,7 +545,7 @@ export async function startRetainerAgent(o: {
       const pr = ask.status === 402 ? decodePaymentRequest(ask.headers.get('X-Cashu') ?? '') : undefined;
       const price = pr?.amount?.toNumber() ?? NaN;
       if (!pr || pr.unit !== m.unit || (pr.mints && !pr.mints.includes(o.wallet.mintUrl)) || !(price > 0 && price <= Math.min(s.price, most))) return ask.status >= 500 ? await failed(true) : { ok: false, ms: 0 };
-      const row = reserve(price + 2, s.delivered ? 'known' : 'new');
+      const row = reserve(price + 2, known(s) ? 'known' : 'new');
       if (!row) return 'skip';
       const paid = await o.wallet.pay(price).catch(() => undefined);
       settle(row, paid?.cost ?? 0);
@@ -592,7 +596,7 @@ export async function startRetainerAgent(o: {
     const again = s.dropped !== undefined && !(s.retained && nowSec() - s.retained.since > 7 * DAY);
     s.drops = again ? (s.drops ?? 1) + Number(!away || s.delivered - s.dropped! <= Math.max(0, s.retained?.left ?? 0)) : 1;
     s.dropped = s.delivered;
-    Object.assign(s, { retained: undefined, loyal: undefined, lots: undefined, recent: [], saysUsed: undefined, away: undefined, unread: undefined, nextTest: 0, testing: undefined, restUntil: nowSec() + Math.max(policy.restSec, Math.min(30 * DAY, policy.restSec * 2 ** (s.drops - 1))) });
+    Object.assign(s, { retained: undefined, loyal: undefined, lots: undefined, recent: [], saysUsed: undefined, away: undefined, unread: undefined, nextTest: 0, testing: undefined, servesTickets: undefined, restUntil: nowSec() + Math.max(policy.restSec, Math.min(30 * DAY, policy.restSec * 2 ** (s.drops - 1))) });
   }
   function count(id: string, s: Seller, t: Test) {
     // (At a new address, off the list, nobody else asks it, as it knows: what it passes there brings it back, and makes up for no failure.)
@@ -745,7 +749,7 @@ export async function startRetainerAgent(o: {
       return 'later';
     }
     // What the budget and the wallet allow now, if that is less; but no crumbs.
-    const kind = s.delivered || s.proven ? 'known' : 'first';
+    const kind = known(s) || s.proven ? 'known' : 'first';
     const least = Math.min(segments, Math.max(1, Math.ceil(first / 4)));
     const money = (n: number) => Math.floor(n / s.price);
     if (money(o.wallet.balance - 4) < least) {
@@ -1070,7 +1074,7 @@ export async function startRetainerAgent(o: {
           return;
         }
         s.skips = undefined;
-        if (typeof t === 'object' && t.ok && t.tickets && !s.moved) s.checked = true;
+        if (typeof t === 'object' && t.ok && t.tickets && !s.moved) s.checked = s.servesTickets = true;
         count(id, s, t === 'absent' || t === 'away' ? { ok: false, ms: 0 } : t);
         if (typeof t === 'object' && t.ok && t.tickets && s.retained && !early) planByUse(v, s);
         if (s.moved && s.here! >= Math.max(1, policy.minTests)) s.moved = s.here = undefined;
@@ -1121,7 +1125,7 @@ export async function startRetainerAgent(o: {
       // (Its list of tickets is read in every round, tests are rare: that is where an outage shows first. While the list can be read, a failed test counts.)
       if (read === 'silent' && s.retained && (await lineUp(v.manifest.keyServer))) (s.away ??= nowSec()), (s.unread = true);
       else if (read && read !== 'silent') {
-        // (It answers again: a day for passing a test. With nothing left there is nothing to test: the next purchase is.)
+        // (Its list can be read again: it has a day from now to sell the video again, too. With nothing left it is not asked: its next purchase is tested.)
         if (s.away && s.unread) s.away = s.retained && s.retained.left < 1 ? undefined : nowSec();
         s.unread = undefined;
       }
