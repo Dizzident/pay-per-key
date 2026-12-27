@@ -1,0 +1,63 @@
+# Types and every test, on each change. Test money only: the mints started here settle their own invoices.
+# Not here: the tests for a mint with rerandomized swaps (an image of its own, scripts/build-rr-mint.sh), those on a
+# regtest Lightning network (scripts/regtest.sh), and the scripts that drive a browser (scripts/*-smoke.ts). A test
+# whose mint is missing is skipped, and each part's summary says how many were.
+name: tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: ffmpeg
+        run: command -v ffmpeg || { sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ffmpeg; }
+      - name: test mints
+        run: |
+          npm run mint:start
+          npm run mint:start:msat
+          npm run mint:start:2ks
+          for port in 3338 3340 3342; do
+            for i in $(seq 60); do curl -sf "http://127.0.0.1:$port/v1/info" > /dev/null && continue 2; sleep 2; done
+            echo "no mint at $port"; docker ps -a; exit 1
+          done
+      - name: tests
+        env:
+          PPK_BROWSER: /usr/bin/google-chrome
+        run: bash scripts/ci-tests.sh ${{ matrix.part }} 10
+      - name: the mints' last words
+        if: failure()
+        run: for m in ppk-mint ppk-mint-msat ppk-mint-2ks; do echo "== $m"; docker logs --tail 30 $m; done

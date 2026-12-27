@@ -88,6 +88,8 @@ npm run check                      # typecheck + tests
 npx tsx scripts/measure.ts http://127.0.0.1:3338   # cost and latency measurements
 ```
 
+GitHub runs the types and the tests on every change (`.github/workflows/tests.yml`), in ten parts at the same time, with test mints of its own. Not there: the tests that need the rerandomizing mint or a regtest Lightning network, and the browser scripts.
+
 Payment channels and prices below 1 sat (docs/CHANNELS.md):
 
 ```bash
