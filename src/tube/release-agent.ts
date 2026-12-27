@@ -238,12 +238,13 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
     chains.set(url, p.catch(() => undefined));
     return p;
   };
-  const flush = async (last = false) => void (await Promise.all(tables.all.map((url) => flushOnce(url, last))));
-  const jobs = [
-    ...tables.all.map((url) => work.job(`redeeming fees at ${url}`, () => flushOnce(url))),
-    work.job('looking for a mint that was away', async () => void (tills.size < tables.all.length && (await retry()))),
-  ];
-  const timer = setInterval(() => jobs.forEach((f) => f()), o.flushMs ?? 65_000);
+  const again = work.job('looking for a mint that was away', async () => void (tills.size < tables.all.length && (await retry())));
+  const flush = async (last = false) => {
+    again();
+    await Promise.all(tables.all.map((url) => flushOnce(url, last)));
+  };
+  const jobs = tables.all.map((url) => work.job(`redeeming fees at ${url}`, () => flushOnce(url)));
+  const timer = setInterval(() => [...jobs, again].forEach((f) => f()), o.flushMs ?? 65_000);
   timer.unref();
 
   const body = (req: IncomingMessage) => readBody(req, 4_000_000);
