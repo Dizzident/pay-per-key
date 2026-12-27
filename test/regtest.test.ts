@@ -105,9 +105,10 @@ test('a payment the network refuses gives the proofs back; one in flight survive
     assert.equal(w.pendingBalance, 0);
     if (outcome === 'settle') {
       assert.equal(await hold.state(), 'SETTLED');
-      // Paid. A wallet without deterministic secrets (NUT-13) cannot recover the change for the unused fee reserve after a crash.
-      assert.equal(w.balance, before - held + 10);
-      log(`paid 30 in flight across a restart; ${held - 30} sat of reserve and input fee not recovered`);
+      // Paid, and what it did not use came back: the outputs for the change were saved before the payment was sent.
+      const cost = before + 10 - w.balance - 30;
+      assert.ok(cost >= 0 && cost <= 2, `${cost} sat beyond the invoice: the input fee alone is due (both nodes share a channel)`);
+      log(`paid 30 in flight across a restart for ${cost} sat; the rest of the ${held} held came back`);
     } else {
       assert.equal(w.balance, before + 10, 'cancelled: every held proof came back');
     }
