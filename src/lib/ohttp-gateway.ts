@@ -74,7 +74,7 @@ export interface GatewayOptions {
    * pins, so clients pad to it.
    */
   requestSize?: number;
-  /** Answers on their way out, read whole and encrypted whole, take at most this much memory together (bytes, default 256 MiB); small ones are not counted. When it is used up, a request waits up to 5 s, and then gets 503. */
+  /** Answers, read whole and encrypted whole, take at most this much memory together, while they are made and until they are sent (bytes, default 256 MiB); small ones are not counted. When it is used up, a request waits up to 5 s, and then gets 503. */
   maxHeld?: number;
 }
 
@@ -236,9 +236,11 @@ export async function ohttpGateway(o: GatewayOptions & ({ route: (url: URL) => s
   let held = 0;
   const queue: (() => void)[] = [];
   const SMALL = 64 << 10;
-  async function hold(bytes: number): Promise<(() => void) | undefined> {
-    if (bytes <= SMALL) return () => undefined;
-    const fits = () => held === 0 || held + bytes <= (o.maxHeld ?? 256 << 20);
+  /** While it is made, an answer is there up to three times: as it came, encoded, and encrypted. `made`: only the last is left. */
+  const COPIES = 3;
+  async function hold(bytes: number): Promise<{ made: () => void; release: () => void } | undefined> {
+    if (bytes <= SMALL) return { made: () => undefined, release: () => undefined };
+    const fits = () => held === 0 || held + COPIES * bytes <= (o.maxHeld ?? 256 << 20);
     for (const end = Date.now() + 5000; !fits(); ) {
       if (Date.now() >= end) return undefined;
       await new Promise<void>((r) => {
@@ -246,14 +248,15 @@ export async function ohttpGateway(o: GatewayOptions & ({ route: (url: URL) => s
         queue.push(() => (clearTimeout(t), r()));
       });
     }
-    held += bytes;
-    let once = false;
-    return () => {
-      if (once) return;
-      once = true;
-      held -= bytes;
+    let mine = COPIES * bytes;
+    held += mine;
+    const keep = (n: number) => {
+      if (n >= mine) return;
+      held -= mine - n;
+      mine = n;
       for (const next of queue.splice(0)) next();
     };
+    return { made: () => keep(bytes), release: () => keep(0) };
   }
 
   /** True if it handled the request (the path is the gateway's). */
@@ -329,16 +332,21 @@ export async function ohttpGateway(o: GatewayOptions & ({ route: (url: URL) => s
     for (const h of STRIP_OUT) back.delete(h);
     // (No more than fits is read: the file asked for may be larger than the memory. Nor all at once for everyone who asks.)
     const length = Number(answer.headers.get('content-length') ?? NaN);
-    const release = request.method === 'HEAD' ? () => undefined : await hold(Number.isFinite(length) ? Math.min(length, OHTTP_MAX_MESSAGE) : OHTTP_MAX_MESSAGE);
-    if (!release) {
+    const place = await hold(request.method === 'HEAD' ? 0 : Number.isFinite(length) ? Math.min(length, OHTTP_MAX_MESSAGE) : OHTTP_MAX_MESSAGE);
+    if (!place) {
       void answer.body?.cancel().catch(() => undefined);
       return reply(new Response('busy', { status: 503, headers: { 'Retry-After': '5' } }));
     }
-    res.once('close', release); // (sent, or given up)
-    if (res.destroyed) release();
-    const bytes = request.method === 'HEAD' ? null : await readAtMost(answer, OHTTP_MAX_MESSAGE).catch(() => undefined);
-    if (bytes === undefined) return reply(new Response('too large to be sent this way, or cut short', { status: 502 }));
-    return reply(new Response(bytes, { status: answer.status, statusText: answer.statusText, headers: back }));
+    try {
+      const bytes = request.method === 'HEAD' ? null : await readAtMost(answer, OHTTP_MAX_MESSAGE).catch(() => undefined);
+      if (bytes === undefined) return await reply(new Response('too large to be sent this way, or cut short', { status: 502 }));
+      return await reply(new Response(bytes, { status: answer.status, statusText: answer.statusText, headers: back }));
+    } finally {
+      // (Not before: a client who has gone does not stop what is being read and encrypted for it.)
+      place.made();
+      if (res.destroyed || res.closed) place.release();
+      else res.once('close', place.release); // (sent, or given up)
+    }
   }
 
   return {

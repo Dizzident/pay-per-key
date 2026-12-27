@@ -50,12 +50,15 @@ describe('a mirror whose files are asked for through its gateway', { timeout: 60
         s.write(ask(i));
         return s;
       });
-      await sleep(6000);
-      gc(); // (what is held, not what has not been cleared away yet)
-      const now = process.memoryUsage().arrayBuffers - before;
+      // The most held at any time, so also while answers are being read and encrypted.
+      let most = 0;
+      for (const end = Date.now() + 6000; Date.now() < end; await sleep(10)) {
+        gc(); // (what is held, not what has not been cleared away yet)
+        most = Math.max(most, process.memoryUsage().arrayBuffers - before);
+      }
       for (const s of clients) s.destroy();
       await sleep(500);
-      return now / MB;
+      return most / MB;
     };
     const directly = await held(() => `GET /${sha(file)} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`);
     const through = await held((i) => Buffer.concat([Buffer.from(`POST ${GATEWAY_PATH} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: message/ohttp-req\r\nContent-Length: ${sent[i]!.length}\r\n\r\n`), sent[i]!]));
