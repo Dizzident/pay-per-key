@@ -19,7 +19,7 @@ The creator sets a policy and a budget. An agent does the rest, for each video, 
 
 Offers are free to post and names cost nothing, so:
 
-- **Money goes only to an address that passed the tests,** and an order names the seeder it is for. An honest seeder refuses an order meant for another before it looks at the money. A new address is tested anew.
+- **Money goes only to an address that passed the tests,** and an order names the seeder it is for. An honest seeder refuses an order meant for another before it looks at the money. A new address is tested anew: `minTests` tests in a row must pass there, which come quickly (not if it moved less than six hours before), before it is on the list again with what it was paid for. Tests it failed before stay on its account, or whoever fails would only need a new address each time.
 - **A seeder never holds much more than it has earned.** What it was paid for and has not served yet never exceeds the first purchase plus what its deliveries have left the creator (the key's price less what was paid for each, at the price of that time). So using its own tickets gains it about a first purchase at most. One that leaves after real deliveries can take what those earned the creator, and no more.
 - **A segment never costs more than its key sells for.**
 - **All seeders that have delivered nothing yet share half of the budget** (always enough for one first purchase).
@@ -30,11 +30,11 @@ Offers are free to post and names cost nothing, so:
 - **An outage of the way there is nobody's failure:** the agent checks the OHTTP relay with a request to the creator's own key server, or without a relay whether it reaches anybody at all. Neither is "no capacity left" if the seeder's tickets show that it is true; until they are read, that seeder is off the list and holds no place, and every three hours without them count as a failed test.
 - **A seeder that took an order's money and gave no receipt** is off the list, and the same order is sent again for a week, ever more rarely. One that only refuses an order is asked again later, and tested meanwhile as long as it is listed.
 - **A receipt must be exactly a receipt:** known fields, 2 KB at most, since the list carries it to every viewer.
-- **One that goes away** (its list of tickets cannot be read, while this machine reaches somebody else; its offers do not matter) is off the list at once. It is back, with all it was paid for, as soon as that list can be read and it passes a test. Until then its tests count neither for nor against it: it may be going through its files. After a day it is dropped.
+- **One that goes away** (its list of tickets cannot be read, while this machine reaches somebody else; its offers do not matter) is off the list at once. It is back, with all it was paid for, as soon as that list can be read and it names its price for a segment of the video, a question that costs nothing. Until then it is not tested: that would use up what was paid for and say nothing, since it may be going through its files. After a day it is dropped; the day does not begin while the OHTTP relay that the question goes through is away itself.
 - **While its list can be read, every failed test counts,** also when it has let its offer run out.
-- **One that was tested rarely, because no viewer used it, is tested as often as the others as soon as viewers come.**
-- **It is paid no more than the first purchase at a time** until it has passed a test for tickets since the last one. A test that falls due when all is used waits for the next purchase, and comes at a random moment of its use.
-- **One that is dropped again** without a delivery in between is left alone twice as long each time, a month at most.
+- **Tests go with use,** since they are paid out of what was bought for viewers. A seeder that passes them is tested once for every 20 segments that viewers use, on average; but no more often than usual, once in four days if hardly anybody uses it, and four times as often if it failed one of the last. The time is drawn by lot, and anew with every 20 segments. So a test is as likely at one moment as at any other, and nothing that a seeder knows tells it when one comes: not when its tickets were read, and not when it was used last.
+- **It is paid no more than the first purchase at a time** (or what viewers use in five minutes, if that is more) until it has passed a test for tickets since the last one. So a purchase that will be used within a day is tested once at least, at a random moment of its use. A test that falls due when all is used waits for the next purchase.
+- **One that is dropped again** before it was on the list for a week is left alone twice as long each time, a month at most. What it delivered in between does not help: it may have taken the tickets and given nothing. One that was only away waits no longer than the last time, if it delivered more than what it was still paid for.
 - **Private addresses are not asked,** unless all of the creator's own relays are on one (a test network).
 - **One agent at a time** works on a folder: a second one is refused.
 
@@ -82,7 +82,7 @@ A seeder earns `bonusPct` percent of its price again for every segment it delive
 | `maxSeeders`, `maxPrice` | 3, 2 | for each video; per segment, and never more than the key's price |
 | `firstSegments`, `maxSegments`, `days` | 20, 2000, 7 | the first purchase, the largest, and how long one is good for |
 | `liveSegments` | 60 | the first purchase for a live stream |
-| `testEverySec`, `testSegments` | 14400, 5 | mean time between tests of a seeder (24 times longer while no viewer uses it and it passes: tests use up what was bought for viewers; for a stream at most half an hour, 4 times longer); most segments in one test |
+| `testEverySec`, `testSegments` | 14400, 5 | mean time between tests of a seeder (after a passed one up to 24 times longer, by how much viewers use it: tests use up what was bought for viewers; for a stream at most half an hour, 4 times longer); most segments in one test |
 | `minTests`, `minPass`, `maxMs` | 3, 0.9, 8000 | tests before a first retainer; share of the last 20 passed; median time |
 | `minDelivered` | 10 | segments delivered to viewers before it gets more than the first purchase |
 | `newVideoDays` | 7 | how long a video counts as new (0: only seeders that offer a video are paid) |
@@ -128,6 +128,7 @@ So a record is good evidence for the creator itself, and for others as far as th
 
 - **A ticket shows that a paying viewer chose a seeder, not that the bytes came.** One that takes tickets and sends nothing can still show the creator the tickets it took; it is dropped by each viewer after two (after three, if it says "busy" or "not here"), and by the creator's tests.
 - **The first tests, before a seeder is retained, are single purchases with a token.** Few viewers pay seeders that way, so a seeder can guess what they are. Those that count are the later ones.
+- **A seeder that few viewers use is tested rarely.** If it stops serving, it is found after hours where viewers are many, and after days where there are few: a handful of them, by then, got nothing. Each leaves it after two or three failures and goes elsewhere. One that also hides the tickets it takes looks unused. It is paid no more, but may stay on the list for a week or two.
 - **A seeder copies a video it was paid ahead for from free sources only.** It never buys it from other seeders: whoever sent the order could be the one selling.
 - **What was paid ahead is lost** if a seeder disappears: what is left of one purchase, which starts small and grows only with what its deliveries earned the creator.
 - **Offers under many names are one person's word many times.** One operator can hold all of a video's places. Trust, or a video's own mirrors, are the protection; there is no other.

@@ -167,8 +167,12 @@ interface Seller {
   added: number;
   recent: Test[];
   nextTest: number;
-  /** That was planned while no viewer used it, and so for much later. */
-  rare?: boolean;
+  /** That was planned by how fast viewers use it, and is planned anew with each TEST_USE segments. */
+  byUse?: boolean;
+  /** How long viewers took for the last TEST_USE segments (seconds). `paceAt`, `paceFrom`: since when, and from which delivery on, the next ones are counted. */
+  pace?: number;
+  paceAt?: number;
+  paceFrom?: number;
   /** How long what was bought last was good for, once it is used up (seconds). */
   lasted?: number;
   /** It passed a test for tickets since the last purchase. */
@@ -190,16 +194,18 @@ interface Seller {
   unusedTimes?: number;
   /** It has no room, or a higher price than its offer: asked again after this. */
   fullUntil?: number;
-  /** At a new address: tested there again before anything signed goes to it. */
+  /** At a new address: tested there again before anything signed goes to it. `here`: tests passed there in a row; `movedAt`: when it had a new one last. */
   moved?: boolean;
+  here?: number;
+  movedAt?: number;
   /** Segments our own tests have used, that its tickets have not shown yet. */
   testing?: number;
   /** It said all that was paid for is used, at this time: its tickets must show it. */
   saysUsed?: number;
-  /** Its list of tickets could not be read since: off the list, until that can be read and it passes a test. `unread`: the last time, too. */
+  /** Its list of tickets could not be read since: off the list, until that can be read and it sells the video. `unread`: the last time, too. */
   away?: number;
   unread?: boolean;
-  /** Times it was dropped without a delivery in between, and what it had delivered at the last. */
+  /** Times it was dropped without a week on the list in between, and what it had delivered at the last. */
   drops?: number;
   dropped?: number;
   /** `paying`: money for an order is being made. `order`: kept until its receipt is here, or the money is on its way back. */
@@ -255,8 +261,12 @@ interface VideoState {
 }
 const RECENT = 20;
 const DAY = 86_400;
-/** While no viewer uses a seeder, it is tested so many times less often: its tests are paid out of what was bought for viewers. */
+/** A seeder that passes its tests is tested so many times less often at most (while no viewer uses it): its tests are paid out of what was bought for viewers. */
 const IDLE = 24;
+/** Segments that viewers use for each test of a seeder that passes them, on average. (A test takes about four.) */
+const TEST_USE = 20;
+/** Without a test for tickets since the last purchase, no more is bought than viewers use in so long (seconds): time enough for a test to come. */
+const TEST_TIME = 300;
 /** Pages of tickets read from one seeder in one look, and the time for it. */
 const PAGES = 5;
 const COLLECT_MS = 20_000;
@@ -485,10 +495,10 @@ export async function startRetainerAgent(o: {
       return 'skip';
     };
     try {
-      // (The last quarter of what no viewer has used yet is kept for viewers.)
-      const spare = () => usable(s) && !(idle(s) && s.retained!.left - (s.testing ?? 0) <= s.retained!.bought / 4);
+      // (The last quarter of what no viewer has used yet is kept for viewers. At a new address its list of tickets is not read yet: what our tests used there is reckoned.)
+      const spare = () => usable(s) && !(s.moved && s.saysUsed) && (!(idle(s) || s.moved) || s.retained!.left - (s.testing ?? 0) > (idle(s) ? s.retained!.bought / 4 : 0));
       if (spare()) {
-        const long = policy.testSegments < 2 ? 1 : randomInt(v.live ? Math.min(3, Math.floor(policy.testSegments)) : 2, Math.floor(policy.testSegments) * (randomInt(10) ? 1 : 4) + 1); // (now and then a long one)
+        const long = s.moved || policy.testSegments < 2 ? 1 : randomInt(v.live ? Math.min(3, Math.floor(policy.testSegments)) : 2, Math.floor(policy.testSegments) * (randomInt(10) ? 1 : 4) + 1); // (now and then a long one; at a new address one will do)
         const n = v.live?.newest ? long : Math.min(segments.length - start, long);
         const times: number[] = [];
         for (let i = 0; i < n && (!i || spare()); i++) {
@@ -556,19 +566,38 @@ export async function startRetainerAgent(o: {
     }
   }
 
-  /** No longer endorsed, whatever is left of its capacity, and left alone for a while. */
-  function drop(id: string, s: Seller, why: string) {
+  /** Does it sell a segment of this video? (Asked for its price, and nothing is bought.) */
+  async function sells(v: RetainedVideo, id: string, s: Seller): Promise<boolean> {
+    const m = v.manifest;
+    if (!m.segments.length) return false;
+    const { cipherSha256 } = v.live ? m.segments[randomInt(m.segments.length)]! : segmentAt(m, randomInt(levelCount(m)), randomInt(m.segments.length))!;
+    try {
+      const res = await secretly(id, s, `${s.url}/${cipherSha256}`, { signal: AbortSignal.any([stopping.signal, AbortSignal.timeout(30_000)]) });
+      void res.body?.cancel();
+      return res.status === 402;
+    } catch {
+      return false;
+    }
+  }
+
+  /** No longer endorsed, whatever is left of its capacity, and left alone for a while. `away`: nobody could reach it, and that is all. */
+  function drop(id: string, s: Seller, why: string, away = false) {
     if (s.order) s.order.unwanted = true;
     if (s.retained) log(`${s.name ?? id.slice(0, 8)} dropped: ${why}`);
     // One that failed a new video it was asked for is asked for no other until it has served more viewers elsewhere.
     if (s.invited && s.delivered < Math.max(1, policy.minDelivered)) failedNew.put(id, deliveredBy(id), nowSec() + 365 * DAY);
-    // Dropped again, and nothing delivered since the last time: left alone twice as long each time, a month at most.
-    s.drops = s.dropped === s.delivered ? (s.drops ?? 1) + 1 : 1;
+    // Dropped again, and not on the list for a week in between: left alone twice as long each time, a month at most. (What it delivered says
+    // nothing: one that takes tickets and gives nothing has those to show.) One that was only away: no longer than the last time, if it
+    // delivered more than it takes with it.
+    const again = s.dropped !== undefined && !(s.retained && nowSec() - s.retained.since > 7 * DAY);
+    s.drops = again ? (s.drops ?? 1) + Number(!away || s.delivered - s.dropped! <= Math.max(0, s.retained?.left ?? 0)) : 1;
     s.dropped = s.delivered;
-    Object.assign(s, { retained: undefined, loyal: undefined, lots: undefined, recent: [], saysUsed: undefined, away: undefined, unread: undefined, testing: undefined, restUntil: nowSec() + Math.max(policy.restSec, Math.min(30 * DAY, policy.restSec * 2 ** (s.drops - 1))) });
+    Object.assign(s, { retained: undefined, loyal: undefined, lots: undefined, recent: [], saysUsed: undefined, away: undefined, unread: undefined, nextTest: 0, testing: undefined, restUntil: nowSec() + Math.max(policy.restSec, Math.min(30 * DAY, policy.restSec * 2 ** (s.drops - 1))) });
   }
   function count(id: string, s: Seller, t: Test) {
-    s.recent = [...s.recent, t].slice(-RECENT);
+    // (At a new address, off the list, nobody else asks it, as it knows: what it passes there brings it back, and makes up for no failure.)
+    if (!(t.ok && s.moved && s.retained)) s.recent = [...s.recent, t].slice(-RECENT);
+    if (s.moved) s.here = t.ok ? (s.here ?? 0) + 1 : 0;
     s.tests++;
     if (t.ok) s.passed++, s.times.push(Math.round(t.ms));
     // Two failures among the last tests and below the bar.
@@ -605,7 +634,7 @@ export async function startRetainerAgent(o: {
    * back. If the seeder has it already, only its receipt is missing: the same
    * order is then sent for a week, ever more rarely.
    */
-  async function place(s: Seller, id: string, save: () => void) {
+  async function place(v: RetainedVideo, s: Seller, id: string, save: () => void) {
     const x = s.order!;
     if ((x.next ?? 0) > nowSec()) return;
     const age = nowSec() - x.at;
@@ -640,9 +669,12 @@ export async function startRetainerAgent(o: {
         if (before !== undefined && (!was || before < s.cursor)) s.cursor = before;
         s.retained = { since: was?.since ?? nowSec(), receipt: { id: ev.id, pubkey: ev.pubkey, created_at: ev.created_at, kind: ev.kind, tags: ev.tags, content: ev.content, sig: ev.sig }, bought: (usable(s) ? was!.left : 0) + x.segments, left: (usable(s) ? was!.left : 0) + x.segments, until: x.until, at: nowSec(), from: s.delivered };
         s.loyal ??= { since: nowSec(), earned: 0 };
-        // Each purchase is tested once at least, at a random moment of its use (as long as the last one was good for).
-        const at = Date.now() / 1000 + Math.random() * Math.min(s.lasted ?? (was ? nowSec() - was.at : 600), gap());
-        s.nextTest = s.nextTest < nowSec() ? at : Math.min(s.nextTest, at);
+        // One that will be used within a day is tested once at least, at any moment of its use alike: as long as the last one was good for, by what
+        // was used of that (more is bought when a quarter is left).
+        const lasts = was ? (0.75 * (s.lasted ?? nowSec() - was.at) * s.retained.bought) / Math.max(1, was.bought - Math.max(0, was.left)) : Infinity;
+        if (!was) Object.assign(s, { byUse: undefined, pace: undefined, paceAt: nowSec(), paceFrom: s.delivered });
+        putOff(v, s);
+        if (lasts < DAY) (s.nextTest = Math.min(s.nextTest, Date.now() / 1000 + Math.random() * lasts)), (s.byUse = undefined);
         Object.assign(s, { lasted: undefined, checked: undefined, order: undefined, refused: undefined, saysUsed: undefined, unused: undefined, testing: undefined });
         log(`${was ? 'more' : 'retained:'} ${s.name ?? id.slice(0, 8)}, ${x.segments} segments ahead for ${cost} ${o.wallet.unit}`);
         return save();
@@ -694,7 +726,8 @@ export async function startRetainerAgent(o: {
     const wanted = !r ? first : Math.max(stock - left, Math.ceil(first / 4), Math.ceil(days(v) / s.price));
     let segments = Math.floor(Math.min(wanted, policy.maxSegments, first - left + (s.gain ?? 0) / 1000 / s.price));
     // Not tested for tickets since the last purchase: no more than the first time. (Whoever takes tickets and gives nothing would be paid ever more before a test finds it.)
-    if (r && !s.checked) segments = Math.min(segments, first);
+    // But as much as viewers use in a few minutes, or where they are many no test would ever have the time to come.
+    if (r && !s.checked) segments = Math.min(segments, Math.max(first, Math.ceil((TEST_TIME * (r.bought - Math.max(0, r.left))) / Math.max(1, s.lasted ?? nowSec() - r.at))));
     if (segments < 1) return 'wait';
     // Whose address is it, and has it room? (An offer may name another's. One that does not say is asked with the order.)
     const says = await fetch(`${s.url}/capacity`, { redirect: 'error', signal: AbortSignal.timeout(5_000) })
@@ -783,8 +816,15 @@ export async function startRetainerAgent(o: {
     const signal = AbortSignal.any([stopping.signal, AbortSignal.timeout(COLLECT_MS)]);
     const url = `${s.url}/capacity/tickets/${contentId}`;
     for (let page = 0; page < PAGES; page++) {
-      const res = await fetch(`${url}?after=${s.cursor}`, { headers: headers('GET', url), redirect: 'error', signal });
-      const raw = res.ok ? await readAtMost(res, 4 << 20) : undefined;
+      let res: Response;
+      let raw: Uint8Array | undefined;
+      try {
+        res = await fetch(`${url}?after=${s.cursor}`, { headers: headers('GET', url), redirect: 'error', signal });
+        raw = res.ok ? await readAtMost(res, 4 << 20) : undefined;
+      } catch (e) {
+        if (page) return 'more'; // (a long list, and no time for all of it: it can be read)
+        throw e;
+      }
       if (!raw) return res.status >= 500 && res.status !== 503 ? 'silent' : 'none';
       const got = JSON.parse(new TextDecoder().decode(raw)) as { tickets: ServedTicket[] };
       if (!Array.isArray(got.tickets)) return 'none';
@@ -939,8 +979,11 @@ export async function startRetainerAgent(o: {
       const s = st.sellers[x.id];
       if (!s || (x.url !== s.url && !moved.has(x))) continue;
       if (x.url !== s.url) {
-        // Another address: what it did at the old one says nothing of this one.
-        Object.assign(s, { recent: [], nextTest: 0, moved: !!(s.retained || s.order || s.bonus) });
+        // Another address: what it passed at the old one says nothing of this one. (What it failed stays with it, or whoever fails would only need a new one each time.)
+        const paid = !!(s.retained || s.order || s.bonus);
+        // (Tested there at once; but whoever moves again within hours waits as long as for any test: they are paid out of the budget.)
+        const nextTest = nowSec() - (s.movedAt ?? 0) < DAY / 4 ? Date.now() / 1000 + gap() * often(v) : 0;
+        Object.assign(s, { ...(!paid && { recent: [] }), nextTest, moved: paid, movedAt: nowSec(), here: undefined, away: undefined, unread: undefined });
         log(`${s.name ?? x.id.slice(0, 8)} has a new address: tested again`);
       }
       Object.assign(s, { url: x.url, price: x.price, offerUntil: x.offerUntil, name: x.name, keys: x.keys ?? (x.url === s.url ? s.keys : undefined) });
@@ -964,6 +1007,26 @@ export async function startRetainerAgent(o: {
 
   const often = (v: RetainedVideo) => (v.live ? Math.min(1, 1800 / Math.max(1, policy.testEverySec)) : 1);
 
+  /**
+   * The next test of a seeder that passed the last one. On average there is one for every TEST_USE segments that viewers use, since tests use up what was bought
+   * for them; but no more often than usual, and IDLE times less often at most. The time is drawn by lot, and anew with each TEST_USE segments (`settleVideo`), so
+   * that a test is as likely at any moment as at any other: a seeder knows when its tickets were read and when it was used last, and could serve only then.
+   */
+  function planByUse(v: RetainedVideo, s: Seller) {
+    const [used, took] = [s.delivered - (s.paceFrom ?? 0), nowSec() - (s.paceAt ?? s.retained!.since)];
+    // (As fast as the last ones; or as these now, if they take longer already, reckoned as if one more viewer came now, for half as many. None yet: rarely.)
+    const pace = s.pace === undefined ? Infinity : Math.max(s.pace, (TEST_USE * took) / (used + TEST_USE / 2));
+    // (A stream may be over in an hour or two. And one that failed one of the last is looked at more closely.)
+    const times = Math.min(v.live ? 4 : IDLE, pace / Math.max(1, policy.testEverySec * often(v))) * (s.recent.every((x) => x.ok) ? 1 : 0.25);
+    Object.assign(s, { byUse: true, nextTest: Date.now() / 1000 + gap() * often(v) * Math.max(1, times) });
+  }
+  /** A test that fell due while there could be none does not come at once: it would be known for one. */
+  function putOff(v: RetainedVideo, s: Seller) {
+    if (s.nextTest >= Date.now() / 1000) return;
+    if (s.byUse && s.retained) planByUse(v, s);
+    else s.nextTest = Date.now() / 1000 + gap() * often(v);
+  }
+
   /** Test whoever is due, all at once. This has its own times: what the creator signs, and when, says nothing about the next test. */
   async function testDue(v: RetainedVideo) {
     const contentId = v.manifest.contentId;
@@ -972,33 +1035,45 @@ export async function startRetainerAgent(o: {
     if (v.live?.ended || stopped) return;
     await Promise.all(
       Object.entries(st.sellers).map(async ([id, s]) => {
+        if (s.away && s.retained) {
+          // Off the list. While its list of tickets cannot be read, a test would cost and say nothing (that is tried in every round). Then it is asked
+          // whether it sells the video, which costs nothing: it may be going through its files still. (No test: it knows that it is looked at now.)
+          if (s.busy || s.unread) return;
+          s.busy = true;
+          const back = await sells(v, id, s).finally(() => (s.busy = undefined));
+          // (No answer because the way there is down: its day has not begun.)
+          if (!back && !(await relayUp(v.manifest.keyServer)) && s.away) s.away = nowSec();
+          if (stopped || !back || s.unread) return;
+          s.away = undefined;
+          putOff(v, s);
+          return;
+        }
         if (s.busy || Date.now() / 1000 < s.nextTest || nowSec() < s.restUntil || (!s.retained && s.offerUntil <= nowSec())) return;
         // (Tests are for buying: none are paid for where nothing will be bought for now.)
         if (!usable(s) && (resting(v, s) || (!s.delivered && nowSec() < quietUntil(v, st)))) return;
         // All is used that it was paid for: a test would be bought with a token, as hardly any viewer buys, and says nothing of
         // how it serves tickets. It waits for the next purchase, and comes at a random moment of its use (`place`).
-        if (s.retained && s.retained.left < 1 && s.recent.length >= Math.max(1, policy.minTests) && passRate(s) >= policy.minPass) return;
+        if (s.retained && !s.moved && s.retained.left < 1 && s.recent.length >= Math.max(1, policy.minTests) && passRate(s) >= policy.minPass) return;
         s.busy = true;
         const t = await test(v, id, s, sk, mostFor(v)).finally(() => (s.busy = undefined));
         if (stopped || st.sellers[id] !== s) return;
-        // The first tests come sooner, so that a new seeder is not kept waiting for days; those of one no viewer uses, later, unless it failed.
-        const early = s.recent.length < policy.minTests;
-        s.rare = (!early && idle(s) && typeof t === 'object' && t.ok) || undefined;
-        const usual = early ? 0.1 : s.rare ? (v.live ? 4 : IDLE) : 1;
+        // The first tests come sooner, so that a new seeder, or one at a new address, is not kept waiting for days.
         // (A stream may be over in an hour or two: its seeders are tested every half hour at least, on average.)
-        s.nextTest = Date.now() / 1000 + gap() * usual * often(v);
+        const early = s.recent.length < policy.minTests || !!s.moved;
+        s.nextTest = Date.now() / 1000 + gap() * (early ? 0.1 : 1) * often(v);
+        s.byUse = undefined;
         if (t === 'used') return void (s.saysUsed ??= nowSec());
-        // Away: tests say whether it is back, and nothing else. (It may be going through its files; and it knows that it is looked at now, so what it passes says nothing for it.)
-        if (s.away && s.retained) return void (typeof t === 'object' && t.ok && !s.unread && (s.away = undefined));
+        // (What it did counts also if it went away meanwhile: or whoever holds a request until its list is asked for, and refuses both, has never failed.)
         if (t === 'skip' || (t === 'absent' && s.invited && !s.retained)) {
           s.skips = (s.skips ?? 0) + 1;
           if (tried(s) && s.skips >= 5) forget(contentId, st, id, Math.min(3600, policy.restSec));
           return;
         }
         s.skips = undefined;
-        if (typeof t === 'object' && t.ok && t.tickets) s.checked = true;
+        if (typeof t === 'object' && t.ok && t.tickets && !s.moved) s.checked = true;
         count(id, s, t === 'absent' || t === 'away' ? { ok: false, ms: 0 } : t);
-        if (s.moved && s.recent.length >= Math.max(1, policy.minTests) && passRate(s) >= policy.minPass) s.moved = undefined;
+        if (typeof t === 'object' && t.ok && t.tickets && s.retained && !early) planByUse(v, s);
+        if (s.moved && s.here! >= Math.max(1, policy.minTests)) s.moved = s.here = undefined;
         // Never bought from: its place goes to another.
         if (tried(s) && (s.restUntil > nowSec() || !s.recent.some((x) => x.ok))) forget(contentId, st, id, policy.restSec);
       }),
@@ -1019,26 +1094,30 @@ export async function startRetainerAgent(o: {
     await each(async (id, s) => {
       if (s.moved) {
         // Nothing signed goes to the new address yet; but its money does not wait for ever.
-        if (s.order) await place(s, id, save);
+        if (s.order) await place(v, s, id, save);
         if (s.bonus && s.offerUntil < nowSec() - DAY) await takeBack(giveUp(s, id, 'bonus'));
         return;
       }
       if (s.order && over) return void (await takeBack(giveUp(s, id, 'order'))); // (nothing more is to be had for it)
       if (slow.has(id)) return; // it let another video of this round wait already
       const t0 = Date.now();
-      if (s.order) await place(s, id, save);
+      if (s.order) await place(v, s, id, save);
       const read = s.retained && readPast.has(v.manifestSha256) ? await collect(contentId, id, s, sk, keyPrice(v), save).catch(() => 'silent' as const) : undefined;
       if (Date.now() - t0 > 10_000) slow.add(id);
       if (s.retained && s.retained.left < 1) s.lasted ??= nowSec() - s.retained.at;
-      // Viewers have come since its next test was planned: from now on it is tested as often as any that is used.
-      if (s.rare && !idle(s)) (s.rare = undefined), (s.nextTest = Math.min(s.nextTest, Date.now() / 1000 + gap() * often(v)));
+      // Viewers have used so many more (or the first ones): a test that goes by that is planned anew. (It does not come now: the seeder knows that its tickets were read.)
+      const used = s.delivered - (s.paceFrom ?? 0);
+      if (s.retained && used >= (s.pace === undefined ? 1 : TEST_USE)) {
+        Object.assign(s, { pace: (TEST_USE * (nowSec() - (s.paceAt ?? s.retained.since))) / Math.max(used, TEST_USE / 2), paceAt: nowSec(), paceFrom: s.delivered });
+        if (s.byUse) planByUse(v, s);
+      }
       // Its tickets must show that all is used. (Until they were read it is not on the list, and nothing is held against it.)
       if (s.saysUsed && read === 'all' && s.retained && s.retained.left > 0) count(id, s, { ok: false, ms: 0 });
       if (read === 'all' || !s.retained) s.saysUsed = undefined;
       // It does not show them: that is a failed test too, every few hours.
       if (s.saysUsed && nowSec() - s.saysUsed > SHOW_SEC) (s.saysUsed = nowSec()), count(id, s, { ok: false, ms: 0 });
-      // No offer, and no answer: switched off, perhaps for a moment. Off the list at once; back with all it was paid for
-      // when it passes a test, and dropped after a day.
+      // No answer: switched off, perhaps for a moment. Off the list at once; back with all it was paid for when it answers
+      // and sells the video (`testDue`), and dropped after a day.
       // (Its list of tickets is read in every round, tests are rare: that is where an outage shows first. While the list can be read, a failed test counts.)
       if (read === 'silent' && s.retained && (await lineUp(v.manifest.keyServer))) (s.away ??= nowSec()), (s.unread = true);
       else if (read && read !== 'silent') {
@@ -1046,11 +1125,10 @@ export async function startRetainerAgent(o: {
         if (s.away && s.unread) s.away = s.retained && s.retained.left < 1 ? undefined : nowSec();
         s.unread = undefined;
       }
-      if (s.away && nowSec() - Math.max(s.away, began) > DAY) drop(id, s, 'away for a day');
-      if (s.away) s.nextTest = 0;
+      if (s.away && nowSec() - Math.max(s.away, began) > DAY) drop(id, s, 'away for a day', true);
       if (s.retained && !usable(s) && idle(s) && !s.unused) {
         // (Nobody could use what was not on the list.)
-        if (s.saysUsed || s.away) drop(id, s, 'its time ran out while it could not be used');
+        if (s.saysUsed || s.away) drop(id, s, 'its time ran out while it could not be used', !s.saysUsed);
         else (s.unused = nowSec()), (s.unusedTimes = (s.unusedTimes ?? 0) + 1);
       }
       if (s.retained && !usable(s) && s.offerUntil <= nowSec() - DAY && st.looked && !over) s.retained = s.loyal = s.lots = undefined;
@@ -1115,7 +1193,7 @@ export async function startRetainerAgent(o: {
         const did = slow.has(id) ? 'later' : await buyAhead(v, id, s, sk).finally(() => (s.paying = undefined));
         if (did === 'later' && !usable(s)) places++;
         save(); // the money is written down before it goes
-        if (s.order) await place(s, id, save);
+        if (s.order) await place(v, s, id, save);
       } catch (e) {
         log(`${s.name ?? id.slice(0, 8)}, for "${v.manifest.title}": ${(e as Error).message}`);
       }
