@@ -5,7 +5,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { appendFile, mkdir, readFile, readdir, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { P2PKBuilder, PaymentRequest, deserializeProofs, getDecodedToken, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
+import { P2PKBuilder, PaymentRequest, Wallet, deserializeProofs, getDecodedToken, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { verifyEvent, type Event as NostrEvent } from 'nostr-tools/pure';
 import { acceptLockedProofs, lockExpiry, secpPublicKey } from './locked.ts';
 import { jsonAtMost } from './read-limit.ts';
@@ -14,7 +14,8 @@ import { parsePaymentHeader } from './channel-wire.ts';
 import { readRecord } from './file-store.ts';
 import { StateDb } from './state-db.ts';
 import { restMs } from './mint-manners.ts';
-import { MintPurse, type PurseMoveResult } from './mint-purse.ts';
+import { onceMintAnswers } from './keysets.ts';
+import { MintPurse, tablesOf, type PurseMoveResult } from './mint-purse.ts';
 import { noEndSlashes } from './end-slashes.ts';
 import { normalizeMint } from './multi-mint.ts';
 import { attachOhttpGateway } from './ohttp-gateway.ts';
@@ -28,8 +29,8 @@ export interface KeyServerOptions {
   outDir: string;
   /** The mint this creator accepts ecash from (the primary one: release agents, commission payouts and the watchtower use it). */
   mintUrl: string;
-  /** With several mints: how long the first must not answer, while another does, until it is taken for gone (ms, default a day). It is not offered then, and not waited for at the start. */
-  firstMintGoneMs?: number;
+  /** With several mints: how long one must not answer, while another does, until it is taken for gone (ms, default a day). It is not offered then, and the first is not waited for at the start. */
+  mintGoneMs?: number;
   /** How often mints that do not answer are looked at again (ms, default 60,000). */
   awayCheckMs?: number;
   /**
@@ -261,69 +262,109 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
         return false;
       }
     };
+    /**
+     * What is known of each mint, by its address (which one is named first may change at any start). `plain`: the tables
+     * without a prefix are its (of the one a key server with a single mint had; the others' have one). `since`: it has
+     * not answered since then. `answered`: it once did.
+     */
+    const mintsT = db.table<{ plain?: true; since?: number; answered?: true }>('mints');
+    const note = (url: string, n: { plain?: true; since?: number; answered?: true }) => mintsT.put(url, { ...mintsT.get(url), ...n });
+    const firstUrl = mintUrls[0]!;
+    if (!mintsT.size()) {
+      // (Before 2026-12-27 the first mint's were kept without its address.)
+      const old = db.table<number>('first-mint');
+      if (old.size()) note(firstUrl, { ...(old.has('answered') && { answered: true }), ...(old.has('since') && { since: old.get('since') }) });
+    }
+    let plainOf = mintsT.all().find(([, n]) => n.plain)?.[0] ?? db.table<{ record: { params: { mint: string } } }>('spilman-channels').all().map(([, r]) => normalizeMint(r.record.params.mint))[0];
+    if (plainOf) note(plainOf, { plain: true });
+    /** Are the tables without a prefix this mint's? Not on record in a db from before: told by the keysets of what is in them. */
+    async function isPlain(url: string, noWait: boolean): Promise<boolean> {
+      if (plainOf === undefined) {
+        const ids = new Set(['purse', 'locked-queue'].flatMap((t) => deserializeProofs(db.table<string>(t).all().map(([, v]) => v)).map((p) => p.id)));
+        let its = url === firstUrl;
+        if (ids.size) {
+          const w = new Wallet(url, { unit });
+          await (noWait ? w.loadMint() : onceMintAnswers(() => w.loadMint(), log));
+          its = (await w.keyChain.getKeysets()).some((k) => ids.has(k.id));
+          if (!its && url === firstUrl) log(`error: ${db.path} holds ecash of another mint than ${url}: it is kept, and taken once that mint is named here too`);
+        }
+        if (its) note((plainOf ??= url), { plain: true });
+      }
+      return plainOf === url;
+    }
+    const openAt = async (url: string, noWait: boolean) => {
+      const p = await MintPurse.open(db, url, { unit, primary: await isPlain(url, noWait), hooks, noWait });
+      if (!mintsT.get(url)?.answered) note(url, { answered: true });
+      return p;
+    };
+    /** Mints that are not named any more, with something of ours left: it is redeemed, and channels are closed there; nothing new is taken. */
+    const holds = (url: string) => {
+      const its = plainOf === url ? db : tablesOf(db, url);
+      return ['purse', 'locked-queue', 'spilman-channels'].some((t) => its.table(t).size() > 0) || db.table<{ from: string; to: string; state: string }>('moves').all().some(([, m]) => (m.from === url || m.to === url) && m.state !== 'done' && m.state !== 'failed');
+    };
+    const leftAt = [...new Set([...mintsT.keys(), ...db.table<string>('channel-mint').all().map(([, url]) => normalizeMint(url))])].filter((url) => !mintUrls.includes(url) && holds(url));
+    for (const url of leftAt) log(`the mint ${url} is not named any more: what is still there for us is taken in, and nothing new`);
+    const everyMint = [...mintUrls, ...leftAt];
+
     /** Of several mints, those (not the first) that do not answer yet: a mint may be gone for good, and is not waited for. */
     const away = new Set<string>();
-    const openOther = async (url: string) => {
-      const p = (await answers(url)) && (await MintPurse.open(db, url, { unit, primary: false, hooks, noWait: true }).catch((e) => {
+    const openIfThere = async (url: string, there: boolean) => {
+      const p = there && (await openAt(url, true).catch((e) => {
         if (!mintIsAway(e)) throw e;
       }));
       if (p) away.delete(url);
-      else if (!away.has(url)) (away.add(url), log(`error: the mint ${url} does not answer: its money is not taken until it does`));
+      else if (!away.has(url) && url !== firstUrl) (away.add(url), log(`error: the mint ${url} does not answer: its money is not taken until it does`));
       return p || undefined;
     };
     /**
-     * With several mints, the first is not waited for for ever either: once it has not answered for a day while
-     * another one did (else it may be our own line), it counts as gone. It is offered to nobody then, as payments
-     * locked to us are taken before it is asked. What it holds stays in its tables, for when it answers again.
-     * `since` is kept in the db: a restart does not begin the day anew.
+     * With several mints, one that has not answered for a day while another one did (else it may be our own line) counts
+     * as gone. It is offered to nobody then, as payments locked to us are taken before it is asked. What it holds stays
+     * in its tables, for when it answers again. `since` is kept in the db: a restart does not begin the day anew.
      */
-    const firstUrl = mintUrls[0]!;
-    const firstT = db.table<number>('first-mint');
-    const goneMs = opts.firstMintGoneMs ?? 86_400_000;
+    const goneMs = opts.mintGoneMs ?? 86_400_000;
     const awayCheckMs = opts.awayCheckMs ?? 60_000;
-    let primary: MintPurse | undefined;
-    let firstGone = false;
-    /** Does the first mint answer? And is it to be taken for gone, or for back? */
-    async function lookAtFirst(): Promise<boolean> {
-      const there = await answers(firstUrl);
-      const since = firstT.get('since');
-      if (there) {
-        if (since !== undefined) firstT.delete('since');
-        if (firstGone) log(`the first mint ${firstUrl} answers again: its money is taken as before`);
-        firstGone = false;
-      } else if ((await Promise.all(mintUrls.slice(1).map(answers))).some(Boolean)) {
-        if (since === undefined) {
-          firstT.put('since', Date.now());
-          log(`error: the first mint ${firstUrl} does not answer: if it still does not in ${Math.round(goneMs / 3_600_000)} hours, its money is not taken any more until it does`);
-        } else if (!firstGone && Date.now() - since >= goneMs) {
-          firstGone = true;
-          log(`error: the first mint ${firstUrl} has not answered since ${new Date(since).toISOString()}: its money is not taken until it does (what it holds for us is kept)`);
+    const gone = new Set<string>();
+    const isOpen = (url: string) => purses.some((p) => p.url === url);
+    /** Which mints answer? And is one to be taken for gone, or for back? */
+    async function look(): Promise<Map<string, boolean>> {
+      const there = new Map(await Promise.all(everyMint.map(async (url) => [url, await answers(url)] as const)));
+      for (const url of mintUrls) {
+        const { since, ...rest } = mintsT.get(url) ?? {};
+        const name = `the ${url === firstUrl ? 'first ' : ''}mint ${url}`;
+        if (there.get(url)) {
+          if (since !== undefined) mintsT.put(url, rest);
+          if (gone.delete(url)) log(`${name} answers again: its money is taken as before`);
+        } else if (mintUrls.some((u) => there.get(u))) {
+          if (since === undefined) {
+            note(url, { since: Date.now() });
+            if (isOpen(url) || url === firstUrl) log(`error: ${name} does not answer: if it still does not in ${Math.round(goneMs / 3_600_000)} hours, its money is not taken any more until it does`);
+          } else if (!gone.has(url) && Date.now() - since >= goneMs) {
+            gone.add(url);
+            log(`error: ${name} has not answered since ${new Date(since).toISOString()}: its money is not taken until it does (what it holds for us is kept)`);
+          }
         }
       }
       return there;
     }
-    const openFirst = (noWait: boolean) => MintPurse.open(db, firstUrl, { unit, primary: true, hooks, noWait });
-    // (One that never answered here, and refuses: the address or the unit is wrong, and somebody is to be told.)
-    if (mintUrls.length === 1) primary = await openFirst(false);
+    // The first is waited for, a day at most. (One that never answered here, and refuses: the address or the unit is wrong, and somebody is to be told.)
+    let there = new Map<string, boolean>();
+    if (mintUrls.length === 1) purses.push(await openAt(firstUrl, false));
     else
       for (let i = 0; ; i++) {
-        const there = await lookAtFirst();
-        if (there || !firstT.get('answered'))
-          primary = await openFirst(true).catch((e) => {
-            if (!mintIsAway(e)) throw e;
-            return undefined;
-          });
-        if (primary || firstGone) break;
+        there = await look();
+        const p = await openIfThere(firstUrl, there.get(firstUrl)! || !mintsT.get(firstUrl)?.answered);
+        if (p) purses.push(p);
+        if (p || gone.has(firstUrl)) break;
         if (i % 60 === 0) log(`waiting for the first mint, ${firstUrl}`);
         await new Promise((r) => setTimeout(r, Math.min(awayCheckMs, 1000 * 1.5 ** Math.min(i, 12))));
       }
-    if (primary) purses.push(primary);
-    if (primary && !firstT.get('answered')) firstT.put('answered', 1);
-    for (const p of await Promise.all(mintUrls.slice(1).map(openOther))) if (p) purses.push(p);
+    for (const p of await Promise.all(everyMint.slice(1).map(async (url) => openIfThere(url, there.get(url) ?? (await answers(url)))))) if (p) purses.push(p);
     /** Is this mint's money taken now? */
-    const taken = (p: MintPurse) => !(firstGone && p.url === firstUrl);
+    const taken = (p: MintPurse) => mintUrls.includes(p.url) && !gone.has(p.url);
+    const isFirst = (p: MintPurse) => p.url === firstUrl;
+    const firstPurse = () => purses.find(isFirst);
     /** The mint for whoever names none. */
-    const mainPurse = () => (primary && taken(primary) ? primary : purses.find(taken));
+    const mainPurse = () => purses.filter(taken).sort((a, b) => Number(isFirst(b)) - Number(isFirst(a)))[0];
     const purseAt = (mint: string) => purses.find((p) => p.url === normalizeMint(mint));
     const seenT = db.table<1>('locked-seen');
     /** Commission owed per referring site (by Nostr pubkey), and the last payout (locked to the site, so safe to show again). */
@@ -381,7 +422,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
         .catch(() => [] as PurseMoveResult[])
         .finally(() => (settling = undefined)));
     await settleMoves();
-    const movesTimer = mintUrls.length > 1 ? setInterval(work.job('settling moves between mints', settleMoves), opts.settleMovesMs ?? 30_000) : undefined;
+    const movesTimer = everyMint.length > 1 ? setInterval(work.job('settling moves between mints', settleMoves), opts.settleMovesMs ?? 30_000) : undefined;
     movesTimer?.unref();
     started.push(() => movesTimer && clearInterval(movesTimer));
 
@@ -389,7 +430,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     const hasRoom = (p: MintPurse, amount = 0) => opts.maxPerMint === undefined || p.held + amount <= opts.maxPerMint;
     /** Mints to offer a payer for `amount`: those with room, least held first (without a cap: all, primary first). */
     const offerMints = (amount: number) =>
-      opts.maxPerMint === undefined ? purses.filter(taken).sort((a, b) => Number(b.primary) - Number(a.primary)).map((p) => p.url) : purses.filter((p) => taken(p) && hasRoom(p, amount)).sort((a, b) => a.held - b.held).map((p) => p.url);
+      opts.maxPerMint === undefined ? purses.filter(taken).sort((a, b) => Number(isFirst(b)) - Number(isFirst(a))).map((p) => p.url) : purses.filter((p) => taken(p) && hasRoom(p, amount)).sort((a, b) => a.held - b.held).map((p) => p.url);
     let rebalancing: Promise<PurseMoveResult[]> | undefined;
     /** Move each full mint's excess (down to half the cap) to the mint holding least, over Lightning. */
     function rebalance(): Promise<PurseMoveResult[]> {
@@ -442,7 +483,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     // ---- what release agents sold for us
     const collectedT = db.table<1>('release-collected');
     async function collectRelease() {
-      const at = primary; // (agents are paid at the first mint, and keep what they owe us while it is away)
+      const at = firstPurse(); // (agents are paid at the first mint, and keep what they owe us while it is away)
       if (!opts.releaseAgents || !opts.locked || !lockedPubkey || !at || !taken(at)) return;
       for (const url of opts.releaseAgents.urls()) {
         try {
@@ -472,7 +513,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     if (opts.channels && !channelSk) throw new Error('channels need a receiver key (channels.privkey or locked.privkey)');
     /** Pay a watchtower's fee from the primary purse (undefined if the purse cannot cover it). */
     const payTowerFee = async (amount: number) => {
-      const token = await primary?.payOut(amount);
+      const token = await firstPurse()?.payOut(amount);
       if (token) log(`paid a watchtower ${amount} ${unit} to watch a channel`);
       return token;
     };
@@ -482,6 +523,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
      * cannot tell: the receiver keeps it for its next round.
      */
     const takeBackTowerFee = async (token: string) => {
+      const primary = firstPurse();
       if (!primary) throw new Error(`the mint ${firstUrl} does not answer`);
       try {
         const back = await primary.redeem(token, undefined, { income: false });
@@ -507,7 +549,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
             startChannelReceiver({
               ...opts.channels!,
               sweepDelaySec: opts.channels!.sweepDelaySec ?? [600, 43_200],
-              watchtower: p.primary ? watchtower : undefined,
+              watchtower: isFirst(p) ? watchtower : undefined,
               wallet: p.wallet,
               mintUrl: p.url,
               unit,
@@ -533,22 +575,13 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
           )
         : undefined;
     purses.forEach(takeChannelsAt);
-    const awayTimer = mintUrls.length > 1
+    const awayTimer = everyMint.length > 1
       ? setInterval(work.job('looking for a mint that was away', async () => {
-          const there = await lookAtFirst();
-          if (there && !primary) {
-            const p = await openFirst(true).catch((e) => {
-              if (!mintIsAway(e)) throw e;
-            });
-            if (p) {
-              if (!firstT.get('answered')) firstT.put('answered', 1);
-              takeChannelsAt(p);
-              purses.push((primary = p));
-            }
-          }
-          for (const url of away) {
-            const p = await openOther(url);
-            if (!p) continue;
+          const there = await look();
+          for (const url of everyMint) {
+            if (isOpen(url)) continue;
+            const p = await openIfThere(url, there.get(url)!);
+            if (!p || isOpen(url)) continue;
             log(`the mint ${url} answers: its money is taken from now on`);
             takeChannelsAt(p);
             purses.push(p);
@@ -560,9 +593,9 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     started.push(() => Promise.all([...receivers.values()].map((r) => r.stop())));
     /** The receiver for whoever names no mint. */
     const mainReceiver = () => receivers.get(mainPurse()?.url ?? '');
-    /** Which mint each channel is at (channels opened before this table existed are the primary's). */
+    /** Which mint each channel is at (channels opened before this table existed are of the mint with the tables without a prefix). */
     const channelMint = db.table<string>('channel-mint');
-    const receiverFor = (channelId: string) => receivers.get(channelMint.get(channelId) ?? firstUrl);
+    const receiverFor = (channelId: string) => receivers.get(channelMint.get(channelId) ?? plainOf ?? firstUrl);
 
     /**
      * Channel routes for several mints on one key server: /channel/info?mint=
@@ -848,7 +881,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
             // a replayed or double-spent token fail.
             const amount = await at.redeem(token);
             stats.keysSold++;
-            log(`sold key ${m[1]!.slice(0, 8)}…/${index} for ${amount} ${unit}${at.primary ? '' : ` at ${at.url}`}`);
+            log(`sold key ${m[1]!.slice(0, 8)}…/${index} for ${amount} ${unit}${isFirst(at) ? '' : ` at ${at.url}`}`);
             afterIncome();
           }
         } catch (e) {
@@ -954,14 +987,18 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
         const sats = Math.floor(referralNow(site).owedMsat / 1000);
         if (sats < 1) return send(200, JSON.stringify({ paid: 0, owedMsat: referralNow(site).owedMsat }), json);
         await flush();
-        // Paid at the mint where the site says its wallet is, or else at the first (the one sites are told about). Channel
+        // Paid at the mint where the site says its wallet is; if we have none there it stays owed, as ecash of another
+        // mint is of no use to it. A site that names none is paid at the first (the one sites are told about). Channel
         // income is only cash once a channel closes. If we are short, close idle
         // full channels (largest first) to raise it; otherwise the commission
         // stays owed until the next close (audit S6: never one with change in it).
         const named = auth.tags.find((t) => t[0] === 'mint')?.[1];
-        const its = named ? purses.find((p) => p.url === noEndSlashes(named)) : undefined;
-        const from = its && taken(its) ? its : primary && taken(primary) ? primary : undefined;
-        if (!from) return send(503, JSON.stringify({ error: `the mint ${firstUrl} does not answer: name another that your wallet is at (${purses.filter(taken).map((p) => p.url).join(', ')})`, owedMsat: referralNow(site).owedMsat }), json);
+        const from = named ? purses.find((p) => p.url === noEndSlashes(named) && taken(p)) : purses.find((p) => isFirst(p) && taken(p));
+        if (!from) {
+          const mints = purses.filter(taken).map((p) => p.url);
+          const error = named ? `no payouts at ${named.slice(0, 200)} now: it stays owed, until this key server takes money there or the claim names another mint (${mints.join(', ')})` : `the mint ${firstUrl} does not answer: name another that your wallet is at (${mints.join(', ')})`;
+          return send(named ? 409 : 503, JSON.stringify({ error, mints, owedMsat: referralNow(site).owedMsat }), json);
+        }
         await receivers.get(from.url)?.closeIdle(() => from.balance > sats, (opts.channels?.idleSec ?? 20) * 1000);
         let owedMsat: number | undefined;
         let given = sats;

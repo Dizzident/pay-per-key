@@ -8,8 +8,8 @@
  * - `serve`: a request listener that answers 503 once stopping, and counts
  *   every other request in flight until its handler is done (whether or not
  *   its client is still there: a closed connection does not stop a handler).
- * - `job`: a timer's work: skipped once stopping, counted in flight, its
- *   error logged, never a rejection.
+ * - `job`: a timer's work: skipped once stopping, and while the last run of
+ *   it still goes on; counted in flight, its error logged, never a rejection.
  * - `track`: any other promise close() must wait for.
  * - `drain`: resolves once nothing is in flight, including work started by
  *   work that was in flight.
@@ -40,11 +40,15 @@ export class InFlight {
     return p;
   }
 
-  /** A timer's work, as a callback: skipped once stopping; in flight until done; errors logged. */
+  /** A timer's work, as a callback: skipped once stopping, or while its last run goes on; in flight until done; errors logged. */
   job(what: string, fn: () => Promise<unknown>): () => void {
+    let running = false;
     return () => {
-      if (this.stopping_) return;
-      void this.track(fn()).catch((e: Error) => this.log(`error: ${what}: ${e?.message ?? e}`));
+      if (this.stopping_ || running) return;
+      running = true;
+      void this.track(fn())
+        .catch((e: Error) => this.log(`error: ${what}: ${e?.message ?? e}`))
+        .finally(() => (running = false));
     };
   }
 

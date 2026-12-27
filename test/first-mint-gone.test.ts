@@ -25,7 +25,7 @@ async function setup(clean: Cleanup) {
   await putVideo(out, v, { commission: { max: 50 } });
   const log: string[] = [];
   const start = async () => {
-    const ks = await startKeyServer({ outDir: out, mintUrl: a.url, mints: [b.url], stateFile: join(out, 'ks.db'), referralEpochSec: 0, log: (m) => void log.push(m), channels: { privkey: newSecpKey().sk }, firstMintGoneMs: GONE, awayCheckMs: 200 });
+    const ks = await startKeyServer({ outDir: out, mintUrl: a.url, mints: [b.url], stateFile: join(out, 'ks.db'), referralEpochSec: 0, log: (m) => void log.push(m), channels: { privkey: newSecpKey().sk }, mintGoneMs: GONE, awayCheckMs: 200 });
     clean.add(() => ks.close().catch(() => undefined));
     return ks;
   };

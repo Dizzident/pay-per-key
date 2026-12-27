@@ -77,6 +77,31 @@ export interface PurseMoveResult {
   detail?: string;
 }
 
+/** Where the ecash of `url` is in a key server's database, unless its tables are those without a prefix. */
+export const tablesOf = (db: StateDb, url: string) => db.scoped(`mint:${mintId(url)}:`);
+
+/**
+ * Proofs of keysets that this mint does not have go to a table of their own (one of them would otherwise make every sum
+ * over the purse fail, and with it every payout), and come back once it has them.
+ */
+function setAside(db: StateDb, wallet: Wallet, tell: (n: number, amount: number) => void) {
+  const aside = db.table<{ of: string; proof: string }>('unknown-keyset');
+  const knows = (v: string) => {
+    try {
+      return wallet.getFeesForProofs(deserializeProofs([v])), true;
+    } catch {
+      return false;
+    }
+  };
+  const strange: string[] = [];
+  db.atomic(() => {
+    for (const [k, { of, proof }] of aside.all()) if (knows(proof)) db.table<string>(of).put(k, proof), aside.delete(k);
+    for (const of of ['purse', 'locked-queue'])
+      for (const [k, proof] of db.table<string>(of).all()) if (!knows(proof)) strange.push(proof), aside.put(k, { of, proof }), db.table(of).delete(k);
+  });
+  if (strange.length) tell(strange.length, sum(deserializeProofs(strange)));
+}
+
 export class MintPurse {
   readonly id: string;
   private chain: Promise<unknown> = Promise.resolve();
@@ -104,13 +129,14 @@ export class MintPurse {
     this.queue = onlyEcash(deserializeProofs(this.queueT.all().map(([, v]) => v)));
   }
 
-  /** Open the purse for `mintUrl` in `db` (the primary mint keeps the unprefixed tables) and recover anything a crash left unsaved. */
+  /** Open the purse for `mintUrl` in `db` (`primary`: the tables without a prefix are this mint's) and recover anything a crash left unsaved. */
   static async open(db: StateDb, mintUrl: string, opts: { unit: string; primary: boolean; hooks: PurseHooks; /** Fail at once if the mint does not answer, instead of waiting for it. */ noWait?: boolean }): Promise<MintPurse> {
     const url = normalizeMint(mintUrl);
     const sdb = opts.primary ? db : db.scoped(`mint:${mintId(url)}:`);
     const dw = deterministicWallet(sdb);
     const wallet = new Wallet(url, { unit: opts.unit, ...dw.options });
     await (opts.noWait ? wallet.loadMint() : onceMintAnswers(() => wallet.loadMint(), opts.hooks.log));
+    setAside(sdb, wallet, (n, amount) => opts.hooks.log(`error: ${n} proofs (${amount} ${opts.unit}) are not of any keyset of ${url}: another mint's, perhaps the one named here before. They are kept aside, and count again if a mint here knows them`));
     const p = new MintPurse(url, opts.unit, opts.primary, sdb, wallet, dw, opts.hooks, db);
     const recovered = await dw.recover(wallet, new Set(p.proofs.map((x) => x.secret)));
     if (dw.unsure() && !recovered.length) opts.hooks.log(`an earlier swap at ${url} may have been carried out without our hearing of it: the mint will be asked again`);

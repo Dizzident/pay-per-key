@@ -12,7 +12,8 @@ import { readAtMost } from './backup.ts';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { mkdir, readFile } from 'node:fs/promises';
 import { extname, join, normalize, resolve, sep } from 'node:path';
-import { decodePaymentRequest } from '@cashu/cashu-ts';
+import { normalizeMint } from '../lib/multi-mint.ts';
+import { decodePaymentRequest, getTokenMetadata } from '@cashu/cashu-ts';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex, sha256Hex } from '../lib/iso.ts';
 import { fileWallet, readIfThere, readRecord } from '../lib/file-store.ts';
@@ -331,6 +332,19 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     onDisk.had[from] = [...before, had].slice(-20);
     await savePayouts([...payouts, { from, token, at: Date.now(), tries: 0, next: 0 }]);
   };
+  /** Said when a payout is of another mint than this site's wallet. */
+  const mintOf = (token: string) => {
+    try {
+      const { mint } = getTokenMetadata(token);
+      return normalizeMint(mint) === normalizeMint(o.mint) ? '' : ` (it is ecash of ${mint}, and this site's wallet is at ${o.mint})`;
+    } catch {
+      return '';
+    }
+  };
+  /** Has a payout of this key server's waited for less than a week? (Then no other is asked for.) */
+  const stillWaiting = (from: string) => payouts.some((x) => x.from === from && Date.now() - x.at < 7 * 86_400_000);
+  /** What each key server last said against a claim, told once. */
+  const refusals = new Map<string, string>();
   async function takePayouts(name: string) {
     for (const p of payouts.filter((x) => x.next <= Date.now())) {
       if (restMs(o.mint)) return;
@@ -338,12 +352,13 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
       if ('back' in r) {
         money.commissionReceived += r.back;
         log(`${name}: received ${r.back} sat commission from ${p.from}`);
-      } else if (!('spent' in r) && Date.now() - p.at < 7 * 86_400_000) {
-        log(`${name}: the commission from ${p.from} could not be received yet: ${r.unsure}`);
+      } else if (!('spent' in r)) {
+        // (Kept, however long: it may be at a mint that is away, or at one where this site has no wallet, from a key server of before 2026-12-27.)
+        if (p.tries < 10 || p.tries % 24 === 0) log(`${name}: the commission from ${p.from} could not be received yet: ${r.unsure}${mintOf(p.token)}`);
         Object.assign(p, { tries: p.tries + 1, next: Date.now() + (restMs(o.mint) || Math.min(3_600_000, 10_000 * 2 ** p.tries)) });
         await savePayouts(payouts);
         continue;
-      } else log(`error: ${name}: the commission from ${p.from} is lost: ${'spent' in r ? 'its token was spent before' : r.unsure}`);
+      } else log(`error: ${name}: the commission from ${p.from} is lost: its token was spent before`);
       await savePayouts(payouts.filter((x) => x !== p));
     }
   }
@@ -361,18 +376,21 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
         .map((v) => v.keyServer),
     );
     for (const ks of keyServers) {
-      if (payouts.some((x) => x.from === ks)) continue; // (one at a time)
+      if (stillWaiting(ks)) continue; // (one at a time)
       try {
         // Any payout whose answer never came, before the next one: an answered claim says nothing of one before it that was cut off.
         const { lastPayout, payouts: last } = await jsonAtMost<{ lastPayout?: string; payouts?: string[] }>(await fetch(`${ks}/referrals/${pubkey}`, { signal: AbortSignal.timeout(20_000) }));
         for (const token of Array.isArray(last) ? last.slice(-5) : [lastPayout]) if (typeof token === 'string') await keepPayout(ks, token);
         await takePayouts(p.name);
-        if (payouts.some((x) => x.from === ks)) continue;
+        if (stillWaiting(ks)) continue;
         const url = `${ks}/referrals/claim`;
         const auth = sign({ kind: 27235, content: '', tags: [['u', url], ['method', 'POST'], ['payout', secpPublicKey(secrets.payoutSk)], ['mint', o.mint]] }, secrets.nostrSk);
         const res = await fetch(url, { method: 'POST', headers: { Authorization: `Nostr ${Buffer.from(JSON.stringify(auth)).toString('base64')}` }, signal: AbortSignal.timeout(60_000) });
         const r = await jsonAtMost<{ paid?: number; token?: string; owedMsat?: number; error?: string }>(res);
         money.commissionOwedMsat.set(ks, r.owedMsat ?? 0);
+        const no = r.token ? '' : String(r.error ?? '').slice(0, 300);
+        if (no && refusals.get(ks) !== no) log(`${p.name}: ${ks} owes ${Math.floor((r.owedMsat ?? 0) / 1000)} sat of commission and does not pay it now: ${no}`);
+        refusals.set(ks, no);
         if (r.token) {
           await keepPayout(ks, r.token);
           await takePayouts(p.name);
