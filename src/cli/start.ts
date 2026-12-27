@@ -13,6 +13,7 @@ import { basename, extname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { execFile } from 'node:child_process';
 import { generateSecretKey } from 'nostr-tools/pure';
+import { noEndSlashes } from '../lib/end-slashes.ts';
 import { fileWallet, readRecord } from '../lib/file-store.ts';
 import { bytesToHex } from '../lib/iso.ts';
 import { keyFile } from '../lib/key-file.ts';
@@ -102,7 +103,7 @@ interface Network {
 }
 /** What a site says of its network. */
 async function networkOf(site: string): Promise<Network> {
-  const url = `${site.replace(/\/+$/, '')}/config.json`;
+  const url = `${noEndSlashes(site)}/config.json`;
   const c = await fetch(url, { signal: AbortSignal.timeout(10_000) }).then(async (r) => (r.ok ? await jsonAtMost<Partial<Network>>(r) : undefined)).catch(() => undefined);
   if (!c?.mint || !c.relays?.length || !c.mirrors?.length) return stop(`No site answers at ${site} (asked for ${url}). Is it running?`);
   return { mint: c.mint, mints: c.mints ?? [c.mint], relays: c.relays, mirrors: c.mirrors, vault: c.vault, ohttp: c.ohttp };
@@ -115,7 +116,7 @@ console.log('This is a demonstration, not secure: test money only, on this machi
 
 if (role === 'site') {
   const joined = settings.join ? await networkOf(settings.join) : undefined;
-  const mint = joined?.mint ?? (settings.mint ?? TEST_MINT).replace(/\/+$/, '');
+  const mint = joined?.mint ?? noEndSlashes(settings.mint ?? TEST_MINT);
   await needMint(mint);
   const { tube, vault } = await buildWeb();
   let net = joined;
