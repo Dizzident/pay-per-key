@@ -24,6 +24,7 @@ import {
   type CloseReply,
   type CloseRequest,
 } from './channel-wire.ts';
+import { SpilmanSender } from './spilman/sender.ts';
 import type { StateDb } from './state-db.ts';
 import { signTowerUpload, towerAccount } from '../tube/watchtower.ts';
 import { useLibsecp256k1 } from './native-secp.ts';
@@ -260,6 +261,8 @@ interface Usage {
    * taken back (watchtower.takeBack), and so at the channel's close.
    */
   towerToken?: TowerToken;
+  /** The change of a close that its payer gave away too late (CloseRequest.key): the channel's key, and when it is taken in (ms). `done`: it is. */
+  left?: { key?: string; due: number; done?: true };
 }
 
 /** One row per channel in the StateDb: the NUT-XX record and our usage of it, written together. */
@@ -277,6 +280,7 @@ interface Row {
   payerAsked?: boolean;
   final?: PaymentUpdate;
   towerToken?: TowerToken;
+  left?: Usage['left'];
 }
 
 /**
@@ -296,6 +300,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
   const usage = new Map<string, Usage>();
   const newUsage = (): Usage => ({ consumed: 0, bought: new Map(), sales: 0, lastPaid: Date.now() });
   const closeMargin = o.closeMarginSec ?? 300;
+  const leftWaits = (u?: Usage) => !!u?.left && !u.left.done;
   const keysets: TrustedKeyset[] = [keysetInfoFromWallet(o.wallet)];
 
   // ---- durable state: one row per channel, overwritten on every change
@@ -307,18 +312,18 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     if (!table) return;
     const now = Date.now();
     for (const [item, at] of u.bought) if (now - at >= RETRY_MS) u.bought.delete(item);
-    const row: Row = { record: rec, consumed: u.consumed, sales: u.sales, lastPaid: u.lastPaid, bought: [...u.bought], closed: u.closed, towerBalance: u.towerBalance, coded: u.coded, ...(u.payerAsked && { payerAsked: true }), ...(u.final && { final: u.final }), ...(u.pending && { pending: { proofs: serializeProofs(u.pending.proofs), due: u.pending.due } }), ...(u.towerToken && { towerToken: u.towerToken }) };
+    const row: Row = { record: rec, consumed: u.consumed, sales: u.sales, lastPaid: u.lastPaid, bought: [...u.bought], closed: u.closed, towerBalance: u.towerBalance, coded: u.coded, ...(u.payerAsked && { payerAsked: true }), ...(u.final && { final: u.final }), ...(u.pending && { pending: { proofs: serializeProofs(u.pending.proofs), due: u.pending.due } }), ...(u.towerToken && { towerToken: u.towerToken }), ...(u.left && { left: u.left }) };
     // Kept a day past expiry (until then the channel must not be reopened),
     // and for as long as a close's proofs are not in our wallet yet, or a tower's fee token not taken back.
     const unswept = (rec.status === 'closed' || rec.status === 'closing') && !rec.swept;
-    table.put(rec.channel_id, row, unswept || u.towerToken ? undefined : rec.params.expiry_timestamp + 86_400);
+    table.put(rec.channel_id, row, unswept || u.towerToken || leftWaits(u) ? undefined : rec.params.expiry_timestamp + 86_400);
   }
   const restored: Record<string, ReceiverChannelRecord> = {};
   if (table) {
     o.db!.prune();
     for (const [id, r] of table.all()) {
       restored[id] = r.record;
-      usage.set(id, { consumed: r.consumed, bought: new Map(r.bought), sales: r.sales, lastPaid: r.lastPaid, closed: r.closed ?? undefined, towerBalance: r.towerBalance, coded: r.coded ?? true, ...(r.payerAsked && { payerAsked: true }), ...(r.final && { final: r.final }), ...(r.pending && { pending: { proofs: deserializeProofs(r.pending.proofs), due: r.pending.due } }), ...(r.towerToken && { towerToken: r.towerToken }) });
+      usage.set(id, { consumed: r.consumed, bought: new Map(r.bought), sales: r.sales, lastPaid: r.lastPaid, closed: r.closed ?? undefined, towerBalance: r.towerBalance, coded: r.coded ?? true, ...(r.payerAsked && { payerAsked: true }), ...(r.final && { final: r.final }), ...(r.pending && { pending: { proofs: deserializeProofs(r.pending.proofs), due: r.pending.due } }), ...(r.towerToken && { towerToken: r.towerToken }), ...(r.left && { left: r.left }) });
       if (!keysets.some((k) => k.id === r.record.params.keyset_id)) {
         try {
           keysets.push(keysetInfoFromWallet(o.wallet, r.record.params.keyset_id));
@@ -603,6 +608,71 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     );
     return run;
   }
+  /**
+   * A give-away that came after the close (the tab went while its channel was being closed at what was used): the change
+   * is locked to the channel's key, which came with it, and the payer has forgotten the channel. Taken in like our own
+   * part, later and in its own swap; the key is kept until then.
+   */
+  function takeLeft(id: string, key: unknown) {
+    const [rec, u] = [record(id), usage.get(id)];
+    if (!rec || !u?.closed?.executed || u.left || u.closed.balance >= rec.params.capacity) return;
+    if (typeof key !== 'string' || !/^[0-9a-f]{64}$/.test(key)) return;
+    try {
+      senderOf(rec, u.closed, key); // (throws unless it is this channel's)
+    } catch {
+      return;
+    }
+    u.left = { key, due: Date.now() + uniform(Math.max(0, sweepMin) * 1000, Math.max(0, sweepMax) * 1000) };
+    persist(id);
+    o.log(`channel ${id.slice(0, 8)}: the payer gave the rest after it was closed at ${u.closed.balance} ${o.unit}: taken in later`);
+    scheduleLeft(id);
+  }
+  const senderOf = (rec: ReceiverChannelRecord, closed: CloseReply, key: string) =>
+    SpilmanSender.load({ params: rec.params, sender_secret_key: key, channel_id: rec.channel_id, funding: rec.funding, balance: closed.balance, signature: null, status: 'open' }, keysetInfoFromWallet(o.wallet, rec.params.keyset_id));
+  const leftTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  function scheduleLeft(id: string) {
+    const u = usage.get(id);
+    if (!leftWaits(u) || work.stopping) return;
+    clearTimeout(leftTimers.get(id));
+    const t = setTimeout(() => (leftTimers.delete(id), work.job(`taking in what was given of channel ${id.slice(0, 8)}`, () => sweepLeft(id))()), Math.max(0, u!.left!.due - Date.now()));
+    t.unref();
+    leftTimers.set(id, t);
+  }
+  function sweepLeft(id: string): Promise<void> {
+    const run = sweeping.then(async () => {
+      const [rec, u] = [record(id), usage.get(id)];
+      if (!rec || !u?.closed || !u.left?.key || u.left.done) return;
+      const done = (what: string) => ((u.left = { due: 0, done: true }), persist(id), o.log(`channel ${id.slice(0, 8)}: ${what}`));
+      let proofs: Proof[] = [];
+      try {
+        mayAskMint(o.mintUrl, true); // (closes that cannot wait come first)
+        const sender = senderOf(rec, u.closed, u.left.key);
+        proofs = await sender.acceptCloseNotice(o.wallet, u.closed).catch(() => sender.restoreAt(o.wallet, u.closed!.balance));
+        if (sumOf(proofs) <= o.wallet.getFeesForProofs(proofs).toNumber()) return done('what the payer gave is worth no more than its fee');
+        const net = await o.collect(proofs, u.left.key);
+        done(`took in what the payer gave after the close: +${net} ${o.unit} after fees`);
+      } catch (e) {
+        const st = proofs.length ? await o.wallet.checkProofsStates(proofs).catch(() => []) : [];
+        if (st.length && st.every((x) => x.state === 'SPENT')) return done('what the payer gave is spent already');
+        // (Not for ever: a mint may be gone for good.)
+        if (Date.now() / 1000 > rec.params.expiry_timestamp + 30 * 86_400) return done(`what the payer gave could not be taken in for a month: ${(e as Error).message}`);
+        o.log(`error: channel ${id.slice(0, 8)}: what the payer gave could not be taken in yet: ${(e as Error).message}`);
+        u.left.due = Date.now() + Math.max(restMs(o.mintUrl) + 1000, uniform(60_000, 3_600_000));
+        persist(id);
+        scheduleLeft(id);
+      }
+    });
+    sweeping = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+  for (const [id, u] of usage)
+    if (leftWaits(u)) {
+      if (u.left!.due <= Date.now()) u.left!.due = Date.now() + uniform(Math.max(0, sweepMin) * 1000, Math.max(0, sweepMax) * 1000);
+      scheduleLeft(id);
+    }
   // Restored: each pending sweep at its time; one found overdue (the service was down) gets a fresh delay of its own.
   for (const [id, u] of usage)
     if (u.pending) {
@@ -774,7 +844,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     // A watchtower fee token kept on a channel goes back before the channel's row does; one the mint could not take
     // back yet keeps its row (review round 3, finding 8: the row went with the token in it, unspent, held by nobody).
     await takeBackClosedTokens();
-    for (const id of rcv.prune(undefined, (id) => !!usage.get(id)?.towerToken)) {
+    for (const id of rcv.prune(undefined, (id) => !!usage.get(id)?.towerToken || leftWaits(usage.get(id)))) {
       usage.delete(id);
       table?.delete(id);
       closeAgain.delete(id);
@@ -1063,6 +1133,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       }
       try {
         const closed = await closeChannel(id, 'asked by the payer', body.final, undefined, true);
+        if (f?.channel_id === id && f.balance === rec.params.capacity) takeLeft(id, body.key);
         return await answerClose(200, closed), true;
       } catch (e) {
         return await answerClose(503, { error: `cannot close yet: ${(e as Error).message}` }), true;
@@ -1229,6 +1300,11 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     closeAll: async () => {
       for (const r of unclosed()) await closeChannel(r.channel_id, 'closing everything', undefined, undefined, false, true).catch(() => undefined);
       for (const [id, u] of [...usage]) {
+        if (leftWaits(u)) {
+          clearTimeout(leftTimers.get(id));
+          leftTimers.delete(id);
+          await sweepLeft(id).catch(() => undefined);
+        }
         if (!u.pending) continue;
         clearTimeout(sweepTimers.get(id));
         sweepTimers.delete(id);
@@ -1254,6 +1330,8 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       if (towerTimer) clearInterval(towerTimer);
       for (const t of sweepTimers.values()) clearTimeout(t); // kept in the db: swept after the restart
       sweepTimers.clear();
+      for (const t of leftTimers.values()) clearTimeout(t);
+      leftTimers.clear();
       for (;;) {
         await work.drain();
         await sweeping;

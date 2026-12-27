@@ -1048,7 +1048,7 @@ export class ChannelPayer {
   giveAwayRequest(channelId: string): [url: string, init: RequestInit] {
     const c = this.channels.find((x) => x.channel_id === channelId && x.state === 'open' && x.status === 'open');
     if (!c) throw new Error(`no open channel ${channelId.slice(0, 8)}`);
-    const body: CloseRequest = { sig: signCloseRequest(c.channel_id, c.sender_secret_key), final: this.sender(c).signBalance(c.params.capacity) };
+    const body: CloseRequest = { sig: signCloseRequest(c.channel_id, c.sender_secret_key), final: this.sender(c).signBalance(c.params.capacity), key: c.sender_secret_key };
     return [`${c.keyServer}/channel/${c.channel_id}/close`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }];
   }
 
@@ -1589,6 +1589,8 @@ export class ChannelPayer {
           else {
             // (Not after a notice that left us nothing: asking the mint would only cost requests.)
             if (!proofs.length && !noticed) proofs = (await sender.recover(w.wallet).then((r) => (r.status === 'closed' ? r.proofs : []))) ?? [];
+            // Given away, and the receiver has taken it in (CloseRequest.key): nothing is left to fetch.
+            if (s.state === 'given' && proofs.length && (await w.wallet.checkProofsStates(proofs)).every((x) => x.state === 'SPENT')) proofs = [];
             const worth = proofs.length > 0 && sum(proofs) - w.wallet.getFeesForProofs(proofs).toNumber() > 0;
             // From the receiver's notice, the mint has not been shown which outputs are ours: swept later, at its own
             // moment, so it does not show the mint the split right after the close (review 2026-12-23, item 6).

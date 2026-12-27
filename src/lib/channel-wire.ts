@@ -105,6 +105,12 @@ export interface ChannelStatus {
 export interface CloseRequest {
   sig: string;
   final?: PaymentUpdate;
+  /**
+   * With a give-away only (`final` is the whole capacity): the channel's own secret key, made for it alone. If the
+   * channel was closed at less just before, its change is locked to that key, and the payer has gone: the receiver takes
+   * it in with this, as the payer meant. It opens nothing that is not being given.
+   */
+  key?: string;
 }
 
 /**

@@ -208,6 +208,10 @@ interface OpRecord {
   outputs: SerializedOutputData[];
   others?: SerializedBlindedMessage[];
   quote?: string;
+  /** Earlier claims of the same quote that the mint refused for their keyset, kept until one is signed (mintQuote): their ids. */
+  over?: string[];
+  /** A claim whose outputs come from the words: "Restore from words" finds them without this record. */
+  words?: true;
 }
 const opEntry = (id: string) => `o:${id}`;
 /**
@@ -692,6 +696,8 @@ interface How {
   reuse?: string;
   again?: number;
   token?: boolean;
+  over?: string[];
+  words?: boolean;
 }
 
 /** What taking these proofs back makes of them (swapBack): the amounts, or none if they are worth no more than the fee. */
@@ -1011,7 +1017,9 @@ export class ViewerWallet {
       const e = this.store?.entries;
       if (!e) return 0;
       let back = 0;
-      for (const [id, { rec, inputs }] of [...this.interrupted]) {
+      // (A claim before the ones it came after: see below.)
+      for (const [id, { rec, inputs }] of [...this.interrupted].sort(([, a], [, b]) => (b.rec.over?.length ?? 0) - (a.rec.over?.length ?? 0))) {
+        if (!this.interrupted.has(id)) continue;
         let waits = false;
         const settle = async () => {
           const r = await settleOp(this.wallet, e, id, this.fromWords);
@@ -1028,6 +1036,16 @@ export class ViewerWallet {
             return;
           }
           this.interrupted.delete(id);
+          // A quote is issued once. The earlier claims of it were refused; if their outputs are signed all the same, that was
+          // for another device with the same words (round 11, H2). Which of the two is whose cannot be told for certain, so
+          // only a claim made from the words goes: "Restore from words" finds it. One on random outputs could only be ours.
+          if (r && 'signed' in r && this.fromWords)
+            for (const op of rec.over ?? []) {
+              if (!this.interrupted.get(opEntry(op))?.rec.words) continue;
+              for (const k of besides(op)) e.remove(k);
+              e.remove(opEntry(op));
+              this.interrupted.delete(opEntry(op));
+            }
           const have = new Set(this.proofs.map((p) => p.secret));
           const add = (!r ? [] : 'signed' in r ? r.signed : r.unsigned).filter((p) => !have.has(p.secret));
           for (const p of add) this.baseProofs.add(p.secret);
@@ -1114,12 +1132,12 @@ export class ViewerWallet {
    * once this one is written (mintQuote). `token`: `others` are a token of
    * this wallet's until it is handed over (tokenEntry).
    */
-  private async beginOp(inputs: Proof[], own: OutputDataLike[], others: OutputDataLike[], { quote, replaces, token }: How): Promise<string | undefined> {
+  private async beginOp(inputs: Proof[], own: OutputDataLike[], others: OutputDataLike[], { quote, replaces, token, over, words }: How): Promise<string | undefined> {
     const e = this.store?.entries;
     if (!e) return undefined;
     const id = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, '0')).join('');
     const release = await holdLock(OP_LOCK + id);
-    const rec: OpRecord = { at: Math.floor(Date.now() / 1000), inputs: inputs.map((p) => p.secret), outputs: own.map((o) => OutputData.serialize(o)), ...(others.length && { others: others.map((o) => o.blindedMessage) }), ...(quote !== undefined && { quote }) };
+    const rec: OpRecord = { at: Math.floor(Date.now() / 1000), inputs: inputs.map((p) => p.secret), outputs: own.map((o) => OutputData.serialize(o)), ...(others.length && { others: others.map((o) => o.blindedMessage) }), ...(quote !== undefined && { quote }), ...(over?.length && { over: [...over] }), ...(words && { words: true as const }) };
     const plan = token ? JSON.stringify(others.map((o) => OutputData.serialize(o))) : undefined;
     // For what it adds, whichever way it ends: carried out, or its inputs taken back.
     const back = this.holds(inputs) ? backAmounts(this.wallet, inputs).length : 0;
@@ -1796,7 +1814,7 @@ export class ViewerWallet {
       let reuse: string | undefined;
       for (let tries = 1; ; tries++) {
         try {
-          const r = await this.atMint([], preview.outputData, [], async () => ({ own: await this.wallet.completeMint(preview), others: [] }), { quote, replaces, reuse });
+          const r = await this.atMint([], preview.outputData, [], async () => ({ own: await this.wallet.completeMint(preview), others: [] }), { quote, replaces, reuse, over: supersedes, words: this.fromWords && !random });
           this.proofs.push(...r.own);
           await this.finish(r.op);
           for (const op of supersedes) this.dropOp(op);

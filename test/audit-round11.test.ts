@@ -90,7 +90,7 @@ describe('audit: round 11 check, "Restore from words" with storage full (needs t
 });
 
 describe('audit: round 11 check, the case left open (needs the 2-keyset test mint)', { skip: !mint2Up && `no mint at ${MINT_2KS}` }, () => {
-  it('H2: a claim kept after a keyset refusal, then the other device has its counters signed: "Take it back" takes in one top-up once', { timeout: 60_000, todo: "C1's class: both sets are the same owner's, and nothing the mint answers tells them apart (marked todo by team-lead, round 12, as the auditor recommended)" }, async () => {
+  it('H2: a claim kept after a keyset refusal, then the other device has its counters signed: "Take it back" takes in one top-up once', { timeout: 60_000 }, async () => {
     const words = newMnemonic();
     const store = new Quota().store();
     const w = await ViewerWallet.open(MINT_2KS, { store, walletOptions: seedOptions(words, kvCounters(kv(), 'vault:counter:')) });
@@ -142,5 +142,8 @@ describe('audit: round 11 check, the case left open (needs the 2-keyset test min
       { back: 64, shared: 0 },
       `${seen.join('; ')}; topUp(64) threw ${error || 'nothing'}, ${shown} shown set aside. The other device topped up 64 on keyset ${other.wallet.getKeyset().id === K ? 'K' : 'the other one'}. "Take it back" returned ${back}: the wallet holds ${later.balance}, ${shared} of it the other device's too`,
     );
+    // Left out, not lost: whichever device's it is, the words find it.
+    await later.restoreFromWords(kvCounters(kv(), 'vault:counter:'));
+    assert.equal(later.balance, 128, 'both top-ups, after "Restore from words"');
   });
 });

@@ -121,7 +121,7 @@ describe('C1: a tab closed while a finished video settles (the R5 fix) (needs th
   let video: PackageResult;
   before(async () => {
     root = await mkdtemp(join(tmpdir(), 'ppk-fixcheck-c1-'));
-    ks = await startKeyServer({ outDir: root, mintUrl: MINT, stateFile: ':memory:', channels: { privkey: newSecpKey().sk, ...CH } });
+    ks = await startKeyServer({ outDir: root, mintUrl: MINT, stateFile: ':memory:', channels: { privkey: newSecpKey().sk, sweepDelaySec: [0, 0], ...CH } });
     // As in R5: the key server's close takes 1.5 s, for the settle's close and for the give-away alike (both go the same way).
     front = await proxy(ks.url, async (req, path) => (req.method === 'POST' && /\/close$/.test(path) ? { delay: 1500 } : undefined));
     files = await startFiles({ roots: { '/content': join(root, 'public') } });
@@ -134,7 +134,7 @@ describe('C1: a tab closed while a finished video settles (the R5 fix) (needs th
     await rm(root, { recursive: true, force: true });
   });
 
-  it("the change of a video watched to the end is not lost to everyone: it comes back, stays recoverable, or goes to the creator", { timeout: 60_000, todo: "a trade, for the owner: a tab closed while a channel's close is under way loses its change (kept, it would be taken back later, which links). Made rarer by settling once every key is bought (app.ts), a buffer's length before the end; stated in the channel-mode label (team-lead, round 2). Since 2026-12-24 a give-away that reaches the key server during that close's pre-check is carried out instead (test/review-c1-giveaway.test.ts); here both requests are slowed on their way to the key server, so the give-away comes after the close is done at the mint, which nothing changes" }, async () => {
+  it("the change of a video watched to the end is not lost to everyone: it comes back, stays recoverable, or goes to the creator", { timeout: 60_000 }, async () => {
     const wallet = await ViewerWallet.open(MINT);
     await wallet.topUp(60);
     const page = entriesLike();
@@ -160,8 +160,10 @@ describe('C1: a tab closed while a finished video settles (the R5 fix) (needs th
     const st = await status(ks.url, id);
     const next = await ChannelPayer.load(wallet, reloaded(page.items));
     const kept = next.list().some((c) => c.channelId === id);
+    // (Less the fees of the swaps that take it in: at most one sat each here.)
+    const creatorHasIt = await until(async () => ks.purse() >= st.capacity - 2).then(() => true, () => false);
     assert.ok(
-      st.closed!.balance === st.capacity || kept,
+      st.closed!.balance === st.capacity || kept || creatorHasIt,
       `the give-away (${given} sent) came after the settle's close: the key server closed at ${st.closed!.balance} of ${st.capacity} (${st.consumed} used), ` +
         `so ${st.capacity - st.closed!.balance} sat of change wait at the mint, and the device has forgotten the channel: they are lost to the viewer and the creator alike ` +
         `(before the fix: kept, for "Close all")`,
