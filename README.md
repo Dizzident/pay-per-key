@@ -58,6 +58,10 @@ Details and numbers are in [docs/FINDINGS.md](docs/FINDINGS.md).
 3. **Sell keys** (creator): `GET /content/<id>/key/<n>` answers `402` with a payment request. When retried with an ecash token in `X-Cashu`, it redeems the token at the mint and returns the 16-byte key.
 4. **Watch** (viewer): for each segment, the viewer fetches the encrypted data, checks its hash, pays, gets the key, decrypts, and checks the plaintext hash. A wrong key costs the viewer one segment's price, then it stops.
 
+## Run your part
+
+A site, a creator or a seeder is one command each: see [docs/guide](docs/guide/README.md).
+
 ## Quick start
 
 Requires Node 24+ (for its built-in SQLite), ffmpeg and Docker.

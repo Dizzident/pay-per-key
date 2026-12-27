@@ -13,10 +13,6 @@
 import { DEFAULT_POLICY, ownStreams, ownVideos, startRetainerAgent, type RetainerPolicy } from '../tube/retainer.ts';
 import { writeWhole } from '../lib/write-whole.ts';
 import { rm, mkdir, writeFile, readFile, readdir } from 'node:fs/promises';
-import { createServer } from 'node:http';
-import { spawn, type ChildProcess } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { extname } from 'node:path';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { startKeyServer } from '../lib/keyserver.ts';
@@ -32,9 +28,9 @@ import { CURATORS, DEMO, SITES, type SiteId } from '../tube/demo-content.ts';
 import { loadOrCreateCurator, publishList } from '../tube/curator.ts';
 import { POW, RelayPool, pubkeyOf } from '../tube/nostr.ts';
 import { announceKeys, creatorDir, entrustKeys, listCreators, loadOrCreateCreator, moveUnderWay, publishProfile, publishVideo, refreshOhttpPins } from '../tube/publish.ts';
-import { OhttpClient, fetchGatewayPins, type PinnedKey } from '../lib/ohttp.ts';
-import { relayHttpUrl } from '../tube/nostr-ohttp.ts';
-import { answersOk, probe } from './probe.ts';
+import { OhttpClient } from '../lib/ohttp.ts';
+import { answersOk } from './probe.ts';
+import { Services, startOhttp, startWalletPage } from './parts.ts';
 import { startReleaseAgent } from '../tube/release-agent.ts';
 import { startWatchtower } from '../tube/watchtower.ts';
 import type { SignedManifest } from '../lib/manifest.ts';
@@ -97,58 +93,15 @@ const censored = creators.filter((c) => c.demo.censored).map((c) => pubkeyOf(c.c
 
 const say = (m: string) => console.log(m);
 
-// Network privacy (GAPS V1, D9): an Oblivious HTTP relay run by an independent
-// operator, in its own process, and a gateway in front of each mint, run by
-// the mint's operator (Nutshell serves none itself), and of each Nostr relay.
-// Key servers, mirrors and seeders serve their own gateways. Viewers' requests
-// reach them through the relay, so none of them sees a viewer's address, and
-// the relay sees no request.
-const children: ChildProcess[] = [];
-/** Each probe of a service's ready URL gives up after this: a process that takes the connection and never answers must not hang the demo. */
-const PROBE_MS = 2000;
-async function service(name: string, script: string, args: string[], ready: string) {
-  // Something already answering here (a copy left by an earlier run) would pass the ready check
-  // below while our child dies on EADDRINUSE: the demo would then run someone else's old service.
-  // Something that takes the connection and never answers holds the port just the same.
-  const there = await probe(ready, PROBE_MS);
-  if (there === 'answers') throw new Error(`${name}: ${ready} already answers (a copy left running by an earlier demo?); stop it first`);
-  if (there === 'silent') throw new Error(`${name}: something holds ${ready} and does not answer within ${PROBE_MS} ms; stop it first`);
-  const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(new URL(script, import.meta.url)), ...args], { stdio: ['ignore', 'inherit', 'inherit'] });
-  children.push(child);
-  for (let i = 0; i < 100; i++) {
-    if (await answersOk(ready, PROBE_MS)) return;
-    if (child.exitCode !== null) break;
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  throw new Error(`${name} did not start`);
-}
-let ohttp: { relay: string; gateways: Record<string, string>; keys: Record<string, PinnedKey[]> } | undefined;
-if (!a['no-ohttp']) {
-  await mkdir(join(root, 'ohttp'), { recursive: true });
-  const relayUrl = `http://127.0.0.1:${P(7501)}`;
-  await service('OHTTP relay', './ohttp-relay.ts', ['--port', String(P(7501)), '--open-stats'], `${relayUrl}/stats`);
-  const gateways: Record<string, string> = {};
-  for (const [i, m] of allMints.entries()) {
-    const port = P(7502 + i);
-    await service(`OHTTP gateway for ${m}`, './ohttp-gateway.ts', ['--target', m, '--port', String(port), '--key-file', join(root, 'ohttp', `mint-gateway-${i + 1}.key`)], `http://127.0.0.1:${port}/.well-known/ohttp-gateway`);
-    gateways[new URL(m).origin] = `http://127.0.0.1:${port}/.well-known/ohttp-gateway`;
-  }
-  // A gateway beside each Nostr relay (src/tube/nostr-gateway.ts), run by that relay's operator (the general
-  // relays' operators, and each site for its own relay), never by the OHTTP relay's: viewers read and post
-  // through the OHTTP relay, so no Nostr relay sees their address. The relays speak only WebSocket; the
-  // gateway runs each request over one of its own. Sites pin these gateways' keys in config.json.
-  const nostrRelays = [7001, 7002, ...SITES.flatMap((s) => s.relayPort ?? [])].map((x) => `ws://127.0.0.1:${P(x)}`);
-  for (const [i, r] of nostrRelays.entries()) {
-    const port = P(7511 + i);
-    await service(`Nostr gateway for ${r}`, './nostr-gateway.ts', ['--relay', r, '--port', String(port), '--key-file', join(root, 'ohttp', `nostr-gateway-${i + 1}.key`)], `http://127.0.0.1:${port}/.well-known/ohttp-gateway`);
-    gateways[new URL(relayHttpUrl(r)).origin] = `http://127.0.0.1:${port}/.well-known/ohttp-gateway`;
-  }
-  // The gateways' keys, pinned for the wallet page (sites pin theirs, and their mirrors', in config.json).
-  const keys: Record<string, PinnedKey[]> = {};
-  for (const g of Object.values(gateways)) keys[g] = await fetchGatewayPins(g);
-  ohttp = { relay: relayUrl, gateways, keys };
-}
-process.on('exit', () => children.forEach((c) => c.kill()));
+// The way to the servers that hides viewers' addresses (parts.ts): the general relays' operators and each site run the
+// gateway of their own Nostr relay.
+const services = new Services();
+const ohttp = a['no-ohttp']
+  ? undefined
+  : await startOhttp(services, {
+      dir: join(root, 'ohttp'), mints: allMints, nostrRelays: [7001, 7002, ...SITES.flatMap((s) => s.relayPort ?? [])].map((x) => `ws://127.0.0.1:${P(x)}`),
+      ports: { relay: P(7501), mints: P(7502), nostr: P(7511) }, openStats: true,
+    });
 // Open relays ask NIP-13 proof of work for what anyone can post free: comments and wanted notes (GAPS D2, D8).
 const relayA = await startRelay({ name: 'Relay A', port: P(7001), dataFile: join(root, 'relay-a.jsonl'), minPow: POW, log: say });
 const relayB = await startRelay({ name: 'Relay B', port: P(7002), dataFile: join(root, 'relay-b.jsonl'), blockedAuthors: censored, minPow: POW, log: say });
@@ -245,19 +198,8 @@ for (const [i, name] of ['Finder North', 'Finder South'].entries()) {
 
 // The sites. The app is the same static files for each, branded by its policy.
 const { tube, vault } = await buildWeb();
-// The viewer's wallet on its own origin (V5): sites ask it for money; it never runs their code.
-const writeVaultConfig = () => writeFile(join(vault, 'config.json'), JSON.stringify({ mint, ...(ohttp ? { ohttp } : {}) }));
-await writeVaultConfig();
-const vaultServer = createServer(async (req, res) => {
-  const path = URL.canParse(req.url ?? '/', 'http://x') ? new URL(req.url ?? '/', 'http://x').pathname.replace(/^\/$/, '/index.html') : '';
-  const types: Record<string, string> = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.map': 'application/json' };
-  const file = /^\/[a-z.-]+$/.test(path) ? join(vault, path.slice(1)) : '';
-  const body = file ? await readFile(file).catch(() => undefined) : undefined;
-  res.writeHead(body ? 200 : 404, { 'Content-Type': types[extname(path)] ?? 'text/plain', 'Cache-Control': 'no-store' });
-  res.end(body ?? 'not found');
-});
-await new Promise<void>((r) => vaultServer.listen(P(8099), '127.0.0.1', r));
-const vaultUrl = `http://127.0.0.1:${P(8099)}`;
+const walletPage = await startWalletPage({ appDir: vault, port: P(8099), mint, ohttp });
+const vaultUrl = walletPage.url;
 const sites: ({ spec: (typeof SITES)[number] } & Awaited<ReturnType<typeof startSite>>)[] = [];
 for (const s of SITES) {
   const site = await startSite({
@@ -380,12 +322,8 @@ async function refreshPins() {
 }
 if (ohttp) {
   await refreshPins();
-  // Gateways change their keys by themselves, and a pin is good for 90 days: once a day here, and the wallet page's every ten minutes.
+  // Gateways change their keys by themselves, and a pin is good for 90 days: once a day here.
   setInterval(() => void refreshPins().catch((e: Error) => console.error(`OHTTP pins: ${e.message}`)), 86_400_000).unref();
-  setInterval(() => {
-    const { gateways, keys } = ohttp!;
-    void Promise.all(Object.values(gateways).map(async (g) => (keys[g] = await fetchGatewayPins(g).catch(() => keys[g]!)))).then(writeVaultConfig).catch(() => undefined);
-  }, 600_000).unref();
 }
 
 // Commons publishes an index of everything it carries, and looks for changes twice a minute here, at demo speed.
@@ -479,8 +417,8 @@ const shutdown = async () => {
   for (const x of [...seeders, ...searchNodes]) await x.close();
   for (const x of releaseAgents) await x.close();
   for (const ks of running.values()) await ks.close();
-  vaultServer.close();
-  for (const c of children) c.kill();
+  walletPage.close();
+  services.stop();
   await Promise.all([relayA.close(), relayB.close(), mirrorA.close(), mirrorB.close(), ...sites.map((s) => s.close())]);
   process.exit(0);
 };
