@@ -67,7 +67,7 @@ a copy made on notes that sold nothing ──▶ that video needs 4× the notes 
 
 ### The viewer's rules
 
-These are the rules in payment-channel mode. In `online` mode a seeder is paid by token, only if the viewer turned that on; the rules there are the same minus everything about channels ([Token-paid seeders](#token-paid-seeders-per-segment-mode-opt-in-2026-12-23)).
+These are the rules in payment-channel mode. In `online` mode a seeder is paid by token, only if the viewer turned that on (then also in payment-channel mode, by a seeder that says it has no channel for the viewer); the rules there are the same minus everything about channels ([Token-paid seeders](#token-paid-seeders-per-segment-mode-opt-in-2026-12-23)).
 
 - **Free sources first;** seeders only when none can serve a segment.
 - **Cheapest seeder first,** with equal prices tried in random order, so viewers spread out.

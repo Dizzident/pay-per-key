@@ -4,7 +4,7 @@ import { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { localStore } from './local-store.ts';
 import type { CatalogEntry } from '../lib/packager.ts';
 import { KeySession, type SessionEvent } from './session.ts';
-import { payingLoader } from './paying-loader.ts';
+import { leaveOutPaying, payingLoader } from './paying-loader.ts';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const video = $<HTMLVideoElement>('video');
@@ -146,6 +146,7 @@ async function watch(manifestUrl: string) {
     startLevel: new URLSearchParams(location.search).has('start') ? Number(new URLSearchParams(location.search).get('start')) : 0,
     keyLoadPolicy: { default: { maxTimeToFirstByteMs: 20_000, maxLoadTimeMs: 30_000, timeoutRetry: null, errorRetry: null } },
   });
+  leaveOutPaying(hls);
   hls.on(Hls.Events.ERROR, (_ev, data) => {
     if (data.fatal) setStatus(`Playback error: ${data.details}`, true);
   });

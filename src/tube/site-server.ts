@@ -14,7 +14,7 @@ import { extname, join, normalize, resolve, sep } from 'node:path';
 import { decodePaymentRequest } from '@cashu/cashu-ts';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { bytesToHex, sha256Hex } from '../lib/iso.ts';
-import { fileWallet, readIfThere, readRecord } from '../lib/file-store.ts';
+import { fileWallet, filesAt, readIfThere, readRecord } from '../lib/file-store.ts';
 import { jsonLines, lineFile } from '../lib/json-lines.ts';
 import { newSecpKey } from '../lib/locked.ts';
 import { verifyManifest, type Manifest, type SignedManifest } from '../lib/manifest.ts';
@@ -186,12 +186,14 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
   keysTimer.unref();
 
   // The site's wallet pays for sponsored viewing and receives commission.
-  const walletStore = await fileWallet(join(o.dir, 'wallet.json'));
+  const files = await filesAt(join(o.dir, 'wallet.json'), o.mint);
+  if (files.other) log(`the site's ecash of the mint ${files.other} stays in ${join(o.dir, 'wallet.json')}, and is not counted here`);
+  const walletStore = await fileWallet(files.of(join(o.dir, 'wallet.json')));
   const wallet = await onceMintAnswers(() => ViewerWallet.open(o.mint, { store: walletStore }), log);
   const money = { sponsoredSpent: 0, sponsoredKeys: 0, sponsoredByChannel: 0, sponsoredByDay: new Map<string, number>(), commissionReceived: 0, commissionOwedMsat: new Map<string, number>() };
   // Sponsored keys go through a payment channel to each creator where the key
   // server offers one: one swap to open, a signature per key, no fee per key.
-  const channels = await ChannelPayer.load(wallet, walletStore.beside(join(o.dir, 'channels.json')));
+  const channels = await ChannelPayer.load(wallet, walletStore.beside(files.of(join(o.dir, 'channels.json'))));
   const SPONSOR_CHANNEL = { capacity: 200, lifetime: 6 * 3600 };
   const channelTimer = setInterval(() => void channels.refresh().then(() => channels.settle(undefined, { dueWithin: 600 })).catch(() => undefined), 30_000);
   channelTimer.unref();

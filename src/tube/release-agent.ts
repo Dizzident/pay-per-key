@@ -131,13 +131,7 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
   /** Co-signed creator parts, by secret; kept until spent (OWED_AFTER). */
   const owed = db.table<{ creator: string; proof: string; /** The address the creator knows this agent by. */ origin?: string; /** Of which mint (none: the one of the plain tables). */ mint?: string }>('owed');
   const stats = { sharesSold: 0, rejected: 0, feesEarned: 0, owedNow: 0 };
-  let chain: Promise<unknown> = Promise.resolve();
-  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
-    const p = chain.then(fn);
-    chain = p.catch(() => undefined);
-    return p;
-  };
-  const tables = mintTables(db, [o.mintUrl, ...(o.mints ?? [])], held.all()[0]?.[1].terms.mint);
+  const tables = mintTables(db, [o.mintUrl, ...(o.mints ?? [])], () => held.get(held.keys()[0] ?? '')?.terms.mint);
   /** The fees at one mint: each mint has its own ecash, and is asked and waited for by itself. */
   async function openTill(url: string) {
     const its = tables.of(url);
@@ -220,27 +214,36 @@ export async function startReleaseAgent(o: ReleaseAgentOptions) {
   const { at: tills, retry } = await openEach(tables, openTill, mintIsAway, log);
   const named = () => tables.named.filter((url) => tills.has(url));
   const mintOf = (v: { mint?: string }) => v.mint ?? tables.plain;
-  let nextOld = 0;
-  /** Redeem queued fees; forget owed proofs that are spent (the creator has collected them, or the viewer took them back). */
-  const flush = (last = false) =>
-    serial(async () => {
-      // (What is past its locktime may lie there for long: asked about once an hour.)
-      const now = Math.floor(Date.now() / 1000);
-      const old = Date.now() >= nextOld;
-      if (old) nextOld = Date.now() + 3_600_000;
-      await Promise.all([...tills].map(async ([url, till]) => {
-        if (restMs(url)) return;
-        await till.flush(last);
-        const rows = owed.all().filter(([secret, v]) => mintOf(v) === url && (old || lockExpiry(secret) >= now));
-        if (!rows.length) return;
-        const proofs = deserializeProofs(rows.map(([, v]) => v.proof));
-        const states = await till.wallet.checkProofsStates(proofs).catch(() => []);
-        db.atomic(() => proofs.forEach((p, i) => (states[i]?.state === 'SPENT' || lockExpiry(p.secret) + OWED_AFTER < now) && owed.delete(p.secret)));
-      }));
-      if (!last && tills.size < tables.all.length) void work.job('looking for a mint that was away', retry)();
-      stats.owedNow = owed.size();
-    });
-  const timer = setInterval(work.job('redeeming fees', () => flush()), o.flushMs ?? 65_000);
+  /** When what is past its locktime at a mint is asked about again (it may lie there for long: once an hour). */
+  const nextOld = new Map<string, number>();
+  /** Redeem the fees queued at one mint; forget owed proofs that are spent (the creator has collected them, or the viewer took them back). */
+  async function flushAt(url: string, last: boolean) {
+    const till = tills.get(url);
+    if (!till || restMs(url)) return;
+    await till.flush(last);
+    const now = Math.floor(Date.now() / 1000);
+    const old = Date.now() >= (nextOld.get(url) ?? 0);
+    if (old) nextOld.set(url, Date.now() + 3_600_000);
+    const rows = owed.all().filter(([secret, v]) => mintOf(v) === url && (old || lockExpiry(secret) >= now));
+    if (!rows.length) return;
+    const proofs = deserializeProofs(rows.map(([, v]) => v.proof));
+    const states = await till.wallet.checkProofsStates(proofs).catch(() => []);
+    db.atomic(() => proofs.forEach((p, i) => (states[i]?.state === 'SPENT' || lockExpiry(p.secret) + OWED_AFTER < now) && owed.delete(p.secret)));
+    stats.owedNow = owed.size();
+  }
+  /** One at a time at each mint: one that is slow or hangs holds up only its own fees, which have a locktime too. */
+  const chains = new Map<string, Promise<unknown>>();
+  const flushOnce = (url: string, last = false): Promise<void> => {
+    const p = (chains.get(url) ?? Promise.resolve()).then(() => flushAt(url, last));
+    chains.set(url, p.catch(() => undefined));
+    return p;
+  };
+  const flush = async (last = false) => void (await Promise.all(tables.all.map((url) => flushOnce(url, last))));
+  const jobs = [
+    ...tables.all.map((url) => work.job(`redeeming fees at ${url}`, () => flushOnce(url))),
+    work.job('looking for a mint that was away', async () => void (tills.size < tables.all.length && (await retry()))),
+  ];
+  const timer = setInterval(() => jobs.forEach((f) => f()), o.flushMs ?? 65_000);
   timer.unref();
 
   const body = (req: IncomingMessage) => readBody(req, 4_000_000);

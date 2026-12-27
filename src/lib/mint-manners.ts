@@ -29,6 +29,9 @@ const refusals = new Map<string, number>();
 const originOf = (url: string) => new URL(url).origin;
 // Every answer to any wallet in this program: they share its address.
 setGlobalRequestOptions({
+  // (Unless told otherwise the library waits five minutes for a mint that takes the connection and says nothing. What it
+  // may have done by then is found out as after any lost answer.)
+  requestTimeout: 60_000,
   onResponseMeta: (m) => {
     if (m.status === 429) limitedBy(m.endpoint, m.retryAfterMs);
     // (Let through, whatever the mint then said of the request itself.)

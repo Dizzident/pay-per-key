@@ -6,7 +6,8 @@
  *   node --import tsx scripts/phone.ts                      proof of work, then a playing test for each way to pay
  *   node --import tsx scripts/phone.ts --battery            what playing takes from the battery, against the same video
  *                                                           played plainly, and against the page alone. Only without the
- *                                                           cable: adb tcpip 5555; adb connect <phone>:5555; unplug it
+ *                                                           cable: pair by Wi-Fi (Developer options, Wireless debugging,
+ *                                                           by QR code), and switch Wireless debugging off afterwards
  *   node --import tsx scripts/phone.ts --desktop <browser>  the same on this computer, to try the script
  *
  * Options: --seconds (played per test, default 30; 300 with --battery), --port (first of ten, default 9400), --height (1080).
@@ -156,10 +157,11 @@ try {
     if (a.desktop) throw new Error('--battery is for a phone');
     const power = async () => {
       const d = await adb('shell', 'dumpsys', 'battery');
-      if (/(AC|USB|Wireless|Dock) powered: true/.test(d)) throw new Error('the phone is being charged: connect adb by Wi-Fi (see the top of this file) and unplug it');
+      if (/(AC|USB|Wireless|Dock) powered: true/.test(d)) throw new Error('the phone is being charged: connect adb by Wi-Fi (Developer options, Wireless debugging) and unplug it');
       return { uAh: Number(/Charge counter: (\d+)/.exec(d)?.[1]), mV: Number(/^\s*voltage: (\d+)/m.exec(d)?.[1]) };
     };
     await power();
+    closers.push(() => adb('shell', 'svc', 'power', 'stayon', 'false'));
     await adb('shell', 'svc', 'power', 'stayon', 'true').catch(() => undefined);
     const plainly = async () => {
       await t.go(`${at}/`);
@@ -179,7 +181,6 @@ try {
       console.log(rows.at(-1));
     }
     console.table(rows);
-    await adb('shell', 'svc', 'power', 'stayon', 'false').catch(() => undefined);
   }
 } catch (e) {
   console.error((e as Error).message);

@@ -4,7 +4,7 @@ import { readRecord } from '../lib/file-store.ts';
 import { keyFile } from '../lib/key-file.ts';
 import { backupSecret } from '../lib/piece-keys.ts';
 import { syncFolder, writeFirst, writeWhole } from '../lib/write-whole.ts';
-import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import type { ContentTerms } from '../lib/keyserver.ts';
 import { HLS_BLOB_TYPE, blossomPlaylists } from '../lib/blossom-hls.ts';
 import { createHash } from 'node:crypto';
@@ -14,7 +14,7 @@ import { secpPublicKey } from '../lib/locked.ts';
 import type { LockingWallet } from '../lib/locked.ts';
 import { splitKeys, type ReleaseTerms } from '../lib/release.ts';
 import { noEndSlashes } from '../lib/end-slashes.ts';
-import { packageContent } from '../lib/packager.ts';
+import { packageContent, type PackageResult } from '../lib/packager.ts';
 import { KIND, RelayPool, keyReleaseEvent, newestVersions, parseVideo, pubkeyOf, sign, tagValue, tagValues, uploadBlob, videoEvent, type NostrEvent, publishWorked } from './nostr.ts';
 import { backupEvent, openBackup, type BackupDescriptor } from './backup.ts';
 import { earnPlace, entrustShares } from './release-agent.ts';
@@ -281,7 +281,20 @@ export interface PublishVideoOptions {
   hls?: boolean;
   relays: RelayPool;
   root: string;
+  /** Go on with a video that is encrypted already (its content id, from `onPackaged` of a try that came to nothing). */
+  packaged?: string;
+  /** Called once the video is encrypted and on disk, before anything is uploaded. */
+  onPackaged?: (contentId: string) => Promise<unknown>;
   log?: Log;
+}
+
+/** A video that was encrypted before, if all of it is in the creator's folder. */
+export async function packagedVideo(root: string, c: Creator, contentId: string): Promise<PackageResult | undefined> {
+  const [publicDir, privateDir] = ['public', 'private'].map((x) => join(creatorDir(root, c.slug), x, contentId)) as [string, string];
+  const signed = await readRecord<SignedManifest>(join(publicDir, 'manifest.json'));
+  const there = (f: string) => stat(f).then(() => true, () => false);
+  if (!signed || !(await there(join(privateDir, 'keys.json'))) || !(await there(join(publicDir, 'thumb.jpg')))) return undefined;
+  return { contentId, publicDir, privateDir, signed, thumbnail: join(publicDir, 'thumb.jpg') };
 }
 
 export interface PublishResult {
@@ -303,7 +316,9 @@ export async function publishVideo(c: Creator, o: PublishVideoOptions): Promise<
   const segmentSeconds = o.segmentSeconds ?? 4;
 
   // 1. Encrypt into per-segment-keyed HLS (keys stay in the creator's private dir).
-  const pkg = await packageContent({
+  const before = o.packaged ? await packagedVideo(o.root, c, o.packaged) : undefined;
+  if (o.packaged && !before) throw new Error(`the video ${o.packaged} is not in ${creatorDir(o.root, c.slug)}, or not all of it`);
+  const pkg = before ?? await packageContent({
     input: o.input,
     generateSeconds: o.generate?.seconds,
     generateSource: o.generate?.source,
@@ -323,6 +338,7 @@ export async function publishVideo(c: Creator, o: PublishVideoOptions): Promise<
   // The key server enforces these terms; the announcement makes them public.
   const terms: ContentTerms = o.commission?.max ? { commission: { max: o.commission.max, sites: o.commission.sites ?? [] } } : {};
   await writeFile(join(pkg.privateDir, 'terms.json'), JSON.stringify(terms, null, 2), { mode: 0o600 });
+  if (!before) await o.onPackaged?.(m.contentId);
   log(`${c.name}: encrypted "${m.title}" into ${m.segments.length} segments (${m.contentId})`);
 
   // 2. Upload every public blob to each mirror. All are addressed by sha256.
@@ -380,8 +396,11 @@ export async function publishVideo(c: Creator, o: PublishVideoOptions): Promise<
   // The gateway keys of the key server and mirrors it names, so viewers' requests to them cannot be read by the relay.
   const ev = sign({ ...template, tags: [...(await withFreshPins(template.kind, template.tags, { root: o.root, creator: c })), ...behalf(c)] }, c.nostrSk);
   // Kept beside the keys: a move to a new key announces this again, not whatever is on the relays by then (rotateCreator).
-  await writeWhole(join(pkg.privateDir, 'announced.json'), JSON.stringify({ kind: ev.kind, content: ev.content, tags: ev.tags }, null, 2));
+  // (`waiting`: no relay has taken it yet, so there is nothing to announce again.)
+  const keep = (waiting?: true) => writeWhole(join(pkg.privateDir, 'announced.json'), JSON.stringify({ kind: ev.kind, content: ev.content, tags: ev.tags, waiting }, null, 2));
+  await keep(true);
   const relays = await publishWorked(o.relays, ev, c.nostrSk);
+  if ([...relays.values()].some((r) => r.ok)) await keep();
   reportPublish(log, `"${o.title}"`, relays);
   return { contentId: m.contentId, address: `${KIND.video}:${pubkeyOf(c.nostrSk)}:${m.contentId}`, manifestSha256, uploads, relays };
 }
@@ -535,8 +554,12 @@ export async function rotateCreator(
   const deleted = new Set(said.events.filter((e) => e.kind === KIND.deletion && before(e)).flatMap((e) => tagValues(e, 'a')).map((a) => a.split(':').slice(2).join(':')));
   const here = (await readdir(join(folder, 'private')).catch(() => [] as string[])).filter((id) => /^[0-9a-f]{32}$/.test(id));
   for (const id of [...new Set([...here, ...onRelays.keys()])]) {
-    const made = await readFile(join(folder, 'private', id, 'announced.json'), 'utf8').then((x) => JSON.parse(x) as { content: string; tags: string[][] }, () => undefined);
+    const made = await readFile(join(folder, 'private', id, 'announced.json'), 'utf8').then((x) => JSON.parse(x) as { content: string; tags: string[][]; waiting?: true }, () => undefined);
     const relays = onRelays.get(id);
+    if (made?.waiting && !relays) {
+      log(`${c.name}: not announced again: ${tagValue({ tags: made.tags } as NostrEvent, 'title') ?? id} (${id.slice(0, 8)}…: no relay had taken it)`);
+      continue;
+    }
     const ev = made && tagValue({ tags: made.tags } as NostrEvent, 'd') === id ? { kind: KIND.video, content: made.content, tags: made.tags } : relays && { kind: KIND.video, content: relays.content, tags: relays.tags };
     if (!ev) continue; // (never announced from here)
     const title = tagValue(ev as NostrEvent, 'title') ?? id;

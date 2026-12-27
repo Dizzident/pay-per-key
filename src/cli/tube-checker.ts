@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readRecord } from '../lib/file-store.ts';
 import { writeWhole } from '../lib/write-whole.ts';
-import { hostIs } from '../tube/backup.ts';
+import { hostKey } from '../tube/backup.ts';
 import { startChecker } from '../tube/checker.ts';
 import { KIND, RelayPool, parseStorageOffer } from '../tube/nostr.ts';
 
@@ -41,13 +41,12 @@ const allow = async (url: string) => {
     offers = readOffers().catch(() => new Map());
   }
   // (Anyone may announce any address: only one whose host says the offer is its own is asked for more.)
-  for (const key of [...((await offers).get(url) ?? [])].slice(0, 20))
-    if (await hostIs(url, key)) {
-      known.add(url);
-      await writeWhole(knownFile, JSON.stringify([...known]));
-      break;
-    }
-  return known.has(url);
+  const by = (await offers).get(url);
+  const key = by && (await hostKey(url));
+  if (!key || !by.has(key)) return false;
+  known.add(url);
+  await writeWhole(knownFile, JSON.stringify([...known]));
+  return true;
 };
 const c = await startChecker({ name: a.name!, dir, port: Number(a.port), allow, log: console.log });
 console.log(`${a.name}: ${c.url}; Ctrl-C to stop`);

@@ -1,4 +1,4 @@
-import { mintIsAway, tokenProofs } from './keysets.ts';
+import { mintIsAway, newKeysets, tokenProofs } from './keysets.ts';
 import { signBlinded, ticketSecret } from './tickets.ts';
 import { AUTH_WINDOW, authHeader, httpAuth } from './http-auth.ts';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -480,24 +480,28 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
 
     // ---- what release agents sold for us
     const collectedT = db.table<1>('release-collected');
-    async function collectRelease() {
-      if (!opts.releaseAgents || !opts.locked || !lockedPubkey) return;
+    /** Agents whose payments are of no keyset known here, and how many: said when that changes. */
+    const strangeAt = new Map<string, number>();
+    /** At one mint: one that is slow or hangs holds up only its own. */
+    async function collectAt(p: MintPurse) {
+      if (!opts.releaseAgents || !opts.locked || !lockedPubkey || restMs(p.url)) return;
       for (const url of opts.releaseAgents.urls()) {
         try {
           const r = await jsonAtMost<{ proofs: string[] }>(await fetch(`${url}/release/owed/${lockedPubkey}`, { headers: { Authorization: authHeader('GET', `${url}/release/owed/${lockedPubkey}`, opts.locked.privkey) }, signal: AbortSignal.timeout(30_000) }), 8 << 20);
           const proofs = deserializeProofs(r.proofs).filter((p) => !collectedT.has(p.secret));
           if (!proofs.length) continue;
           // Each at the mint that made it, first or not (an agent keeps what it owes us while that one is away).
-          let amount = 0;
-          const [done, refused]: [Proof[], Proof[]] = [[], []];
-          for (const p of purses) {
-            const its = proofs.filter((x) => p.knows(x));
-            if (!its.length || restMs(p.url)) continue;
-            const r = await p.redeemEach(its, [opts.locked.privkey, ...(opts.locked.retired ?? [])]);
-            amount += r.amount;
-            done.push(...r.done);
-            refused.push(...r.refused);
+          const of = (x: Proof) => purses.find((q) => q.knows(x));
+          // (Of a keyset that a mint has had only since it was last asked?)
+          if (proofs.some((x) => !of(x))) await newKeysets(p.wallet);
+          const strange = proofs.filter((x) => !of(x)).length;
+          if (strange !== (strangeAt.get(url) ?? 0)) {
+            strangeAt.set(url, strange);
+            if (strange) log(`error: ${strange} payments from release agent ${url} are of no keyset that the mints here have (one that is away, perhaps): asked about again`);
           }
+          const its = proofs.filter((x) => of(x) === p);
+          if (!its.length) continue;
+          const { amount, done, refused } = await p.redeemEach(its, [opts.locked.privkey, ...(opts.locked.retired ?? [])]);
           db.atomic(() => {
             // (For longer than an agent keeps them: OWED_AFTER there.)
             done.forEach((p) => collectedT.put(p.secret, 1, lockExpiry(p.secret) + 90 * 86_400));
@@ -512,7 +516,16 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
         }
       }
     }
-    const releaseTimer = opts.releaseAgents ? setInterval(work.job('collecting from release agents', collectRelease), opts.releaseAgents.everyMs ?? 60_000) : undefined;
+    const collectRelease = async () => void (await Promise.all([...purses].map(collectAt)));
+    const collectors = new Map<MintPurse, () => void>();
+    const releaseTimer = opts.releaseAgents
+      ? setInterval(() => {
+          for (const p of purses) {
+            if (!collectors.has(p)) collectors.set(p, work.job(`collecting from release agents at ${p.url}`, () => collectAt(p)));
+            collectors.get(p)!();
+          }
+        }, opts.releaseAgents.everyMs ?? 60_000)
+      : undefined;
     releaseTimer?.unref();
     started.push(() => releaseTimer && clearInterval(releaseTimer));
 

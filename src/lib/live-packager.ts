@@ -11,7 +11,7 @@
  * by then. On stop (or the end of the input), the last segment, then the
  * signed end record.
  */
-import { rateLimit } from './packager.ts';
+import { checkSize, rateLimit } from './packager.ts';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
@@ -153,6 +153,11 @@ export async function startLive(opts: LiveOptions): Promise<LiveStream> {
     const key = newSegmentKey();
     const iv = newIv();
     const cipher = encryptSegment(plain, key, iv);
+    try {
+      checkSize(cipher.length, index);
+    } catch (e) {
+      log(`error: ${(e as Error).message}`); // (the stream goes on: the next ones may be smaller)
+    }
     await writeFile(join(publicDir, liveSegmentUri(index)), cipher);
     keys.push(Buffer.from(key).toString('hex'));
     await writeAtomic(join(privateDir, 'keys.json'), JSON.stringify({ contentId: streamId, keys }), 0o600);

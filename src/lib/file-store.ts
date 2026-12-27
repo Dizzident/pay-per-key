@@ -1,5 +1,7 @@
 import { readFile } from 'node:fs/promises';
+import { basename, dirname, extname, join } from 'node:path';
 import { StateDb } from './state-db.ts';
+import { mintId, normalizeMint } from './multi-mint.ts';
 import { writeWhole } from './write-whole.ts';
 import { WalletTaken, type ProofStore } from './viewer-wallet.ts';
 
@@ -78,4 +80,17 @@ export async function fileWallet(path: string): Promise<ProofStore & { close(): 
       db.close();
     },
   };
+}
+
+/**
+ * The files of a program that may be started at another mint one day: `path` belongs to the mint it is first used at
+ * (written down in `<path>.mint`), and every other mint has files of its own. Ecash is worth something only at its own
+ * mint: two mints' in one wallet would be counted together, and payments with it refused.
+ */
+export async function filesAt(path: string, mintUrl: string): Promise<{ /** Its own name for this file. */ of: (path: string) => string; /** The mint of the files without a name of their own, if it is another. */ other?: string }> {
+  const mint = normalizeMint(mintUrl);
+  const first = (await readRecord<{ mint: string }>(`${path}.mint`))?.mint;
+  if (!first) await writeWhole(`${path}.mint`, JSON.stringify({ mint }));
+  if (!first || first === mint) return { of: (p) => p };
+  return { of: (p) => join(dirname(p), `${basename(p, extname(p))}-${mintId(mint)}${extname(p)}`), other: first };
 }

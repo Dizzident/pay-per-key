@@ -160,7 +160,7 @@ const settings = {
   ahead: store.get<number>('ahead', 1),
   /** Buy encrypted bytes from paid seeders when no free mirror can serve them. */
   seeders: store.get<boolean>('seeders', true),
-  /** "Per segment" mode: pay seeders a fresh token per segment (docs/SEEDING.md: what it shows the mint). */
+  /** Pay seeders a fresh token per segment, in "Per segment" mode and where a seeder has no channel (docs/SEEDING.md: what it shows the mint). */
   seedTokens: store.get<boolean>('seedTokens', SEED_TOKENS_DEFAULT),
   /** Opt-in: keep channels given away at pagehide, and check later (alone, at random moments) that the give-away arrived. */
   checkGiven: store.get<boolean>('checkGiven', false),
@@ -1532,17 +1532,17 @@ function network() {
       { class: 'radio' },
       h('input', { type: 'checkbox', checked: settings.seeders, onchange: (e: Event) => ((settings.seeders = (e.target as HTMLInputElement).checked), saveSettings()) }),
       ' Buy from paid seeders when no free mirror can serve a segment ',
-      h('span', { class: 'muted small' }, `(in payment-channel mode, by channel: a channel per seeder per video, and each seeder sees your purchases from it as one payer; closing the tab mid-video gives what is left in it, up to ${CHANNEL_SEGMENTS} segments’ worth, to that seeder. In Per-segment mode, only with the option below. Their bytes are checked like any mirror’s. When free mirrors are busy you post an anonymous “wanted” note, and seeders come in for videos in demand)`),
+      h('span', { class: 'muted small' }, `(in payment-channel mode, by channel: a channel per seeder per video, and each seeder sees your purchases from it as one payer; closing the tab mid-video gives what is left in it, up to ${CHANNEL_SEGMENTS} segments’ worth, to that seeder. In Per-segment mode, or from a seeder without a channel for you, only with the option below. Their bytes are checked like any mirror’s. When free mirrors are busy you post an anonymous “wanted” note, and seeders come in for videos in demand)`),
     ),
     h(
       'label',
       { class: 'radio' },
       h('input', { type: 'checkbox', checked: settings.seedTokens, onchange: (e: Event) => ((settings.seedTokens = (e.target as HTMLInputElement).checked), saveSettings()) }),
-      ' In Per-segment mode too: pay a seeder a fresh ecash token for each segment ',
+      ' Also pay a seeder a fresh ecash token for each segment: in Per-segment mode, and in payment-channel mode when a seeder has no channel for you ',
       h(
         'span',
         { class: 'muted small' },
-        '(off unless you turn it on. No payment channel, and nothing links one viewing to another, but the mint sees the seeder redeem your token a moment after you make it: it learns that this viewing bought bytes from that seeder, and seeders’ offers are public, so that narrows the video to the few that seeder holds. Free mirrors show the mint nothing. The network-privacy relay sees which seeder you buy from too, as in payment-channel mode, and it knows your address. While free mirrors are busy, having it on also sets you apart from viewers who left it off. A seeder that takes a token and serves nothing, or serves wrong bytes, is not paid again in that viewing, and after two such seeders a viewing pays no more seeders. Cost: the seeder’s price, plus the mint’s fee for redeeming each token, which you pay on top (1 sat on this test mint), plus often a swap to make the token: about 2.7 sat for a 1-sat segment here, as for a key. Off: a video whose free mirrors are all busy waits for one)',
+        '(off unless you turn it on. A seeder says itself that it has no channel, so in payment-channel mode, too, any seeder can have you pay this way. No payment channel, and nothing links one viewing to another, but the mint sees the seeder redeem your token a moment after you make it: it learns that this viewing bought bytes from that seeder, and seeders’ offers are public, so that narrows the video to the few that seeder holds. Free mirrors show the mint nothing. The network-privacy relay sees which seeder you buy from too, as in payment-channel mode, and it knows your address. While free mirrors are busy, having it on also sets you apart from viewers who left it off. A seeder that takes a token and serves nothing, or serves wrong bytes, is not paid again in that viewing, and after two such seeders a viewing pays no more seeders. Cost: the seeder’s price, plus the mint’s fee for redeeming each token, which you pay on top (1 sat on this test mint), plus often a swap to make the token: about 2.7 sat for a 1-sat segment here, as for a key. Off: a video whose free mirrors are all busy waits for one)',
       ),
     ),
     (() => {

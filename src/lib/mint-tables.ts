@@ -17,40 +17,52 @@ export interface MintTables {
   of: (url: string) => StateDb;
 }
 
-export function mintTables(db: StateDb, mints: string[], usedBefore?: string): MintTables {
+/** `usedBefore`: the mint of what was kept before the mints were written down (asked for only then). */
+export function mintTables(db: StateDb, mints: string[], usedBefore?: () => string | undefined): MintTables {
   const named = [...new Set(mints.map(normalizeMint))];
   if (!named.length) throw new Error('no mint named');
   const table = db.table<{ plain?: true }>('mints');
-  const plain = table.all().find(([, x]) => x.plain)?.[0] ?? normalizeMint(usedBefore ?? named[0]!);
+  const plain = table.all().find(([, x]) => x.plain)?.[0] ?? normalizeMint(usedBefore?.() ?? named[0]!);
   table.put(plain, { plain: true });
   for (const url of named) if (!table.has(url)) table.put(url, {});
   return { named, all: [...new Set([...named, ...table.keys()])], plain, of: (url) => (url === plain ? db : tablesOf(db, url)) };
 }
 
+/** Once one is open, the others have so long to be there from the start too. */
+const OTHERS_MS = 3000;
 /**
- * Open every one of them: those that do not answer later (`retry`, now and then). Waits until one that is named now is
- * open: without any there is nothing to work with.
+ * Open every one of them, each by itself: those that do not answer later (`retry`, now and then). Waits until one that is
+ * named now is open: without any there is nothing to work with.
  */
 export async function openEach<T>(t: MintTables, open: (url: string) => Promise<T>, away: (e: unknown) => boolean, log: (m: string) => void): Promise<{ at: Map<string, T>; retry: () => Promise<void> }> {
   const at = new Map<string, T>();
-  let running: Promise<void> | undefined;
-  const retry = () =>
-    (running ??= (async () => {
-      await Promise.all(t.all.filter((url) => !at.has(url)).map(async (url) => {
-        try {
-          at.set(url, await open(url));
-          if (said.delete(url)) log(`the mint ${url} answers`);
-        } catch (e) {
-          if (!away(e) && t.all.length === 1) throw e; // (with others, one that is wrong stops nothing)
-          if (!said.has(url)) log(`waiting for the mint ${url}: ${(e as Error).message}`);
-          said.add(url);
-        }
-      }));
-    })().finally(() => (running = undefined)));
   const said = new Set<string>();
+  const opening = new Map<string, Promise<void>>();
+  let first: () => void;
+  const oneOpen = new Promise<void>((r) => (first = r));
+  const tryIt = async (url: string) => {
+    try {
+      at.set(url, await open(url));
+      if (said.delete(url)) log(`the mint ${url} answers`);
+      if (t.named.includes(url)) first();
+    } catch (e) {
+      if (!away(e) && t.all.length === 1) throw e; // (with others, one that is wrong stops nothing)
+      if (!said.has(url)) log(`waiting for the mint ${url}: ${(e as Error).message}`);
+      said.add(url);
+    }
+  };
+  /** (One that hangs does not keep the others from being tried again.) */
+  const once = (url: string) => {
+    const p = opening.get(url) ?? tryIt(url).finally(() => opening.delete(url));
+    opening.set(url, p);
+    return p;
+  };
+  const retry = async () => void (await Promise.all(t.all.filter((url) => !at.has(url)).map(once)));
+  const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
   for (let i = 0; ; i++) {
-    await retry();
+    const round = retry();
+    await Promise.race([round, oneOpen.then(() => sleep(OTHERS_MS)), ...(i ? [sleep(60_000)] : [])]);
     if (t.named.some((url) => at.has(url))) return { at, retry };
-    await new Promise((r) => setTimeout(r, Math.min(60_000, 1000 * 1.5 ** Math.min(i, 12))));
+    await sleep(Math.min(60_000, 1000 * 1.5 ** Math.min(i, 12)));
   }
 }

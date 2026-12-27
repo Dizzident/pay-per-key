@@ -33,6 +33,7 @@ import { StateDb } from '../lib/state-db.ts';
 import { InFlight, endConnections } from '../lib/in-flight.ts';
 import { aboutPayment, limitedBy, restMs } from '../lib/mint-manners.ts';
 import { MintPurse } from '../lib/mint-purse.ts';
+import { jsonAtMost } from '../lib/read-limit.ts';
 import { mintTables, openEach } from '../lib/mint-tables.ts';
 import { mintIsAway } from '../lib/keysets.ts';
 import { noEndSlashes } from '../lib/end-slashes.ts';
@@ -120,6 +121,13 @@ function final(status: number, text: string): boolean {
   }
 }
 
+/** Which of these mints has this keyset. */
+async function mintWith(mints: string[], id: string): Promise<string | undefined> {
+  const has = await Promise.all(mints.map((url) =>
+    fetch(`${noEndSlashes(url)}/v1/keysets`, { signal: AbortSignal.timeout(10_000) }).then(async (r) => ((await jsonAtMost<{ keysets: { id: string }[] }>(r)).keysets.some((k) => k.id === id)), () => false).catch(() => false)));
+  return mints[has.indexOf(true)];
+}
+
 export async function startWatchtower(o: WatchtowerOptions) {
   const unit = o.unit ?? 'sat';
   const log = o.log ?? (() => {});
@@ -163,7 +171,11 @@ export async function startWatchtower(o: WatchtowerOptions) {
   };
   for (const key of watched.keys()) (note(key, watched.get(key)), count(key));
   /** The fees it earned. */
-  const tables = mintTables(db.scoped('fees:'), [o.mintUrl, ...(o.mints ?? [])]);
+  const named = [o.mintUrl, ...(o.mints ?? [])];
+  const before = named.length > 1 && !db.scoped('fees:').table('mints').keys().length ? [...waiting].find(([, r]) => !r.mint)?.[0] : undefined;
+  const whose = before && (await mintWith(named, String((watched.get(before)!.swap.inputs as { id: string }[])[0]!.id)));
+  if (before && !whose) log(`error: closes are held from before several mints were named, and none of these says that they are its own: taken for closes at ${o.mintUrl}`);
+  const tables = mintTables(db.scoped('fees:'), named, () => whose);
   const { at: purses, retry } = await openEach(
     tables,
     (url) => MintPurse.open(tables.of(url), url, { unit, primary: true, noWait: true, hooks: { log, stats: { mintRedemptions: 0, earned: 0, mintMoves: 0, moveFees: 0 } } }),
@@ -221,14 +233,19 @@ export async function startWatchtower(o: WatchtowerOptions) {
   }
 
   let pruned = Date.now();
-  /** One look at a time: a close is not handed in again while the mint is still at it. */
-  let looking: Promise<void> | undefined;
-  const tick = () => (looking ??= look().finally(() => (looking = undefined)));
-  const look = async () => {
-    await Promise.all(tables.all.map(lookAt)); // (one that is slow or away holds up only its own)
-    if (purses.size < tables.all.length) void work.job('looking for a mint that was away', retry)();
-    if (Date.now() - pruned > 3_600_000) (watched.prune(), [...sizes.keys()].forEach(count), (pruned = Date.now()));
+  /** One look at a time at each mint: a close is not handed in again while the mint is still at it. One that is slow, hangs or is away holds up only its own. */
+  const looking = new Map<string, Promise<void>>();
+  const lookOnce = (url: string) => {
+    const p = looking.get(url) ?? lookAt(url).finally(() => looking.delete(url));
+    looking.set(url, p);
+    return p;
   };
+  const again = work.job('looking for a mint that was away', retry);
+  const chores = () => {
+    if (Date.now() - pruned > 3_600_000) (watched.prune(), [...sizes.keys()].forEach(count), (pruned = Date.now()));
+    if (purses.size < tables.all.length) again();
+  };
+  const tick = async () => (chores(), void (await Promise.all(tables.all.map(lookOnce))));
   const lookAt = async (url: string) => {
     const now = Math.floor(Date.now() / 1000);
     const purse = purses.get(url);
@@ -253,7 +270,8 @@ export async function startWatchtower(o: WatchtowerOptions) {
     }
     if (!due.length) await purse?.recoverLost();
   };
-  const timer = setInterval(work.job('submitting closes', tick), o.checkMs ?? 5000);
+  const looks = tables.all.map((url) => work.job(`submitting closes at ${url}`, () => lookOnce(url)));
+  const timer = setInterval(() => (chores(), looks.forEach((f) => f())), o.checkMs ?? 5000);
   timer.unref();
 
   const body = (req: IncomingMessage) => readBody(req, MAX_UPLOAD);

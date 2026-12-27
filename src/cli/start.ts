@@ -24,7 +24,7 @@ import { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { writeWhole } from '../lib/write-whole.ts';
 import { startBlossom } from '../tube/blossom.ts';
 import { POW, RelayPool, pubkeyOf } from '../tube/nostr.ts';
-import { announceKeys, creatorDir, loadOrCreateCreator, moveUnderWay, publishProfile, publishVideo, recoveryFile, refreshOhttpPins } from '../tube/publish.ts';
+import { announceKeys, creatorDir, loadOrCreateCreator, moveUnderWay, packagedVideo, publishProfile, publishVideo, recoveryFile, refreshOhttpPins, slugify } from '../tube/publish.ts';
 import { startRelay } from '../tube/relay.ts';
 import { startSeeder } from '../tube/seeder.ts';
 import { startSite } from '../tube/site-server.ts';
@@ -62,13 +62,14 @@ const { values: given } = parseArgs({
     speed: { type: 'string' },
   },
 });
-type Settings = { [k in Exclude<keyof typeof given, 'dir'>]?: string };
+type Settings = { [k in Exclude<keyof typeof given, 'dir'>]?: string } & { /** Of a seeder: the mint whose ecash is in its folder. */ ecashOf?: string };
 
 const dir = resolve(given.dir ?? join('out', `my-${role}`));
 await mkdir(dir, { recursive: true, mode: 0o700 });
 const settingsFile = join(dir, 'settings.json');
 const { dir: _, ...options } = given;
-const settings: Settings = { ...(await readRecord<Settings>(settingsFile)), ...options };
+const kept = await readRecord<Settings>(settingsFile);
+const settings: Settings = { ...kept, ...options };
 /** A whole number, or the reason why not. */
 const whole = (what: keyof Settings, otherwise: number, most: number): number => {
   const n = settings[what] === undefined ? otherwise : Number(settings[what]);
@@ -131,6 +132,8 @@ if (role === 'site') {
     closers.push(() => wallet.close());
     net = { mint, mints: [mint], relays: [{ url: relay.url, name: `${name} relay`, note: 'open to everyone' }], mirrors: [{ url: mirror.url, name: `${name} mirror`, note: 'open to everyone' }], vault: wallet.url, ohttp };
   }
+  const had = (['name', 'about', 'commission'] as const).filter((x) => given[x] !== undefined && given[x] !== kept?.[x]);
+  if (kept && had.length) console.log(`${had.map((x) => `--${x}`).join(' and ')} counted at the first start only: change it in ${join(dir, 'site', 'policy.json')}\n`);
   const site = await startSite({
     dir: join(dir, 'site'), appDir: tube, port, mint, viewerMints: net.mints, vault: net.vault, mirrors: net.mirrors, readRelays: net.relays,
     ...(net.ohttp && { ohttp: { relay: net.ohttp.relay, gateways: net.ohttp.gateways } }),
@@ -149,6 +152,7 @@ if (role === 'creator') {
   const net = await networkOf(settings.join!);
   await needMint(net.mint);
   if (!(await new Promise<boolean>((r) => execFile('ffmpeg', ['-version'], (e) => r(!e))))) stop('ffmpeg is not installed: it is needed to cut videos into segments');
+  if (kept?.name && slugify(kept.name) !== slugify(name)) stop(`${dir} is the folder of ${kept.name}. For another creator, name another folder: --dir`);
   const { creator, created } = await loadOrCreateCreator(dir, name, settings.about ?? '', port);
   const unfinished = await moveUnderWay(dir, creator);
   if (unfinished) stop(unfinished);
@@ -175,6 +179,9 @@ if (role === 'creator') {
   const videos = join(dir, 'videos');
   await mkdir(videos, { recursive: true });
   const doneFile = join(dir, 'published.json');
+  /** Encrypted already, and on no relay yet: gone on with, not made again (the content id, and of which file and words). */
+  const halfFile = join(dir, 'publishing.json');
+  const half: Record<string, { id: string; of: string }> = (await readRecord<typeof half>(halfFile)) ?? {};
   const done: Record<string, string> = (await readRecord<Record<string, string>>(doneFile)) ?? {};
   /** Still growing (being copied), or failed: looked at again later. */
   const seen = new Map<string, { size: number; mtime: number; next: number }>();
@@ -198,7 +205,10 @@ if (role === 'creator') {
         const at = about.price ?? price;
         if (!Number.isInteger(at) || at < 1) throw new Error('its price must be a whole number of sat, 1 at least');
         tell(`\npublishing "${title}" (this takes a while for a long video)…`);
+        const of = JSON.stringify([s.size, s.mtimeMs, title, at]);
+        const packaged = half[f]?.of === of && (await packagedVideo(dir, creator, half[f]!.id)) ? half[f]!.id : undefined;
         const r = await publishVideo(creator, {
+          packaged, onPackaged: (id) => ((half[f] = { id, of }), writeWhole(halfFile, JSON.stringify(half, null, 2))),
           input: path, title, summary: about.summary ?? '', hashtags: about.tags ?? [], pricePerSegment: at, renditions: [{ height: 240, videoKbps: 300 }],
           ...((about.commission ?? commission) > 0 && { commission: { max: about.commission ?? commission } }), mint: net.mint, mints: net.mints, blossoms, relays: pool, root: dir, log: quiet,
         });
@@ -206,6 +216,8 @@ if (role === 'creator') {
         if (!took) throw new Error('no relay took the announcement');
         done[f] = r.contentId;
         await writeWhole(doneFile, JSON.stringify(done, null, 2));
+        delete half[f];
+        await writeWhole(halfFile, JSON.stringify(half, null, 2));
         tell(`published "${title}": ${at} sat for every 4 seconds; announced on ${took} of ${r.relays.size} relay(s)`);
       } catch (e) {
         console.error(`could not publish ${f}: ${(e as Error).message}; tried again in ten minutes, or when the file changes`);
@@ -227,9 +239,10 @@ if (role === 'creator') {
 ${name} is up, and holds ${earned} sat.
   Put videos in: ${videos}
   A video's title, price and tags: a file beside it (film.mp4: film.json), such as {"title": "My film", "price": 2, "tags": ["music"]}
-  ${created ? 'NEW KEYS. ' : ''}Copy these two files somewhere safe, apart from each other: without them nobody can be you again
-    ${resolve(home, 'creator.json')}   (who you are, and your money)
-    ${words}   (to move to new keys if the first are lost or stolen: npm run tube:rotate)
+  ${created ? 'NEW KEYS. ' : ''}Keep a copy of ${dir}, made while this is not running, and a new one now and then:
+    who you are, the money you earned and the keys of your videos are there and nowhere else.
+  Keep this file apart from it: ${words}
+    (with it and creator.json you can move to new keys if somebody steals the first: npm run tube:rotate)
   Keep this running: viewers buy keys from it.
 Ctrl+C ends it. The next start needs only: npm run start:creator${given.dir ? ` -- --dir ${given.dir}` : ''}`);
 }
@@ -238,6 +251,10 @@ if (role === 'seeder') {
   const net = await networkOf(settings.join!);
   await needMint(net.mint);
   if (price < 1) stop('--price must be 1 at least');
+  // (What it holds and earns is ecash of one mint.)
+  if (settings.ecashOf && settings.ecashOf !== net.mint) stop(`This seeder's money is ecash of the mint ${settings.ecashOf}, and the network at ${settings.join} uses ${net.mint}. To seed there, name another folder: --dir. (${dir} stays as it is.)`);
+  settings.ecashOf = net.mint;
+  await writeWhole(settingsFile, JSON.stringify({ ...kept, ecashOf: net.mint }, null, 2));
   const id = (await keyFile(join(dir, 'identity.json'), () => ({ nostrSk: bytesToHex(generateSecretKey()), channelSk: newSecpKey().sk }))).keys;
   const store = await fileWallet(join(dir, 'wallet.json'));
   const wallet = await onceMintAnswers(() => ViewerWallet.open(net.mint, { store }), console.log);

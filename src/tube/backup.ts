@@ -201,13 +201,15 @@ const originOf = (url: string) => {
   }
 };
 /** Is the storage host at `url` the one that signs with `pubkey`? (By its own word; its offer, signed, names the address.) */
-export async function hostIs(url: string, pubkey: string): Promise<boolean> {
+export const hostIs = async (url: string, pubkey: string): Promise<boolean> => (await hostKey(url)) === pubkey;
+/** The key that the storage host at an address says is its own. */
+export async function hostKey(url: string): Promise<string | undefined> {
   try {
     const res = await fetch(`${url}/storage/info`, { signal: AbortSignal.timeout(30_000), redirect: 'error' });
-    if (!res.ok) return false;
-    return (JSON.parse(Buffer.from((await readAtMost(res, 65_536)) ?? []).toString()) as { pubkey?: string }).pubkey === pubkey;
+    if (!res.ok) return undefined;
+    return (JSON.parse(Buffer.from((await readAtMost(res, 65_536)) ?? []).toString()) as { pubkey?: string }).pubkey;
   } catch {
-    return false;
+    return undefined;
   }
 }
 

@@ -19,9 +19,8 @@ npm run start:creator -- --name "Ada" --join http://127.0.0.1:9000
 
 **Keep it running.** Viewers buy the keys to your videos from it: while it is off, nobody can watch them.
 
-**Keep safe,** apart from each other, copies of the two files that it names when it starts:
+**Keep a copy of the whole folder** (`out/my-creator`), made while the program is not running, and a new one now and then. Who you are, the money you have earned and the keys of your videos are there and nowhere else. A copy holds what was there when it was made: videos published since then cannot be sold from it, and money earned since then is not in it. Whoever has a copy can be you, and spend your money.
 
-- `creator.json`: who you are, and your money. Whoever has it can be you.
-- `recovery.json`: twelve words with which you can move to new keys if the first are lost or stolen: `npm run tube:rotate -- --root out/my-creator --name "Ada"`.
+**Keep `recovery.json` apart from it** (the program says where it is when it starts). It holds twelve words with which you can move to new keys if somebody steals the first: `npm run tube:rotate -- --root out/my-creator --name "Ada"`. That needs `creator.json` too, from the folder or a copy of it: the words alone do not bring a lost folder back.
 
 **Not possible:** taking a video back for good. Mirrors may keep the encrypted file, and who has bought the keys can keep the video.
