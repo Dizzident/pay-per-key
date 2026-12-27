@@ -19,7 +19,7 @@ import { fileStore, fileWallet } from '../lib/file-store.ts';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { LIVE_WINDOW, liveStaleSeconds, verifyLiveEnd, verifyLiveEntry, verifyLiveStart, type LiveStart, type LiveWindow, type Signed } from '../lib/live.ts';
 import { levelCount, segmentAt, verifyManifest, type SignedManifest } from '../lib/manifest.ts';
-import { KIND, now, parseSeedOffer, parseStorageRequest, pubkeyOf, seedOfferEvent, storageBidEvent, storageOfferEvent, tagValue, tagValues, type NostrEvent, type RelayPool } from './nostr.ts';
+import { KIND, now, parseSeedOffer, parseStorageRequest, pubkeyOf, seedOfferEvent, storageBidEvent, storageOfferEvent, tagValue, tagValues, type NostrEvent, type RelayPool, publishWorked } from './nostr.ts';
 import { loadPrice } from '../lib/market.ts';
 import { readAtMost } from './backup.ts';
 import { startStorage } from './storage.ts';
@@ -611,7 +611,7 @@ export async function startSeeder(o: SeederOptions) {
 
   async function publishOffer(v: Seeded, until: number) {
     v.offeredUntil = until;
-    await o.relays.publish(seedOfferEvent({ name: o.name, manifestSha256: v.manifestSha256, url: base, price, unit, mint: o.mintUrl, expires: until }, o.nostrSk, await ohttpTags()));
+    await publishWorked(o.relays, seedOfferEvent({ name: o.name, manifestSha256: v.manifestSha256, url: base, price, unit, mint: o.mintUrl, expires: until }, o.nostrSk, await ohttpTags()), o.nostrSk);
   }
 
   /** Held now, and may go for another: not paid for ahead, and, where it is to go for an order, not selling either. */
@@ -921,7 +921,7 @@ export async function startSeeder(o: SeederOptions) {
     lastStorageOffer = Date.now();
     announcedPrice = p;
     const maxBytes = o.storage.maxBytes ?? 512 * 1024 * 1024;
-    await o.relays.publish(storageOfferEvent({ name: o.name, url: base, pricePerGBMonth: p, unit, mint: o.mintUrl, periodSec: o.storage.periodSec, maxBytes }, o.nostrSk, await ohttpTags())).catch(() => undefined);
+    await publishWorked(o.relays, storageOfferEvent({ name: o.name, url: base, pricePerGBMonth: p, unit, mint: o.mintUrl, periodSec: o.storage.periodSec, maxBytes }, o.nostrSk, await ohttpTags()), o.nostrSk).catch(() => undefined);
   };
   // Requests for bids: quote for one piece, as the price would be with it stored.
   const stopBids = storage

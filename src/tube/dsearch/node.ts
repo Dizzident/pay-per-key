@@ -48,7 +48,7 @@ import { startOhttpRelay } from '../../lib/ohttp-relay.ts';
 import { ChannelPayer, ShortOfFunds } from '../../lib/channel-payer.ts';
 import { fileWallet } from '../../lib/file-store.ts';
 import { pinTags } from '../../lib/ohttp.ts';
-import { pubkeyOf, sign, type NostrEvent, type RelayPool } from '../nostr.ts';
+import { pubkeyOf, sign, type NostrEvent, type RelayPool, publishWorked } from '../nostr.ts';
 import { startStorage } from '../storage.ts';
 import {
   IndexView, KIND_SEARCH_NODE, MAX_TERM, compareKeys, decodeHeader, decodePiece, manifestBytes, parseIndexEvent, pathOf, recordKey, sha256Hex, shardOf, splitRecords, treeLevels,
@@ -631,7 +631,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
     );
   }
   async function announce() {
-    if (o.relays) await o.relays.publish(await offer()).catch(() => undefined);
+    if (o.relays) await publishWorked(o.relays, await offer(), o.nostrSk).catch(() => undefined);
   }
   let payer: ChannelPayer | undefined;
   await announce();

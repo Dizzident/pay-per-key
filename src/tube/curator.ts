@@ -17,7 +17,7 @@ import { keyFile } from '../lib/key-file.ts';
 import { newSecpKey, secpPublicKey } from '../lib/locked.ts';
 import type { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { curationTemplate, type ListSpec } from './curation.ts';
-import { KIND, POW, pubkeyOf, sign, signWithPow, type NostrEvent, type RelayPool } from './nostr.ts';
+import { KIND, POW, pubkeyOf, sign, signWithPow, type NostrEvent, type RelayPool, publishWorked } from './nostr.ts';
 
 export interface Curator {
   name: string;
@@ -42,9 +42,9 @@ export async function loadOrCreateCurator(root: string, name: string): Promise<C
 
 /** Publish the curator's profile and a list (with the proof of work that lets it count towards popularity). */
 export async function publishList(c: Curator, spec: ListSpec & { about?: string }, relays: RelayPool): Promise<NostrEvent> {
-  await relays.publish(sign({ kind: KIND.profile, content: JSON.stringify({ name: c.name, about: spec.about ?? '' }), tags: [] }, c.nostrSk));
+  await publishWorked(relays, sign({ kind: KIND.profile, content: JSON.stringify({ name: c.name, about: spec.about ?? '' }), tags: [] }, c.nostrSk), c.nostrSk);
   const ev = signWithPow(curationTemplate(spec), c.nostrSk, POW[KIND.videoCuration] ?? 0);
-  await relays.publish(ev);
+  await publishWorked(relays, ev, c.nostrSk);
   return ev;
 }
 

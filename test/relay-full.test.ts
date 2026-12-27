@@ -35,7 +35,7 @@ describe('a relay that a stranger fills', { timeout: 60_000 }, () => {
     t.after(async () => ((Date.now = real), await rm(dir, { recursive: true, force: true })));
     const dataFile = join(dir, 'relay.jsonl');
     const named = newSk();
-    const start = () => startRelay({ name: 'R', dataFile, maxBytes: 200_000, lasting: () => (ev) => ev.pubkey === pubkeyOf(named) });
+    const start = () => startRelay({ name: 'R', dataFile, crowdedPow: 0 /* (a flood that did the work) */, maxBytes: 200_000, lasting: () => (ev) => ev.pubkey === pubkeyOf(named) });
     let r = await start();
     const has = (...ds: string[]) => ds.filter((d) => r.events().some((e) => e.tags[0]![1] === d));
     await publish(r.url, [video('old-1'), video('old-2')]);
@@ -66,7 +66,7 @@ describe('a relay that a stranger fills', { timeout: 60_000 }, () => {
 
   it('keeps the old version of an event for which there is no room any more', async () => {
     const sk = newSk();
-    const r = await startRelay({ name: 'R', maxBytes: 5_000 });
+    const r = await startRelay({ name: 'R', crowdedPow: 0, maxBytes: 5_000 });
     const at = Math.floor(Date.now() / 1000);
     await publish(r.url, [video('v', { sk, at })]);
     assert.match((await publish(r.url, [video('v', { sk, at: at + 1, bytes: 6_000 })]))[0]![1], /full/);

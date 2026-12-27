@@ -23,7 +23,7 @@ import { createHash } from 'node:crypto';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { ChannelPayer } from '../lib/channel-payer.ts';
 import type { SignedManifest } from '../lib/manifest.ts';
-import { KIND, RelayPool, hostAttestationEvent, parseHostAttestation, parseStorageOffer, parseVideo, pubkeyOf, uploadBlob } from '../tube/nostr.ts';
+import { KIND, RelayPool, hostAttestationEvent, parseHostAttestation, parseStorageOffer, parseVideo, pubkeyOf, uploadBlob, publishWorked } from '../tube/nostr.ts';
 import { creatorDir, loadOrCreateCreator, moveUnderWay } from '../tube/publish.ts';
 import { BackupAgent, backupEvent, keysFrom, openBackup, pieceBytesFor, releasable, requestBids, restore, type BackupDescriptor, type Candidate } from '../tube/backup.ts';
 import { backupSecret, recordName } from '../lib/piece-keys.ts';
@@ -174,7 +174,7 @@ if (trusted.length)
   }
 const attest = async () => {
   if (!a.attest) return; // it shows which hosts this creator uses
-  for (const [host, r] of ledger.entries()) await pool.publish(hostAttestationEvent({ host, ...r }, creator.nostrSk)).catch(() => undefined);
+  for (const [host, r] of ledger.entries()) await publishWorked(pool, hostAttestationEvent({ host, ...r }, creator.nostrSk), creator.nostrSk).catch(() => undefined);
 };
 // The encrypted files, on this disk: repairs are made from them, and they survive every host.
 const copyFile = join(dir, 'backups', `${video.manifestSha256}.copy`);
@@ -190,7 +190,7 @@ const opts = {
   ...(a['max-month'] && { maxMonthly: Number(a['max-month']) }),
   ...(!a['no-own-copy'] && { own: ownCopy }),
   ledger: { hosts: ledger, save: () => ledger.saveTo(fileStore(ledgerFile)) },
-  publish: async (d: BackupDescriptor, from?: string) => void (await pool.publish(backupEvent(d, creator.nostrSk, d.unique && secret, from))),
+  publish: async (d: BackupDescriptor, from?: string) => void (await publishWorked(pool, backupEvent(d, creator.nostrSk, d.unique && secret, from), creator.nostrSk)),
 };
 
 let agent = await BackupAgent.load(opts);

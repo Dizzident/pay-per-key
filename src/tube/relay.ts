@@ -2,7 +2,7 @@ import { createServer, type Server } from 'node:http';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { verifyEvent } from 'nostr-tools/pure';
 import { IDENTITY_KIND, KeyEvents, MAX_KEY_EVENTS, hasProof, type KeyChain } from './identity.ts';
-import { isEphemeral, isEvent, isFilter, matcher, replaceKey, valuesByName, type Filter, type NostrEvent } from './nostr.ts';
+import { isEphemeral, isEvent, isFilter, matcher, replaceKey, valuesByName, type Filter, type NostrEvent, tagValue } from './nostr.ts';
 import { jsonLines, lineFile } from '../lib/json-lines.ts';
 import { checkPow } from '../lib/pow.ts';
 
@@ -79,6 +79,12 @@ export interface RelayOptions {
    * `min_pow_difficulty` is one number for every kind).
    */
   minPow?: Record<number, number> | (() => Record<number, number>);
+  /**
+   * Bits of work for anything stored while the relay is nearly full (nine tenths of `maxBytes`; default 18, 0: never):
+   * a flood then costs whoever makes it, before it pushes others out. Free: `lasting` ones, new versions that are no
+   * larger, and a creator's change of key if something of theirs is held. Advertised as `limitation.min_pow_difficulty`.
+   */
+  crowdedPow?: number;
   /** Events that need no proof of work (e.g. comments by authors the site follows). */
   powExempt?: (ev: NostrEvent) => boolean;
   /** Called for every published event with the relay's decision (a site's submissions log). */
@@ -121,8 +127,25 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
   const powTable = () => (typeof opts.minPow === 'function' ? opts.minPow() : opts.minPow) ?? {};
   /** Only on publish: raising a minimum does not hide what was posted under the old one. */
   const tooCheap = (ev: NostrEvent) => {
+    if (store.has(ev.id)) return undefined; // (it is told that we have it)
     const min = powTable()[ev.kind] ?? 0;
-    return min > 0 && !opts.powExempt?.(ev) ? checkPow(ev, min) : undefined;
+    return (min > 0 && !opts.powExempt?.(ev) ? checkPow(ev, min) : undefined) ?? (crowdBits() && !isEphemeral(ev.kind) && checkPow(ev, crowdBits()) && !freeInACrowd(ev) ? checkPow(ev, crowdBits()) : undefined);
+  };
+  /** What is asked of everyone just now, because there is little room left. */
+  const crowdBits = () => (held >= 0.9 * maxBytes ? (opts.crowdedPow ?? 18) : 0);
+  const holdsOne = (what: (e: NostrEvent) => boolean) => {
+    for (const e of store.values()) if (what(e)) return true;
+    return false;
+  };
+  const freeInACrowd = (ev: NostrEvent): boolean => {
+    const key = replaceKey(ev);
+    const old = store.get(ev.id) ?? (key ? store.get(latest.get(key) ?? '') : undefined);
+    if (old && bytesOf(ev) <= placeOf.get(old.id)!.bytes) return true;
+    if (opts.lasting?.(ctx)(ev)) return true;
+    // Changes of key are signed once, some by a key that is kept offline: no work can be added later. Few for each
+    // author that did the work for something else: their first kind:260, and the moves by the key which that names.
+    if (ev.kind === IDENTITY_KIND.migrationKey) return !keys.of(ev.kind, ev.pubkey).length && holdsOne((e) => e.pubkey === ev.pubkey && e.kind !== IDENTITY_KIND.migrate);
+    return ev.kind === IDENTITY_KIND.migrate && holdsOne((e) => e.kind === IDENTITY_KIND.migrationKey && tagValue(e, 'p') === ev.pubkey);
   };
 
   /** Key events are carried for anyone: more than a chain can need are not kept, nor (when they come: it takes a millisecond) those whose proof does not hold. */
@@ -252,7 +275,9 @@ export async function startRelay(opts: RelayOptions): Promise<{ server: Server; 
     // NIP-11 relay information document.
     res.writeHead(200, { 'Content-Type': 'application/nostr+json', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*' });
     const pow = Object.fromEntries(Object.entries(powTable()).filter(([, d]) => d > 0));
-    const limitation = Object.keys(pow).length ? { min_pow_by_kind: pow } : {};
+    const crowd = crowdBits();
+    for (const k of Object.keys(pow)) pow[k] = Math.max(pow[k]!, crowd);
+    const limitation = { ...(crowd && { min_pow_difficulty: crowd }), ...(Object.keys(pow).length && { min_pow_by_kind: pow }) };
     res.end(JSON.stringify({ name: opts.name, description: 'pay-per-key demo relay', supported_nips: [1, 11, 13, 50], software: 'pay-per-key/tube', limitation }));
   });
   const wss = new WebSocketServer({ server, maxPayload: 256 * 1024 });

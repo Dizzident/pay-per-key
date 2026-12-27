@@ -15,7 +15,7 @@
 import { mkdir, readFile, rename, rm, writeFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ChannelPayer } from '../../lib/channel-payer.ts';
-import { KIND, parseProfile, parseVideo, type Filter, type NostrEvent, type RelayPool, type VideoInfo } from '../nostr.ts';
+import { KIND, parseProfile, parseVideo, type Filter, type NostrEvent, type RelayPool, type VideoInfo, publishWorked } from '../nostr.ts';
 import { IndexFunder } from './funder.ts';
 import { buildIndex, indexEvent, liveDocs, manifestBytes, parseIndexEvent, sha256Hex, type BuildOptions, type BuiltIndex, type Manifest } from './index.ts';
 
@@ -145,7 +145,7 @@ export async function startIndexPublisher(o: PublisherOptions) {
   }
   const announce = async (event: NostrEvent) => {
     let taken = 0;
-    for (const r of o.relays) for (const [url, a] of await r.publish(event)) a.ok ? taken++ : log(`${url} did not take the index event: ${a.message}`);
+    for (const r of o.relays) for (const [url, a] of await publishWorked(r, event, o.nostrSk)) a.ok ? taken++ : log(`${url} did not take the index event: ${a.message}`);
     return taken;
   };
 

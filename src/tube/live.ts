@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 import { sha256Hex } from '../lib/crypto.ts';
 import type { ContentTerms } from '../lib/keyserver.ts';
 import { startLive, type LiveStream } from '../lib/live-packager.ts';
-import { KIND, LIVE_REFRESH_SEC, LIVE_TTL_SEC, liveEvent, now, pubkeyOf, sign, uploadBlob, type LiveInfo, type RelayPool } from './nostr.ts';
+import { KIND, LIVE_REFRESH_SEC, LIVE_TTL_SEC, liveEvent, now, pubkeyOf, sign, uploadBlob, type LiveInfo, type RelayPool, publishWorked } from './nostr.ts';
 import { behalf, creatorDir, keyServerUrl, reportPublish, withFreshPins, type Creator } from './publish.ts';
 
 const run = promisify(execFile);
@@ -165,7 +165,7 @@ export async function goLive(c: Creator, o: GoLiveOptions): Promise<LiveHandle> 
     // A newer version must have a later time, or relays may keep the older one (NIP-01).
     lastAt = Math.max(now(), lastAt + 1);
     const ev = sign({ ...template, created_at: lastAt, tags: [...(await withFreshPins(template.kind, template.tags, { root: o.root, creator: c })), ...behalf(c)] }, c.nostrSk);
-    reportPublish(log, `"${o.title}" (${status})`, await o.relays.publish(ev));
+    reportPublish(log, `"${o.title}" (${status})`, await publishWorked(o.relays, ev, c.nostrSk));
   };
   const announced = stream.firstSegment.then(() => announce('live'));
   announced.catch(() => {});

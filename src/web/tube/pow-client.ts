@@ -15,7 +15,7 @@ import type { EventTemplate } from 'nostr-tools/pure';
 /** Past this a relay's ask is not met (it would cost minutes); the relay may then refuse. */
 export const MAX_POW = 24;
 
-const asks = new Map<string, Promise<Record<string, number>>>();
+const asks = new Map<string, { p: Promise<Record<string, number>>; at: number }>();
 
 /**
  * What a relay asks, per kind, from its NIP-11 document
@@ -25,9 +25,10 @@ const asks = new Map<string, Promise<Record<string, number>>>();
  * nothing is known (powFor then has the site's configured work).
  */
 export function relayPow(url: string): Promise<Record<string, number>> {
-  let p = asks.get(url);
-  if (!p) {
-    p = (async () => {
+  // (Asked again after five minutes: a relay may ask only while it is nearly full.)
+  const known = asks.get(url);
+  if (known && Date.now() - known.at < 300_000) return known.p;
+  const p = (async () => {
       try {
         const res = await fetch(url.replace(/^ws/, 'http'), { headers: { Accept: 'application/nostr+json' }, signal: AbortSignal.timeout(2000) });
         if (!res.ok) throw new Error(`NIP-11: ${res.status}`);
@@ -38,9 +39,8 @@ export function relayPow(url: string): Promise<Record<string, number>> {
         asks.delete(url);
         return {};
       }
-    })();
-    asks.set(url, p);
-  }
+  })();
+  asks.set(url, { p, at: Date.now() });
   return p;
 }
 

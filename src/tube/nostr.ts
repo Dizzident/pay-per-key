@@ -14,7 +14,7 @@ import { jsonAtMost, said } from '../lib/read-limit.ts';
 import { finalizeEvent, getPublicKey, verifyEvent, type Event as NostrEvent, type EventTemplate } from 'nostr-tools/pure';
 import { hexToBytes } from '../lib/iso.ts';
 import { checkTerms, type ReleaseTerms } from '../lib/release.ts';
-import { mineSync } from '../lib/pow.ts';
+import { mineSliced, mineSync } from '../lib/pow.ts';
 import { HLS_IMETA_MIME } from '../lib/blossom-hls.ts';
 import { LIVE_START_MIME } from '../lib/live.ts';
 
@@ -91,6 +91,22 @@ export function signWithPow(template: Omit<EventTemplate, 'created_at'> & { crea
   const m = mineSync({ pubkey: pubkeyOf(skHex), created_at: template.created_at ?? now(), kind: template.kind, tags: template.tags, content: template.content }, difficulty);
   return sign({ kind: m.kind, created_at: m.created_at, tags: m.tags, content: m.content }, skHex);
 }
+/**
+ * Publish, for a program that nobody watches: relays that ask for proof of work (some do only while they are nearly full)
+ * get it again with as much as they ask, up to 24 bits. The same event but for its `nonce` tag, and so its id. `sk`: the key that signed it.
+ */
+export async function publishWorked(relays: Pick<RelayPool, 'publish'>, ev: NostrEvent, sk: string, timeoutMs?: number): Promise<Map<string, { ok: boolean; message: string }>> {
+  const out = await relays.publish(ev, timeoutMs);
+  const ask = [...out].flatMap(([url, r]) => (r.ok ? [] : [{ url, bits: powAsked(r.message) }])).filter((a) => a.bits > 0 && a.bits <= 24);
+  if (!ask.length || ev.pubkey !== pubkeyOf(sk)) return out;
+  const { pubkey, created_at, kind, content } = ev;
+  const m = await mineSliced({ pubkey, created_at, kind, content, tags: ev.tags.filter((t) => t[0] !== 'nonce') }, Math.max(...ask.map((a) => a.bits)));
+  const again = await relays.publish(sign({ kind, created_at, content, tags: m.tags }, sk), timeoutMs, undefined, ask.map((a) => a.url));
+  for (const { url } of ask) out.set(url, again.get(url) ?? out.get(url)!);
+  return out;
+}
+/** The bits that a relay's refusal names ("pow: kind 1 needs 18 bits…", "pow: … is less than 18"); 0: it is not about work. */
+export const powAsked = (message: string): number => Number(/^pow:.*?(?:needs|less than(?: its committed target)?) (\d{1,2})\b/.exec(message)?.[1] ?? (/^pow:/.test(message) ? /\b(\d{1,2}) bits/.exec(message)?.[1] : 0) ?? 0);
 export const tagValue = (ev: NostrEvent, name: string) => ev.tags.find((t) => t[0] === name)?.[1];
 export const tagValues = (ev: NostrEvent, name: string) => ev.tags.filter((t) => t[0] === name).map((t) => t[1]!);
 
@@ -344,10 +360,10 @@ export class RelayPool {
   }
 
   /** Send an event to every relay; returns each relay's OK / refusal message. */
-  async publish(ev: NostrEvent, timeoutMs = 4000, _page?: object): Promise<Map<string, { ok: boolean; message: string }>> {
+  async publish(ev: NostrEvent, timeoutMs = 4000, _page?: object, urls = this.urls): Promise<Map<string, { ok: boolean; message: string }>> {
     const out = new Map<string, { ok: boolean; message: string }>();
     await Promise.all(
-      this.urls.map(async (url) => {
+      urls.map(async (url) => {
         try {
           const ws = await this.connect(url);
           const result = await new Promise<{ ok: boolean; message: string }>((resolve) => {

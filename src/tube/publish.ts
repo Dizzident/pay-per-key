@@ -14,7 +14,7 @@ import { secpPublicKey } from '../lib/locked.ts';
 import type { LockingWallet } from '../lib/locked.ts';
 import { splitKeys, type ReleaseTerms } from '../lib/release.ts';
 import { packageContent } from '../lib/packager.ts';
-import { KIND, RelayPool, keyReleaseEvent, newestVersions, parseVideo, pubkeyOf, sign, tagValue, tagValues, uploadBlob, videoEvent, type NostrEvent } from './nostr.ts';
+import { KIND, RelayPool, keyReleaseEvent, newestVersions, parseVideo, pubkeyOf, sign, tagValue, tagValues, uploadBlob, videoEvent, type NostrEvent, publishWorked } from './nostr.ts';
 import { backupEvent, openBackup, type BackupDescriptor } from './backup.ts';
 import { earnPlace, entrustShares } from './release-agent.ts';
 import { IDENTITY_KIND, migrateEvent, migrationKeyEvent, nutzapInfoEvent, onBehalfOf, resolveChain } from './identity.ts';
@@ -187,7 +187,7 @@ export async function refreshOhttpPins(root: string, c: Creator, relays: RelayPo
     if (key(tags) === key(ev.tags)) continue;
     // Newer than the record it replaces, even within the same second (relays keep the newest).
     const created_at = Math.max(Math.floor(Date.now() / 1000), ev.created_at + 1);
-    reportPublish(log, `${c.name}: kind ${ev.kind} with current OHTTP keys`, await relays.publish(sign({ kind: ev.kind, content: ev.content, tags, created_at }, c.nostrSk)));
+    reportPublish(log, `${c.name}: kind ${ev.kind} with current OHTTP keys`, await publishWorked(relays, sign({ kind: ev.kind, content: ev.content, tags, created_at }, c.nostrSk), c.nostrSk));
     n++;
   }
   return n;
@@ -209,14 +209,14 @@ export async function publishProfile(c: Creator, relays: RelayPool, blossoms: st
   const servers = sign({ kind: KIND.blossomServers, content: '', tags: [...blossoms.map((b) => ['server', b]), ...behalf(c), ...(await ohttpPinTags(blossoms))] }, c.nostrSk);
   const events = [profile, servers];
   if (opts.mints?.length) events.push(nutzapInfoEvent({ mints: opts.mints, unit: opts.unit, p2pkPubkey: secpPublicKey(c.lockSk), identity: identityOf(c) }, c.nostrSk));
-  for (const ev of [...events, ...keyEvents(c)]) reportPublish(log, `${c.name}: kind ${ev.kind}`, await relays.publish(ev));
+  for (const ev of [...events, ...keyEvents(c)]) reportPublish(log, `${c.name}: kind ${ev.kind}`, await publishWorked(relays, ev, c.nostrSk));
 }
 
 /** The signed events that say which key speaks for this creator. */
 const keyEvents = (c: Creator) => [...(c.moves ?? []), ...(c.migration ? [c.migration] : [])];
 /** Send them again, for relays that were away. */
 export async function announceKeys(c: Creator, relays: RelayPool, log: Log = () => {}) {
-  for (const ev of keyEvents(c)) reportPublish(log, `${c.name}: kind ${ev.kind}`, await relays.publish(ev));
+  for (const ev of keyEvents(c)) reportPublish(log, `${c.name}: kind ${ev.kind}`, await publishWorked(relays, ev, c.nostrSk));
 }
 
 /** What one relay knows of a creator's keys. */
@@ -380,7 +380,7 @@ export async function publishVideo(c: Creator, o: PublishVideoOptions): Promise<
   const ev = sign({ ...template, tags: [...(await withFreshPins(template.kind, template.tags, { root: o.root, creator: c })), ...behalf(c)] }, c.nostrSk);
   // Kept beside the keys: a move to a new key announces this again, not whatever is on the relays by then (rotateCreator).
   await writeWhole(join(pkg.privateDir, 'announced.json'), JSON.stringify({ kind: ev.kind, content: ev.content, tags: ev.tags }, null, 2));
-  const relays = await o.relays.publish(ev);
+  const relays = await publishWorked(o.relays, ev, c.nostrSk);
   reportPublish(log, `"${o.title}"`, relays);
   return { contentId: m.contentId, address: `${KIND.video}:${pubkeyOf(c.nostrSk)}:${m.contentId}`, manifestSha256, uploads, relays };
 }
@@ -414,7 +414,7 @@ export async function entrustKeys(
     if (!r.ok) throw new Error(`release agent ${a.url} refused the shares: ${await said(r)}`);
     if (o.wallet) await earnPlace(o.wallet, terms, pubkeyOf(c.nostrSk), a, shares[i]!).catch((e: Error) => log(`error: no place earned at ${a.url}: ${e.message}`));
   }
-  await o.relays.publish(ev);
+  await publishWorked(o.relays, ev, c.nostrSk);
   log(`${c.name}: keys of ${o.contentId.slice(0, 8)}… split among ${agents.length} release agents (any ${o.threshold} release a key)`);
   return terms;
 }
@@ -504,10 +504,12 @@ export async function rotateCreator(
   }
   const { asOf, next, migration, recovery } = move;
   const successor = pubkeyOf(next.nostrSk);
+  // (A relay with little room takes the move for nothing only if it knows the key that signs it.)
+  if (c.migration) await publishWorked(o.relays, c.migration, c.nostrSk);
   const took = await o.relays.publish(migration);
   reportPublish(log, `${c.name}: kind ${migration.kind}`, took);
   if (![...took.values()].some((r) => r.ok)) throw new Error('no relay took the move to the new key, so this creator still has the old one: run this again when a relay can be reached');
-  reportPublish(log, `${c.name}: kind ${next.migration!.kind}`, await o.relays.publish(next.migration!));
+  reportPublish(log, `${c.name}: kind ${next.migration!.kind}`, await publishWorked(o.relays, next.migration!, next.nostrSk));
 
   // Re-announce what the old key published before asOf, under the new key.
   const res = await o.relays.query([{ kinds: [KIND.profile, KIND.blossomServers, KIND.video], authors: [oldPub], until: asOf - 1 }]);
@@ -535,12 +537,12 @@ export async function rotateCreator(
     }
     if (ev.kind === KIND.blossomServers) log(`${c.name}: mirrors announced again: ${tagValues(ev, 'server').join(', ')} (check that they are yours)`);
     const tags = [...ev.tags.filter((t) => t[0] !== '='), ...onBehalfOf(identity, successor)];
-    reportPublish(log, `${c.name}: re-announce kind ${ev.kind}`, await o.relays.publish(sign({ kind: ev.kind, content: ev.content, tags }, next.nostrSk)));
+    reportPublish(log, `${c.name}: re-announce kind ${ev.kind}`, await publishWorked(o.relays, sign({ kind: ev.kind, content: ev.content, tags }, next.nostrSk), next.nostrSk));
     reannounced++;
   }
   if (o.mints?.length) {
     const info = nutzapInfoEvent({ mints: o.mints, p2pkPubkey: secpPublicKey(next.lockSk), identity }, next.nostrSk);
-    reportPublish(log, `${c.name}: kind ${info.kind}`, await o.relays.publish(info));
+    reportPublish(log, `${c.name}: kind ${info.kind}`, await publishWorked(o.relays, info, next.nostrSk));
   }
   // Backups: each record is sealed for the old key, and the pieces' keys come from it. First as this computer has them (a thief can date records back), then what only the relays know.
   const [was, is] = [backupSecret(c.nostrSk), backupSecret(next.nostrSk)];
@@ -554,7 +556,7 @@ export async function rotateCreator(
     const b = openBackup(ev, was);
     if (b && !backups.has(b.d.manifestSha256)) backups.set(b.d.manifestSha256, b);
   }
-  for (const { d, secret } of backups.values()) reportPublish(log, `${c.name}: re-announce the backup of "${d.title}"`, await o.relays.publish(backupEvent(d, next.nostrSk, d.unique && is, secret)));
+  for (const { d, secret } of backups.values()) reportPublish(log, `${c.name}: re-announce the backup of "${d.title}"`, await publishWorked(o.relays, backupEvent(d, next.nostrSk, d.unique && is, secret), next.nostrSk));
   // (creator.json last: until it names the new key, the next call goes on from the file.)
   await writeRecovery(root, c.slug, recovery);
   await writeWhole(join(creatorDir(root, c.slug), 'creator.json'), JSON.stringify(next, null, 2));

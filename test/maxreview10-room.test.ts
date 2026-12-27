@@ -36,7 +36,7 @@ async function scene(t: TestContext) {
   Date.now = () => real() + days * DAY * 1000;
   const dir = await dirFor(clean);
   const start = async (o: Partial<RelayOptions> = {}) => {
-    const r = await startRelay({ name: 'R', dataFile: join(dir, 'relay.jsonl'), maxBytes: 200_000, ...o });
+    const r = await startRelay({ name: 'R', dataFile: join(dir, 'relay.jsonl'), crowdedPow: 0 /* (floods that did the work) */, maxBytes: 200_000, ...o });
     clean.add(() => r.close());
     return r;
   };
@@ -101,7 +101,7 @@ describe('a full relay, and a stranger who uses its rule for making room', { tim
     const port = () => new Promise<number>((r) => { const s = createServer().listen(0, '127.0.0.1', () => { const { port: p } = s.address() as AddressInfo; s.close(() => r(p)); }); });
     const [creator, recovery, next] = [newSk(), newSk(), newSk()];
     const open = async () => {
-      const s = await startSite({ dir: join(dir, 'site'), appDir: dir, port: await port(), relayPort: await port(), mirrors: [], mint: MINT, initialPolicy: { name: 'Open', creators: { mode: 'open', allow: [pubkeyOf(creator)] }, topics: {} } } as unknown as Parameters<typeof startSite>[0]);
+      const s = await startSite({ dir: join(dir, 'site'), appDir: dir, port: await port(), relayPort: await port(), crowdedPow: 0, mirrors: [], mint: MINT, initialPolicy: { name: 'Open', creators: { mode: 'open', allow: [pubkeyOf(creator)] }, topics: {} } } as unknown as Parameters<typeof startSite>[0]);
       clean.add(() => s.close().catch(() => undefined));
       return s;
     };

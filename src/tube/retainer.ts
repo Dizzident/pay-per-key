@@ -26,7 +26,7 @@ import { powFor } from '../web/tube/pow-client.ts';
 import { mayAsk, plainAddress, saysPrivate } from './address.ts';
 import { readAtMost } from './backup.ts';
 import { NO_CAPACITY, type BonusPayment, type CapacityOrder, type ServedTicket } from './capacity.ts';
-import { KIND, now, parseSeedOffer, pubkeyOf, sign, uploadBlob, type NostrEvent, type RelayPool } from './nostr.ts';
+import { KIND, now, parseSeedOffer, pubkeyOf, sign, uploadBlob, type NostrEvent, type RelayPool, powAsked } from './nostr.ts';
 import { addUp, parseReceipt, parseRecord, parseRetainerList, recordTemplate, retainerListTemplate, type SellerPeriod, type StatRecord, type Sums } from './retainer-events.ts';
 
 /** What a creator asks of a seeder, and how much it will pay. */
@@ -1217,12 +1217,14 @@ export async function startRetainerAgent(o: {
     const m = await mineSliced({ ...t, pubkey: me, created_at: at }, bits, { signal: stopping.signal });
     return sign({ kind: m.kind, created_at: m.created_at, tags: m.tags, content: m.content }, o.nostrSk);
   }
-  /** What the relays ask (their NIP-11 documents), and what one asked for when it refused; asked again every hour. */
+  /** What the relays ask (their NIP-11 documents), and what one asked for when it refused; asked again every five minutes: a relay may ask only while it is nearly full. */
   const work = new Map<number, { bits: Promise<number>; until: number }>();
   const asked = new Map<number, number>();
+  /** Those that every relay refused for want of work, and nobody has therefore. */
+  const cheap = new Set<string>();
   async function workFor(kind: number) {
     let w = work.get(kind);
-    if (!w || w.until < Date.now()) work.set(kind, (w = { bits: powFor(kind, o.relays.urls).catch(() => 0), until: Date.now() + 3_600_000 }));
+    if (!w || w.until < Date.now()) work.set(kind, (w = { bits: powFor(kind, o.relays.urls).catch(() => 0), until: Date.now() + 300_000 }));
     return Math.min(24, Math.max(await w.bits, asked.get(kind) ?? 0));
   }
 
@@ -1232,11 +1234,13 @@ export async function startRetainerAgent(o: {
    * it is asked again too, after ever longer.
    */
   async function send(key: string, ev: NostrEvent, keepSec: number, keep = false): Promise<boolean> {
+    cheap.delete(ev.id);
     const got = [...(await o.relays.publish(ev))];
     for (const [, r] of got) {
-      const bits = r.ok ? undefined : /^pow:.*?(\d{1,2})/.exec(r.message)?.[1];
+      const bits = r.ok ? 0 : powAsked(r.message);
       if (bits) asked.set(ev.kind, Math.max(asked.get(ev.kind) ?? 0, Number(bits)));
     }
+    if (got.length && got.every(([, r]) => !r.ok && powAsked(r.message) > 0)) cheap.add(ev.id);
     const missing = got.filter(([, r]) => !r.ok && (keep || !/^(blocked|invalid|restricted|pow|auth-required):/.test(r.message))).map(([url]) => url);
     if (missing.length) unsent.put(key, { ev, missing, tries: 0, at: nowSec() + 1 }, nowSec() + keepSec);
     else unsent.delete(key);
@@ -1340,6 +1344,12 @@ export async function startRetainerAgent(o: {
       if (ok) Object.assign(st, { sending: undefined, refusals: undefined, sendAt: undefined });
       else {
         unsent.delete(`record:${ev.id}`); // (sent again from here)
+        // Signed again with the work, or it would be refused for ever, and all records after it wait. (Not if some relay
+        // may have it, its answer lost: there would be two of one number.)
+        if (cheap.delete(ev.id) && st.head === ev.id) {
+          const worked = await signed({ kind: ev.kind, content: ev.content, tags: ev.tags.filter((t) => t[0] !== 'nonce') }, ev.created_at);
+          Object.assign(st, { sending: worked, head: worked.id });
+        }
         st.refusals = (st.refusals ?? 0) + 1;
         st.sendAt = nowSec() + Math.min(6 * 3600, 2 ** Math.min(st.refusals - 1, 15));
         if (st.refusals === 8) log(`no relay takes the record of "${v.manifest.title}": tried again now and then`);

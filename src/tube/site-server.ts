@@ -63,6 +63,8 @@ export interface SiteOptions {
   port: number;
   /** Run a relay for this site on this port (creators announce to it). */
   relayPort?: number;
+  /** Bits of work its relay asks for anything new while it is nearly full (relay.ts; default 18). */
+  crowdedPow?: number;
   /** Other relays the site's app reads from (curation is then applied in the browser). */
   readRelays?: ServerInfo[];
   mirrors: ServerInfo[];
@@ -167,6 +169,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
         accept: (ev, ctx) => relayWritePolicy(policy, ctx.hasAddress, ctx.chainOf)(ev),
         minPow: () => sitePow(policy),
         powExempt: (ev) => powExempt(policy, ev),
+        crowdedPow: o.crowdedPow,
         lasting: ({ chainOf }) => {
           const named = namedKeys(policy, chainOf);
           return (ev) => named.has(ev.pubkey);

@@ -115,7 +115,7 @@ describe('a question that a relay answers a little at a time', { timeout: 60_000
     const old = Array.from({ length: 30_000 }, (_, i): NostrEvent => ({ id: hex(), pubkey: hex(), created_at: now - 100_000 + Math.floor(i / 10), kind: 1, tags: [['t', i % 100 ? 'hay' : 'needle']], content: 'abcdefghij', sig: hex() + hex() }));
     await writeFile(file, `${[{ day: Math.floor(now / 86_400) }, ...old].map((x) => JSON.stringify(x)).join('\n')}\n`);
     // (So many bytes does each count for: relay.ts, bytesOf.)
-    const relay = await startRelay({ name: 'R', dataFile: file, ...(full && { maxBytes: old.reduce((sum, ev) => sum + Math.max(JSON.stringify(ev).length, 364), 0) }) });
+    const relay = await startRelay({ name: 'R', dataFile: file, crowdedPow: 0 /* (what comes did the work) */, ...(full && { maxBytes: old.reduce((sum, ev) => sum + Math.max(JSON.stringify(ev).length, 364), 0) }) });
     clean.add(() => relay.close());
     const connect = async () => {
       const ws = new WebSocket(relay.url);
@@ -171,7 +171,7 @@ describe('a question that a relay answers a little at a time', { timeout: 60_000
     // The newest came first, so they are the first to go; and each takes long to look at.
     const old = Array.from({ length: 4_000 }, (_, i): NostrEvent => ({ id: hex(), pubkey: hex(), created_at: now - i, kind: 1, tags: [['t', i % 10 ? 'hay' : 'needle']], content: `${'x'.repeat(1_000)}abcdefghij`, sig: hex() + hex() }));
     await writeFile(file, `${[{ day: Math.floor(now / 86_400) }, ...old].map((x) => JSON.stringify(x)).join('\n')}\n`);
-    const relay = await startRelay({ name: 'R', dataFile: file, maxBytes: old.reduce((sum, ev) => sum + JSON.stringify(ev).length, 0) });
+    const relay = await startRelay({ name: 'R', dataFile: file, crowdedPow: 0 /* (what comes did the work) */, maxBytes: old.reduce((sum, ev) => sum + JSON.stringify(ev).length, 0) });
     clean.add(() => relay.close());
     const fresh = Array.from({ length: 34 }, (_, i) => sign({ kind: 1, created_at: now + 60, tags: [], content: `${i}`.padEnd(120_000, 'y') }, newSk()));
     const [asks, ...publish] = [0, ...fresh].map(() => new WebSocket(relay.url)) as [WebSocket, ...WebSocket[]];
@@ -230,7 +230,7 @@ describe('a relay to which more comes than it can pass on', { timeout: 60_000 },
   it('takes no more for a while, instead of keeping all of it in memory', async (t) => {
     const clean = new Cleanup();
     t.after(clean.run);
-    const relay = await startRelay({ name: 'R', maxBytes: 2_000_000 });
+    const relay = await startRelay({ name: 'R', crowdedPow: 0, maxBytes: 2_000_000 });
     clean.add(() => relay.close());
     const names = Array.from({ length: 60 }, (_, i) => `n${i}`);
     const connect = async () => {
