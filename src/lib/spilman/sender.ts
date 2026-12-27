@@ -15,6 +15,7 @@ import {
   type SerializedOutputData,
   type Wallet,
 } from '@cashu/cashu-ts';
+import { keysetRefused } from '../keysets.ts';
 import { AmountRules, DEFAULT_MAX_PROOFS, keysetAmounts } from './amounts.ts';
 import {
   SpilmanChannel,
@@ -28,6 +29,7 @@ import {
   type FundingState,
   type KeysetInfo,
   type ProofJSON,
+  blindSigToJSON,
 } from './channel.ts';
 import { pubkeyOf } from './derive.ts';
 import { SpilmanError, deriveChannelSecret, isValidPubkey, normalizeMint, parseChannelParams, type ChannelParams, type CommitmentMode } from './params.ts';
@@ -294,6 +296,30 @@ export class SpilmanSender {
     const ch = this.channel;
     const signature = ch.signDigest(ch.commitmentDigest(this.funding(), balance), ch.stage1SecretKey('sender', this.s.sender_secret_key));
     return { channel_id: this.s.channel_id, balance, signature };
+  }
+
+  /**
+   * Take everything back from a channel that the receiver had no room for: `theirs` is its signature on the close at 0
+   * (ChannelsFull). Returns our commitment proofs (sweep them), as acceptCloseNotice does.
+   */
+  async cancel(wallet: Wallet, theirs: string): Promise<Proof[]> {
+    const ch = this.channel;
+    const funding = this.funding();
+    const mine = ch.signDigest(ch.commitmentDigest(funding, 0), ch.stage1SecretKey('sender', this.s.sender_secret_key));
+    const outs = ch.commitmentOutputs(0);
+    const send = (keysetId: string) =>
+      wallet.mint.swap({
+        inputs: funding.map((p, i) => ({ ...p, ...(i === 0 && { witness: JSON.stringify({ signatures: [mine, theirs] }) }) })),
+        outputs: outs.map((o) => ch.blindedMessage(o, keysetId)),
+        ...(ch.rerandomized && { rerandomize: true }),
+      } as Parameters<Wallet['mint']['swap']>[0]);
+    const res = await send(this.s.params.keyset_id).catch(async (e) => {
+      if (!keysetRefused(e)) throw e;
+      await wallet.loadMint(true);
+      return send(wallet.keysetId);
+    });
+    const { rerandomization_r } = res as { rerandomization_r?: string };
+    return this.acceptCloseNotice(wallet, { channel_id: this.s.channel_id, balance: 0, sender_signatures: expectSignatures(res.signatures, outs.length).map(blindSigToJSON), ...(rerandomization_r && { rerandomization_r }) });
   }
 
   // ------------------------------------------------------------ after a close

@@ -74,6 +74,8 @@ export interface GatewayOptions {
    * pins, so clients pad to it.
    */
   requestSize?: number;
+  /** Answers on their way out, read whole and encrypted whole, take at most this much memory together (bytes, default 256 MiB); small ones are not counted. When it is used up, a request waits up to 5 s, and then gets 503. */
+  maxHeld?: number;
 }
 
 /**
@@ -230,6 +232,30 @@ export async function ohttpGateway(o: GatewayOptions & ({ route: (url: URL) => s
     return false;
   };
 
+  /** Memory taken by answers that their clients have not taken yet (maxHeld). */
+  let held = 0;
+  const queue: (() => void)[] = [];
+  const SMALL = 64 << 10;
+  async function hold(bytes: number): Promise<(() => void) | undefined> {
+    if (bytes <= SMALL) return () => undefined;
+    const fits = () => held === 0 || held + bytes <= (o.maxHeld ?? 256 << 20);
+    for (const end = Date.now() + 5000; !fits(); ) {
+      if (Date.now() >= end) return undefined;
+      await new Promise<void>((r) => {
+        const t = setTimeout(r, end - Date.now());
+        queue.push(() => (clearTimeout(t), r()));
+      });
+    }
+    held += bytes;
+    let once = false;
+    return () => {
+      if (once) return;
+      once = true;
+      held -= bytes;
+      for (const next of queue.splice(0)) next();
+    };
+  }
+
   /** True if it handled the request (the path is the gateway's). */
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
     const path = new URL(req.url ?? '/', 'http://x').pathname;
@@ -263,6 +289,7 @@ export async function ohttpGateway(o: GatewayOptions & ({ route: (url: URL) => s
       const encoded = await encoder.encodeResponse(r, { maxMessageSize: OHTTP_MAX_MESSAGE, padding: o.paddingOf?.(r) ?? o.padding ?? padmeWithFloor(1024) });
       const out = await inner.context.encryptResponse(encoded);
       stats.bytesOut += out.length;
+      res.setTimeout(30_000, () => res.destroy()); // (a client that takes nothing for so long)
       res.writeHead(200, { 'Content-Type': MediaType.RESPONSE, 'Content-Length': String(out.length), 'Cache-Control': 'no-store' });
       res.end(out);
       return true;
@@ -300,7 +327,15 @@ export async function ohttpGateway(o: GatewayOptions & ({ route: (url: URL) => s
     }
     const back = new Headers(answer.headers);
     for (const h of STRIP_OUT) back.delete(h);
-    // (No more than fits is read: the file asked for may be larger than the memory.)
+    // (No more than fits is read: the file asked for may be larger than the memory. Nor all at once for everyone who asks.)
+    const length = Number(answer.headers.get('content-length') ?? NaN);
+    const release = request.method === 'HEAD' ? () => undefined : await hold(Number.isFinite(length) ? Math.min(length, OHTTP_MAX_MESSAGE) : OHTTP_MAX_MESSAGE);
+    if (!release) {
+      void answer.body?.cancel().catch(() => undefined);
+      return reply(new Response('busy', { status: 503, headers: { 'Retry-After': '5' } }));
+    }
+    res.once('close', release); // (sent, or given up)
+    if (res.destroyed) release();
     const bytes = request.method === 'HEAD' ? null : await readAtMost(answer, OHTTP_MAX_MESSAGE).catch(() => undefined);
     if (bytes === undefined) return reply(new Response('too large to be sent this way, or cut short', { status: 502 }));
     return reply(new Response(bytes, { status: answer.status, statusText: answer.statusText, headers: back }));

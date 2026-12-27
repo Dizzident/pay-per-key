@@ -1,8 +1,8 @@
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { FromDisk, endWith } from '../lib/from-disk.ts';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { verifyEvent } from 'nostr-tools/pure';
 import { attachOhttpGateway } from '../lib/ohttp-gateway.ts';
 import { KIND, now, tagValue, tagValues, type BlobDescriptor, type NostrEvent } from './nostr.ts';
@@ -75,26 +75,38 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
   const overCapacity = lane(opts.perSecond);
   const overReplication = lane(opts.replicationPerSecond ?? opts.perSecond);
   const takenDown = new Set(opts.takenDown ?? []);
-  await mkdir(opts.dir, { recursive: true });
+  // Uploads on their way in: on the disk, not in memory. (What a stop left there goes.)
+  const incoming = join(opts.dir, 'incoming');
+  await rm(incoming, { recursive: true, force: true });
+  await mkdir(incoming, { recursive: true });
   let base = '';
 
-  const readBody = (req: IncomingMessage, max: number) =>
-    new Promise<{ body: Buffer; sha: string }>((resolve, reject) => {
-      const chunks: Buffer[] = [];
-      const hash = createHash('sha256'); // (as it comes: all at once, a large one holds up everyone else)
-      let size = 0;
-      req.on('data', (c: Buffer) => {
-        size += c.length;
-        if (size > max) {
-          reject(new Error('too large'));
-          req.destroy();
-        } else chunks.push(c), hash.update(c);
-      });
-      req.on('end', () => resolve({ body: Buffer.concat(chunks), sha: hash.digest('hex') }));
-      req.on('error', reject);
-    });
+  /** The body, into a file of its own; undefined if it is larger than `max` (what is too much is read and dropped, so that the refusal can be sent). */
+  async function takeIn(req: IncomingMessage, max: number): Promise<{ file: string; size: number; sha: string } | undefined> {
+    const file = join(incoming, randomBytes(12).toString('hex'));
+    const hash = createHash('sha256'); // (as it comes: all at once, a large one holds up everyone else)
+    const to = await open(file, 'w');
+    let size = 0;
+    try {
+      for await (const part of req as AsyncIterable<Buffer>) {
+        if ((size += part.length) > 2 * max) break;
+        if (size > max) continue;
+        hash.update(part);
+        await to.writeFile(part);
+      }
+      await to.close();
+      if (size <= max) return { file, size, sha: hash.digest('hex') };
+    } catch (e) {
+      await to.close().catch(() => undefined);
+      await rm(file, { force: true });
+      throw e;
+    }
+    await rm(file, { force: true });
+    return undefined;
+  }
 
-  function checkAuth(header: string | undefined, sha: string): string | NostrEvent {
+  /** May this upload come in? Asked before its body is taken; `sha`: the hash its sender names, if it does. */
+  function checkAuth(header: string | undefined, sha: string | undefined): string | NostrEvent {
     if (!header?.startsWith('Nostr ')) return 'missing Nostr authorization';
     let ev: NostrEvent;
     try {
@@ -108,7 +120,7 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
     if (Number(tagValue(ev, 'expiration') ?? 0) <= now()) return 'authorization expired';
     if (tagValue(ev, 't') !== 'upload') return 'authorization is not for upload';
     const xs = tagValues(ev, 'x');
-    if (xs.length && !xs.includes(sha)) return 'authorization is for a different blob';
+    if (sha !== undefined && xs.length && !xs.includes(sha)) return 'authorization is for a different blob';
     const servers = tagValues(ev, 'server');
     if (servers.length && !servers.includes(new URL(base).hostname.toLowerCase())) return 'authorization is for other servers';
     return ev;
@@ -141,19 +153,31 @@ export async function startBlossom(opts: BlossomOptions): Promise<{ server: Serv
       } else if (req.method === 'OPTIONS') return res.writeHead(204, headers).end();
 
       if (req.method === 'PUT' && path === '/upload') {
-        const { body, sha } = await readBody(req, opts.maxBytes ?? 200 * 1024 * 1024);
         const claimed = req.headers['x-sha-256'];
-        if (typeof claimed === 'string' && claimed.toLowerCase() !== sha) return fail(409, 'X-SHA-256 does not match the body');
-        const auth = checkAuth(req.headers.authorization, sha);
-        if (typeof auth === 'string') return fail(401, auth);
-        const metaFile = join(opts.dir, `${sha}.json`);
-        const prev = await readFile(metaFile, 'utf8').then((t) => JSON.parse(t) as Meta, () => undefined);
-        const type = String(req.headers['content-type'] ?? 'application/octet-stream').split(';')[0]!;
-        const meta: Meta = prev
-          ? { ...prev, uploaders: [...new Set([...prev.uploaders, auth.pubkey])] }
-          : { type, size: body.length, uploaded: now(), uploaders: [auth.pubkey] };
-        if (!prev || !(await onDisk(sha))) await writeFile(join(opts.dir, sha), body);
-        await writeFile(metaFile, JSON.stringify(meta));
+        const early = checkAuth(req.headers.authorization, typeof claimed === 'string' ? claimed.toLowerCase() : undefined);
+        if (typeof early === 'string') {
+          // (Its body is dropped as it comes, for a while, so that the refusal reaches a client still sending.)
+          setTimeout(() => req.destroy(), 30_000).unref();
+          return req.resume(), fail(401, early);
+        }
+        const came = await takeIn(req, opts.maxBytes ?? 200 * 1024 * 1024);
+        if (!came) return fail(413, 'too large');
+        const { file, sha } = came;
+        let meta: Meta;
+        let prev: Meta | undefined;
+        try {
+          if (typeof claimed === 'string' && claimed.toLowerCase() !== sha) return fail(409, 'X-SHA-256 does not match the body');
+          const auth = checkAuth(req.headers.authorization, sha);
+          if (typeof auth === 'string') return fail(401, auth);
+          const metaFile = join(opts.dir, `${sha}.json`);
+          prev = await readFile(metaFile, 'utf8').then((t) => JSON.parse(t) as Meta, () => undefined);
+          const type = String(req.headers['content-type'] ?? 'application/octet-stream').split(';')[0]!;
+          meta = prev ? { ...prev, uploaders: [...new Set([...prev.uploaders, auth.pubkey])] } : { type, size: came.size, uploaded: now(), uploaders: [auth.pubkey] };
+          if (!prev || !(await onDisk(sha))) await rename(file, join(opts.dir, sha));
+          await writeFile(metaFile, JSON.stringify(meta));
+        } finally {
+          await rm(file, { force: true });
+        }
         const desc: BlobDescriptor = { url: `${base}/${sha}${extFor(meta.type)}`, sha256: sha, size: meta.size, type: meta.type, uploaded: meta.uploaded };
         res.writeHead(prev ? 200 : 201, { ...headers, 'Content-Type': 'application/json' });
         return res.end(JSON.stringify(desc));

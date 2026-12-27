@@ -83,7 +83,7 @@ describe('a key server at a mint that takes few swaps a minute', { skip: noMint,
       await (await ChannelPayer.load(w)).pay(s.ks.url, 1, { capacity: 4, lifetime: LIFETIME }).then(() => opened++, (e: Error) => (no = e.message));
     }
     t.diagnostic(`${opened} were opened; then: ${no}`);
-    assert.match(no, /no time to close/);
+    assert.match(no, /no channel for now/);
     assert.ok(opened >= 10 && opened <= 24, `${opened} channels`);
   });
 

@@ -78,6 +78,8 @@ interface Stored extends SenderState {
    * (see retire). Every other closed channel is forgotten (audit Q1).
    */
   unstored?: number;
+  /** The receiver had no room for it (state 'closed-remote'): its signature on giving everything back, for the next settle. */
+  cancel?: string;
 }
 
 /** The Web Lock a tab holds on a channel it keeps for its wallet (unstored), so another tab leaves it alone (lib/viewing-lock.ts). */
@@ -717,10 +719,20 @@ export class ChannelPayer {
       body: JSON.stringify(sender.openMessage()),
     });
     if (!res.ok) {
-      // Not usable: settle() refunds it after expiry.
+      // Not usable: settle() takes it back with the receiver's signature, if it gave one, or refunds it after expiry.
       s.state = 'closed-remote';
+      const why = await said(res);
+      let no: { full?: unknown; cancel?: unknown } = {};
+      try {
+        no = JSON.parse(why) as typeof no;
+      } catch {
+        // (not from a key server, or an older one)
+      }
+      if (typeof no?.cancel === 'string') s.cancel = no.cancel;
       await this.save();
-      throw new Error(`key server refused the channel: ${await said(res)} (the funding is refundable after expiry)`);
+      // (It filled up while this channel was being funded.)
+      if (no?.full === true) throw new ChannelRefused(`the key server has no channel for now: paying per key${s.cancel ? '' : ' (what is locked in this one comes back after its end)'}`);
+      throw new Error(`key server refused the channel: ${why} (the funding is refundable after expiry)`);
     }
     return s;
   }
@@ -1532,7 +1544,11 @@ export class ChannelPayer {
         let refund: Proof[] | undefined;
         /** The refund came straight from our own refund swap (not restored from the mint). */
         let refundFresh = false;
-        if (s.status === 'open' && opts.only === undefined) {
+        if (s.status === 'open' && s.cancel !== undefined && opts.only === undefined) {
+          // 0. The receiver had no room for it, and has signed that everything comes back.
+          const back = await sender.cancel(w.wallet, s.cancel).catch(() => undefined);
+          if (back) (proofs = back), (noticed = true);
+        } else if (s.status === 'open' && opts.only === undefined) {
           // 1. Ask the receiver to close now and hand back our outputs' signatures.
           // Signed ahead but not used (or never used): offer to settle for what we bought.
           const used = this.used(s);

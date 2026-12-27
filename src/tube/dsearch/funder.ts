@@ -23,7 +23,12 @@ export interface Placement {
   periodsPaid: number;
   state: 'ok' | 'failed';
   why?: string;
+  /** It has not answered since (ms). */
+  silentSince?: number;
 }
+
+/** A node that does not answer is asked again each period for this long, then given up. */
+const SILENT_MS = 7 * 86_400_000;
 
 export class IndexFunder {
   readonly placements: Placement[] = [];
@@ -50,7 +55,9 @@ export class IndexFunder {
 
   /**
    * One period: check every node still holding its packs, and pay for the
-   * period only those that pass. Returns the placements found failed.
+   * period only those that pass. One that cannot be paid, or does not answer,
+   * keeps nobody else from being paid, and has its chance again next period.
+   * Returns the placements found failed.
    */
   async check(): Promise<Placement[]> {
     const m = this.o.index.manifest;
@@ -58,6 +65,10 @@ export class IndexFunder {
     for (const p of this.placements.filter((x) => x.state === 'ok')) {
       const [sha, size, chunkRoot] = m.packs[p.pack]!;
       const r = await challengeHost(p.node, { sha256: sha, root: chunkRoot, size }, undefined, this.o.samples ?? 16);
+      if (r === 'unreachable' && Date.now() - (p.silentSince ??= Date.now()) < SILENT_MS) {
+        this.o.log?.(`${p.node}: pack ${p.pack} ${HOST_CHECK_WHY[r]}; not paid for this period`);
+        continue;
+      }
       if (r !== 'ok') {
         p.state = 'failed';
         p.why = HOST_CHECK_WHY[r];
@@ -65,11 +76,16 @@ export class IndexFunder {
         this.o.log?.(`${p.node}: pack ${p.pack} ${p.why}; not paid`);
         continue;
       }
-      const { res } = await this.o.payer.buy(p.node, `${p.node}/storage/${sha}/pay`, p.price, { capacity: p.price * 24, lifetime: 86_400 });
-      if (res.ok) {
-        p.periodsPaid++;
-        this.spent += p.price;
-      } else this.o.log?.(`could not pay ${p.node}: ${res.status} ${await said(res)}`);
+      delete p.silentSince;
+      try {
+        const { res } = await this.o.payer.buy(p.node, `${p.node}/storage/${sha}/pay`, p.price, { capacity: p.price * 24, lifetime: 86_400 });
+        if (res.ok) {
+          p.periodsPaid++;
+          this.spent += p.price;
+        } else this.o.log?.(`could not pay ${p.node}: ${res.status} ${await said(res)}`);
+      } catch (e) {
+        this.o.log?.(`could not pay ${p.node}: ${(e as Error).message}`);
+      }
     }
     return failed;
   }

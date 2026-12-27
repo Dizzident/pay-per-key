@@ -5,6 +5,7 @@ import type { IncomingMessage } from 'node:http';
 import type { FromDisk } from './from-disk.ts';
 import { MintOperationError, deserializeProofs, serializeProofs, type Proof, type Wallet } from '@cashu/cashu-ts';
 import {
+  ChannelsFull,
   SpilmanError,
   SpilmanReceiver,
   keysetInfoFromWallet,
@@ -1085,7 +1086,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       } catch (e) {
         o.stats.rejected++;
         const status = e instanceof SpilmanError && e.code !== 'full' ? (e.code === 'replay' ? 409 : 400) : 503;
-        return await send(status, JSON.stringify({ error: errorText(e) }), json), true;
+        return await send(status, JSON.stringify({ error: errorText(e), ...(e instanceof ChannelsFull && { full: true, cancel: e.cancel }) }), json), true;
       }
     }
     const m = /^\/channel\/([0-9a-f]{64})(\/close)?$/.exec(path);

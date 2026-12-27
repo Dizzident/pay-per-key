@@ -88,6 +88,13 @@ export interface ReceiverPolicy {
   };
 }
 
+/** No room for another channel. `cancel`: our signature on its closing at 0, with which its payer has the funding back at once. */
+export class ChannelsFull extends SpilmanError {
+  constructor(message: string, readonly cancel: string) {
+    super('full', message);
+  }
+}
+
 /**
  * Charlie's record of one channel. Keep every record until its
  * `params.expiry_timestamp` has passed, closed ones included: they are what
@@ -120,6 +127,8 @@ export interface ReceiverChannelRecord {
   sweep_outputs?: string[];
   /** Our commitment proofs are in our wallet (or there were none): the record may go once expired. */
   swept?: boolean;
+  /** There was no room for it when it came (ChannelsFull): closed from the start, and its payer has our signature to take everything back. */
+  turnedAway?: true;
 }
 
 /** Everything Charlie must persist (plain JSON). */
@@ -280,6 +289,13 @@ export class SpilmanReceiver {
     // ---- the channel itself
     const ch = new SpilmanChannel(p, deriveChannelSecret(this.secretKey, p.sender_pubkey), keyset);
     const existing = this.s.channels[ch.channelId];
+    // No room for it, though its funding is locked by now: our signature on giving all of it back. The channel is on record
+    // as closed before that signature goes out, for as long as it lasts: whoever has it can pay us nothing on this channel.
+    const allBack = (funding: ProofJSON[]) => {
+      const cancel = ch.signDigest(ch.commitmentDigest(funding.map(proofFromJSON), 0), ch.stage1SecretKey('receiver', this.secretKey));
+      return new ChannelsFull('no time to close another channel before it ends: pay one by one', cancel);
+    };
+    if (existing?.turnedAway) throw allBack(existing.funding);
     if (existing && existing.status !== 'open') throw new SpilmanError('replay', 'channel already closed');
     if (existing) {
       // Asked again (the answer was lost, say): its funding was checked when it was opened, and is only compared.
@@ -287,14 +303,15 @@ export class SpilmanReceiver {
       if (existing.funding.some((f) => given.get(f.secret) !== f.C)) throw new SpilmanError('replay', 'channel already open with other funding');
       return existing;
     }
-    if (pol.hasRoom && !pol.hasRoom(p.expiry_timestamp)) throw new SpilmanError('full', 'no time to close another channel before it ends: pay one by one');
     if (ch.stage1.refund === ch.stage1.sender) throw new SpilmanError('bad_funding', 'refund key equals data key');
     const funding = ch.verifyFunding(open.funding, keyset).map(proofToJSON);
 
-    const rec: ReceiverChannelRecord = { channel_id: ch.channelId, params: p, funding, balance: 0, signature: null, status: 'open' };
+    const full = !!pol.hasRoom && !pol.hasRoom(p.expiry_timestamp);
+    const rec: ReceiverChannelRecord = { channel_id: ch.channelId, params: p, funding, balance: 0, signature: null, status: 'open', ...(full && { status: 'closed', swept: true, turnedAway: true }) };
     this.opts.persist?.(rec);
     this.s.channels[ch.channelId] = rec;
     this.channels.set(ch.channelId, ch);
+    if (full) throw allBack(funding);
     return rec;
   }
 

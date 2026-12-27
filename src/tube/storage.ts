@@ -214,7 +214,7 @@ export async function startStorage(o: StorageOptions) {
           continue;
         }
         of.update(part);
-        await to.write(part);
+        await to.writeFile(part); // (all of it: write() may take less)
         mine.bytes += part.length;
         let all = [...coming].reduce((n, x) => n + x.bytes, 0);
         for (const x of coming) {
