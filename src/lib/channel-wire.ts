@@ -41,6 +41,11 @@ export interface ChannelOffer {
   /** Shortest and longest channel lifetime accepted, in seconds. */
   min_lifetime: number;
   max_lifetime: number;
+  /**
+   * While `max_lifetime` is 0 (no time to close more that end soon): the shortest and longest that are accepted all the
+   * same. For those who pay for months, such as storage: a viewer's channel is short, and none is made longer for this.
+   */
+  long_lifetimes?: [number, number];
   max_capacity: number;
   /**
    * The commitment modes accepted (NUT-XX `commitment_mode`), preferred

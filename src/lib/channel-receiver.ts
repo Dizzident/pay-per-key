@@ -383,7 +383,8 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       maximum_amount_for_one_output: 0,
       min_lifetime: o.minLifetime ?? 600,
       // (0: no channel for now. Payers go by it before they put money in one, and pay one by one.)
-      max_lifetime: isFull() ? 0 : (o.maxLifetime ?? 7 * 86400),
+      max_lifetime: isFull() ? 0 : longest,
+      ...(full && longToo && { long_lifetimes: [LONG, longest] as [number, number] }),
       max_capacity: o.maxCapacity ?? 1_000_000,
       commitment_modes: o.requireRerandomized ? (rr ? ['rerandomized'] : []) : rr ? ['rerandomized', 'ordinary'] : ['ordinary'],
     };
@@ -662,12 +663,15 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     return free;
   }
   /** For the offer, which anyone may ask for as often as they like: worked out once in two seconds. Full a little before it is, for those who were told that there is room. */
-  let [full, fullAt, fullOf] = [false, -Infinity, -1];
+  let [full, longToo, fullAt, fullOf] = [false, false, -Infinity, -1];
+  const longest = o.maxLifetime ?? 7 * 86400;
+  const LONG = 86_400;
   function isFull(): boolean {
     if (performance.now() - fullAt < 2000 && fullOf === usage.size) return full;
-    const within = Math.min(o.fullWithinSec ?? 3600, o.maxLifetime ?? 7 * 86400);
+    const none = (within: number) => roomFor(within) <= Math.ceil(lastPlace(within) / 20);
     const was = full;
-    full = roomFor(within) <= Math.ceil(lastPlace(within) / 20);
+    full = none(Math.min(o.fullWithinSec ?? 3600, longest));
+    longToo = full && longest >= LONG && !none(LONG);
     [fullAt, fullOf] = [performance.now(), usage.size];
     if (full !== was) o.log(full ? `no more channels are offered for now: ${o.mintUrl} takes too few swaps a minute to close them all in time (payers pay one by one)` : 'channels are offered again');
     return full;

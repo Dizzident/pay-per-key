@@ -22,7 +22,7 @@ import { verifyManifest, type Manifest, type SignedManifest } from '../lib/manif
 import { defaultGateway, fetchGatewayPins, type PinnedKey } from '../lib/ohttp.ts';
 import { relayHttpUrl } from './nostr-ohttp.ts';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
-import { ChannelPayer } from '../lib/channel-payer.ts';
+import { ChannelRefused, ChannelPayer } from '../lib/channel-payer.ts';
 import { KIND, parseVideo, pubkeyOf, sign, tagValue, type VideoInfo } from './nostr.ts';
 import { startRelay } from './relay.ts';
 import { commissionTerms, judgeVideo, namedKeys, powExempt, relayWritePolicy, sitePow, sponsors, type SitePolicy } from './site.ts';
@@ -279,8 +279,12 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     const terms = commissionTerms(p, v);
     const refHeaders: Record<string, string> = terms.percent > 0 ? { 'X-PPK-Referrer': pubkey, 'X-PPK-Commission': String(terms.percent) } : {};
     let res: Response;
-    if (challenge.headers.get('X-PPK-Channels')) {
-      const bought = await channels.buy(m.keyServer, keyUrl, price, SPONSOR_CHANNEL, refHeaders);
+    const bought = challenge.headers.get('X-PPK-Channels')
+      ? await channels.buy(m.keyServer, keyUrl, price, SPONSOR_CHANNEL, refHeaders).catch((e) => {
+          if (!(e instanceof ChannelRefused)) throw e; // (else nothing was paid: key by key, then)
+        })
+      : undefined;
+    if (bought) {
       res = bought.res;
       if (bought.opened) log(`${p.name}: opened a ${bought.opened.capacity} sat payment channel to ${m.keyServer} for sponsored keys`);
       if (res.status !== 200) return { status: 502, body: { error: `key server refused the site's channel payment (${res.status})` } };

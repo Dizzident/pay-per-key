@@ -662,7 +662,9 @@ export class ChannelPayer {
     if (Math.abs(offer.now - local) > MAX_CLOCK_GAP) throw new ChannelRefused(`the key server's clock is ${Math.round((offer.now - local) / 60)} min away from this device's`);
     const now = offer.now;
     const floor = Math.min(want.lifetime, this.opts.minLifetime ?? 900);
-    if (!(offer.max_lifetime >= floor)) throw new ChannelRefused(`the key server's channels last at most ${offer.max_lifetime} s: paying per key`);
+    const long = offer.long_lifetimes;
+    const most = long && want.lifetime >= long[0] ? long[1] : offer.max_lifetime;
+    if (!(most >= floor)) throw new ChannelRefused(most === 0 ? 'the key server has no channel for now: paying per key' : `the key server's channels last at most ${most} s: paying per key`);
     const create = (capacity: number) =>
       SpilmanSender.create(
         {
@@ -671,7 +673,7 @@ export class ChannelPayer {
           unit: offer.unit,
           keyset,
           capacity,
-          expiry_timestamp: now + Math.min(Math.max(want.lifetime, offer.min_lifetime), offer.max_lifetime),
+          expiry_timestamp: now + Math.min(Math.max(want.lifetime, offer.min_lifetime), most),
           setup_timestamp: now,
           maximum_amount_for_one_output: 0,
           commitmentMode,

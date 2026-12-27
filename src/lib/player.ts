@@ -5,6 +5,7 @@ import { verifyManifest, type SignedManifest } from './manifest.ts';
 import type { ViewerWallet } from './viewer-wallet.ts';
 import { spendFromPurse, type PrepaidPurse } from './locked.ts';
 import type { ChannelPayer } from './channel-payer.ts';
+import { ChannelRefused } from './channel-payer.ts';
 
 export interface PlayOptions {
   manifestUrl: string;
@@ -103,9 +104,15 @@ export async function play(opts: PlayOptions): Promise<PlayReport> {
     let refund = async () => false;
     let how = '';
     let t2: number;
-    if (opts.channels && challenge.headers.get('X-PPK-Channels')) {
-      t2 = performance.now();
-      ({ res } = await opts.channels.payer.buy(m.keyServer, keyUrl, price, { capacity: opts.channels.capacity, lifetime: opts.channels.lifetime }));
+    t2 = performance.now();
+    const bought =
+      opts.channels && challenge.headers.get('X-PPK-Channels')
+        ? await opts.channels.payer.buy(m.keyServer, keyUrl, price, { capacity: opts.channels.capacity, lifetime: opts.channels.lifetime }).catch((e) => {
+            if (!(e instanceof ChannelRefused)) throw e; // (else nothing was paid: key by key, then)
+          })
+        : undefined;
+    if (bought) {
+      res = bought.res;
       how = ' by channel signature';
     } else {
       const purse = opts.prepaid;
