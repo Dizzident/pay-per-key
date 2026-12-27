@@ -60,7 +60,7 @@ export async function claimCommission(c: Curator, keyServers: string[], wallet: 
   for (const ks of new Set(keyServers)) {
     try {
       const url = `${ks.replace(/\/$/, '')}/referrals/claim`;
-      const auth = sign({ kind: 27235, content: '', tags: [['u', url], ['method', 'POST'], ['payout', secpPublicKey(c.payoutSk)]] }, c.nostrSk);
+      const auth = sign({ kind: 27235, content: '', tags: [['u', url], ['method', 'POST'], ['payout', secpPublicKey(c.payoutSk)], ['mint', wallet.mintUrl]] }, c.nostrSk);
       const res = await fetch(url, { method: 'POST', headers: { Authorization: `Nostr ${Buffer.from(JSON.stringify(auth)).toString('base64')}` } });
       const r = await jsonAtMost<{ paid?: number; token?: string; owedMsat?: number; error?: string }>(res);
       if (r.error) throw new Error(r.error);

@@ -362,7 +362,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
         await takePayouts(p.name);
         if (payouts.some((x) => x.from === ks)) continue;
         const url = `${ks}/referrals/claim`;
-        const auth = sign({ kind: 27235, content: '', tags: [['u', url], ['method', 'POST'], ['payout', secpPublicKey(secrets.payoutSk)]] }, secrets.nostrSk);
+        const auth = sign({ kind: 27235, content: '', tags: [['u', url], ['method', 'POST'], ['payout', secpPublicKey(secrets.payoutSk)], ['mint', o.mint]] }, secrets.nostrSk);
         const res = await fetch(url, { method: 'POST', headers: { Authorization: `Nostr ${Buffer.from(JSON.stringify(auth)).toString('base64')}` }, signal: AbortSignal.timeout(60_000) });
         const r = await jsonAtMost<{ paid?: number; token?: string; owedMsat?: number; error?: string }>(res);
         money.commissionOwedMsat.set(ks, r.owedMsat ?? 0);

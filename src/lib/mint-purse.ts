@@ -94,6 +94,8 @@ export class MintPurse {
     readonly wallet: Wallet,
     private readonly dw: ReturnType<typeof deterministicWallet>,
     private readonly hooks: PurseHooks,
+    /** Of all purses together. */
+    private readonly shared: StateDb,
   ) {
     this.id = mintId(url);
     this.purseT = db.table<string>('purse');
@@ -109,7 +111,7 @@ export class MintPurse {
     const dw = deterministicWallet(sdb);
     const wallet = new Wallet(url, { unit: opts.unit, ...dw.options });
     await (opts.noWait ? wallet.loadMint() : onceMintAnswers(() => wallet.loadMint(), opts.hooks.log));
-    const p = new MintPurse(url, opts.unit, opts.primary, sdb, wallet, dw, opts.hooks);
+    const p = new MintPurse(url, opts.unit, opts.primary, sdb, wallet, dw, opts.hooks, db);
     const recovered = await dw.recover(wallet, new Set(p.proofs.map((x) => x.secret)));
     if (dw.unsure() && !recovered.length) opts.hooks.log(`an earlier swap at ${url} may have been carried out without our hearing of it: the mint will be asked again`);
     if (recovered.length) {
@@ -440,8 +442,8 @@ export class MintPurse {
   // ---------------------------------------------------------------- moves between mints
 
   private movesT() {
-    // Shared by all purses: the unscoped table of the primary (moves name both ends).
-    return this.db.table<MoveRecord>('moves');
+    // One for all purses, also while the primary is not open (moves name both ends).
+    return this.shared.table<MoveRecord>('moves');
   }
 
   /**
@@ -453,7 +455,7 @@ export class MintPurse {
     if (to === this || to.url === this.url) throw new Error('source and destination are the same mint');
     if (to.unit !== this.unit) throw new Error('units differ');
     if (!(Number.isInteger(amount) && amount > 0)) throw new Error('amount must be a positive integer');
-    const moves = this.sharedMoves(to);
+    const moves = this.movesT();
     const id = randomBytes(8).toString('hex');
     const { r, melt, send } = await this.serial(async () => {
       mayAskMint(this.url);
@@ -585,20 +587,14 @@ export class MintPurse {
     return { state, amount: r.amount, fee: r.fee ?? 0, detail: r.detail };
   }
 
-  /** The moves table lives with the primary's (unprefixed) tables; both ends must see the same one. */
-  private sharedMoves(other: MintPurse) {
-    return (this.primary ? this : other.primary ? other : this).movesT();
-  }
-
   /**
    * Finish moves left in flight: at start-up (after a crash), and periodically
    * while running (a Lightning payment can take a while to settle). Returns
    * the moves this call finished.
    */
   static async resumeMoves(purses: MintPurse[]): Promise<PurseMoveResult[]> {
-    const primary = purses.find((p) => p.primary) ?? purses[0];
-    if (!primary) return [];
-    const moves = primary.movesT();
+    if (!purses[0]) return [];
+    const moves = purses[0].movesT();
     const out: PurseMoveResult[] = [];
     for (const [id, r] of moves.all()) {
       if (r.state === 'done' || r.state === 'failed') continue;
