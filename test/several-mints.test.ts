@@ -108,19 +108,20 @@ describe('release agents at two mints', { skip: noMint, timeout: 120_000 }, () =
 });
 
 describe('a watchtower at two mints', { skip: noMint, timeout: 120_000 }, () => {
-  for (const which of ['both', 'the first alone'] as const)
-    it(`watches at ${which}: ${which === 'both' ? 'closes a channel at the second while its key server is down' : 'is told nothing, and paid nothing, for channels at the second'}`, async (t) => {
+  for (const which of ['both', 'both, checked', 'the first alone'] as const)
+    it(`watches at ${which}: ${which === 'both' ? 'closes a channel at the second while its key server is down' : which === 'both, checked' ? 'if the key server looked just before it went down, it collects by the time the channel ends' : 'is told nothing, and paid nothing, for channels at the second'}`, async (t) => {
       const clean = new Cleanup();
       t.after(clean.run);
       const [a, b] = [await ownMint(clean, 1), await ownMint(clean, 2)];
       const out = await dirFor(clean);
-      const tower = await startWatchtower({ name: 'T', dir: join(out, 'tower'), mintUrl: a.url, mints: which === 'both' ? [b.url] : [], fee: 1, checkMs: 300 });
+      const tower = await startWatchtower({ name: 'T', dir: join(out, 'tower'), mintUrl: a.url, mints: which !== 'the first alone' ? [b.url] : [], fee: 1, checkMs: 300 });
       clean.add(() => tower.close());
       const v = makeVideo({ segments: 16, bytes: 16, price: 8 });
       await putVideo(out, v);
       const [sk, accountSk] = [newSecpKey().sk, newSecpKey().sk];
       const log: string[] = [];
-      const start = (checkMs = 3_600_000) => startKeyServer({ outDir: out, mintUrl: a.url, mints: [b.url], stateFile: join(out, 'ks.db'), log: (m) => void log.push(m), channels: { privkey: sk, checkMs, sweepDelaySec: [0, 0], checkOutputsMs: 1000, watchtower: { url: tower.url, accountSk, idleSec: 0, everyMs: 3_600_000, leadSec: 1790 } } });
+      // (How often it asks the mint about channels paid since: one it has asked about is asked about again when it is about to end.)
+      const start = (checkMs = 3_600_000, checkOutputsMs = 3_600_000) => startKeyServer({ outDir: out, mintUrl: a.url, mints: [b.url], stateFile: join(out, 'ks.db'), log: (m) => void log.push(m), channels: { privkey: sk, checkMs, sweepDelaySec: [0, 0], checkOutputsMs, watchtower: { url: tower.url, accountSk, idleSec: 0, everyMs: 3_600_000, leadSec: 1790 } } });
       const ks = await start();
       let closed = false;
       clean.add(() => (closed ? undefined : ks.close()));
@@ -131,20 +132,28 @@ describe('a watchtower at two mints', { skip: noMint, timeout: 120_000 }, () => 
       const payer = await ChannelPayer.load(w);
       for (let i = 3; i < 11; i++) assert.equal((await payer.buy(ks.url, `${ks.url}/content/${v.manifest.contentId}/key/${i}`, 8, { capacity: 128, lifetime: 1800 })).res.status, 200);
       await ks.uploadToTower();
-      if (which !== 'both') {
+      if (which === 'the first alone') {
         assert.equal(tower.stats.watching, 0);
         assert.equal(ks.balances()[b.url]!.balance, before, 'nothing paid');
         assert.ok(log.some((m) => /does not watch channels at/.test(m)), log.join('\n'));
         return;
       }
       assert.equal(tower.stats.watching, 1, log.join('\n'));
+      if (which === 'both, checked') await ks.checkChannelOutputs();
       await ks.close();
       closed = true;
       const until0 = now() + 30;
       while (!tower.stats.submitted && now() < until0) await sleep(200);
       assert.equal(tower.stats.submitted, 1, 'closed at its own mint');
-      const back = await start(500);
+      const back = await start(500, 1000);
       clean.add(() => back.close());
+      if (which === 'both, checked') {
+        await sleep(3000);
+        assert.ok(back.balances()[b.url]!.balance < before, 'control: not asked about yet');
+        const real = Date.now;
+        clean.add(() => void (Date.now = real));
+        Date.now = () => real() + 1_740_000; // (less than a minute before the end)
+      }
       assert.ok(await until(() => back.balances()[b.url]!.balance >= before + 55, 20_000), `64 sat were paid by channel: ${before} before, ${back.balances()[b.url]!.balance} now\n${log.slice(-5).join('\n')}`);
     });
 });
