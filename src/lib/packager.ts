@@ -1,3 +1,5 @@
+import { keepChat, makeChat } from '../tube/chat.ts';
+import type { ChatSetting } from './tiers.ts';
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, open, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -50,6 +52,8 @@ export interface PackageOptions {
   keyServer: string;
   mints: string[];
   creator: CreatorKeys;
+  /** Its chat and tiers (docs/CHAT.md). */
+  chat?: ChatSetting;
   /** Output root. Public files go to <out>/public/<contentId>, secrets to <out>/private/<contentId>. */
   outDir: string;
 }
@@ -184,7 +188,8 @@ export async function packageContent(opts: PackageOptions): Promise<PackageResul
       base.video = { ...(await dimensions(join(work, segs[0]!.file))), bandwidth: Math.round((ciphers.reduce((t, c) => t + c.length, 0) * 8) / dur) };
       base.renditions = extra.map((x) => x.rendition);
     }
-    const manifest: Manifest = { ...base, contentId: computeContentId(base) };
+    const chat = opts.chat && makeChat(opts.chat);
+    const manifest: Manifest = { ...base, contentId: computeContentId(base), ...(chat && { chat: chat.terms }) };
     const signed = signManifest(manifest, opts.creator.privateKeyPem);
 
     const publicDir = join(opts.outDir, 'public', manifest.contentId);
@@ -207,6 +212,7 @@ export async function packageContent(opts: PackageOptions): Promise<PackageResul
       await run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', join(work, mid.file), '-frames:v', '1', '-vf', 'scale=480:-2:out_range=full,format=yuvj420p', '-q:v', '4', thumbnail]);
     }
     await writeFile(join(privateDir, 'keys.json'), JSON.stringify({ contentId: manifest.contentId, keys }, null, 2), { mode: 0o600 });
+    if (chat) await keepChat(opts.outDir, privateDir, chat.secrets);
     // (On the disk, before anything says that this video is made.)
     for (const dir of [publicDir, privateDir]) await syncAll(dir);
     await addToCatalog(join(opts.outDir, 'public'), {

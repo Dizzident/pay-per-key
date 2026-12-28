@@ -144,7 +144,7 @@ npm run tube:curate -- --name "Your Name" --title "My picks" --videos "Rule 110,
 npm run tube:curate -- --name "Your Name" --claim
 ```
 
-How publishing and discovery work, and the limitations, are in [docs/TUBE.md](docs/TUBE.md).
+How publishing and discovery work, and the limitations, are in [docs/TUBE.md](docs/TUBE.md). A chat beside a video, with paid tiers: [docs/CHAT.md](docs/CHAT.md).
 
 ## Layout
 

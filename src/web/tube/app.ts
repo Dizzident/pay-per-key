@@ -9,6 +9,7 @@
  */
 import { listFilter, parseRetainerList, readHistory, recordFilter } from '../../tube/retainer-events.ts';
 import { DAY_LOSSES, SeederBook } from '../seeder-book.ts';
+import { mountChat } from './chat-ui.ts';
 import { announcedOrigins, cardPrice, priceCheck } from './listing.ts';
 import Hls from 'hls.js';
 import { generateSecretKey } from 'nostr-tools/pure';
@@ -800,6 +801,8 @@ async function watch(pk: string, d: string, live = false) {
   const terms = discover.referral(v, commissionTerms(site, v)); // the site, or a curator if the viewer chose to credit them
   const ad = sponsored && site.sponsor?.ad ? h('div', { class: 'ad', hidden: '' }) : null;
 
+  const chatBox = h('section', { class: 'chat' });
+  let stopChat = () => {};
   const commentsBox = h('section', { class: 'comments' });
   const upNext = h('aside', { class: 'upnext' }, h('h3', {}, 'More videos'));
   for (const e of [...videos.values()].filter((e) => e.v.address !== address).sort((a, b) => b.v.publishedAt - a.v.publishedAt).slice(0, 8)) upNext.append(card(e, true));
@@ -838,6 +841,7 @@ async function watch(pk: string, d: string, live = false) {
           h('div', {}, v.hashtags.map((t) => h('a', { class: 'tag', href: `#/t/${encodeURIComponent(t)}` }, `#${t}`))),
         ),
         h('div', { class: 'panels' }, h('details', { class: 'panel', open: '' }, h('summary', {}, 'Why you can trust what plays'), checks, deliveryBox), h('div', { class: 'panel' }, h('h3', {}, 'This viewing'), ledger, log)),
+        chatBox,
         commentsBox,
       ),
       upNext,
@@ -953,6 +957,10 @@ async function watch(pk: string, d: string, live = false) {
   }
   ({ wallet, channels } = pick);
   if (tubeMints!.mints.length > 1) check(null, pick.why);
+  if (m.chat) {
+    stopChat = mountChat(chatBox, m, { wallet: () => wallet, budget: () => settings.budget, spent: () => session?.cost ?? 0, creator: nameOf(pk), live: !!stream, paid: refreshLedger });
+    cleanup = stopChat; // (until the player is ready: then below)
+  }
 
   // Mirror order: the creator's servers and the announced locations, minus
   // anything switched off; mirrors that refused earlier go to the back.
@@ -1363,6 +1371,7 @@ async function watch(pk: string, d: string, live = false) {
   cleanup = () => {
     gate.close();
     stopOffers();
+    stopChat();
     clearInterval(livePoll);
     void settleOnce?.();
     clearInterval(adTimer);

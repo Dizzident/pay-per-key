@@ -12,6 +12,8 @@
  * signed end record.
  */
 import { checkSize, minimum, rateLimit } from './packager.ts';
+import { keepChat, makeChat } from '../tube/chat.ts';
+import type { ChatSetting } from './tiers.ts';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
@@ -36,6 +38,8 @@ export interface LiveOptions {
   keyServer: string;
   mints: string[];
   creator: CreatorKeys;
+  /** Its chat and tiers (docs/CHAT.md). */
+  chat?: ChatSetting;
   /** Output root, as for a video: public/<streamId> and private/<streamId>. */
   outDir: string;
   /**
@@ -87,6 +91,7 @@ export async function startLive(opts: LiveOptions): Promise<LiveStream> {
   const log = opts.log ?? (() => {});
   const S = opts.segmentSeconds;
   const streamId = randomBytes(16).toString('hex');
+  const chat = opts.chat && makeChat(opts.chat);
   const start = sign<LiveStart>(
     {
       version: 1,
@@ -101,6 +106,7 @@ export async function startLive(opts: LiveOptions): Promise<LiveStream> {
       segmentSeconds: S,
       price: opts.pricePerSegment,
       ...(minimum(opts.minBuy) && { minBuy: opts.minBuy }),
+      ...(chat && { chat: chat.terms }),
     },
     opts.creator,
   );
@@ -113,6 +119,7 @@ export async function startLive(opts: LiveOptions): Promise<LiveStream> {
   const entries: Signed<LiveEntry>[] = [];
   const windowFile = join(publicDir, 'live.json');
   const writeWindow = (end?: Signed<LiveEnd>) => writeAtomic(windowFile, JSON.stringify({ start, entries, ...(end ? { end } : {}) } satisfies LiveWindow));
+  if (chat) await keepChat(opts.outDir, privateDir, chat.secrets);
   await writeFile(join(publicDir, 'start.json'), JSON.stringify(start, null, 2));
   await writeAtomic(join(privateDir, 'keys.json'), JSON.stringify({ contentId: streamId, keys }), 0o600);
   await writeWindow();

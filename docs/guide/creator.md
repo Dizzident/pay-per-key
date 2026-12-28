@@ -16,6 +16,8 @@ npm run start:creator -- --name "Ada" --join http://127.0.0.1:9000
 - **commission:** the most that a site may keep of each payment, in percent (10 unless you say otherwise, or give `--commission`);
 - **minBuy:** the least that a viewer pays to start, in sat (none unless you say otherwise, or give `--min-buy`). It does not come back if they stop early, and it pays for the first pieces. Viewers are asked first when it is more than they allow without asking (10 sat unless they change it), so a high one costs you viewers. It makes it cost something to pretend to be many viewers; it only does so fully when all your videos have one.
 
+**Chat:** start it with `--chat yes`, or put `"chat": true` in the file beside a video, and viewers can buy a pass to write beside it. Prices, tiers and moderating: [CHAT.md](../CHAT.md).
+
 **You are paid** by viewers directly, for each piece they watch. The program says what you hold. Nobody else can take a part unless you allow a commission.
 
 **Keep it running.** Viewers buy the keys to your videos from it: while it is off, nobody can watch them.

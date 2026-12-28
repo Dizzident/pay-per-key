@@ -1,3 +1,4 @@
+import type { ChatSetting } from '../lib/tiers.ts';
 import type { SignedManifest } from '../lib/manifest.ts';
 import { said } from '../lib/read-limit.ts';
 import { readRecord } from '../lib/file-store.ts';
@@ -267,6 +268,8 @@ export interface PublishVideoOptions {
    * Omit or 0 for no commission.
    */
   commission?: { max: number; sites?: string[] };
+  /** Its chat and tiers (docs/CHAT.md). Omit for none. */
+  chat?: ChatSetting;
   segmentSeconds?: number;
   unit?: string;
   /** The primary mint (announced in the video event). */
@@ -342,6 +345,7 @@ export async function publishVideo(c: Creator, o: PublishVideoOptions): Promise<
     keyServer: keyServerUrl(c),
     mints: o.mints?.length ? o.mints : [o.mint],
     creator: c.manifestKeys,
+    chat: o.chat,
     outDir: creatorDir(o.root, c.slug),
   });
   const m = pkg.signed.manifest;

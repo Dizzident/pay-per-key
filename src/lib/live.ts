@@ -15,6 +15,7 @@
  * Isomorphic: the player checks entries in the browser. Signing is in
  * lib/live-packager.ts (Node).
  */
+import { chatProblem, type ChatTerms } from './tiers.ts';
 import { canonicalJson } from './canonical.ts';
 import { verifyEd25519 } from './iso.ts';
 import type { Manifest, SegmentEntry } from './manifest.ts';
@@ -37,6 +38,8 @@ export interface LiveStart {
   price: number;
   /** The least that starting to watch costs, in `unit` (lib/min-buy.ts): such a stream is sold by payment channel only. Absent or 0: no minimum. */
   minBuy?: number;
+  /** Its chat (docs/CHAT.md). */
+  chat?: ChatTerms;
 }
 
 export interface LiveEntry {
@@ -97,6 +100,7 @@ export function verifyLiveStart(s: Signed<LiveStart>, expectedCreator?: string):
   if (!HEX32.test(b.streamId)) return { ok: false, reason: 'malformed stream id' };
   if (!Number.isSafeInteger(b.price) || b.price < 0) return { ok: false, reason: 'malformed price' };
   if (!validMinBuy(b.minBuy)) return { ok: false, reason: 'malformed minimum' };
+  if (b.chat !== undefined && chatProblem(b.chat, true)) return { ok: false, reason: `malformed chat: ${chatProblem(b.chat, true)}` };
   if (!(b.segmentSeconds > 0 && b.segmentSeconds <= 60)) return { ok: false, reason: 'malformed segment length' };
   if (typeof b.keyServer !== 'string' || !Array.isArray(b.mints)) return { ok: false, reason: 'malformed start record' };
   if (!signedBy(s, b.creator)) return { ok: false, reason: 'bad signature' };
@@ -152,6 +156,7 @@ export function liveManifest(start: LiveStart): Manifest {
     createdAt: start.startedAt,
     ...(start.minBuy && { minBuy: start.minBuy }),
     segments: [],
+    ...(start.chat && { chat: start.chat }),
   };
 }
 

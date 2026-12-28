@@ -35,6 +35,7 @@
     "start:seeder": "node --import tsx src/cli/start.ts seeder",
     "tube:demo": "node --import tsx src/cli/tube-demo.ts",
     "tube:publish": "node --import tsx src/cli/tube-publish.ts",
+    "tube:chat": "node --import tsx src/cli/tube-chat.ts",
     "tube:live": "node --import tsx src/cli/tube-live.ts",
     "tube:backup": "node --import tsx src/cli/tube-backup.ts",
     "tube:curate": "node --import tsx src/cli/tube-curate.ts",

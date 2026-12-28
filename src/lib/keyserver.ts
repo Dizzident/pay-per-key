@@ -1,13 +1,15 @@
 import { mintIsAway, newKeysets, tokenProofs } from './keysets.ts';
 import { signBlinded, ticketSecret } from './tickets.ts';
+import { startChat } from '../tube/chat.ts';
 import { AUTH_WINDOW, authHeader, httpAuth } from './http-auth.ts';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { appendFile, mkdir, readFile, readdir, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { P2PKBuilder, PaymentRequest, Wallet, deserializeProofs, getDecodedToken, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
+import { MintOperationError, P2PKBuilder, PaymentRequest, Wallet, deserializeProofs, getDecodedToken, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
 import { acceptLockedProofs, lockExpiry, secpPublicKey } from './locked.ts';
 import { jsonAtMost } from './read-limit.ts';
+import { sha256Hex } from './iso.ts';
 import { readBytes, startChannelReceiver } from './channel-receiver.ts';
 import { parsePaymentHeader } from './channel-wire.ts';
 import { readRecord } from './file-store.ts';
@@ -823,6 +825,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       const path = reqUrl.pathname;
       if (path.startsWith('/channel/') && receivers.size && (await routeChannel(req, path, reqUrl.searchParams, send))) return;
       if (path === '/channel/info') return send(404, 'no channels here');
+      if (path.startsWith('/chat/') && (await chat.route(req, path, send))) return;
       if (path === '/referrals/claim' && req.method === 'POST') return claim(req, send);
       const owed = /^\/referrals\/([0-9a-f]{64})$/.exec(path);
       if (owed && req.method === 'GET') {
@@ -1002,6 +1005,48 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       const keyBytes = Buffer.concat(paidFor.map((k, i) => (opts.cheatFromSegment !== undefined && (paidFor.length > 1 ? from + i : index) >= opts.cheatFromSegment ? randomBytes(16) : Buffer.from(k, 'hex'))));
       return send(200, keyBytes, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', ...extra });
     }
+
+    /** Take a token of at least `price`, at once (for what is not a key: a pass to a chat). */
+    async function takeToken(token: string, price: number): Promise<{ ok: true } | { error: string; spent?: true; unsure?: true }> {
+      const refuse = (error: string, more: { spent?: true; unsure?: true } = {}) => (stats.rejected++, { error, ...more });
+      let at: MintPurse | undefined;
+      let proofs: Proof[];
+      try {
+        const meta = getTokenMetadata(token);
+        at = purseAt(meta.mint);
+        if (!at || !taken(at) || meta.unit !== unit) return refuse('token from unaccepted mint or unit');
+        proofs = await tokenProofs(at.wallet, token);
+      } catch {
+        return refuse('malformed token');
+      }
+      if (!hasRoom(at, price)) return refuse(`this key server holds its limit at ${at.url}`);
+      if (!at.wallet.isPaymentRequestSatisfied(new PaymentRequest(undefined, undefined, price, unit, [at.url], undefined, true), proofs)) return refuse('insufficient amount');
+      try {
+        await at.redeem(token);
+      } catch (e) {
+        const code = (e as { code?: number }).code;
+        return refuse(`payment rejected: ${(e as Error).message}`, code === 11001 ? { spent: true } : e instanceof MintOperationError ? {} : { unsure: true });
+      }
+      afterIncome();
+      return { ok: true };
+    }
+    /** The chats beside its videos and streams (docs/CHAT.md). */
+    const chat = startChat({
+      db, outDir: opts.outDir, log, take: takeToken,
+      about: async (id) => {
+        const c = await load(id);
+        if (!c?.manifest.chat) return undefined;
+        const ended = c.live && (await liveWindow(id))?.end?.body.endedAt;
+        return { chat: c.manifest.chat, live: !!c.live, since: c.live ? (ended ? Date.parse(ended) / 1000 : undefined) : Date.parse(c.manifest.createdAt) / 1000 };
+      },
+      tokenId: (token) => {
+        try {
+          return sha256Hex(getTokenMetadata(token).incompleteProofs.map((p) => p.secret).sort().join('\n'));
+        } catch {
+          return undefined;
+        }
+      },
+    });
 
     const ticketSecrets = new Map<string, Uint8Array>();
     function ticketSecretOf(contentId: string) {

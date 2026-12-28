@@ -8,6 +8,8 @@
  * `--join` is the address of any site: it says which mint, relays and mirrors its network uses. What is given once is kept
  * in the folder (`--dir`), so the next start needs no options. Everything listens on this machine only.
  */
+import { chatSetting } from '../lib/tiers.ts';
+import { chatOf, moderatorFile } from '../tube/chat.ts';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, readdir, stat } from 'node:fs/promises';
 import { basename, extname, join, resolve } from 'node:path';
@@ -60,6 +62,8 @@ const { values: given } = parseArgs({
     price: { type: 'string' },
     /** The least that starting one of its videos costs a viewer, in sat, for a creator (0: no minimum). */
     'min-buy': { type: 'string' },
+    /** A creator's videos have a chat: yes, no, or a file that says which tiers (docs/CHAT.md). */
+    chat: { type: 'string' },
     /** Percent of each payment: most a site may take (creator), or what this site asks (site). */
     commission: { type: 'string' },
     /** Segments a second that a seeder serves at most. */
@@ -180,6 +184,7 @@ if (role === 'creator') {
   const daily = setInterval(() => void pins(), 86_400_000);
   closers.push(() => clearInterval(daily));
 
+  const chatForAll = await chatOf(settings.chat).catch((e: Error) => stop(e.message));
   // Videos put in the folder are published, once each.
   const videos = join(dir, 'videos');
   await mkdir(videos, { recursive: true });
@@ -190,7 +195,7 @@ if (role === 'creator') {
   const done: Record<string, string> = (await readRecord<Record<string, string>>(doneFile)) ?? {};
   /** Still growing (being copied), or failed: looked at again later. */
   const seen = new Map<string, { size: number; mtime: number; next: number }>();
-  interface About { title?: string; summary?: string; tags?: string[]; price?: number; minBuy?: number; commission?: number }
+  interface About { title?: string; summary?: string; tags?: string[]; price?: number; minBuy?: number; commission?: number; chat?: unknown }
   const look = async () => {
     for (const f of (await readdir(videos)).filter((x) => /^\.(mp4|m4v|mov|mkv|webm|avi)$/i.test(extname(x))).sort()) {
       if (done[f] || ending) continue;
@@ -212,11 +217,12 @@ if (role === 'creator') {
         const least = about.minBuy ?? minBuy;
         if (!Number.isInteger(least) || least < 0 || least > 1_000_000) throw new Error('its minBuy must be a whole number of sat, 0 to 1000000');
         tell(`\npublishing "${title}" (this takes a while for a long video)…`);
-        const of = JSON.stringify([s.size, s.mtimeMs, title, at, net.mints, ...(least ? [least] : [])]);
+        const chat = about.chat === undefined ? chatForAll : chatSetting(about.chat);
+        const of = JSON.stringify([s.size, s.mtimeMs, title, at, net.mints, ...(least ? [least] : []), ...(chat ? [chat] : [])]);
         const packaged = half[f]?.of === of && (await packagedVideo(dir, creator, half[f]!.id)) ? half[f]!.id : undefined;
         const r = await publishVideo(creator, {
           packaged, onPackaged: (id) => ((half[f] = { id, of }), writeWhole(halfFile, JSON.stringify(half, null, 2))),
-          input: path, title, summary: about.summary ?? '', hashtags: about.tags ?? [], pricePerSegment: at, minBuy: least, renditions: [{ height: 240, videoKbps: 300 }],
+          input: path, title, summary: about.summary ?? '', hashtags: about.tags ?? [], pricePerSegment: at, minBuy: least, renditions: [{ height: 240, videoKbps: 300 }], chat,
           ...((about.commission ?? commission) > 0 && { commission: { max: about.commission ?? commission } }), mint: net.mint, mints: net.mints, blossoms, relays: pool, root: dir, log: quiet,
         });
         const took = [...r.relays.values()].filter((x) => x.ok).length;
@@ -226,6 +232,7 @@ if (role === 'creator') {
         delete half[f];
         await writeWhole(halfFile, JSON.stringify(half, null, 2));
         tell(`published "${title}": ${at} sat for every 4 seconds${least ? `, ${least} sat at least to start` : ''}; announced on ${took} of ${r.relays.size} relay(s)`);
+        if (chat) tell(`  with a chat: ${chat.tiers.map((x) => `${x.name} for ${x.price} sat`).join(', ')}. The code to moderate it ("I am the creator", under the chat) is in ${moderatorFile(home)}`);
       } catch (e) {
         console.error(`could not publish ${f}: ${(e as Error).message}; tried again in ten minutes, or when the file changes`);
         last.next = Date.now() + 600_000;
@@ -246,6 +253,7 @@ if (role === 'creator') {
 ${name} is up, and holds ${earned} sat.
   Put videos in: ${videos}
   A video's title, price and tags: a file beside it (film.mp4: film.json), such as {"title": "My film", "price": 2, "minBuy": 10, "tags": ["music"]}
+  ${chatForAll ? 'New videos have a chat.' : 'For a chat beside a video, add "chat": true there, or start with --chat yes.'}
   ${created ? 'NEW KEYS. ' : ''}Keep a copy of ${dir}, made while this is not running, and a new one now and then:
     who you are, the money you earned and the keys of your videos are there and nowhere else.
 ${existsSync(words) ? `  First write down the twelve words in this file and delete it, so that they are in no copy: ${words}\n    (with them you can move to new keys if somebody steals the first: docs/guide/creator.md)\n` : ''}  Keep this running: viewers buy keys from it.
