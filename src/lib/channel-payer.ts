@@ -47,6 +47,8 @@ interface Stored extends SenderState {
   started?: string[];
   /** Opened with its first payment, for `started[0]` from this segment on: told again the same way. */
   startIndex?: number;
+  /** That first payment, until `buy` has told its caller of it. */
+  untold?: number;
   /**
    * The receiver's clock minus this device's when the channel opened (seconds). The expiry is in the receiver's
    * time, so it is judged in that time: a device clock up to an hour off must not make a channel look expired
@@ -271,6 +273,10 @@ export class StartLost extends Error {
     super(`the key server got the first payment of ${amount} and gave nothing for it: ${why}`);
   }
 }
+
+/** Of a purchase that failed: the minimum to start that has gone all the same, with the opening of a channel for it. It is spent. */
+const gone = new WeakMap<object, number>();
+export const startGone = (e: unknown): number => (typeof e === 'object' && e !== null && gone.get(e)) || 0;
 
 /** The scope (a viewing) has been settled: nothing more is bought for it, and no channel opens for it (review R7, R8). */
 export class ViewingEnded extends Error {
@@ -761,7 +767,7 @@ export class ChannelPayer {
     if (want.start) {
       // The first payment goes with the opening, and is written down before it: from here on it is the receiver's.
       await sender.pay(Math.min(s.params.capacity, Math.max(want.start.need, want.ahead ?? price)));
-      Object.assign(s, { floor: want.start.need, started: [want.start.content], startIndex: want.start.index });
+      Object.assign(s, { floor: want.start.need, started: [want.start.content], startIndex: want.start.index, untold: want.start.need });
       await this.save();
     }
     await this.tell(s, sender);
@@ -882,7 +888,20 @@ export class ChannelPayer {
    * (e.g. to collect its earnings), mark it closed (its change is collected by
    * `settle`) and pay through a new one.
    */
-  async buy(
+  async buy(...a: Parameters<ChannelPayer['buyNow']>): ReturnType<ChannelPayer['buyNow']> {
+    /** What went with an opening for this purchase, told once: in what it cost, or with the error. */
+    const told = () => this.channels.filter((c) => c.untold && c.keyServer === a[0] && c.scope === a[3].scope).reduce((t, c) => ((t += c.untold!), delete c.untold, t), 0);
+    try {
+      const r = await this.buyNow(...a);
+      told();
+      return r;
+    } catch (e) {
+      const n = told();
+      if (n && !(e instanceof StartLost) && typeof e === 'object' && e !== null) gone.set(e, n);
+      throw e;
+    }
+  }
+  private async buyNow(
     keyServer: string,
     keyUrl: string,
     price: number,

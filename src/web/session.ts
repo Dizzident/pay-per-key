@@ -8,7 +8,7 @@ const sha256Hex = async (data: ArrayBuffer | Uint8Array): Promise<string> => byt
 import { binary, missingFor, prepayLocked, spendAmounts, spendFromPurse, type PrepaidPurse } from '../lib/locked.ts';
 import { levelCount, segmentAt, type Manifest, type SegmentEntry } from '../lib/manifest.ts';
 import type { TakeBack, ViewerWallet } from '../lib/viewer-wallet.ts';
-import { ChannelRefused, ShortOfFunds, StartLost, ViewingEnded, unanswered, type ChannelPayer, type ChannelWant } from '../lib/channel-payer.ts';
+import { ChannelRefused, ShortOfFunds, StartLost, startGone, ViewingEnded, unanswered, type ChannelPayer, type ChannelWant } from '../lib/channel-payer.ts';
 import { bundleAt, channelStart, startCapacity, type Bundle, type ChannelStart } from '../lib/min-buy.ts';
 import { holdViewing } from '../lib/viewing-lock.ts';
 import { agentClock, buyKeyFromAgents, prepayAgent, releaseKeyPrice, termsAt, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../lib/release.ts';
@@ -1256,6 +1256,7 @@ export class KeySession {
         r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, this.channelWant(index, price, start), { ...refHeaders, ...ticket.headers });
       } catch (e) {
         if (e instanceof ViewingEnded) throw e;
+        this.spent += startGone(e);
         if (e instanceof ShortOfFunds && this.paidByChannel) return fail(SHORT_MIDWAY);
         if (e instanceof StartLost) return (this.spent += e.amount), fail(e.message);
         if (e instanceof ChannelRefused) this.channelRefused = e.message;
@@ -1304,6 +1305,7 @@ export class KeySession {
         this.paidByChannel = true;
       } catch (e) {
         if (e instanceof ViewingEnded) throw e;
+        this.spent += startGone(e);
         if (e instanceof ShortOfFunds && this.paidByChannel) return fail(SHORT_MIDWAY);
         if (e instanceof StartLost) return (this.spent += e.amount), fail(e.message);
         // Refused for privacy (nothing spent): pay this viewing per key instead.
