@@ -6,7 +6,7 @@
  * own new proofs or channels), never again a proof or channel the new
  * code has spent, given away or forgotten. The move is recorded in one
  * entry (MOVED_ENTRY) of 64-bit hashes, never the secrets themselves.
- * The wallet part runs main's own wallet code (c7fd8b8) as the old tab and
+ * The wallet part runs main's own wallet code (30d01d0) as the old tab and
  * needs the test mint; the channels part writes the old format by hand
  * (main's ChannelPayer needs too many of main's modules to load beside the
  * new ones).
@@ -35,7 +35,7 @@ const noMarks = (st: ProofStore & { m: Map<string, string> }): ProofStore & { m:
 describe('the move from the single entry is one-time (audit M1, FS1)', { skip: !mintUp && `no mint at ${MINT}` }, () => {
   it('wallet: a tab still running main’s code brings back nothing the new code spent or gave away; its own new proofs are taken, once', async () => {
     const oldFile = join(repo, 'test', '.old-viewer-wallet.ts');
-    await writeFile(oldFile, execFileSync('git', ['show', 'c7fd8b8:src/lib/viewer-wallet.ts'], { cwd: repo }));
+    await writeFile(oldFile, execFileSync('git', ['show', '30d01d0:src/lib/viewer-wallet.ts'], { cwd: repo }));
     try {
       const { ViewerWallet: Old } = (await import(oldFile)) as { ViewerWallet: typeof ViewerWallet };
       const st = new Quota().store();

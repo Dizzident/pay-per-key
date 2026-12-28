@@ -4,7 +4,7 @@
 # tests watch the clock. It counts as passed then, and the summary names it.
 set -u
 cd "$(dirname "$0")/.." || exit 1
-part=$1 parts=$2 limit=${TEST_LIMIT:-600}
+part=$1 parts=$2 limit=${TEST_LIMIT:-1200} # (seconds; the slowest file takes 8 to 10 minutes)
 logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}
 # (The largest first, dealt round, so that the parts take about as long. The size and then the name: the same everywhere.)

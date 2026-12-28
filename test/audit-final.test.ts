@@ -11,7 +11,7 @@
  *   process: every later start on that state db is refused for as long as
  *   the process runs (src/cli/tube-demo.ts retries every 5 s, in process).
  * - M1: a tab still running the code from before the per-item store (main,
- *   c7fd8b8) writes its whole proof list to the old single key; the next
+ *   30d01d0) writes its whole proof list to the old single key; the next
  *   page load of the new code moves every proof of that list without an
  *   entry into the wallet, so proofs the new code has spent since come back,
  *   and stay.
@@ -111,16 +111,16 @@ describe('audit: final re-audit of integrate (needs the test mint)', { skip: !mi
   });
 
   it('M1: a tab still running the code from before the per-item store does not bring back, at the next page load, proofs the new code has spent', async () => {
-    // The wallet code of main (c7fd8b8), before the per-item store: a tab opened before the update still runs it.
+    // The wallet code of main (30d01d0), before the per-item store: a tab opened before the update still runs it.
     const oldFile = join(repo, 'test', '.audit-old-viewer-wallet.ts');
-    await writeFile(oldFile, execFileSync('git', ['show', 'c7fd8b8:src/lib/viewer-wallet.ts'], { cwd: repo }));
+    await writeFile(oldFile, execFileSync('git', ['show', '30d01d0:src/lib/viewer-wallet.ts'], { cwd: repo }));
     const had = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
     const storage = new MemoryStorage();
     Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true, writable: true });
     try {
       const { ViewerWallet: OldViewerWallet } = (await import(oldFile)) as { ViewerWallet: typeof ViewerWallet };
       const key = `tube-wallet:${MINT}`;
-      // The old app's store (src/web/tube/resilience.ts at c7fd8b8): the whole list in one key.
+      // The old app's store (src/web/tube/resilience.ts at 30d01d0): the whole list in one key.
       const oldStore = { load: async () => localStorage.getItem(key), save: async (d: string) => localStorage.setItem(key, d) };
 
       // 1. The old tab holds the wallet.
