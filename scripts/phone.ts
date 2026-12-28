@@ -48,8 +48,8 @@ async function start(role: string, says: RegExp, ...more: string[]) {
 /** The tab we open, by Chrome's own debugging protocol. */
 async function tab(debug: string) {
   let target: { webSocketDebuggerUrl: string } | undefined;
-  for (let i = 0; i < 100 && !target; i++, await sleep(200))
-    target = ((await fetch(`${debug}/json`).then((r) => r.json(), () => [])) as { type: string; url: string; webSocketDebuggerUrl: string }[]).find((t) => t.type === 'page' && t.url.startsWith(at));
+  for (const end = Date.now() + 30_000; !target && Date.now() < end; await sleep(200))
+    target = ((await fetch(`${debug}/json`, { signal: AbortSignal.timeout(5000) }).then((r) => r.json(), () => [])) as { type: string; url: string; webSocketDebuggerUrl: string }[]).find((t) => t.type === 'page' && t.url.startsWith(at));
   if (!target) throw new Error('Chrome did not open the site (is the phone unlocked?)');
   const ws = new WebSocket(target.webSocketDebuggerUrl, { perMessageDeflate: false });
   await new Promise((r, no) => ws.once('open', r).once('error', no));
@@ -61,7 +61,11 @@ async function tab(debug: string) {
     if (m.id !== undefined) waiting.get(m.id)?.(m as never), waiting.delete(m.id);
   });
   const send = (method: string, params: object = {}) =>
-    new Promise<Parameters<Parameters<typeof waiting.set>[1]>[0]>((r) => (waiting.set(++n, r), ws.send(JSON.stringify({ id: n, method, params }))));
+    new Promise<Parameters<Parameters<typeof waiting.set>[1]>[0]>((r, no) => {
+      const late = setTimeout(() => no(new Error(`the phone did not answer for two minutes (${method}): is it unlocked, with Chrome in front?`)), 120_000);
+      waiting.set(++n, (m) => (clearTimeout(late), r(m)));
+      ws.send(JSON.stringify({ id: n, method, params }));
+    });
   /** Runs in the page; may wait for a promise. */
   async function js<T>(code: string): Promise<T> {
     const m = await send('Runtime.evaluate', { expression: `(async () => { ${code} })()`, awaitPromise: true, returnByValue: true, userGesture: true });
@@ -106,13 +110,21 @@ try {
   } else {
     const back = [...Array.from({ length: 8 }, (_, i) => port + i), port + 9, Number(mintPort)];
     for (const p of back) await adb('reverse', `tcp:${p}`, `tcp:${p}`);
-    await adb('forward', `tcp:${debugPort}`, 'localabstract:chrome_devtools_remote');
     closers.push(async () => {
       for (const p of back) await adb('reverse', '--remove', `tcp:${p}`).catch(() => undefined);
       await adb('forward', '--remove', `tcp:${debugPort}`).catch(() => undefined);
     });
     console.log(`${await adb('shell', 'getprop', 'ro.product.model')}, Android ${await adb('shell', 'getprop', 'ro.build.version.release')}`);
     await adb('shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', `${at}/`, 'com.android.chrome');
+    // (Another app may hold the usual name: Chrome then adds its process id to it.)
+    const socket = async () => {
+      const [pid, names] = [await adb('shell', 'pidof', 'com.android.chrome').catch(() => ''), await adb('shell', 'cat', '/proc/net/unix')];
+      return [`chrome_devtools_remote_${pid}`, 'chrome_devtools_remote'].find((x) => names.split(/\s+/).includes(`@${x}`));
+    };
+    let name: string | undefined;
+    for (let i = 0; i < 50 && !(name = await socket()); i++) await sleep(200);
+    if (!name) throw new Error('Chrome on the phone cannot be reached for debugging');
+    await adb('forward', `tcp:${debugPort}`, `localabstract:${name}`);
   }
   const t = await tab(`http://127.0.0.1:${debugPort}`);
 
