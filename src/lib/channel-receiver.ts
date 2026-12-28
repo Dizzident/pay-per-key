@@ -1101,7 +1101,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     }
     const { content, index, payment } = start;
     const need = typeof content === 'string' && Number.isSafeInteger(index) ? await o.startCost(content, index) : undefined;
-    if (need === undefined || typeof payment !== 'object' || payment === null || typeof payment.channel_id !== 'string') throw new SpilmanError('bad_params', 'malformed first payment, or of nothing that is sold here');
+    if (need === undefined || typeof payment !== 'object' || payment === null || !/^[0-9a-f]{64}$/.test(String(payment.channel_id))) throw new SpilmanError('bad_params', 'malformed first payment, or of nothing that is sold here');
     if (!(payment.balance >= need)) throw new SpilmanError('bad_balance', `the first payment must be ${need} ${o.unit} at least`);
     return { content, need, payment: { channel_id: payment.channel_id, balance: payment.balance, signature: payment.signature } };
   }

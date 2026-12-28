@@ -88,8 +88,8 @@ export interface ChatOptions {
   outDir: string;
   /** The signed terms, and when it was published or has ended (unix s; a stream that goes on: undefined). */
   about: (contentId: string) => Promise<{ chat?: ChatTerms; live: boolean; since?: number } | undefined>;
-  /** Take a token of at least this much. `spent`: it was spent before; `unsure`: nobody can say yet. */
-  take: (token: string, price: number) => Promise<{ ok: true } | { error: string; spent?: true; unsure?: true }>;
+  /** Take a token of at least this much. `spent`: it was spent before; `unsure`: nobody can say yet; `later`: the mint was not asked, or did not take it for now. */
+  take: (token: string, price: number) => Promise<{ ok: true } | { error: string; spent?: true; unsure?: true; later?: true }>;
   /** What tells one token from another, however it is written. */
   tokenId: (token: string) => string | undefined;
   log?: (m: string) => void;
@@ -176,7 +176,7 @@ export function startChat(o: ChatOptions) {
       if (before) paid.put(what, before, until);
       else paid.delete(what);
       if (before?.token !== t) tokens.delete(t);
-      return no(got.error, !got.spent);
+      return no(got.error, !got.spent && !got.later);
     };
     const p = (busy.get(what) ?? Promise.resolve()).then(run, run);
     busy.set(what, p);
@@ -185,6 +185,7 @@ export function startChat(o: ChatOptions) {
     return p;
   }
 
+  const barred = (c: Loaded, text: string) => c.row.words.some((w) => text.toLowerCase().includes(w));
   type ChatError = { error: string; unpaid?: true };
   const no = (error: string, unpaid = false): ChatError => ({ error, ...(unpaid && { unpaid: true as const }) });
   const whole = (x: unknown, most: number) => Number.isInteger(x) && (x as number) >= 0 && (x as number) <= most;
@@ -252,6 +253,7 @@ export function startChat(o: ChatOptions) {
       if (!chat.tiers[a.tier] || !sk || !checkOwnTicket({ nonce: a.nonce, sig: a.sig }, sk, passFor(id, a.tier, a.pubkey!))) return no('this pass is not good here');
       const nick = cleanNick(a.nick);
       if (!nick) return no('choose a name');
+      if (barred(c, nick)) return no('a word in this name is not allowed here');
       const m = c.members.get(who); // (as it is now)
       if (m?.banned) return no('you are banned from this chat');
       if (m && a.at! <= m.at) return m.tier >= a.tier ? { you: { who, tier: m.tier, nick: m.nick }, state: state() } : no('an old request');
@@ -348,7 +350,8 @@ export function startChat(o: ChatOptions) {
       const text = cleanText(a.text);
       if (!text || Buffer.byteLength(text) > MAX_TEXT) return no(`a message has 1 to ${MAX_TEXT} bytes`);
       if (typeof a.id !== 'string' || !/^[0-9a-f]{16}$/.test(a.id)) return no('malformed request');
-      if (c.row.words.some((w) => text.toLowerCase().includes(w))) return no('a word in this message is not allowed here');
+      if (c.log.some((e) => 'id' in e && e.id === a.id)) return no('there is a message of that id: send it again'); // (nobody replaces another's)
+      if (barred(c, text) || barred(c, m.nick)) return no('a word in this message, or in your name, is not allowed here');
       c.members.put(who, { ...m, at: a.at!, id: a.id, said: now });
       return { last: add(id, c, { id: a.id, who, nick: m.nick, tier: tier.name, text, at: now, ...(a.highlight && { highlight: true as const }) }) };
     }

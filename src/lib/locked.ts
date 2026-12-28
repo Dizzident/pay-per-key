@@ -63,13 +63,13 @@ export function lockUntil(lockSeconds: number, serverNow?: number): number {
 
 export async function prepayLocked(
   viewer: LockingWallet,
-  opts: { creatorPubkey: string; count: number; price: number; lockSeconds: number; /** The key server's clock (see lockUntil). */ now?: number },
+  opts: { creatorPubkey: string; count: number; price: number; /** Instead of `count` of `price`: these. */ amounts?: number[]; lockSeconds: number; /** The key server's clock (see lockUntil). */ now?: number },
 ): Promise<PrepaidPurse> {
   const refund = newSecpKey();
   const refundAfter = lockUntil(opts.lockSeconds, opts.now);
   const lock = new P2PKBuilder().addLockPubkey(opts.creatorPubkey).lockUntil(refundAfter).addRefundPubkey(refund.pk).toOptions();
-  const denoms = Array.from({ length: opts.count }, () => opts.price);
-  const proofs = await viewer.lockOut(opts.count * opts.price, lock, denoms);
+  const denoms = opts.amounts ?? Array.from({ length: opts.count }, () => opts.price);
+  const proofs = await viewer.lockOut(denoms.reduce((x, y) => x + y, 0), lock, denoms);
   return { creatorPubkey: opts.creatorPubkey, mintUrl: viewer.mintUrl, unit: viewer.unit, proofs, refundSk: refund.sk, refundAfter };
 }
 
@@ -89,10 +89,17 @@ export function spendFromPurse(purse: PrepaidPurse, price: number): string | und
   return getEncodedToken({ mint: purse.mintUrl, unit: purse.unit, proofs: [proof!] });
 }
 
-/** Several of them in one token, for keys sold together (lib/min-buy.ts). */
-export function spendSeveral(purse: PrepaidPurse, price: number, n: number): string | undefined {
-  if (purse.proofs.filter((p) => p.amount.toNumber() >= price).length < n) return undefined;
-  const proofs = Array.from({ length: n }, () => purse.proofs.splice(purse.proofs.findIndex((p) => p.amount.toNumber() >= price), 1)[0]!);
+/** An amount as a mint's proofs make it up: powers of two, the largest first. */
+export const binary = (amount: number): number[] => (amount > 0 ? [2 ** Math.floor(Math.log2(amount)), ...binary(amount - 2 ** Math.floor(Math.log2(amount)))] : []);
+/** Of the proofs that pay `price` exactly: those that the purse has not got. */
+export function missingFor(purse: PrepaidPurse | undefined, price: number): number[] {
+  const have = purse?.proofs.map((p) => p.amount.toNumber()) ?? [];
+  return binary(price).filter((x) => (have.includes(x) ? (have.splice(have.indexOf(x), 1), false) : true));
+}
+/** One token of exactly `price`, for keys sold together (lib/min-buy.ts). */
+export function spendAmounts(purse: PrepaidPurse, price: number): string | undefined {
+  if (missingFor(purse, price).length) return undefined;
+  const proofs = binary(price).map((x) => purse.proofs.splice(purse.proofs.findIndex((p) => p.amount.toNumber() === x), 1)[0]!);
   return getEncodedToken({ mint: purse.mintUrl, unit: purse.unit, proofs });
 }
 

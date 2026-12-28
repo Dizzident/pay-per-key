@@ -261,6 +261,17 @@ export class ShortOfFunds extends ChannelRefused {}
 /** The purchase would cost more than was allowed (ChannelWant.most): nothing was paid or opened. */
 export class CostsMore extends Error {}
 
+/**
+ * The receiver has the first payment of a channel that we opened just now (`amount`, a minimum to start), and serves
+ * nothing for it. It may keep that, so it counts as spent, and no other channel is opened in its place: that would pay
+ * the minimum again on one yes of the viewer.
+ */
+export class StartLost extends Error {
+  constructor(readonly amount: number, why: string) {
+    super(`the key server got the first payment of ${amount} and gave nothing for it: ${why}`);
+  }
+}
+
 /** The scope (a viewing) has been settled: nothing more is bought for it, and no channel opens for it (review R7, R8). */
 export class ViewingEnded extends Error {
   constructor() {
@@ -787,9 +798,12 @@ export class ChannelPayer {
       }
       // Not usable: settle() takes it back with the receiver's signature, if it gave one, or refunds it after expiry.
       s.state = 'closed-remote';
+      const signed = s.startIndex !== undefined && s.signature ? s.balance : 0;
       delete s.floor; // (nothing was started)
       if (typeof no?.cancel === 'string') s.cancel = no.cancel;
       await this.save();
+      // (All of it comes back only with a signature that is good.)
+      if (signed && !(s.cancel && sender.canCancel(s.cancel))) throw new StartLost(signed, why.slice(0, 200));
       // (It filled up while this channel was being funded.)
       if (no?.full === true) throw new ChannelRefused(`the key server has no channel for now: paying per key${s.cancel ? '' : ' (what is locked in this one comes back after its end)'}`);
       throw new Error(`key server refused the channel: ${why} (the funding is refundable after expiry)`);
@@ -910,7 +924,7 @@ export class ChannelPayer {
               return true;
             }, true).catch((e: Error) => {
               // (Not taken, too near its end, say: another one, as for any that is closed under us.)
-              if (s.state === 'open' || e instanceof ChannelRefused) throw e;
+              if (s.state === 'open' || e instanceof ChannelRefused || (p.opened && e instanceof StartLost)) throw e;
               closedUnder = s.channel_id;
               return false;
             });
@@ -922,6 +936,7 @@ export class ChannelPayer {
             closedUnder = s.channel_id;
             await this.save();
           }
+          if (p.opened && want.start && p.cost) throw new StartLost(p.cost, why.slice(0, 200));
           continue;
         }
         // Some other refusal: take the payment back and hand back an equivalent response (the body was read).

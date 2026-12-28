@@ -148,9 +148,10 @@ export function signAsk(chat: string, ask: ChatAsk, sk: string, at: number): Sig
   const a = { ...ask, chat, pubkey: chatPublic(sk), at };
   return { ...a, by: bytesToHex(schnorr.sign(digest(a), hexToBytes(sk))) };
 }
+/** (The key in one spelling only: a member is known by it.) */
 export function askIsFrom(a: SignedAsk): boolean {
   try {
-    return typeof a.by === 'string' && typeof a.pubkey === 'string' && Number.isSafeInteger(a.at) && schnorr.verify(hexToBytes(a.by), digest(a), hexToBytes(a.pubkey));
+    return typeof a.by === 'string' && /^[0-9a-f]{64}$/.test(String(a.pubkey)) && Number.isSafeInteger(a.at) && schnorr.verify(hexToBytes(a.by), digest(a), hexToBytes(a.pubkey!));
   } catch {
     return false;
   }

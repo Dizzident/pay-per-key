@@ -14,7 +14,7 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, props: Partial<HTMLEl
 }
 
 /** Draws the chat into `box`, and asks nothing of anybody before the viewer opens it. Returns how to stop. */
-export function mountChat(box: HTMLElement, m: Manifest, o: { wallet: () => ChatWallet | undefined; /** Most to spend on one video, and what this viewing has cost. */ budget: () => number; spent: () => number; creator: string; live: boolean; paid: () => void }): () => void {
+export function mountChat(box: HTMLElement, m: Manifest, o: { wallet: () => ChatWallet | undefined; creator: string; live: boolean; paid: () => void }): () => void {
   const terms = m.chat!;
   const store = { get: (k: string) => localStorage.getItem(k), set: (k: string, v: string) => localStorage.setItem(k, v), remove: (k: string) => localStorage.removeItem(k) };
   const codeAt = `tube:chat-code:${m.creator}`;
@@ -61,6 +61,7 @@ export function mountChat(box: HTMLElement, m: Manifest, o: { wallet: () => Chat
     );
   }
   let mine = '';
+  let gave = '';
   function drawList() {
     const end = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
     list.replaceChildren(...(chat.messages.length ? chat.messages.map(row) : [el('li', { className: 'muted small' }, 'No messages yet.')]));
@@ -70,14 +71,15 @@ export function mountChat(box: HTMLElement, m: Manifest, o: { wallet: () => Chat
   let drawn = '';
   function drawBelow(force = false) {
     const code = store.get(codeAt);
-    const now = JSON.stringify([chat.tier, !!chat.pending, chat.state, !!code]);
+    const now = JSON.stringify([chat.tier, !!chat.pending, !!chat.pending?.taken, chat.state, !!code]);
     if (!force && now === drawn) return; // (nothing that somebody is typing in is taken away)
     drawn = now;
     const has = chat.tier === undefined ? undefined : terms.tiers[chat.tier];
     const kids: Kid[] = [];
     if (chat.pending) {
-      const { price } = chat.pending;
-      kids.push(el('button', { onclick: () => void did(() => chat.finish(), 'You are in.').then(after) }, `Finish my purchase (${price} ${m.unit} already paid)`), el('button', { className: 'secondary', onclick: () => void did(() => chat.giveUp(), 'Taken back.').then(after) }, 'Take the money back'));
+      const { price, taken } = chat.pending;
+      kids.push(el('button', { onclick: () => void did(() => chat.finish(), 'You are in.').then(after) }, `Finish my purchase (${price} ${m.unit} already paid)`), el('button', { className: 'secondary', onclick: () => void did(() => chat.giveUp().then((got) => void (gave = got === 'pass' ? 'The payment had arrived: you are in.' : 'Taken back.'))).then((ok) => (ok && tell(gave), after())) }, 'Take the money back'));
+      if (taken) kids.push(el('button', { className: 'secondary', onclick: () => confirmed(`Let go of this purchase: the ${price} ${m.unit} are lost`, () => void did(() => chat.dropPurchase()).then(after)) }, 'Let go of it'));
     } else {
       if (code || may(has, 'post')) kids.push(writing(!!code, may(has, 'highlight')));
       if (!code && !chat.state.closed) kids.push(shop());
@@ -136,7 +138,7 @@ export function mountChat(box: HTMLElement, m: Manifest, o: { wallet: () => Chat
         b.disabled = true;
         void did(() => chat.buy(i, price, name.value), `You are in as ${name.value}.`).then(after);
       };
-      b.onclick = () => (o.spent() + price > o.budget() ? confirmed(`With this, the video costs more than your limit of ${o.budget()} ${m.unit}. Pay ${price} ${m.unit} for "${t.name}"`, buy) : buy());
+      b.onclick = buy;
       return [el('div', {}, b, el('span', { className: 'muted small' }, ` ${rights(t)}`))];
     });
     if (!buttons.length) return undefined;
@@ -145,7 +147,7 @@ export function mountChat(box: HTMLElement, m: Manifest, o: { wallet: () => Chat
       { className: 'chat-shop' },
       ...(first ? [el('label', { className: 'small' }, 'Name: ', name), el('label', { className: 'small' }, keep, ' use this name in other chats too (whoever reads both can then see that it is you)')] : []),
       ...buttons,
-      el('p', { className: 'muted small' }, `For this ${o.live ? 'stream' : 'video'} only, and not paid back. The pass is kept on this device. Nobody can tell from it who paid, but all you write here is under one name.`),
+      el('p', { className: 'muted small' }, `For this ${o.live ? 'stream' : 'video'} only, not paid back, and on top of your limit for the video. The pass is kept on this device. Nobody can tell from it who paid, but all you write here is under one name.`),
     );
   }
 

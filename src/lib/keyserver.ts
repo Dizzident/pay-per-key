@@ -6,7 +6,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { appendFile, mkdir, readFile, readdir, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { MintOperationError, P2PKBuilder, PaymentRequest, Wallet, deserializeProofs, getDecodedToken, getTokenMetadata, serializeProofs, type Proof } from '@cashu/cashu-ts';
+import { MintOperationError, P2PKBuilder, PaymentRequest, Wallet, deserializeProofs, getDecodedToken, getTokenMetadata, serializeProofs, type Proof, RateLimitError } from '@cashu/cashu-ts';
 import { acceptLockedProofs, lockExpiry, secpPublicKey } from './locked.ts';
 import { jsonAtMost } from './read-limit.ts';
 import { sha256Hex } from './iso.ts';
@@ -1007,8 +1007,8 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
     }
 
     /** Take a token of at least `price`, at once (for what is not a key: a pass to a chat). */
-    async function takeToken(token: string, price: number): Promise<{ ok: true } | { error: string; spent?: true; unsure?: true }> {
-      const refuse = (error: string, more: { spent?: true; unsure?: true } = {}) => (stats.rejected++, { error, ...more });
+    async function takeToken(token: string, price: number): Promise<{ ok: true } | { error: string; spent?: true; unsure?: true; later?: true }> {
+      const refuse = (error: string, more: { spent?: true; unsure?: true; later?: true } = {}) => (stats.rejected++, { error, ...more });
       let at: MintPurse | undefined;
       let proofs: Proof[];
       try {
@@ -1025,7 +1025,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
         await at.redeem(token);
       } catch (e) {
         const code = (e as { code?: number }).code;
-        return refuse(`payment rejected: ${(e as Error).message}`, code === 11001 ? { spent: true } : e instanceof MintOperationError ? {} : { unsure: true });
+        return refuse(`payment rejected: ${(e as Error).message}`, code === 11001 ? { spent: true } : e instanceof MintOperationError ? {} : e instanceof RateLimitError ? { later: true } : { unsure: true });
       }
       afterIncome();
       return { ok: true };

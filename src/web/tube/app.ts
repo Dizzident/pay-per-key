@@ -958,7 +958,7 @@ async function watch(pk: string, d: string, live = false) {
   ({ wallet, channels } = pick);
   if (tubeMints!.mints.length > 1) check(null, pick.why);
   if (m.chat) {
-    stopChat = mountChat(chatBox, m, { wallet: () => wallet, budget: () => settings.budget, spent: () => session?.cost ?? 0, creator: nameOf(pk), live: !!stream, paid: refreshLedger });
+    stopChat = mountChat(chatBox, m, { wallet: () => wallet, creator: nameOf(pk), live: !!stream, paid: refreshLedger });
     cleanup = stopChat; // (until the player is ready: then below)
   }
 

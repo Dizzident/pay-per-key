@@ -379,6 +379,11 @@ export class SpilmanChannel {
     return schnorrSignDigest(digest, stage1SecretKeyHex);
   }
 
+  /** Is this the receiver's on the close at `balance`? (ordinary commitments) */
+  verifyReceiverSignature(orderedFunding: Pick<Proof, 'secret' | 'C'>[], balance: number, signature: string): boolean {
+    if (!/^[0-9a-f]{128}$/i.test(signature)) return false;
+    return verifyDigest(signature, this.commitmentDigest(orderedFunding, balance), this.stage1.receiver);
+  }
   verifySenderSignature(orderedFunding: Pick<Proof, 'secret' | 'C'>[], balance: number, signature: string): boolean {
     if (!/^[0-9a-f]{128}$/i.test(signature)) return false;
     return verifyDigest(signature, this.commitmentDigest(orderedFunding, balance), this.stage1.sender);

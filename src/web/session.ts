@@ -5,10 +5,10 @@ import { bytesToHex, hexToBytes } from '../lib/iso.ts';
 
 /** SHA-256 with the browser's native WebCrypto (5x faster than JS on megabyte segments, off the main thread). */
 const sha256Hex = async (data: ArrayBuffer | Uint8Array): Promise<string> => bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', data as BufferSource)));
-import { prepayLocked, spendFromPurse, spendSeveral, type PrepaidPurse } from '../lib/locked.ts';
+import { binary, missingFor, prepayLocked, spendAmounts, spendFromPurse, type PrepaidPurse } from '../lib/locked.ts';
 import { levelCount, segmentAt, type Manifest, type SegmentEntry } from '../lib/manifest.ts';
 import type { TakeBack, ViewerWallet } from '../lib/viewer-wallet.ts';
-import { ChannelRefused, ShortOfFunds, ViewingEnded, unanswered, type ChannelPayer, type ChannelWant } from '../lib/channel-payer.ts';
+import { ChannelRefused, ShortOfFunds, StartLost, ViewingEnded, unanswered, type ChannelPayer, type ChannelWant } from '../lib/channel-payer.ts';
 import { bundleAt, channelStart, startCapacity, type Bundle, type ChannelStart } from '../lib/min-buy.ts';
 import { holdViewing } from '../lib/viewing-lock.ts';
 import { agentClock, buyKeyFromAgents, prepayAgent, releaseKeyPrice, termsAt, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../lib/release.ts';
@@ -1090,8 +1090,9 @@ export class KeySession {
    * or not, so asking says nothing about where the viewer gets its bytes.
    */
   private askTickets(n: number): { headers: Record<string, string>; open?: (answer: string) => void } {
-    const all = Array.from({ length: n }, () => this.askTicket());
-    if (n === 1 || !all[0]!.open) return all[0]!;
+    // (At most 50, the same for everybody: they go in a header.)
+    const all = Array.from({ length: Math.min(n, 50) }, () => this.askTicket());
+    if (all.length === 1 || !all[0]!.open) return all[0]!;
     return { headers: { 'X-PPK-Blind': all.map((t) => t.headers['X-PPK-Blind']).join(',') }, open: (answer) => answer.split(',').forEach((a, i) => all[i]?.open?.(a)) };
   }
   private askTicket(): { headers: Record<string, string>; open?: (answer: string) => void } {
@@ -1256,6 +1257,7 @@ export class KeySession {
       } catch (e) {
         if (e instanceof ViewingEnded) throw e;
         if (e instanceof ShortOfFunds && this.paidByChannel) return fail(SHORT_MIDWAY);
+        if (e instanceof StartLost) return (this.spent += e.amount), fail(e.message);
         if (e instanceof ChannelRefused) this.channelRefused = e.message;
         // Key server down: with release agents, take the full path below (it routes around it); else stop, as before.
         else if (!rel) return fail(`could not pay through a channel: ${(e as Error).message}`);
@@ -1303,6 +1305,7 @@ export class KeySession {
       } catch (e) {
         if (e instanceof ViewingEnded) throw e;
         if (e instanceof ShortOfFunds && this.paidByChannel) return fail(SHORT_MIDWAY);
+        if (e instanceof StartLost) return (this.spent += e.amount), fail(e.message);
         // Refused for privacy (nothing spent): pay this viewing per key instead.
         if (!(e instanceof ChannelRefused)) return fail(`could not pay through a channel: ${(e as Error).message}`);
         this.channelRefused = e.message;
@@ -1329,20 +1332,37 @@ export class KeySession {
     // stream: a batch is prepaid for the rest of what is watched, and a stream has no rest to bound it (its
     // unused proofs, locked to the creator, would be lost: review M1). The app pays a stream by channel.
     let token: string | undefined;
-    /** One proof for each key: they are made alike, so only where the keys cost the same. */
-    const each = bundle ? seg.price : price;
-    if (this.opts.mode === 'locked' && !this.opts.live && pr.nut10?.kind === 'P2PK' && each * keys === price && (!bundle || this.manifest.segments.every((s) => s.price === each))) {
-      if (!this.purse || this.purse.creatorPubkey !== pr.nut10.data || this.purse.proofs.length < keys) {
-        const remaining = this.left(index);
-        const affordable = Math.floor((this.opts.budget - this.spent) / Math.max(each, 1));
-        let count = Math.max(1, Math.min(remaining, affordable));
-        // (Whole bundles only: the proofs of half a one would buy nothing.)
-        if (bundle) for (let b = bundleAt(this.manifest, bundle.to), n = (count = keys); b && (n += b.to - b.from) <= affordable; b = bundleAt(this.manifest, b.to)) count = n;
-        // The locktime counts from the key server's clock (its Date header), not this device's.
-        this.purse = await prepayLocked(this.wallet, { creatorPubkey: pr.nut10.data, count, price: each, lockSeconds: 3600, now: Date.parse(challenge.headers.get('Date') ?? '') / 1000 });
-        this.opts.onEvent({ type: 'prepaid', count, amount: count * each });
+    if (this.opts.mode === 'locked' && !this.opts.live && pr.nut10?.kind === 'P2PK') {
+      const creatorPubkey = pr.nut10.data;
+      if (this.purse && this.purse.creatorPubkey !== creatorPubkey) this.purse = undefined;
+      const held = this.purse?.proofs.reduce((t, p) => t + p.amount.toNumber(), 0) ?? 0;
+      /** What may still be locked: what is locked already has left the wallet. */
+      const free = this.opts.budget - this.spent - held;
+      // The locktime counts from the key server's clock (its Date header), not this device's.
+      const now = Date.parse(challenge.headers.get('Date') ?? '') / 1000;
+      if (bundle) {
+        // A few proofs for each bundle, not one for each key: they go in a header. A jump to a larger one locks what is missing.
+        const lacks = missingFor(this.purse, price);
+        const amounts = [...lacks];
+        const sum = () => amounts.reduce((x, y) => x + y, 0);
+        if (sum() > free) return fail(`budget of ${this.opts.budget} ${this.manifest.unit} reached`);
+        let ahead = keys;
+        if (!held) for (let b = bundleAt(this.manifest, bundle.to); b && !this.keys.has(b.from) && sum() + b.price <= free; b = bundleAt(this.manifest, b.to)) amounts.push(...binary(b.price)), (ahead += b.to - b.from);
+        if (amounts.length) {
+          const more = await prepayLocked(this.wallet, { creatorPubkey, count: amounts.length, price: 0, amounts, lockSeconds: 3600, now });
+          this.purse = this.purse ? { ...this.purse, proofs: [...this.purse.proofs, ...more.proofs] } : more;
+          this.opts.onEvent({ type: 'prepaid', count: ahead, amount: sum() });
+        }
+        token = spendAmounts(this.purse!, price);
+      } else {
+        if (!this.purse?.proofs.length) {
+          const affordable = Math.floor((this.opts.budget - this.spent) / Math.max(price, 1));
+          const count = Math.max(1, Math.min(this.left(index), affordable));
+          this.purse = await prepayLocked(this.wallet, { creatorPubkey, count, price, lockSeconds: 3600, now });
+          this.opts.onEvent({ type: 'prepaid', count, amount: count * price });
+        }
+        token = spendFromPurse(this.purse, price);
       }
-      token = bundle ? spendSeveral(this.purse, each, keys) : spendFromPurse(this.purse, price);
     }
     // (A locked proof cannot be taken back before its locktime: counted as spent.)
     let cost = price;

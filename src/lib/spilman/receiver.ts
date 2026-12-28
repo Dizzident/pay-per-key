@@ -297,6 +297,7 @@ export class SpilmanReceiver {
       const cancel = ch.signDigest(ch.commitmentDigest(funding.map(proofFromJSON), 0), ch.stage1SecretKey('receiver', this.secretKey));
       return new ChannelsFull('no time to close another channel before it ends: pay one by one', cancel);
     };
+    if (first && first.channel_id !== ch.channelId) throw new SpilmanError('bad_params', 'the first payment is for another channel');
     if (existing?.turnedAway) throw allBack(existing.funding);
     if (existing && existing.status !== 'open') throw new SpilmanError('replay', 'channel already closed');
     if (existing) {
@@ -309,7 +310,6 @@ export class SpilmanReceiver {
     const funding = ch.verifyFunding(open.funding, keyset).map(proofToJSON);
 
     if (first) {
-      if (first.channel_id !== ch.channelId) throw new SpilmanError('bad_params', 'the first payment is for another channel');
       if (!Number.isSafeInteger(first.balance) || first.balance < 1 || first.balance > p.capacity) throw new SpilmanError('bad_balance', `balance must be 1..${p.capacity}`);
       if (typeof first.signature !== 'string' || !ch.verifySenderSignature(funding, first.balance, first.signature)) throw new SpilmanError('bad_signature', 'signature does not verify');
     }

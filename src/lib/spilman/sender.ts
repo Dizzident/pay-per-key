@@ -298,6 +298,11 @@ export class SpilmanSender {
     return { channel_id: this.s.channel_id, balance, signature };
   }
 
+  /** Would `cancel` work with this signature? */
+  canCancel(theirs: string): boolean {
+    return this.channel.verifyReceiverSignature(this.funding(), 0, theirs);
+  }
+
   /**
    * Take everything back from a channel that the receiver had no room for: `theirs` is its signature on the close at 0
    * (ChannelsFull). Returns our commitment proofs (sweep them), as acceptCloseNotice does.

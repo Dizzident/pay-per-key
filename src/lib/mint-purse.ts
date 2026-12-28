@@ -18,7 +18,7 @@
 import { SWAP_PROOFS, inSwaps, keysetRefused, onlyEcash, onceMintAnswers } from './keysets.ts';
 import { SPACED_MS, mayAskMint, restMs, swapInHalves } from './mint-manners.ts';
 import { randomBytes } from 'node:crypto';
-import { HttpResponseError, MeltQuoteState, MintOperationError, MintQuoteState, NetworkError, OutputData, StaleKeysetError, Wallet, deserializeProofs, getEncodedToken, serializeProofs, type P2PKOptions, type Proof, type SerializedOutputData } from '@cashu/cashu-ts';
+import { HttpResponseError, MeltQuoteState, MintOperationError, MintQuoteState, NetworkError, OutputData, StaleKeysetError, Wallet, deserializeProofs, getEncodedToken, serializeProofs, type P2PKOptions, type Proof, type SerializedOutputData, RateLimitError } from '@cashu/cashu-ts';
 import { StateDb, deterministicWallet } from './state-db.ts';
 import { lockExpiry } from './locked.ts';
 import { restoreOwnOutputs } from './spilman/settle.ts';
@@ -250,7 +250,8 @@ export class MintPurse {
               continue;
             }
           }
-          if (!found.length) throw e;
+          // (Limited, but it was sent twice: the first may have been taken.)
+          if (!found.length) throw e instanceof RateLimitError && this.dw.resentSince(at) ? new NetworkError(`the mint did not answer, and then: ${e.message}`) : e;
           return found;
         }
       });
