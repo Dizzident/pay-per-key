@@ -15,6 +15,7 @@
  * Isomorphic: the player checks entries in the browser. Signing is in
  * lib/live-packager.ts (Node).
  */
+import { chatProblem, type ChatTerms } from './tiers.ts';
 import { canonicalJson } from './canonical.ts';
 import { verifyEd25519 } from './iso.ts';
 import type { Manifest, SegmentEntry } from './manifest.ts';
@@ -34,6 +35,8 @@ export interface LiveStart {
   segmentSeconds: number;
   /** Price of every segment's key, in `unit`. */
   price: number;
+  /** Its chat (docs/CHAT.md). */
+  chat?: ChatTerms;
 }
 
 export interface LiveEntry {
@@ -93,6 +96,7 @@ export function verifyLiveStart(s: Signed<LiveStart>, expectedCreator?: string):
   if (expectedCreator && b.creator !== expectedCreator) return { ok: false, reason: 'unexpected creator' };
   if (!HEX32.test(b.streamId)) return { ok: false, reason: 'malformed stream id' };
   if (!Number.isSafeInteger(b.price) || b.price < 0) return { ok: false, reason: 'malformed price' };
+  if (b.chat !== undefined && chatProblem(b.chat, true)) return { ok: false, reason: `malformed chat: ${chatProblem(b.chat, true)}` };
   if (!(b.segmentSeconds > 0 && b.segmentSeconds <= 60)) return { ok: false, reason: 'malformed segment length' };
   if (typeof b.keyServer !== 'string' || !Array.isArray(b.mints)) return { ok: false, reason: 'malformed start record' };
   if (!signedBy(s, b.creator)) return { ok: false, reason: 'bad signature' };
@@ -147,6 +151,7 @@ export function liveManifest(start: LiveStart): Manifest {
     mints: start.mints,
     createdAt: start.startedAt,
     segments: [],
+    ...(start.chat && { chat: start.chat }),
   };
 }
 

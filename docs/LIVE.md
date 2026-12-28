@@ -11,7 +11,7 @@ npm run tube:live -- --name "Ada Lattice" --title "On air" --generate 120 --segm
                                                      # or --input file.mp4; --generate 0 runs until Ctrl-C
 ```
 
-The stream appears under **Live now** on the home page of each site that carries the creator, and ends when the input does or on Ctrl-C.
+The stream appears under **Live now** on the home page of each site that carries the creator, and ends when the input does or on Ctrl-C. With `--chat yes` it has a chat beside it, with paid tiers: [CHAT.md](CHAT.md).
 
 ## How it works
 

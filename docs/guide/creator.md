@@ -15,6 +15,8 @@ npm run start:creator -- --name "Ada" --join http://127.0.0.1:9000
 - **price:** sat for every 4 seconds of video (1 unless you say otherwise, or give `--price`);
 - **commission:** the most that a site may keep of each payment, in percent (10 unless you say otherwise, or give `--commission`).
 
+**Chat:** start it with `--chat yes`, or put `"chat": true` in the file beside a video, and viewers can buy a pass to write beside it. Prices, tiers and moderating: [CHAT.md](../CHAT.md).
+
 **You are paid** by viewers directly, for each piece they watch. The program says what you hold. Nobody else can take a part unless you allow a commission.
 
 **Keep it running.** Viewers buy the keys to your videos from it: while it is off, nobody can watch them.

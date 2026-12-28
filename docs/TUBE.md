@@ -17,6 +17,8 @@ A site like YouTube bundles five jobs into one company. Here each job is done by
 | **Getting paid** | Ads, platform cut | Each 4-second key sold by the creator's own key server for Cashu ecash (HTTP 402) | The creator's key server is the one piece that must stay up (see the limitations). |
 | **Finding things** | Recommendation algorithm | Newest-first, topics, text search on relays, subscriptions kept in the browser | Ranking happens on the viewer's machine. |
 
+A creator can also sell a chat beside a video, in tiers: [CHAT.md](CHAT.md).
+
 The site itself has no backend. It is static files that could be served from anywhere, or opened from disk.
 
 ## Publishing

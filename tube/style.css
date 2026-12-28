@@ -128,3 +128,18 @@ section.calc { margin-top: 32px; border-top: 1px solid var(--line); padding-top:
 label.calc { display: block; margin: 6px 0; }
 table.calc-table th { text-align: left; font-weight: 600; font-size: 13px; padding: 6px 10px; }
 table.calc-table tr.pick td { background: var(--panel); }
+
+/* The chat beside a video (docs/CHAT.md) */
+.chat { margin: 16px 0; }
+.chat-list { list-style: none; margin: 8px 0; padding: 8px; max-height: 320px; overflow-y: auto; border: 1px solid #8884; border-radius: 8px; }
+.chat-list li { padding: 4px 6px; overflow-wrap: anywhere; }
+.chat-list li.highlight { border-left: 3px solid var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.chat-list li.creator strong { color: var(--accent); }
+.chat-tier { margin: 0 6px; opacity: 0.7; }
+.chat-text { display: block; }
+.chat-mod button { margin: 2px 4px 2px 0; }
+.chat-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.chat-form .chat-input { flex: 1 1 200px; min-width: 0; }
+.chat-shop, .chat-rules { display: flex; flex-direction: column; gap: 8px; margin: 8px 0; }
+.chat-note:empty { display: none; }
+.chat-note.bad { color: #d33; }

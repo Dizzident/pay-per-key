@@ -49,11 +49,12 @@ export const TICKET_BYTES = 80;
 export const ticketSecret = (creatorSk: string, contentId: string) => bls.utils.randomSecretKey(hkdf(sha256, hexToBytes(creatorSk), utf8('ppk-tickets-v1'), utf8(contentId), 48));
 export const ticketPublic = (sk: Uint8Array) => S.getPublicKey(sk).toHex(true);
 
-/** The viewer's side: what to send with a purchase, and how to open the answer. */
-export function requestTicket(at: TicketFor): { blinded: string; open: (answer: string, publicKey: string) => Ticket | undefined } {
-  const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
-  const r = Fr.fromBytes(bls.utils.randomSecretKey());
+/** The viewer's side: what to send with a purchase, and how to open the answer. `made`: to keep, and to go on with later. */
+export function requestTicket(at: TicketFor, made = { nonce: bytesToHex(crypto.getRandomValues(new Uint8Array(32))), blind: bytesToHex(bls.utils.randomSecretKey()) }): { blinded: string; made: { nonce: string; blind: string }; open: (answer: string, publicKey: string) => Ticket | undefined } {
+  const { nonce } = made;
+  const r = Fr.fromBytes(hexToBytes(made.blind));
   return {
+    made,
     blinded: point(at, nonce).multiply(r).toHex(true),
     open(answer, publicKey) {
       try {

@@ -3,6 +3,7 @@
  * segment to the creator's mirrors as it is made, and a NIP-53 announcement
  * once the first segment can be watched, marked ended at the end.
  */
+import type { ChatSetting } from '../lib/tiers.ts';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -17,6 +18,8 @@ import { behalf, creatorDir, keyServerUrl, reportPublish, withFreshPins, type Cr
 const run = promisify(execFile);
 
 export interface GoLiveOptions {
+  /** Its chat and tiers (docs/CHAT.md). Omit for none. */
+  chat?: ChatSetting;
   /** Media file, read in real time; omit to generate a test pattern. */
   input?: string;
   /** For generated streams: the ffmpeg source, and how long (omit: until stopped). */
@@ -122,6 +125,7 @@ export async function goLive(c: Creator, o: GoLiveOptions): Promise<LiveHandle> 
     keyServer: keyServerUrl(c),
     mints: o.mints?.length ? o.mints : [o.mint],
     creator: c.manifestKeys,
+    chat: o.chat,
     outDir: creatorDir(o.root, c.slug),
     log,
     onSegment: async ({ entry, cipher, plain }) => {

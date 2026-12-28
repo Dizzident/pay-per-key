@@ -1,4 +1,5 @@
 /** Go live on the network started by `npm run tube:demo`, as any creator (docs/LIVE.md). Ctrl-C ends the stream. */
+import { chatOf } from '../tube/chat.ts';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -20,10 +21,12 @@ const { values: a } = parseArgs({
     price: { type: 'string', default: '1' },
     segment: { type: 'string', default: '4' },
     commission: { type: 'string', default: '0' },
+    /** A chat beside it: yes, or a file that says which tiers (docs/CHAT.md). */
+    chat: { type: 'string' },
   },
 });
 if (!a.name || !a.title) {
-  console.error('usage: npm run tube:live -- --name "Creator Name" --title "Stream title" [--input file.mp4 | --generate seconds (0: until Ctrl-C)] [--summary …] [--tags a,b] [--price sat-per-segment] [--segment seconds] [--commission percent]');
+  console.error('usage: npm run tube:live -- --name "Creator Name" --title "Stream title" [--input file.mp4 | --generate seconds (0: until Ctrl-C)] [--summary …] [--tags a,b] [--price sat-per-segment] [--segment seconds] [--commission percent] [--chat yes|file.json]');
   process.exit(1);
 }
 const network = JSON.parse(await readFile(join(a.root!, 'network.json'), 'utf8').catch(() => {
@@ -55,6 +58,7 @@ const live = await goLive(creator, {
   segmentSeconds: Number(a.segment),
   commission: Number(a.commission) > 0 ? { max: Number(a.commission) } : undefined,
   mint: network.mint,
+  chat: await chatOf(a.chat),
   blossoms,
   relays: pool,
   root: a.root!,

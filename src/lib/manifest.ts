@@ -1,5 +1,6 @@
 import { canonicalJson } from './canonical.ts';
 import { sha256Hex, verifyEd25519 } from './iso.ts';
+import { chatProblem, type ChatTerms } from './tiers.ts';
 
 /**
  * Public description of one piece of content. Anyone may host and mirror it
@@ -64,6 +65,8 @@ export interface Manifest {
   video?: VideoFormat;
   /** Lower-quality renditions for adaptive bitrate (optional), best first. */
   renditions?: Rendition[];
+  /** Its chat, and the tiers that may take part (docs/CHAT.md). None: no chat. */
+  chat?: ChatTerms;
 }
 
 /** Level 0 is the main rendition, level l ≥ 1 is `renditions[l − 1]`. */
@@ -102,6 +105,7 @@ export function verifyManifest(signed: SignedManifest, expectedCreator?: string)
   if (computeContentId(rest) !== contentId) return { ok: false, reason: 'contentId mismatch' };
   if (!m.segments.every((s, i) => s.index === i && s.price >= 0 && Number.isInteger(s.price)))
     return { ok: false, reason: 'malformed segments' };
+  if (m.chat !== undefined && chatProblem(m.chat, true)) return { ok: false, reason: `malformed chat: ${chatProblem(m.chat, true)}` };
   if (m.renditions && !m.renditions.every((r) => r.segments.length === m.segments.length && r.segments.every((x) => /^[0-9a-f]{32}$/.test(x.iv) && /^[0-9a-f]{64}$/.test(x.cipherSha256))))
     return { ok: false, reason: 'malformed renditions' };
   return { ok: true, manifest: m };
