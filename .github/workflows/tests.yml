@@ -38,6 +38,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # (two tests run a wallet of an older version, from the history)
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -48,9 +49,10 @@ jobs:
       - name: test mints
         run: |
           npm run mint:start
+          npm run mint:start:nofee
           npm run mint:start:msat
           npm run mint:start:2ks
-          for port in 3338 3340 3342; do
+          for port in 3338 3339 3340 3342; do
             for i in $(seq 60); do curl -sf "http://127.0.0.1:$port/v1/info" > /dev/null && continue 2; sleep 2; done
             echo "no mint at $port"; docker ps -a; exit 1
           done
@@ -60,4 +62,4 @@ jobs:
         run: bash scripts/ci-tests.sh ${{ matrix.part }} 10
       - name: the mints' last words
         if: failure()
-        run: for m in ppk-mint ppk-mint-msat ppk-mint-2ks; do echo "== $m"; docker logs --tail 30 $m; done
+        run: for m in ppk-mint ppk-mint-nofee ppk-mint-msat ppk-mint-2ks; do echo "== $m"; docker logs --tail 30 $m; done

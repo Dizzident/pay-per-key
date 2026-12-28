@@ -17,6 +17,8 @@ const COMMONS = 'http://127.0.0.1:8090/';
 const browser = await chromium.launch({ executablePath: exe, headless: !headed, slowMo: headed ? 200 : 0, args: ['--autoplay-policy=no-user-gesture-required'] });
 const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
 const errors: string[] = [];
+// (Which request it was, and what it said: the browser's own line tells neither.)
+page.on('response', async (r) => r.status() >= 500 && console.log(`  ${r.status()} ${r.request().method()} ${r.url()}: ${(await r.text().catch(() => '')).slice(0, 200)}`));
 page.on('pageerror', (e) => errors.push(e.message));
 page.on('console', (m) => m.type() === 'error' && !/status of (402|451)/.test(m.text()) && errors.push(m.text()));
 let failures = 0;

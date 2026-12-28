@@ -2,9 +2,9 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { noMint } from './reviewret-lib.ts';
+import { MINT, noMint } from './reviewret-lib.ts';
 const run = (...args: string[]) => new Promise<{ code: number | null; out: string }>((done) => {
-  const p = spawn(process.execPath, ['--import', 'tsx', new URL('./review15-prune-child.ts', import.meta.url).pathname, ...args]);
+  const p = spawn(process.execPath, ['--import', 'tsx', new URL('./review15-prune-child.ts', import.meta.url).pathname, ...args], { env: { ...process.env, PPK_MINT: MINT } });
   let out = '';
   p.stdout.on('data', (d) => (out += d)), p.stderr.on('data', (d) => (out += d));
   p.on('exit', (code) => done({ code, out }));

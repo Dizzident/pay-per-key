@@ -112,9 +112,11 @@ const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
 
 /** Width and height of the video in a segment file. */
 async function dimensions(file: string): Promise<{ width: number; height: number }> {
-  const { stdout } = await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', file]);
-  const [width, height] = stdout.trim().split(',').map(Number);
-  return { width: width!, height: height! };
+  const { stdout } = await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'json', file]);
+  // (JSON: in plain lines an older ffprobe names the stream twice, in its program and by itself.)
+  const { width, height } = (JSON.parse(stdout) as { streams?: { width?: number; height?: number }[] }).streams?.[0] ?? {};
+  if (!width || !height) throw new Error('ffprobe tells no size of the video');
+  return { width, height };
 }
 
 /**
