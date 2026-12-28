@@ -1,5 +1,8 @@
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { basename, dirname, extname, join } from 'node:path';
+import { Mint, deserializeProofs } from '@cashu/cashu-ts';
+import { onceMintAnswers } from './keysets.ts';
 import { StateDb } from './state-db.ts';
 import { mintId, normalizeMint } from './multi-mint.ts';
 import { writeWhole } from './write-whole.ts';
@@ -82,17 +85,39 @@ export async function fileWallet(path: string): Promise<ProofStore & { close(): 
   };
 }
 
+/** The keysets of the ecash in a wallet file (`fileStore` or `fileWallet`), without taking the wallet. */
+async function keysetsIn(path: string): Promise<Set<string>> {
+  const text = await readIfThere(path);
+  const data = text ? (parsed(path, text) as string[] | { proofs?: string[] }) : [];
+  const proofs = Array.isArray(data) ? [...data] : [...(data.proofs ?? [])];
+  if (existsSync(`${path}.db`)) {
+    const db = new StateDb(`${path}.db`);
+    try {
+      proofs.push(...db.table<string>('wallet').all().filter(([id]) => id.startsWith('p:')).map(([, p]) => p));
+    } finally {
+      db.close();
+    }
+  }
+  return new Set(deserializeProofs(proofs).map((p) => p.id));
+}
+
 /**
- * The files of a program that may be started at another mint one day: `path` belongs to the mint it is first used at
- * (written down in `<path>.mint`), and every other mint has files of its own. Ecash is worth something only at its own
- * mint: two mints' in one wallet would be counted together, and payments with it refused.
+ * The files of a program that may be started at another mint one day: `path` belongs to one mint, and every other mint
+ * has files of its own. Ecash is worth something only at its own mint: two mints' in one wallet would be counted
+ * together, and payments with it refused. Whose `path` is, the ecash in it says, whatever the mint's address is now;
+ * if there is none in it, `<path>.mint`, written at its first use.
  */
 export async function filesAt(path: string, mintUrl: string): Promise<{ /** Its own name for this file. */ of: (path: string) => string; /** The mint of the files without a name of their own, if it is another. */ other?: string }> {
   const mint = normalizeMint(mintUrl);
   const first = (await readRecord<{ mint: string }>(`${path}.mint`))?.mint;
-  if (!first) await writeWhole(`${path}.mint`, JSON.stringify({ mint }));
-  if (!first || first === mint) return { of: (p) => p };
-  return { of: (p) => join(dirname(p), `${basename(p, extname(p))}-${mintId(mint)}${extname(p)}`), other: first };
+  if (first === mint) return { of: (p) => p };
+  const ids = await keysetsIn(path);
+  const its = ids.size ? (await onceMintAnswers(() => new Mint(mint).getKeySets(), console.error)).keysets.some((k) => ids.has(k.id)) : !first;
+  if (its) {
+    await writeWhole(`${path}.mint`, JSON.stringify({ mint }));
+    return { of: (p) => p };
+  }
+  return { of: (p) => join(dirname(p), `${basename(p, extname(p))}-${mintId(mint)}${extname(p)}`), other: first ?? '(another one)' };
 }
 
 /** `fileWallet` for a program that is told its mint each time it starts: another mint has a file of its own (`filesAt`), and so has what is kept beside it. */

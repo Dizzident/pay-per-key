@@ -1971,9 +1971,9 @@ export class ViewerWallet {
   settlePending(): Promise<number> {
     return this.serial(async () => {
       let resolved = 0;
-      for (const m of this.pendingMelts.filter((x) => !this.onTheirWay.has(x.quote))) {
+      for (const m of [...this.pendingMelts]) {
         const q = await this.wallet.checkMeltQuoteBolt11(m.quote).catch(() => undefined);
-        if (!q || q.state === MeltQuoteState.PENDING) continue;
+        if (!q || q.state === MeltQuoteState.PENDING || (q.state === MeltQuoteState.UNPAID && this.onTheirWay.has(m.quote))) continue;
         const back = q.state === MeltQuoteState.UNPAID ? await this.unspentOf(deserializeProofs(m.proofs)) : await this.changeOf(m).catch(() => undefined);
         if (!back) continue; // (paid; its change is asked for again the next time)
         this.pendingMelts.splice(this.pendingMelts.indexOf(m), 1);

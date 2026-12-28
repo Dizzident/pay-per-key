@@ -231,13 +231,14 @@ export class MintPurse {
           const found = await this.dw.afterFailure(this.wallet, at, e);
           // Spent or signed before (11001, 11003), and not by a request of ours that was sent twice: what is found belongs to
           // other payments. This is an older copy of the purse, put back. It is ours all the same, but does not pay for this.
-          if (e instanceof MintOperationError && (e.code === 11001 || e.code === 11003) && (!found.length || !this.dw.resentSince(at))) {
+          if (e instanceof MintOperationError && (e.code === 11001 || e.code === 11003) && (!found.length || e.code === 11003 || !this.dw.resentSince(at))) {
+            const state = e.code === 11001 ? 'spent' : await this.stateOf(token);
+            if (state === 'spent' && found.length && this.dw.resentSince(at)) return found; // (it was this one, sent twice)
             if (found.length) {
               this.commit([...this.proofs, ...found]);
               this.hooks.log(`recovered ${sum(found)} ${this.unit} at ${this.url} that came in after this copy of the purse was made`);
             }
             if (e.code === 11001) throw e;
-            const state = await this.stateOf(token);
             if (state === 'spent') throw new MintOperationError(11001, 'Token already spent.');
             // (Still to be taken, with outputs further on: now, or at the next try.)
             if (state === 'unknown' || i >= 200) throw new NetworkError('the mint does not say what became of this payment');
@@ -597,10 +598,13 @@ export class MintPurse {
       // Paid; our change outputs were deterministic, so the mint re-signs them (NUT-09).
       const have = new Set(this.proofs.map((p) => p.secret));
       const change = await (r.change ? this.dw.recoverRange(this.wallet, have, r.change.keysetId, r.change.start, r.change.count) : this.dw.recover(this.wallet, have, r.counters)).catch(() => (this.wallet.getMintInfo().isSupported(9).supported ? undefined : ([] as Proof[])));
-      if (!change) return false; // (it does not say now: asked again later)
       r.state = 'minting';
-      r.fee = sum(sent) - sum(change) - r.amount;
-      this.commit([...this.proofs, ...change], () => moves.put(id, r));
+      r.fee = sum(sent) - sum(change ?? []) - r.amount;
+      this.commit([...this.proofs, ...(change ?? [])], () => {
+        moves.put(id, r);
+        // (It does not say now: asked again with what other lost answers left there. The move itself goes on.)
+        if (!change) this.dw.lostSince(r.change ?? r.counters ?? {});
+      });
       return true;
     }
     if (q?.state === MeltQuoteState.UNPAID) {
