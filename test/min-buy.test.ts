@@ -421,13 +421,15 @@ it('a site that pays for its viewers counts the minimum, and stays within its li
       thumbnailUrls: [], dim: '2x2', price: { amount: 1, unit: 'sat', perSeconds: 2 }, keyServer: w.ks.url, mint: MINT,
     }), newSk());
     assert.ok([...(await pool.publish(ev)).values()].every((x) => x.ok));
+    const counted = async () => ((await (await fetch(`${site.url}/api/stats`)).json()) as { sponsoredSpent: number }).sponsoredSpent;
     const got: number[] = [];
     for (let i = 0; i < statuses.length; i++) {
       const r = await fetch(`${site.url}/api/sponsor`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ address: `${ev.kind}:${ev.pubkey}:${w.v.manifest.contentId}`, index: i }) });
       got.push(r.status);
       await r.text();
+      if (i === 0) assert.equal(await counted(), Math.min(spent, 5), 'all of the minimum, at the first key');
     }
     assert.deepEqual(got, statuses);
-    assert.equal(((await (await fetch(`${site.url}/api/stats`)).json()) as { sponsoredSpent: number }).sponsoredSpent, spent);
+    assert.equal(await counted(), spent);
   }
 });
