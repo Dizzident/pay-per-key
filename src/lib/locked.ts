@@ -91,15 +91,21 @@ export function spendFromPurse(purse: PrepaidPurse, price: number): string | und
 
 /** An amount as a mint's proofs make it up: powers of two, the largest first. */
 export const binary = (amount: number): number[] => (amount > 0 ? [2 ** Math.floor(Math.log2(amount)), ...binary(amount - 2 ** Math.floor(Math.log2(amount)))] : []);
-/** Of the proofs that pay `price` exactly: those that the purse has not got. */
+const sumOf = (ps: Proof[]) => ps.reduce((t, p) => t + p.amount.toNumber(), 0);
+/** Of the purse, the largest that still fit in `price`. (Powers of two: if any of them make it up exactly, these do.) */
+function towards(purse: PrepaidPurse | undefined, price: number): Proof[] {
+  let left = price;
+  return [...(purse?.proofs ?? [])].sort((a, b) => b.amount.toNumber() - a.amount.toNumber()).filter((p) => p.amount.toNumber() <= left && ((left -= p.amount.toNumber()), true));
+}
+/** The amounts that the purse lacks to pay `price` exactly. */
 export function missingFor(purse: PrepaidPurse | undefined, price: number): number[] {
-  const have = purse?.proofs.map((p) => p.amount.toNumber()) ?? [];
-  return binary(price).filter((x) => (have.includes(x) ? (have.splice(have.indexOf(x), 1), false) : true));
+  return binary(price - sumOf(towards(purse, price)));
 }
 /** One token of exactly `price`, for keys sold together (lib/min-buy.ts). */
 export function spendAmounts(purse: PrepaidPurse, price: number): string | undefined {
-  if (missingFor(purse, price).length) return undefined;
-  const proofs = binary(price).map((x) => purse.proofs.splice(purse.proofs.findIndex((p) => p.amount.toNumber() === x), 1)[0]!);
+  const proofs = towards(purse, price);
+  if (sumOf(proofs) !== price) return undefined;
+  purse.proofs = purse.proofs.filter((p) => !proofs.includes(p));
   return getEncodedToken({ mint: purse.mintUrl, unit: purse.unit, proofs });
 }
 

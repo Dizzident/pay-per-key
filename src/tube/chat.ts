@@ -14,7 +14,7 @@ import { readRecord } from '../lib/file-store.ts';
 import { writeFirst, writeWhole } from '../lib/write-whole.ts';
 import { readBytes } from '../lib/channel-receiver.ts';
 import type { StateDb, Table } from '../lib/state-db.ts';
-import { CHAT_ANSWER, CHAT_REQUEST, MAX_TEXT, askIsFrom, chatKey, chatPublic, cleanNick, chatSetting, cleanText, may, padJson, passFor, whoIs, type ChatAnswer, type ChatEntry, type ChatMessage, type ChatSetting, type ChatState, type ChatTerms, type SignedAsk } from '../lib/tiers.ts';
+import { CHAT_ANSWER, CHAT_REQUEST, MAX_TEXT, anyNick, askIsFrom, chatKey, chatPublic, cleanNick, chatSetting, cleanText, may, padJson, passFor, whoIs, type ChatAnswer, type ChatEntry, type ChatMessage, type ChatSetting, type ChatState, type ChatTerms, type SignedAsk } from '../lib/tiers.ts';
 
 /** Entries kept of a chat, chats kept in memory, and how long a closed one is kept (s). */
 const HISTORY = 300;
@@ -186,6 +186,8 @@ export function startChat(o: ChatOptions) {
   }
 
   const barred = (c: Loaded, text: string) => c.row.words.some((w) => text.toLowerCase().includes(w));
+  /** This name, or another if a word in it is not allowed: whoever has paid gets in. */
+  const allowed = (c: Loaded, nick: string) => [nick, anyNick(), anyNick(), anyNick()].find((x) => !barred(c, x)) ?? 'Member';
   type ChatError = { error: string; unpaid?: true };
   const no = (error: string, unpaid = false): ChatError => ({ error, ...(unpaid && { unpaid: true as const }) });
   const whole = (x: unknown, most: number) => Number.isInteger(x) && (x as number) >= 0 && (x as number) <= most;
@@ -251,9 +253,8 @@ export function startChat(o: ChatOptions) {
     if (a.op === 'join') {
       const sk = (await secretsOf(id))[a.tier];
       if (!chat.tiers[a.tier] || !sk || !checkOwnTicket({ nonce: a.nonce, sig: a.sig }, sk, passFor(id, a.tier, a.pubkey!))) return no('this pass is not good here');
-      const nick = cleanNick(a.nick);
-      if (!nick) return no('choose a name');
-      if (barred(c, nick)) return no('a word in this name is not allowed here');
+      if (!cleanNick(a.nick)) return no('choose a name');
+      const nick = allowed(c, cleanNick(a.nick));
       const m = c.members.get(who); // (as it is now)
       if (m?.banned) return no('you are banned from this chat');
       if (m && a.at! <= m.at) return m.tier >= a.tier ? { you: { who, tier: m.tier, nick: m.nick }, state: state() } : no('an old request');
@@ -339,6 +340,8 @@ export function startChat(o: ChatOptions) {
 
     if (a.op === 'say') {
       if (a.id === m.id) return { last: c.row.last }; // (its answer was lost: it is in already)
+      const same = c.log.find((e): e is ChatMessage => 'id' in e && e.id === a.id);
+      if (same) return same.who === who ? { last: c.row.last } : no('there is a message of that id: send it again'); // (nobody replaces another's)
       if (a.at! <= m.at) return no('an old request');
       if (over) return no('this chat is closed');
       if (!may(tier, 'post')) return no('your tier may read, not write');
@@ -350,10 +353,10 @@ export function startChat(o: ChatOptions) {
       const text = cleanText(a.text);
       if (!text || Buffer.byteLength(text) > MAX_TEXT) return no(`a message has 1 to ${MAX_TEXT} bytes`);
       if (typeof a.id !== 'string' || !/^[0-9a-f]{16}$/.test(a.id)) return no('malformed request');
-      if (c.log.some((e) => 'id' in e && e.id === a.id)) return no('there is a message of that id: send it again'); // (nobody replaces another's)
-      if (barred(c, text) || barred(c, m.nick)) return no('a word in this message, or in your name, is not allowed here');
-      c.members.put(who, { ...m, at: a.at!, id: a.id, said: now });
-      return { last: add(id, c, { id: a.id, who, nick: m.nick, tier: tier.name, text, at: now, ...(a.highlight && { highlight: true as const }) }) };
+      if (barred(c, text)) return no('a word in this message is not allowed here');
+      const nick = allowed(c, m.nick);
+      c.members.put(who, { ...m, nick, at: a.at!, id: a.id, said: now });
+      return { last: add(id, c, { id: a.id, who, nick, tier: tier.name, text, at: now, ...(a.highlight && { highlight: true as const }) }) };
     }
     return no('no such request');
   }

@@ -151,7 +151,10 @@ describe('a chat with tiers', { skip: noMint, timeout: 120_000 }, () => {
     await sleep(3100);
     assert.equal((await s.ask(say(), sk)).error, undefined);
     await sleep(3100);
-    assert.match((await s.ask(say(), undefined, { raw: mine })).error!, /old request/);
+    const there = async () => (await s.ask({ op: 'look' })).entries!.map((e) => ('id' in e ? e.id : e.gone));
+    const had = await there();
+    assert.equal((await s.ask(say(), undefined, { raw: mine })).error, undefined, 'an older one sent again: it is in');
+    assert.deepEqual(await there(), had, 'and is not written again');
   });
 
   it('what the key server sees of a purchase is not in what it sees of the pass; and a pass signed with a key of the buyer’s own is found out', async (t) => {

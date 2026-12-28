@@ -136,7 +136,7 @@ export function mountChat(box: HTMLElement, m: Manifest, o: { wallet: () => Chat
       const b = el('button', { className: 'chat-buy' }, `${t.name}: pay ${price} ${m.unit}${first ? '' : ' more'}`);
       const buy = () => {
         b.disabled = true;
-        void did(() => chat.buy(i, price, name.value), `You are in as ${name.value}.`).then(after);
+        void did(() => chat.buy(i, price, name.value)).then((ok) => (ok && tell(`You are in as ${chat.nick}.`), after()));
       };
       b.onclick = buy;
       return [el('div', {}, b, el('span', { className: 'muted small' }, ` ${rights(t)}`))];

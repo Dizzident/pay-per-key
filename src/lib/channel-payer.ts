@@ -896,8 +896,12 @@ export class ChannelPayer {
     let closedUnder: string | undefined;
     const path = new URL(keyUrl).pathname;
     let told = false;
+    /** The channel opened for this purchase with a minimum to start, and that minimum: it has gone with the opening, whatever comes after. */
+    let begun: { id: string; cost: number } | undefined;
     for (let attempt = 0; ; attempt++) {
       const p = await this.pay(keyServer, price, want, path);
+      if (p.opened && want.start) begun = { id: p.channelId, cost: p.cost };
+      const cost = begun && !p.opened ? begun.cost + p.cost : p.cost;
       opened ??= p.opened;
       let res: Response;
       try {
@@ -924,7 +928,7 @@ export class ChannelPayer {
               return true;
             }, true).catch((e: Error) => {
               // (Not taken, too near its end, say: another one, as for any that is closed under us.)
-              if (s.state === 'open' || e instanceof ChannelRefused || (p.opened && e instanceof StartLost)) throw e;
+              if (s.state === 'open' || e instanceof ChannelRefused || (begun?.id === s.channel_id && e instanceof StartLost)) throw e;
               closedUnder = s.channel_id;
               return false;
             });
@@ -936,12 +940,12 @@ export class ChannelPayer {
             closedUnder = s.channel_id;
             await this.save();
           }
-          if (p.opened && want.start && p.cost) throw new StartLost(p.cost, why.slice(0, 200));
+          if (begun?.id === p.channelId) throw new StartLost(begun.cost, why.slice(0, 200));
           continue;
         }
         // Some other refusal: take the payment back and hand back an equivalent response (the body was read).
         await p.undo();
-        return { res: new Response(why, { status: res.status, headers: res.headers }), opened, cost: p.cost };
+        return { res: new Response(why, { status: res.status, headers: res.headers }), opened, cost };
       }
       if (!res.ok) {
         // Refused (busy, not held, …): it served nothing for this payment, so
@@ -959,7 +963,7 @@ export class ChannelPayer {
         const collect = this.collectAside(keyServer, id).catch(() => undefined);
         await Promise.race([collect, new Promise((r) => setTimeout(r, COLLECT_WAIT_MS))]);
       }
-      return { res, opened, cost: p.cost };
+      return { res, opened, cost };
     }
   }
 
