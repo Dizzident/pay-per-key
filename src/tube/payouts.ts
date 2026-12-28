@@ -63,9 +63,9 @@ export class Payouts {
     }
   }
 
-  /** Has a payout of this key server's waited for less than a week? (Then no other is asked for.) */
+  /** Has a payout of this key server's, at this wallet's mint, waited for less than a week? (Then no other is asked for.) */
   waiting(from: string) {
-    return this.s.waiting.some((x) => x.from === from && Date.now() - x.at < 7 * 86_400_000);
+    return this.s.waiting.some((x) => x.from === from && !this.mintOf(x.token) && Date.now() - x.at < 7 * 86_400_000);
   }
 
   /** Take what waits into the wallet. Returns how much came in. */

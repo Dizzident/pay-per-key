@@ -29,7 +29,7 @@ import { BackupAgent, backupEvent, keysFrom, openBackup, pieceBytesFor, releasab
 import { backupSecret, recordName } from '../lib/piece-keys.ts';
 import { HostLedger, type HostRecord } from '../lib/market.ts';
 import { Wallet } from '@cashu/cashu-ts';
-import { fileStore, fileWallet, readRecord } from '../lib/file-store.ts';
+import { fileStore, fileWalletAt, readRecord } from '../lib/file-store.ts';
 import { LeaseHeld, StateDb } from '../lib/state-db.ts';
 import { continueEndowment, endowBackup, planEndowment, type Endowed, type EndowmentDraft } from '../tube/endowment.ts';
 
@@ -147,13 +147,13 @@ const stillOurs = () => void (run && !run.held() && taken());
 // One program at a time has a wallet: while another run (--watch) has the creator's, this video gets one of its own, and keeps it.
 const purseFor = async () => {
   const [all, own] = [join(dir, 'backup'), join(dir, 'backups', video.manifestSha256)];
-  if (existsSync(`${own}.wallet.json.db`)) return { path: `${own}.`, store: await fileWallet(`${own}.wallet.json`) };
+  if (existsSync(`${own}.wallet.json.db`)) return { path: `${own}.`, store: await fileWalletAt(`${own}.wallet.json`, network.mint) };
   try {
-    return { path: `${all}-`, store: await fileWallet(`${all}-wallet.json`) };
+    return { path: `${all}-`, store: await fileWalletAt(`${all}-wallet.json`, network.mint) };
   } catch (e) {
     if (!(e instanceof LeaseHeld)) throw e;
     console.log('another run has this creator’s backup wallet open: this video is paid from a wallet of its own');
-    return { path: `${own}.`, store: await fileWallet(`${own}.wallet.json`) };
+    return { path: `${own}.`, store: await fileWalletAt(`${own}.wallet.json`, network.mint) };
   }
 };
 // (--status only looks: it opens neither. Loading the channels would sweep their change into a wallet that ends with it.)

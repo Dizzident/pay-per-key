@@ -75,7 +75,11 @@ export class LocalState {
       tags: v.hashtags.slice(0, 20),
       at: now,
     });
-    this.kv.setItem(K.list, JSON.stringify(list.slice(0, HISTORY_MAX)));
+    try {
+      this.kv.setItem(K.list, JSON.stringify(list.slice(0, HISTORY_MAX)));
+    } catch {
+      // (No room in this browser: the video plays all the same, and is not in the history.)
+    }
   }
 
   forgetHistory() {

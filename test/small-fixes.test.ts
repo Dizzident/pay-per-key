@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { LocalState } from '../src/web/tube/local-state.ts';
 import { fetchAllowed } from '../src/tube/address.ts';
 import { SITES } from '../src/tube/demo-content.ts';
 import { RelayPool, sign, videoEvent } from '../src/tube/nostr.ts';
@@ -70,5 +71,20 @@ describe('a site that pays for its viewers', { skip: noMint, timeout: 60_000 }, 
     const again = await start();
     clean.add(again.end);
     assert.equal(await again.ask(4), 402);
+  });
+});
+
+describe('a browser whose storage is full', () => {
+  it('still opens a video, with the watch history on', () => {
+    const kept = new Map<string, string>();
+    let full = false;
+    const state = new LocalState({ getItem: (k: string) => kept.get(k) ?? null, removeItem: (k: string) => void kept.delete(k), setItem: (k: string, v: string) => {
+      if (full) throw new Error('QuotaExceededError');
+      kept.set(k, v);
+    } } as never);
+    state.setKeepHistory(true);
+    full = true;
+    state.recordWatch({ address: 'a', pubkey: 'p', hashtags: [] });
+    assert.equal(state.history().length, 0);
   });
 });

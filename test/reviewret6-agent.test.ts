@@ -295,7 +295,7 @@ describe('a seeder that knows when the agent reads its list of tickets', { skip:
       if (i === 2 * 24 * 12) tests.length = 0;
       later(300);
       await agent.tick();
-      if (viewersIn(5, 300) && (s()?.retained?.left ?? 0) >= 10) {
+      if (viewersIn(5, 300) && (s()?.retained?.left ?? 0) > 0) {
         watching = true;
         watched += (await watch(c, m)).served;
         seenByViewers = m.got.length;

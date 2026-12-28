@@ -1,6 +1,6 @@
 import { parseArgs } from 'node:util';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
-import { fileWallet } from '../lib/file-store.ts';
+import { fileWalletAt } from '../lib/file-store.ts';
 
 const { values: a } = parseArgs({
   options: {
@@ -9,6 +9,6 @@ const { values: a } = parseArgs({
     topup: { type: 'string' },
   },
 });
-const w = await ViewerWallet.open(a.mint!, { store: await fileWallet(a.wallet!) });
+const w = await ViewerWallet.open(a.mint!, { store: await fileWalletAt(a.wallet!, a.mint!) });
 if (a.topup) await w.topUp(Number(a.topup), (inv) => console.log(`invoice: ${inv.slice(0, 40)}…`));
 console.log(`balance: ${w.balance} ${w.unit} at ${w.mintUrl}`);

@@ -94,3 +94,12 @@ export async function filesAt(path: string, mintUrl: string): Promise<{ /** Its 
   if (!first || first === mint) return { of: (p) => p };
   return { of: (p) => join(dirname(p), `${basename(p, extname(p))}-${mintId(mint)}${extname(p)}`), other: first };
 }
+
+/** `fileWallet` for a program that is told its mint each time it starts: another mint has a file of its own (`filesAt`), and so has what is kept beside it. */
+export async function fileWalletAt(path: string, mintUrl: string): ReturnType<typeof fileWallet> {
+  const files = await filesAt(path, mintUrl);
+  if (files.other) console.error(`the ecash of the mint ${files.other} stays in ${path}, and is not counted here`);
+  const store = await fileWallet(files.of(path));
+  const beside = store.beside;
+  return Object.assign(store, { beside: (p: string) => beside(files.of(p)) });
+}

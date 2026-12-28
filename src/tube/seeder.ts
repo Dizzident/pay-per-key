@@ -15,7 +15,7 @@ import { PaymentRequest, getTokenMetadata, serializeProofs, type Proof } from '@
 import { startChannelReceiver, type ChannelStats } from '../lib/channel-receiver.ts';
 import { FromDisk, endWith } from '../lib/from-disk.ts';
 import { ChannelPayer } from '../lib/channel-payer.ts';
-import { fileStore, fileWallet } from '../lib/file-store.ts';
+import { fileStore, fileWalletAt } from '../lib/file-store.ts';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { LIVE_WINDOW, liveStaleSeconds, verifyLiveEnd, verifyLiveEntry, verifyLiveStart, type LiveStart, type LiveWindow, type Signed } from '../lib/live.ts';
 import { levelCount, segmentAt, verifyManifest, type SignedManifest } from '../lib/manifest.ts';
@@ -195,7 +195,7 @@ export async function startSeeder(o: SeederOptions) {
   const ttl = o.offerTtlSec ?? 300;
   await mkdir(o.dir, { recursive: true });
 
-  const ownStore = o.wallet ? undefined : await fileWallet(join(o.dir, 'wallet.json'));
+  const ownStore = o.wallet ? undefined : await fileWalletAt(join(o.dir, 'wallet.json'), o.mintUrl);
   const vw = o.wallet ?? (await onceMintAnswers(() => ViewerWallet.open(o.mintUrl, { unit, store: ownStore }), (m) => log(`${o.name}: ${m}`)));
   const payer = await ChannelPayer.load(vw, (ownStore?.beside ?? fileStore)(join(o.dir, 'channels.json')));
   const myPubkey = pubkeyOf(o.nostrSk);

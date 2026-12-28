@@ -46,7 +46,7 @@ import { ViewerWallet } from '../../lib/viewer-wallet.ts';
 import { attachOhttpGateway } from '../../lib/ohttp-gateway.ts';
 import { startOhttpRelay } from '../../lib/ohttp-relay.ts';
 import { ChannelRefused, ChannelPayer } from '../../lib/channel-payer.ts';
-import { fileWallet } from '../../lib/file-store.ts';
+import { fileWalletAt } from '../../lib/file-store.ts';
 import { pinTags } from '../../lib/ohttp.ts';
 import { tagValue, pubkeyOf, sign, type NostrEvent, type RelayPool, publishWorked } from '../nostr.ts';
 import { startStorage } from '../storage.ts';
@@ -166,7 +166,7 @@ export async function startSearchNode(o: SearchNodeOptions) {
   let holding = 0;
 
   // Ecash taken for answers, and the storage channels' earnings, both land here.
-  const purseStore = await fileWallet(join(o.dir, 'wallet.json'));
+  const purseStore = await fileWalletAt(join(o.dir, 'wallet.json'), o.mintUrl);
   const purse = await onceMintAnswers(() => ViewerWallet.open(o.mintUrl, { unit, store: purseStore }), (m) => log(`${o.name}: ${m}`));
   const db = new StateDb(join(o.dir, 'state.db'), { groupCommitMs: 2 });
   const dw = deterministicWallet(db);
