@@ -62,7 +62,7 @@ export interface Video {
 }
 
 /** A video of random bytes. `like`: another manifest (another creator, another title) that lists the same encrypted segments. */
-export function makeVideo(o: { segments?: number; bytes?: number; title?: string; keyServer?: string; creator?: CreatorKeys; price?: number; like?: Video } = {}): Video {
+export function makeVideo(o: { segments?: number; bytes?: number; title?: string; keyServer?: string; creator?: CreatorKeys; price?: number; minBuy?: number; like?: Video } = {}): Video {
   const creator = o.creator ?? generateCreatorKeys();
   const blobs = new Map<string, Buffer>();
   const keys: Buffer[] = [];
@@ -77,7 +77,7 @@ export function makeVideo(o: { segments?: number; bytes?: number; title?: string
         blobs.set(sha(cipher), cipher);
         return { index, uri: `seg${index}.ts`, duration: 4, iv: iv.toString('hex'), cipherSha256: sha(cipher), plainSha256: sha(plain), price: o.price ?? 1 };
       });
-  const rest: Omit<Manifest, 'contentId'> = { version: 1, title: o.title ?? 'a video', creator: creator.publicKey, keyServer: o.keyServer ?? 'http://127.0.0.1:1', unit: 'sat', mints: [MINT], createdAt: new Date().toISOString(), segments };
+  const rest: Omit<Manifest, 'contentId'> = { version: 1, title: o.title ?? 'a video', creator: creator.publicKey, keyServer: o.keyServer ?? 'http://127.0.0.1:1', unit: 'sat', mints: [MINT], createdAt: new Date().toISOString(), ...(o.minBuy !== undefined && { minBuy: o.minBuy }), segments };
   const signed = signManifest({ ...rest, contentId: computeContentId(rest) }, creator.privateKeyPem);
   const raw = Buffer.from(JSON.stringify(signed));
   if (o.like) for (const [k, b] of o.like.blobs) if (k !== o.like.manifestSha256) blobs.set(k, b);

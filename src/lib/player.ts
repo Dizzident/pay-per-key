@@ -6,6 +6,7 @@ import type { ViewerWallet } from './viewer-wallet.ts';
 import { spendFromPurse, type PrepaidPurse } from './locked.ts';
 import type { ChannelPayer } from './channel-payer.ts';
 import { ChannelRefused } from './channel-payer.ts';
+import { bundleAt, channelStart, startCapacity } from './min-buy.ts';
 
 export interface PlayOptions {
   manifestUrl: string;
@@ -65,6 +66,9 @@ export async function play(opts: PlayOptions): Promise<PlayReport> {
   const report: PlayReport = { title: m.title, contentId: m.contentId, played: 0, totalSegments: m.segments.length, spent: 0, cost: 0, timings: [] };
   if (opts.outFile) await writeFile(opts.outFile, Buffer.alloc(0));
 
+  /** Keys that came with another one (a bundle: lib/min-buy.ts). */
+  const paidFor = new Map<number, Buffer>();
+  if (m.minBuy) log(`its minimum to start is ${bundleAt(m, 0)?.price} ${m.unit}, which does not come back`);
   for (const seg of m.segments) {
     const t0 = performance.now();
     // 1. Fetch the encrypted segment from any mirror and check it before paying.
@@ -75,64 +79,85 @@ export async function play(opts: PlayOptions): Promise<PlayReport> {
     }
     const t1 = performance.now();
 
-    // 2. Ask for the key; expect HTTP 402 with a NUT-18 payment request (NUT-24).
-    const keyUrl = `${m.keyServer}/content/${m.contentId}/key/${seg.index}`;
-    const challenge = await fetch(keyUrl);
-    if (challenge.status !== 402) {
-      report.stopped = `segment ${seg.index}: expected 402, got ${challenge.status}`;
-      break;
-    }
-    const pr = decodePaymentRequest(challenge.headers.get('X-Cashu') ?? '');
-    const price = pr.amount?.toNumber() ?? NaN;
-    if (!(price >= 0) || price > seg.price || (opts.maxPricePerSegment !== undefined && price > opts.maxPricePerSegment)) {
-      report.stopped = `segment ${seg.index}: key server asked ${price}, manifest says ${seg.price}`;
-      break;
-    }
-    if (pr.unit !== m.unit || (pr.mints && !pr.mints.includes(opts.wallet.mintUrl))) {
-      report.stopped = `segment ${seg.index}: payment request for another mint or unit`;
-      break;
-    }
-    if (report.spent + price > opts.budget) {
-      report.stopped = `budget of ${opts.budget} reached`;
-      break;
-    }
+    const had = paidFor.get(seg.index);
+    const start = channelStart(m, seg.index);
+    const bundle = had ? undefined : bundleAt(m, seg.index);
+    let [key, price, how, t2, t3] = [had, 0, had ? ' (paid with the keys before it)' : '', t1, t1];
+    if (!key) {
+      // 2. Ask for the key; expect HTTP 402 with a NUT-18 payment request (NUT-24).
+      const keyUrl = `${m.keyServer}/content/${m.contentId}/key/${seg.index}`;
+      const challenge = await fetch(keyUrl);
+      if (challenge.status !== 402) {
+        report.stopped = `segment ${seg.index}: expected 402, got ${challenge.status}`;
+        break;
+      }
+      const pr = decodePaymentRequest(challenge.headers.get('X-Cashu') ?? '');
+      /** With a minimum: of the whole bundle. */
+      const [asked, most, keys] = [pr.amount?.toNumber() ?? NaN, start?.need ?? seg.price, bundle ? bundle.to - bundle.from : 1];
+      price = asked;
+      if (!(price >= 0) || price > most || (opts.maxPricePerSegment !== undefined && price > opts.maxPricePerSegment * keys)) {
+        report.stopped = `segment ${seg.index}: key server asked ${price}, manifest says ${most}`;
+        break;
+      }
+      if (pr.unit !== m.unit || (pr.mints && !pr.mints.includes(opts.wallet.mintUrl))) {
+        report.stopped = `segment ${seg.index}: payment request for another mint or unit`;
+        break;
+      }
+      const byChannel = !!opts.channels && !!challenge.headers.get('X-PPK-Channels');
+      const capacity = opts.channels ? (start ? startCapacity(m, start, opts.channels.capacity) : opts.channels.capacity) : 0;
+      const want = { capacity, lifetime: opts.channels?.lifetime ?? 0, ...(start && { start, most: opts.budget - report.spent }) };
+      const each = start && byChannel ? seg.price : price;
+      if (report.spent + (byChannel ? opts.channels!.payer.costOf(m.keyServer, each, want) : price) > opts.budget) {
+        report.stopped = `budget of ${opts.budget} reached`;
+        break;
+      }
 
-    // 3. Pay and retry. A channel (if the key server offers one) costs a
-    //    signature and no mint call. Otherwise: a prepaid proof locked to the
-    //    creator if we have one (no mint call), else a fresh bearer token.
-    let res: Response;
-    let refund = async () => false;
-    let how = '';
-    let t2: number;
-    t2 = performance.now();
-    const bought =
-      opts.channels && challenge.headers.get('X-PPK-Channels')
-        ? await opts.channels.payer.buy(m.keyServer, keyUrl, price, { capacity: opts.channels.capacity, lifetime: opts.channels.lifetime }).catch((e) => {
-            if (!(e instanceof ChannelRefused)) throw e; // (else nothing was paid: key by key, then)
-          })
-        : undefined;
-    if (bought) {
-      res = bought.res;
-      how = ' by channel signature';
-    } else {
-      const purse = opts.prepaid;
-      const lockedToken =
-        purse && pr.nut10?.kind === 'P2PK' && pr.nut10.data === purse.creatorPubkey ? spendFromPurse(purse, price) : undefined;
-      const paid = lockedToken ? { token: lockedToken, refund } : await opts.wallet.pay(price);
-      refund = paid.refund;
+      // 3. Pay and retry. A channel (if the key server offers one) costs a
+      //    signature and no mint call. Otherwise: a prepaid proof locked to the
+      //    creator if we have one (no mint call), else a fresh bearer token.
+      let res: Response;
+      let refund = async () => false;
       t2 = performance.now();
-      res = await fetch(keyUrl, { headers: { 'X-Cashu': paid.token } });
+      const bought =
+        byChannel
+          ? await opts.channels!.payer.buy(m.keyServer, keyUrl, each, want).catch((e) => {
+              if (!(e instanceof ChannelRefused)) throw e; // (else nothing was paid: key by key, then)
+            })
+          : undefined;
+      if (bought) {
+        res = bought.res;
+        price = start ? bought.cost : each;
+        how = ' by channel signature';
+      } else {
+        if (report.spent + price > opts.budget) {
+          report.stopped = `budget of ${opts.budget} reached`;
+          break;
+        }
+        const purse = opts.prepaid;
+        const lockedToken =
+          purse && !bundle && pr.nut10?.kind === 'P2PK' && pr.nut10.data === purse.creatorPubkey ? spendFromPurse(purse, price) : undefined;
+        const paid = lockedToken ? { token: lockedToken, refund } : await opts.wallet.pay(price);
+        refund = paid.refund;
+        t2 = performance.now();
+        res = await fetch(keyUrl, { headers: { 'X-Cashu': paid.token } });
+      }
+      if (res.status !== 200) {
+        // A signed channel balance cannot be taken back; a bearer token can if unspent.
+        const reclaimed = await refund();
+        report.stopped = `segment ${seg.index}: key server refused payment (${res.status})${how ? '' : `; token ${reclaimed ? 'reclaimed' : 'LOST'}`}`;
+        if (!reclaimed) report.spent += price;
+        break;
+      }
+      report.spent += price;
+      const got = Buffer.from(await res.arrayBuffer());
+      key = got;
+      if (bundle && !bought && keys > 1) {
+        key = got.length === 16 * keys ? got.subarray((seg.index - bundle.from) * 16, (seg.index - bundle.from + 1) * 16) : Buffer.alloc(16);
+        for (let i = seg.index + 1; i < bundle.to; i++) paidFor.set(i, got.subarray((i - bundle.from) * 16, (i - bundle.from + 1) * 16));
+        how += ` for ${keys} keys`;
+      }
+      t3 = performance.now();
     }
-    if (res.status !== 200) {
-      // A signed channel balance cannot be taken back; a bearer token can if unspent.
-      const reclaimed = await refund();
-      report.stopped = `segment ${seg.index}: key server refused payment (${res.status})${how ? '' : `; token ${reclaimed ? 'reclaimed' : 'LOST'}`}`;
-      if (!reclaimed) report.spent += price;
-      break;
-    }
-    report.spent += price;
-    const key = Buffer.from(await res.arrayBuffer());
-    const t3 = performance.now();
 
     // 4. Decrypt locally and verify against the signed manifest.
     let plain: Buffer;

@@ -58,6 +58,8 @@ const { values: given } = parseArgs({
     port: { type: 'string' },
     /** Sat for each segment (4 s of video), for a creator or a seeder. */
     price: { type: 'string' },
+    /** The least that starting one of its videos costs a viewer, in sat, for a creator (0: no minimum). */
+    'min-buy': { type: 'string' },
     /** Percent of each payment: most a site may take (creator), or what this site asks (site). */
     commission: { type: 'string' },
     /** Segments a second that a seeder serves at most. */
@@ -81,6 +83,7 @@ const name = settings.name?.trim() || stop(`Say what it is called, once: npm run
 if (role !== 'site' && !settings.join) stop(`Say which network, once, by the address of any site on it: --join http://127.0.0.1:9000 (npm run start:site makes one)`);
 const port = whole('port', { site: 9000, creator: 9100, seeder: 9200 }[role], 65_000);
 const price = whole('price', 1, 1_000_000);
+const minBuy = whole('min-buy', 0, 1_000_000);
 const commission = whole('commission', role === 'site' ? 5 : 10, 100);
 const speed = whole('speed', 8, 100_000);
 
@@ -187,7 +190,7 @@ if (role === 'creator') {
   const done: Record<string, string> = (await readRecord<Record<string, string>>(doneFile)) ?? {};
   /** Still growing (being copied), or failed: looked at again later. */
   const seen = new Map<string, { size: number; mtime: number; next: number }>();
-  interface About { title?: string; summary?: string; tags?: string[]; price?: number; commission?: number }
+  interface About { title?: string; summary?: string; tags?: string[]; price?: number; minBuy?: number; commission?: number }
   const look = async () => {
     for (const f of (await readdir(videos)).filter((x) => /^\.(mp4|m4v|mov|mkv|webm|avi)$/i.test(extname(x))).sort()) {
       if (done[f] || ending) continue;
@@ -206,12 +209,14 @@ if (role === 'creator') {
         const title = about.title ?? base;
         const at = about.price ?? price;
         if (!Number.isInteger(at) || at < 1) throw new Error('its price must be a whole number of sat, 1 at least');
+        const least = about.minBuy ?? minBuy;
+        if (!Number.isInteger(least) || least < 0 || least > 1_000_000) throw new Error('its minBuy must be a whole number of sat, 0 to 1000000');
         tell(`\npublishing "${title}" (this takes a while for a long video)…`);
-        const of = JSON.stringify([s.size, s.mtimeMs, title, at, net.mints]);
+        const of = JSON.stringify([s.size, s.mtimeMs, title, at, net.mints, ...(least ? [least] : [])]);
         const packaged = half[f]?.of === of && (await packagedVideo(dir, creator, half[f]!.id)) ? half[f]!.id : undefined;
         const r = await publishVideo(creator, {
           packaged, onPackaged: (id) => ((half[f] = { id, of }), writeWhole(halfFile, JSON.stringify(half, null, 2))),
-          input: path, title, summary: about.summary ?? '', hashtags: about.tags ?? [], pricePerSegment: at, renditions: [{ height: 240, videoKbps: 300 }],
+          input: path, title, summary: about.summary ?? '', hashtags: about.tags ?? [], pricePerSegment: at, minBuy: least, renditions: [{ height: 240, videoKbps: 300 }],
           ...((about.commission ?? commission) > 0 && { commission: { max: about.commission ?? commission } }), mint: net.mint, mints: net.mints, blossoms, relays: pool, root: dir, log: quiet,
         });
         const took = [...r.relays.values()].filter((x) => x.ok).length;
@@ -220,7 +225,7 @@ if (role === 'creator') {
         await writeWhole(doneFile, JSON.stringify(done, null, 2));
         delete half[f];
         await writeWhole(halfFile, JSON.stringify(half, null, 2));
-        tell(`published "${title}": ${at} sat for every 4 seconds; announced on ${took} of ${r.relays.size} relay(s)`);
+        tell(`published "${title}": ${at} sat for every 4 seconds${least ? `, ${least} sat at least to start` : ''}; announced on ${took} of ${r.relays.size} relay(s)`);
       } catch (e) {
         console.error(`could not publish ${f}: ${(e as Error).message}; tried again in ten minutes, or when the file changes`);
         last.next = Date.now() + 600_000;
@@ -240,7 +245,7 @@ if (role === 'creator') {
   tell(`
 ${name} is up, and holds ${earned} sat.
   Put videos in: ${videos}
-  A video's title, price and tags: a file beside it (film.mp4: film.json), such as {"title": "My film", "price": 2, "tags": ["music"]}
+  A video's title, price and tags: a file beside it (film.mp4: film.json), such as {"title": "My film", "price": 2, "minBuy": 10, "tags": ["music"]}
   ${created ? 'NEW KEYS. ' : ''}Keep a copy of ${dir}, made while this is not running, and a new one now and then:
     who you are, the money you earned and the keys of your videos are there and nowhere else.
 ${existsSync(words) ? `  First write down the twelve words in this file and delete it, so that they are in no copy: ${words}\n    (with them you can move to new keys if somebody steals the first: docs/guide/creator.md)\n` : ''}  Keep this running: viewers buy keys from it.

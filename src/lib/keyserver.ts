@@ -21,6 +21,7 @@ import { attachOhttpGateway } from './ohttp-gateway.ts';
 import { InFlight, endConnections } from './in-flight.ts';
 import { Readable } from 'node:stream';
 import type { SignedManifest } from './manifest.ts';
+import { bundleAt, channelStart } from './min-buy.ts';
 import { LIVE_TAIL, LIVE_WINDOW, liveManifest, type LiveStart, type LiveWindow, type Signed } from './live.ts';
 
 export interface KeyServerOptions {
@@ -585,6 +586,11 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
               privkey: channelSk,
               stats,
               items: 'keys',
+              startCost: async (id, index) => {
+                const c = await load(id, index);
+                return c && (c.live ? c.keys[index] !== undefined : !!c.manifest.segments[index]) ? (channelStart(c.manifest, index, c.live?.price)?.need ?? 0) : undefined;
+              },
+              startRequired: allHaveMinimum,
               log,
               db: p.db,
               collect: (proofs, sk) => p.redeem(proofs, sk).finally(afterIncome),
@@ -710,6 +716,26 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
      * finds it. The one in flight may have started before: hence a second (review M3: a timer between
      * reads answered 404 for keys that existed).
      */
+    /** Has everything sold here a minimum to start? (Then no channel is opened for nothing.) Each manifest is read once. */
+    const minimums = new Map<string, boolean>();
+    let lookedAt = -Infinity;
+    let looking: Promise<void> | undefined;
+    async function allHaveMinimum(): Promise<boolean> {
+      if (performance.now() - lookedAt > 5000)
+        await (looking ??= (async () => {
+          const dir = join(opts.outDir, 'public');
+          const ids = (await readdir(dir).catch(() => [] as string[])).filter((x) => /^[0-9a-f]{32}$/.test(x));
+          for (const id of minimums.keys()) if (!ids.includes(id)) minimums.delete(id);
+          for (const id of ids) {
+            if (minimums.has(id)) continue;
+            const read = async (file: string) => JSON.parse(await readFile(join(dir, id, file), 'utf8')) as { manifest?: { minBuy?: number }; body?: { minBuy?: number } };
+            const x = await read('manifest.json').catch(() => read('start.json')).catch(() => undefined); // (neither: still being made)
+            if (x) minimums.set(id, !!(x.manifest ?? x.body)?.minBuy);
+          }
+          lookedAt = performance.now();
+        })().finally(() => (looking = undefined)));
+      return minimums.size > 0 && [...minimums.values()].every(Boolean);
+    }
     async function load(contentId: string, index?: number): Promise<Content | undefined> {
       if (!/^[0-9a-f]{32}$/.test(contentId)) return undefined;
       const known = cache.get(contentId);
@@ -823,15 +849,23 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       const seg = content?.live ? (key ? { price: content.live.price } : undefined) : content?.manifest.segments[index];
       if (!content || !seg || !key) return send(404, 'unknown content or segment');
 
+      // With a minimum to start (lib/min-buy.ts), a token buys the whole bundle this key is in; a stream, whose next
+      // keys do not exist yet, is sold by channel only.
+      const start = channelStart(content.manifest, index, content.live?.price);
+      const bundle = start && !content.live ? bundleAt(content.manifest, index) : undefined;
+      const [from, to] = bundle ? [bundle.from, bundle.to] : [index, index + 1];
+      /** What is paid here: this key by channel, or its whole bundle by token. */
+      let price = start?.need ?? seg.price;
+
       // Every accepted mint with room for this payment, least held first (GAPS P6).
-      const offered = offerMints(seg.price);
+      const offered = offerMints(price);
       const request = new PaymentRequest(
         undefined,
         `${m[1]}:${index}:${randomBytes(4).toString('hex')}`,
-        seg.price,
+        price,
         unit,
         offered,
-        `key ${index} of ${content.manifest.title}`,
+        `${to - from > 1 ? `keys ${from} to ${to - 1}` : `key ${index}`} of ${content.manifest.title}`,
         true,
         // Advertise that proofs locked to us are accepted (and preferred).
         lockedPubkey ? { kind: 'P2PK', data: lockedPubkey } : undefined,
@@ -844,7 +878,8 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
         // Channel payment: one signature, checked offline; no mint call. The channel's own mint's receiver takes it.
         const chRecv = receiverFor(parsePaymentHeader(channelHeader)?.channel_id ?? '') ?? mainReceiver();
         if (!chRecv) return send(503, 'the mint of this channel does not answer');
-        const paid = await chRecv.pay(channelHeader, path, `${m[1]}/${index}`, seg.price);
+        price = seg.price;
+        const paid = await chRecv.pay(channelHeader, path, `${m[1]}/${index}`, seg.price, start);
         if (paid.error !== undefined) {
           stats.rejected++;
           return send(400, paid.error);
@@ -856,6 +891,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
           log(`sold key ${m[1]!.slice(0, 8)}…/${index} for ${seg.price} ${unit} by channel signature (offline)`);
         }
       } else {
+        const sold = `key${to - from > 1 ? 's' : ''} ${m[1]!.slice(0, 8)}…/${from}${to - from > 1 ? `–${to - 1}` : ''}`;
         const tokenHeader = req.headers['x-cashu'];
         const token = Array.isArray(tokenHeader) ? tokenHeader[0] : tokenHeader;
         if (!token) {
@@ -863,6 +899,10 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
           return send(402, 'payment required', { 'X-Cashu': request.toEncodedCreqA(), ...(receivers.size ? { 'X-PPK-Channels': '/channel/info' } : {}) });
         }
 
+        if (start && content.live) {
+          stats.rejected++;
+          return send(400, `this stream has a minimum of ${start.need} ${unit} to start: it is sold by payment channel only`);
+        }
         // NUT-24: wrong mint, wrong unit or insufficient amount => 400.
         let meta;
         try {
@@ -876,11 +916,11 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
           stats.rejected++;
           return send(400, 'token from unaccepted mint or unit');
         }
-        if (!hasRoom(at, seg.price)) {
+        if (!hasRoom(at, price)) {
           stats.rejected++;
           return send(400, `this key server holds its limit at ${at.url}; pay at ${offered.join(' or ') || 'another mint later'}`);
         }
-        const unlockedRequest = new PaymentRequest(undefined, request.id, seg.price, unit, [at.url], undefined, true);
+        const unlockedRequest = new PaymentRequest(undefined, request.id, price, unit, [at.url], undefined, true);
         try {
           const decoded = { proofs: await tokenProofs(at.wallet, token) };
           const allLocked = decoded.proofs.length > 0 && decoded.proofs.every((p) => p.secret.startsWith('["P2PK"'));
@@ -891,15 +931,15 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
               minLockSeconds: opts.locked.minLockSeconds ?? 600,
               seen,
             });
-            if (!check.ok || check.amount < seg.price) {
+            if (!check.ok || check.amount < price) {
               stats.rejected++;
               return send(400, check.ok ? 'insufficient amount' : check.reason);
             }
             // Stored before the key goes out: these proofs are the payment.
             at.enqueueLocked(decoded.proofs);
             stats.pendingLocked = pendingCount();
-            stats.keysSold++;
-            log(`sold key ${m[1]!.slice(0, 8)}…/${index} for a locked ${check.amount} ${unit} proof (offline)`);
+            stats.keysSold += to - from;
+            log(`sold ${sold} for a locked ${check.amount} ${unit} proof (offline)`);
             if (at.pendingCount >= (opts.locked.batchSize ?? 50)) work.job('redeeming locked proofs', flush)();
           } else {
             if (!at.wallet.isPaymentRequestSatisfied(unlockedRequest, decoded.proofs)) {
@@ -909,8 +949,8 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
             // Online path: redeeming now is what makes the payment final and makes
             // a replayed or double-spent token fail.
             const amount = await at.redeem(token);
-            stats.keysSold++;
-            log(`sold key ${m[1]!.slice(0, 8)}…/${index} for ${amount} ${unit}${isFirst(at) ? '' : ` at ${at.url}`}`);
+            stats.keysSold += to - from;
+            log(`sold ${sold} for ${amount} ${unit}${isFirst(at) ? '' : ` at ${at.url}`}`);
             afterIncome();
           }
         } catch (e) {
@@ -927,9 +967,12 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       // One delivery ticket for one key sold (docs/RETAINERS.md), signed blind. Not for a retry, nor for a key given away:
       // tickets count as evidence of sales. (A malformed request costs the buyer its ticket, not its key.)
       const blind = req.headers['x-ppk-blind'];
-      if (opts.ticketSk && !retry && seg.price > 0 && typeof blind === 'string' && /^[0-9a-f]{96}$/.test(blind)) {
+      const blinds = typeof blind === 'string' ? blind.split(',', to - from) : [];
+      if (opts.ticketSk && !retry && seg.price > 0 && blinds.length && blinds.every((b) => /^[0-9a-f]{96}$/.test(b))) {
         try {
-          extra['X-PPK-Ticket'] = signBlinded(blind, ticketSecretOf(m[1]!));
+          // (One for each key of a bundle.)
+          const sk = ticketSecretOf(m[1]!);
+          extra['X-PPK-Ticket'] = blinds.map((b) => signBlinded(b, sk)).join(',');
         } catch {}
       }
       const referrer = String(req.headers['x-ppk-referrer'] ?? '');
@@ -938,7 +981,7 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
       const allowed = /^[0-9a-f]{64}$/.test(referrer) && asked > 0 && !!terms && terms.max > 0 && (!terms.sites?.length || terms.sites.includes(referrer));
       const percent = allowed ? Math.min(asked, terms!.max) : 0;
       if (!retry && allowed) {
-        const msat = Math.floor((seg.price * 1000 * percent) / 100);
+        const msat = Math.floor((price * 1000 * percent) / 100);
         creditReferrer(referrer, msat);
         extra['X-PPK-Commission-Credited'] = String(msat);
         log(`credited ${msat} msat (${percent}%) to referring site ${referrer.slice(0, 8)}`);
@@ -955,8 +998,8 @@ export async function startKeyServer(opts: KeyServerOptions): Promise<{ server: 
         if (!was || next.percent !== was.percent) channelReferral.put(chId, next, Math.floor(Date.now() / 1000) + 86_400 + 300 + (opts.channels?.maxLifetime ?? 7 * 86_400));
       }
 
-      let keyBytes = Buffer.from(key, 'hex');
-      if (opts.cheatFromSegment !== undefined && index >= opts.cheatFromSegment) keyBytes = randomBytes(16);
+      const paidFor = typeof channelHeader === 'string' && receivers.size ? [key] : content.keys.slice(from, to);
+      const keyBytes = Buffer.concat(paidFor.map((k, i) => (opts.cheatFromSegment !== undefined && (paidFor.length > 1 ? from + i : index) >= opts.cheatFromSegment ? randomBytes(16) : Buffer.from(k, 'hex'))));
       return send(200, keyBytes, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', ...extra });
     }
 

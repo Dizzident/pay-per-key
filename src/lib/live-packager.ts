@@ -11,7 +11,7 @@
  * by then. On stop (or the end of the input), the last segment, then the
  * signed end record.
  */
-import { checkSize, rateLimit } from './packager.ts';
+import { checkSize, minimum, rateLimit } from './packager.ts';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
@@ -30,6 +30,8 @@ export interface LiveOptions {
   title: string;
   segmentSeconds: number;
   pricePerSegment: number;
+  /** The least that starting it costs (lib/min-buy.ts). Default: no minimum. */
+  minBuy?: number;
   unit: string;
   keyServer: string;
   mints: string[];
@@ -98,6 +100,7 @@ export async function startLive(opts: LiveOptions): Promise<LiveStream> {
       startedAt: new Date().toISOString(),
       segmentSeconds: S,
       price: opts.pricePerSegment,
+      ...(minimum(opts.minBuy) && { minBuy: opts.minBuy }),
     },
     opts.creator,
   );

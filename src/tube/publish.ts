@@ -257,6 +257,8 @@ export interface PublishVideoOptions {
   summary: string;
   hashtags: string[];
   pricePerSegment: number;
+  /** The least that starting it costs (lib/min-buy.ts). Default: no minimum. */
+  minBuy?: number;
   /** Lower-quality renditions for adaptive bitrate (same keys), e.g. [{ height: 240, videoKbps: 300 }]. */
   renditions?: { height: number; videoKbps: number }[];
   /**
@@ -335,6 +337,7 @@ export async function publishVideo(c: Creator, o: PublishVideoOptions): Promise<
     renditions: o.renditions,
     segmentSeconds,
     pricePerSegment: o.pricePerSegment,
+    minBuy: o.minBuy,
     unit,
     keyServer: keyServerUrl(c),
     mints: o.mints?.length ? o.mints : [o.mint],

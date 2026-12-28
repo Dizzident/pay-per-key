@@ -24,6 +24,7 @@ import {
   type ChannelStatus,
   type CloseReply,
   type CloseRequest,
+  type OpeningPayment,
 } from './channel-wire.ts';
 import { SpilmanSender } from './spilman/sender.ts';
 import type { StateDb } from './state-db.ts';
@@ -97,6 +98,13 @@ export interface ChannelReceiverOptions {
   unit: string;
   /** The receiver's key: channels are locked to it, closes are signed with it. */
   privkey: string;
+  /**
+   * What starting this costs at this segment (lib/min-buy.ts): 0 without a minimum, undefined if it is not sold here.
+   * A channel opened for it comes with a first payment that covers it.
+   */
+  startCost?: (content: string, index: number) => Promise<number | undefined>;
+  /** Does everything sold here have a minimum? Then no channel is opened without that first payment. */
+  startRequired?: () => Promise<boolean>;
   minLifetime?: number;
   maxLifetime?: number;
   /** At a mint that limits us, no channel is offered while all the times for closing one of this lifetime are taken (seconds, default 3600: what viewers ask for). */
@@ -243,6 +251,10 @@ interface Usage {
    * from before this field): required.
    */
   coded?: boolean;
+  /** Of the balance, what does not come back whatever was bought: the minimum of what was started on it (lib/min-buy.ts). Absent: nothing. */
+  floor?: number;
+  /** What was started on it that has a minimum: paid once for each. */
+  started?: string[];
   /** The close, once done (or given up): what the payer is told. */
   closed?: CloseReply;
   /** Balance of the close last handed to the watchtower. */
@@ -282,6 +294,8 @@ interface Row {
   final?: PaymentUpdate;
   towerToken?: TowerToken;
   left?: Usage['left'];
+  floor?: number;
+  started?: string[];
 }
 
 /**
@@ -300,6 +314,8 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
   const work = new InFlight(o.log);
   const usage = new Map<string, Usage>();
   const newUsage = (): Usage => ({ consumed: 0, bought: new Map(), sales: 0, lastPaid: Date.now() });
+  /** The least a close may leave us: what was bought, or the minimum if that is more. */
+  const kept = (u: Usage) => Math.max(u.consumed, u.floor ?? 0);
   const closeMargin = o.closeMarginSec ?? 300;
   const leftWaits = (u?: Usage) => !!u?.left && !u.left.done;
   const keysets: TrustedKeyset[] = [keysetInfoFromWallet(o.wallet)];
@@ -313,7 +329,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     if (!table) return;
     const now = Date.now();
     for (const [item, at] of u.bought) if (now - at >= RETRY_MS) u.bought.delete(item);
-    const row: Row = { record: rec, consumed: u.consumed, sales: u.sales, lastPaid: u.lastPaid, bought: [...u.bought], closed: u.closed, towerBalance: u.towerBalance, coded: u.coded, ...(u.payerAsked && { payerAsked: true }), ...(u.final && { final: u.final }), ...(u.pending && { pending: { proofs: serializeProofs(u.pending.proofs), due: u.pending.due } }), ...(u.towerToken && { towerToken: u.towerToken }), ...(u.left && { left: u.left }) };
+    const row: Row = { record: rec, consumed: u.consumed, sales: u.sales, lastPaid: u.lastPaid, bought: [...u.bought], closed: u.closed, towerBalance: u.towerBalance, coded: u.coded, ...(u.payerAsked && { payerAsked: true }), ...(u.final && { final: u.final }), ...(u.pending && { pending: { proofs: serializeProofs(u.pending.proofs), due: u.pending.due } }), ...(u.towerToken && { towerToken: u.towerToken }), ...(u.left && { left: u.left }), ...(u.floor && { floor: u.floor, started: u.started }) };
     // Kept a day past expiry (until then the channel must not be reopened),
     // and for as long as a close's proofs are not in our wallet yet, or a tower's fee token not taken back.
     const unswept = (rec.status === 'closed' || rec.status === 'closing') && !rec.swept;
@@ -324,7 +340,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     o.db!.prune();
     for (const [id, r] of table.all()) {
       restored[id] = r.record;
-      usage.set(id, { consumed: r.consumed, bought: new Map(r.bought), sales: r.sales, lastPaid: r.lastPaid, closed: r.closed ?? undefined, towerBalance: r.towerBalance, coded: r.coded ?? true, ...(r.payerAsked && { payerAsked: true }), ...(r.final && { final: r.final }), ...(r.pending && { pending: { proofs: deserializeProofs(r.pending.proofs), due: r.pending.due } }), ...(r.towerToken && { towerToken: r.towerToken }), ...(r.left && { left: r.left }) });
+      usage.set(id, { consumed: r.consumed, bought: new Map(r.bought), sales: r.sales, lastPaid: r.lastPaid, closed: r.closed ?? undefined, towerBalance: r.towerBalance, coded: r.coded ?? true, ...(r.payerAsked && { payerAsked: true }), ...(r.final && { final: r.final }), ...(r.pending && { pending: { proofs: deserializeProofs(r.pending.proofs), due: r.pending.due } }), ...(r.towerToken && { towerToken: r.towerToken }), ...(r.left && { left: r.left }), ...(r.floor && { floor: r.floor, started: r.started }) });
       if (!keysets.some((k) => k.id === r.record.params.keyset_id)) {
         try {
           keysets.push(keysetInfoFromWallet(o.wallet, r.record.params.keyset_id));
@@ -470,9 +486,9 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
     byPayer ||= !!u.payerAsked; // the payer asked earlier, and that close failed (review item 9)
     final ??= u.final;
     // The payer may settle for less than it signed (credit it prepaid but did
-    // not use), never for less than the items it actually bought.
+    // not use), never for less than the items it actually bought, nor than the minimum of what it started.
     let cooperative: PaymentUpdate | undefined;
-    if (final && rec.status === 'open' && final.channel_id === id && final.balance >= u.consumed && final.balance < rec.balance && rcv.checkCooperative(final)) {
+    if (final && rec.status === 'open' && final.channel_id === id && final.balance >= kept(u) && final.balance < rec.balance && rcv.checkCooperative(final)) {
       o.log(`channel ${id.slice(0, 8)}: closing at ${final.balance} ${o.unit} used instead of ${rec.balance} signed (unused credit back to the payer)`);
       cooperative = final;
     }
@@ -688,7 +704,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
   const unclosed = () => Object.values(rcv.state.channels).filter((r) => r.status !== 'blocked' && !usage.get(r.channel_id)?.closed);
 
   /** What was bought on it: what is lost if it is not closed. (A payer can sign for more, and take that back as it is closed.) */
-  const used = (rec: ReceiverChannelRecord) => usage.get(rec.channel_id)?.consumed ?? 0;
+  const used = (rec: ReceiverChannelRecord, u = usage.get(rec.channel_id)) => (u ? kept(u) : 0);
   const byWorth = (a: ReceiverChannelRecord, b: ReceiverChannelRecord) => used(b) - used(a) || b.balance - a.balance;
   /** Closes that failed. `refused`: how often the mint said no to it; the others, of channels past their end: these are asked for ever more rarely, an hour apart at most. */
   const closeAgain = new Map<string, { refused: number; times: number; next: number }>();
@@ -1076,6 +1092,20 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
 
   const errorText = (e: unknown) => (e instanceof SpilmanError ? `${e.message} (${e.code})` : (e as Error).message);
 
+  /** What comes with an opening, checked against the minimum; the payment's signature is checked with the channel. */
+  async function firstPayment(start: OpeningPayment | undefined): Promise<{ content: string; need: number; payment: PaymentUpdate } | undefined> {
+    if (!o.startCost) return undefined;
+    if (start === undefined || start === null) {
+      if (await o.startRequired?.()) throw new SpilmanError('bad_params', 'everything sold here has a minimum to start: a channel is opened with its first payment');
+      return undefined;
+    }
+    const { content, index, payment } = start;
+    const need = typeof content === 'string' && Number.isSafeInteger(index) ? await o.startCost(content, index) : undefined;
+    if (need === undefined || typeof payment !== 'object' || payment === null || typeof payment.channel_id !== 'string') throw new SpilmanError('bad_params', 'malformed first payment, or of nothing that is sold here');
+    if (!(payment.balance >= need)) throw new SpilmanError('bad_balance', `the first payment must be ${need} ${o.unit} at least`);
+    return { content, need, payment: { channel_id: payment.channel_id, balance: payment.balance, signature: payment.signature } };
+  }
+
   async function route(req: IncomingMessage, path: string, send: (s: number, b: string, h?: Record<string, string>) => void | Promise<void>): Promise<boolean> {
     const json = { 'Content-Type': 'application/json' };
     if (path === '/channel/info' && req.method === 'GET') {
@@ -1084,15 +1114,30 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       return await send(200, JSON.stringify(offer()), { ...json, 'Cache-Control': 'no-store' }), true;
     }
     if (path === '/channel/open' && req.method === 'POST') {
-      let body: ChannelOpen;
+      let body: ChannelOpen & { start?: OpeningPayment };
       try {
-        body = JSON.parse(await readBody(req)) as ChannelOpen;
+        body = JSON.parse(await readBody(req)) as typeof body;
       } catch {
         return await send(400, JSON.stringify({ error: 'malformed request' }), json), true;
       }
       try {
+        const first = await firstPayment(body?.start);
         const before = usage.size;
-        const rec = rcv.openChannel(body);
+        // (Its usage first: the row of the channel is written once, with its minimum in it.)
+        const mine = first && !usage.has(first.payment.channel_id) ? first.payment.channel_id : undefined;
+        if (first && mine !== undefined) usage.set(mine, { ...newUsage(), coded: true, ...(first.need && { floor: first.need, started: [first.content] }) });
+        let rec: ReceiverChannelRecord;
+        try {
+          rec = rcv.openChannel(body, undefined, first?.payment);
+        } catch (e) {
+          if (mine !== undefined && !record(mine)) usage.delete(mine);
+          throw e;
+        }
+        // (With an opt-in limit on what is not checked at the mint: checked before the payer hears that it is open.)
+        if (rec.signature && rcv.needsCheck(rec.channel_id, rec.balance) && (await rcv.checkCommitment(rec.channel_id, o.wallet)) === 'blocked') {
+          noteBlocked(rec.channel_id);
+          throw new SpilmanError('channel_blocked', BLOCKED);
+        }
         // (New, not asked for again: its row has just been written.)
         if (usage.size > before) {
           o.stats.channelsOpened++;
@@ -1172,8 +1217,11 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
    * goes out, batched with other new channels' (no mint round trip on a
    * viewer's first frame). Until that check is back, further payments on the
    * channel wait for it, so a channel blocked from the start gets one item.
+   *
+   * `start`: what the item belongs to, if starting that has a minimum: until it
+   * is started on this channel, the payment must cover `need`, which stays ours.
    */
-  async function pay(header: string, path: string, item: string, price: number): Promise<PayResult> {
+  async function pay(header: string, path: string, item: string, price: number, start?: { content: string; need: number }): Promise<PayResult> {
     const p = parsePaymentHeader(header);
     const pending = p && firstPending.get(p.channel_id);
     if (pending) await pending;
@@ -1203,11 +1251,11 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
         }
       }
     }
-    const out = payNow(header, path, item, price);
+    const out = payNow(header, path, item, price, start);
     if (out.error !== undefined || out.retry) return out;
     const paid = p && record(p.channel_id);
     if (paid && paid.status === 'open' && paid.checked === undefined && !isRerandomized(paid)) scheduleFirstCheck(paid.channel_id);
-    if (p && paid && o.closeAbove !== undefined && paid.balance >= o.closeAbove && (o.capRerandomized || paid.params.commitment_mode !== 'rerandomized'))
+    if (p && paid && o.closeAbove !== undefined && paid.balance >= o.closeAbove && usage.get(p.channel_id)!.consumed >= Math.min(paid.balance, usage.get(p.channel_id)!.floor ?? 0) && (o.capRerandomized || paid.params.commitment_mode !== 'rerandomized'))
       void closeChannel(p.channel_id, `balance reached ${o.closeAbove} ${o.unit}`).catch((e) => o.log(`error: closing ${p.channel_id.slice(0, 8)}: ${(e as Error).message}`));
     return out;
   }
@@ -1215,7 +1263,7 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
   /** The code only the payer and we can compute, binding a request (its path) to the balance it is paid from. */
   const codeFor = (channelId: string, path: string, balance: number) => requestCode(rcv.channelFor(channelId).channelSecret, channelId, path, balance);
 
-  function payNow(header: string, path: string, item: string, price: number): PayResult {
+  function payNow(header: string, path: string, item: string, price: number, start?: { content: string; need: number }): PayResult {
     const p = parsePaymentHeader(header);
     if (!p) return { error: 'malformed X-PPK-Channel header' };
     const rec = record(p.channel_id);
@@ -1246,7 +1294,9 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       if (at === undefined || p.balance > rec.balance || u.consumed + price > at) return { error: 'channel closed' };
     }
     if (p.balance > rec.params.capacity) return { error: 'balance above capacity' };
-    if (p.balance < u.consumed + price) return { error: `balance must cover ${u.consumed + price} ${o.unit}` };
+    const starts = !!start?.need && !u.started?.includes(start.content);
+    const cover = u.consumed + (starts ? Math.max(price, start.need) : price);
+    if (p.balance < cover) return { error: `balance must cover ${cover} ${o.unit}` };
     const newBalance = p.balance > rec.balance;
     if (!newBalance) {
       // Paid from credit the payer signed earlier ("signing ahead"): the
@@ -1254,7 +1304,8 @@ export function startChannelReceiver(o: ChannelReceiverOptions) {
       if (p.balance !== rec.balance || p.signature !== rec.signature) return { error: 'stale balance' };
       if (!p.code || p.code !== codeFor(p.channel_id, path, p.balance)) return { error: 'missing or wrong request code' };
     }
-    const before = { consumed: u.consumed, sales: u.sales, lastPaid: u.lastPaid, coded: u.coded };
+    const before = { consumed: u.consumed, sales: u.sales, lastPaid: u.lastPaid, coded: u.coded, floor: u.floor, started: u.started };
+    if (starts) (u.floor = Math.max(u.floor ?? 0, cover)), (u.started = [...(u.started ?? []), start.content]);
     u.consumed += price;
     u.bought.set(item, Date.now());
     u.sales++;

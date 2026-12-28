@@ -25,6 +25,8 @@ export interface GoLiveOptions {
   summary: string;
   hashtags: string[];
   pricePerSegment: number;
+  /** The least that starting it costs (lib/min-buy.ts). Default: no minimum. */
+  minBuy?: number;
   segmentSeconds?: number;
   unit?: string;
   commission?: { max: number; sites?: string[] };
@@ -118,6 +120,7 @@ export async function goLive(c: Creator, o: GoLiveOptions): Promise<LiveHandle> 
     title: o.title,
     segmentSeconds,
     pricePerSegment: o.pricePerSegment,
+    minBuy: o.minBuy,
     unit,
     keyServer: keyServerUrl(c),
     mints: o.mints?.length ? o.mints : [o.mint],

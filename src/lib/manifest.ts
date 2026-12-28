@@ -1,5 +1,6 @@
 import { canonicalJson } from './canonical.ts';
 import { sha256Hex, verifyEd25519 } from './iso.ts';
+import { validMinBuy } from './min-buy.ts';
 
 /**
  * Public description of one piece of content. Anyone may host and mirror it
@@ -58,6 +59,8 @@ export interface Manifest {
   /** Mints whose ecash the key server accepts. */
   mints: string[];
   createdAt: string;
+  /** The least that starting it costs, in `unit` (lib/min-buy.ts). Absent or 0: no minimum. */
+  minBuy?: number;
   /** The main (highest-quality) rendition. */
   segments: SegmentEntry[];
   /** Format of the main rendition (optional; present when there are `renditions`). */
@@ -102,6 +105,7 @@ export function verifyManifest(signed: SignedManifest, expectedCreator?: string)
   if (computeContentId(rest) !== contentId) return { ok: false, reason: 'contentId mismatch' };
   if (!m.segments.every((s, i) => s.index === i && s.price >= 0 && Number.isInteger(s.price)))
     return { ok: false, reason: 'malformed segments' };
+  if (!validMinBuy(m.minBuy)) return { ok: false, reason: 'malformed minimum' };
   if (m.renditions && !m.renditions.every((r) => r.segments.length === m.segments.length && r.segments.every((x) => /^[0-9a-f]{32}$/.test(x.iv) && /^[0-9a-f]{64}$/.test(x.cipherSha256))))
     return { ok: false, reason: 'malformed renditions' };
   return { ok: true, manifest: m };

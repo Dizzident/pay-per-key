@@ -148,6 +148,22 @@ Prepaying never protects the creator more: one key per signature already pays be
 
 The steps do not stop at the viewer's budget: a viewer who prepays 8 keys signs for 8 at a time to the end of the channel, whatever is left of the budget, because stopping at exactly the budget would show the key server what it is (a lasting setting). The budget is still kept key by key; credit signed past it is unused and comes back at the close. Any setting other than one key sets the viewer apart from those who keep the default (`test/linkability.test.ts`, anonymity set), and the label says so.
 
+### A minimum to start
+
+A request without a payment gets a price and nothing else, but a channel used to be a free thing to hold: whoever locked some money could open one, buy nothing and take the money back, and so keep a place that a viewer could have had. A creator may therefore ask a **minimum to start** (`--min-buy`, none by default; `src/lib/min-buy.ts`). It is in the signed manifest (`minBuy`), or in a stream's signed start, so it is the same for everybody.
+
+- **The first payment on a channel for such a video covers a whole bundle.** Bundles are counted from the first segment, each reaching the minimum, and a short rest joins the one before, so they are the same for all viewers. A video cheaper than its minimum costs its whole price. The keys that follow are taken from that credit, as in signing ahead.
+- **It does not come back.** The key server keeps it in the channel's row and closes for no less, whoever asks for the close, also after a restart.
+- **It comes with the opening.** The opening request names the video and segment and carries the first signature. When every video of a key server has a minimum, an opening without one is refused, and no place is held.
+- **Beside one video without a minimum the old limit stays.** The key server cannot know what a bare opening is for, so its places can still be held for nothing. If you want the protection, give all your videos a minimum.
+- **Each further channel of a long viewing begins with a bundle again.** Knowing it for the same viewer would link the two. For a video nothing is paid twice; of a stream, the last one may be partly unused.
+- **By token or locked proof there is no channel to remember a first payment**, and nothing may link two purchases. So the bundles themselves are sold: one payment, all the bundle's keys. The 402 states the price of the bundle, and the viewer refuses more than was signed. Each key is checked against the manifest before it is used. If one is wrong, up to a bundle's price is lost, not one segment's. The key server sees that the keys of one bundle go to one buyer, and nothing about the next bundle.
+- **A stream is sold by channel only when it has a minimum**, because keys that do not exist yet cannot be sold. See LIVE.md.
+
+What it does not do: it does not stop a flood of empty requests, which still get a price each. It makes real starts and channel places cost something.
+
+**Not enforced by release agents.** They hold shares of keys and sell them one by one, with no channel and no view of what was bought before. A creator who uses them ([KEY_RELEASE.md](KEY_RELEASE.md)) sells single keys there, whatever the minimum.
+
 ### Who can do what
 
 | | Can | Cannot |

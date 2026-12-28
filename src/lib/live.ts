@@ -18,6 +18,7 @@
 import { canonicalJson } from './canonical.ts';
 import { verifyEd25519 } from './iso.ts';
 import type { Manifest, SegmentEntry } from './manifest.ts';
+import { validMinBuy } from './min-buy.ts';
 
 export interface LiveStart {
   version: 1;
@@ -34,6 +35,8 @@ export interface LiveStart {
   segmentSeconds: number;
   /** Price of every segment's key, in `unit`. */
   price: number;
+  /** The least that starting to watch costs, in `unit` (lib/min-buy.ts): such a stream is sold by payment channel only. Absent or 0: no minimum. */
+  minBuy?: number;
 }
 
 export interface LiveEntry {
@@ -93,6 +96,7 @@ export function verifyLiveStart(s: Signed<LiveStart>, expectedCreator?: string):
   if (expectedCreator && b.creator !== expectedCreator) return { ok: false, reason: 'unexpected creator' };
   if (!HEX32.test(b.streamId)) return { ok: false, reason: 'malformed stream id' };
   if (!Number.isSafeInteger(b.price) || b.price < 0) return { ok: false, reason: 'malformed price' };
+  if (!validMinBuy(b.minBuy)) return { ok: false, reason: 'malformed minimum' };
   if (!(b.segmentSeconds > 0 && b.segmentSeconds <= 60)) return { ok: false, reason: 'malformed segment length' };
   if (typeof b.keyServer !== 'string' || !Array.isArray(b.mints)) return { ok: false, reason: 'malformed start record' };
   if (!signedBy(s, b.creator)) return { ok: false, reason: 'bad signature' };
@@ -146,6 +150,7 @@ export function liveManifest(start: LiveStart): Manifest {
     unit: start.unit,
     mints: start.mints,
     createdAt: start.startedAt,
+    ...(start.minBuy && { minBuy: start.minBuy }),
     segments: [],
   };
 }

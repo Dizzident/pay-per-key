@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { encryptSegment, newIv, newSegmentKey, sha256Hex, signManifest, type CreatorKeys } from './crypto.ts';
 import { readRecord } from './file-store.ts';
+import { validMinBuy } from './min-buy.ts';
 import { syncFolder, writeWhole } from './write-whole.ts';
 import { computeContentId, hlsPlaylist, type Manifest, type Rendition, type RenditionSegment, type SegmentEntry, type SignedManifest } from './manifest.ts';
 
@@ -43,6 +44,8 @@ export interface PackageOptions {
   renditions?: { height: number; videoKbps: number }[];
   segmentSeconds: number;
   pricePerSegment: number;
+  /** The least that starting it costs (lib/min-buy.ts). Default: no minimum. */
+  minBuy?: number;
   unit: string;
   keyServer: string;
   mints: string[];
@@ -58,6 +61,12 @@ export interface PackageResult {
   signed: SignedManifest;
   /** Path of the preview frame, when `thumbnail` was requested. */
   thumbnail?: string;
+}
+
+/** A creator's minimum, if there is one; throws on what no viewer would take. */
+export function minimum(min: number | undefined): number {
+  if (!validMinBuy(min)) throw new Error(`the minimum buy must be a whole number, 0 at least (not ${min})`);
+  return min ?? 0;
 }
 
 /** Split media into HLS segments with ffmpeg (unencrypted, in a temp dir). */
@@ -146,6 +155,7 @@ export async function packageContent(opts: PackageOptions): Promise<PackageResul
       unit: opts.unit,
       mints: opts.mints,
       createdAt,
+      ...(minimum(opts.minBuy) && { minBuy: opts.minBuy }),
       segments: entries,
     };
     // Lower renditions: same cuts (checked), same keys, fresh IVs.

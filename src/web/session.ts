@@ -5,10 +5,11 @@ import { bytesToHex, hexToBytes } from '../lib/iso.ts';
 
 /** SHA-256 with the browser's native WebCrypto (5x faster than JS on megabyte segments, off the main thread). */
 const sha256Hex = async (data: ArrayBuffer | Uint8Array): Promise<string> => bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', data as BufferSource)));
-import { prepayLocked, spendFromPurse, type PrepaidPurse } from '../lib/locked.ts';
+import { prepayLocked, spendFromPurse, spendSeveral, type PrepaidPurse } from '../lib/locked.ts';
 import { levelCount, segmentAt, type Manifest, type SegmentEntry } from '../lib/manifest.ts';
 import type { TakeBack, ViewerWallet } from '../lib/viewer-wallet.ts';
-import { ChannelRefused, ShortOfFunds, ViewingEnded, unanswered, type ChannelPayer } from '../lib/channel-payer.ts';
+import { ChannelRefused, ShortOfFunds, ViewingEnded, unanswered, type ChannelPayer, type ChannelWant } from '../lib/channel-payer.ts';
+import { bundleAt, channelStart, startCapacity, type Bundle, type ChannelStart } from '../lib/min-buy.ts';
 import { holdViewing } from '../lib/viewing-lock.ts';
 import { agentClock, buyKeyFromAgents, prepayAgent, releaseKeyPrice, termsAt, type AgentPurse, type ReleaseBuyer, type ReleaseTerms } from '../lib/release.ts';
 
@@ -187,6 +188,13 @@ export interface SessionOptions {
   live?: boolean;
   budget: number;
   mode: 'online' | 'locked' | 'channel';
+  /**
+   * Asked before the viewer's own first payment for a video or stream with a minimum to start (lib/min-buy.ts), before
+   * the key server is asked anything: may this much be spent, for good? It may take as long as the viewer does.
+   * `byChannel`: a stream with a minimum is sold by channel only, and this viewing pays another way: yes means a channel
+   * for this viewing. Absent: the budget alone decides, and nothing is switched.
+   */
+  approveStart?: (amount: number, byChannel: boolean) => Promise<boolean>;
   /** Channel state (mode 'channel'); falls back to per-segment tokens if the key server offers no channels. */
   channels?: ChannelPayer;
   /** Keys to prepay with each channel signature (1: sign every key; 0: a whole channel, 16 keys, at once). */
@@ -261,6 +269,10 @@ export interface SessionOptions {
  */
 export class KeySession {
   readonly keys = new Map<number, ArrayBuffer>();
+  /** Keys that came with another one, in a bundle (lib/min-buy.ts): paid for, and each checked when its segment is here. */
+  private readonly paidFor = new Map<number, ArrayBuffer>();
+  /** The viewer has made a first payment for this video, or agreed to it. */
+  private begun = false;
   /** Verified encrypted segments, by index. */
   /** Verified encrypted segments, by `${level}:${index}`. */
   readonly ciphers = new Map<string, ArrayBuffer>();
@@ -989,6 +1001,17 @@ export class KeySession {
     return Math.max(1, keys) * price;
   }
 
+  private channelWant(index: number, price: number, start: ChannelStart | undefined): ChannelWant {
+    const usual = channelCapacity(price, this.opts.channelSegments);
+    const capacity = start ? startCapacity(this.manifest, start, usual, this.opts.live ? price : undefined) : usual;
+    const total = this.viewingTotal(index, price);
+    return { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope, total: Math.max(total, start?.need ?? 0), ...(start && { start, most: this.opts.budget - this.spent }) };
+  }
+  /** What the key costs by channel now, for good: with a minimum, that at first, and then nothing until it is used up. */
+  private channelCost(index: number, price: number, start: ChannelStart | undefined): number {
+    return start && this.opts.channels ? this.opts.channels.costOf(this.manifest.keyServer, price, this.channelWant(index, price, start)) : price;
+  }
+
   /** Hold this viewing's lock (once): before any of its channels can exist. */
   private holdLive() {
     if (this.ending) return Promise.reject(new ViewingEnded()); // settled: its lock is not taken again (review R7)
@@ -1066,6 +1089,11 @@ export class KeySession {
    * (lib/tickets.ts). Asked for with every purchase, whether one will be used
    * or not, so asking says nothing about where the viewer gets its bytes.
    */
+  private askTickets(n: number): { headers: Record<string, string>; open?: (answer: string) => void } {
+    const all = Array.from({ length: n }, () => this.askTicket());
+    if (n === 1 || !all[0]!.open) return all[0]!;
+    return { headers: { 'X-PPK-Blind': all.map((t) => t.headers['X-PPK-Blind']).join(',') }, open: (answer) => answer.split(',').forEach((a, i) => all[i]?.open?.(a)) };
+  }
   private askTicket(): { headers: Record<string, string>; open?: (answer: string) => void } {
     const { creator, ticketKey: key, sellers } = this.opts.retained ?? {};
     if (!creator || !key || !sellers?.length) return { headers: {} };
@@ -1164,6 +1192,15 @@ export class KeySession {
 
     // Left while the segment was fetched: pay for nothing more.
     if (this.ending) throw new ViewingEnded();
+    // Its key came with another one's, paid for and not checked yet.
+    const had = this.paidFor.get(index);
+    if (had) {
+      this.paidFor.delete(index);
+      if (!(await this.keyMatches(had, cipher))) return fail('a key bought together with others is wrong; no more is paid');
+      this.keys.set(index, had);
+      emit('verified', 'already paid, with the keys before it', performance.now() - t0);
+      return had;
+    }
     // 2a. A sponsoring site may buy the key for us. Its key is checked exactly
     // like one we bought, so a site cannot slip us anything else.
     emit('paying');
@@ -1185,19 +1222,37 @@ export class KeySession {
 
     // 2b. HTTP 402 challenge, or release agents if the key server is unreachable (or preferred).
     const rel = this.opts.release;
+    const unit = this.manifest.unit;
+    /** With a minimum to start: what the first payment is, or by token the keys that are sold together. */
+    const start = channelStart(this.manifest, index, this.opts.live ? seg.price : undefined);
+    const bundle = start && !this.opts.live ? bundleAt(this.manifest, index) : undefined;
+    // (Not when agents are preferred: they sell key by key, whatever the minimum. The key server is asked nothing before the viewer's yes.)
+    if (start && !this.begun && !rel?.prefer) {
+      const byChannel = !!this.opts.live && this.opts.mode !== 'channel';
+      const needs = `this stream has a minimum of ${start.need} ${unit} to start, and is sold by payment channel only`;
+      if (byChannel && (!this.opts.approveStart || !this.opts.channels)) return fail(needs);
+      if (this.opts.approveStart) {
+        if (!(await this.opts.approveStart(start.need, byChannel))) return fail(`not started: its minimum of ${start.need} ${unit} was not agreed to`);
+        if (this.stopped) throw new Error(this.stopped);
+        if (this.ending) throw new ViewingEnded();
+        this.opts.budget = Math.max(this.opts.budget, this.spent + start.need);
+      }
+      if (byChannel) this.opts.mode = 'channel';
+      this.begun = true;
+    }
     // Channel mode, terms already known: pay straight away, no 402 round trip.
+    const byChannel = this.opts.mode === 'channel' && !!this.opts.channels && !this.channelRefused;
     const ticket = this.askTicket();
     const known = this.terms;
-    if (known?.channels && known.price <= seg.price && this.opts.mode === 'channel' && this.opts.channels && !this.channelRefused && !rel?.prefer && this.spent + known.price <= this.opts.budget) {
+    if (known?.channels && known.price <= seg.price && this.opts.mode === 'channel' && this.opts.channels && !this.channelRefused && !rel?.prefer && this.spent + this.channelCost(index, known.price, start) <= this.opts.budget) {
       const ref = this.opts.referral;
       const refHeaders: Record<string, string> = ref && ref.percent > 0 ? { 'X-PPK-Referrer': ref.pubkey, 'X-PPK-Commission': String(ref.percent) } : {};
       const price = known.price;
-      const capacity = channelCapacity(price, this.opts.channelSegments);
       let r: Awaited<ReturnType<NonNullable<SessionOptions['channels']>['buy']>> | undefined;
       try {
         await this.holdLive();
         if (this.ending) throw new ViewingEnded();
-        r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope, total: this.viewingTotal(index, price) }, { ...refHeaders, ...ticket.headers });
+        r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, this.channelWant(index, price, start), { ...refHeaders, ...ticket.headers });
       } catch (e) {
         if (e instanceof ViewingEnded) throw e;
         if (e instanceof ShortOfFunds && this.paidByChannel) return fail(SHORT_MIDWAY);
@@ -1209,7 +1264,7 @@ export class KeySession {
       if (r) {
         if (r.opened) this.opts.onEvent({ type: 'channel', capacity: r.opened.capacity });
         this.paidByChannel = true;
-        this.spent += price;
+        this.spent += start ? r.cost : price;
         if (r.res.status === 200) return this.accept(index, r.res, price, cipher, t0, 'by channel signature', ticket.open);
         this.terms = undefined;
         return fail(`key server refused the channel payment (${r.res.status}: ${await r.res.text()})`);
@@ -1222,24 +1277,27 @@ export class KeySession {
     if (!challenge) return fail('the key server is unreachable');
     if (challenge.status !== 402) return fail(`expected 402, got ${challenge.status}`);
     const pr = decodePaymentRequest(challenge.headers.get('X-Cashu') ?? '');
-    const price = pr.amount?.toNumber() ?? NaN;
-    if (!(price >= 0) || price > seg.price) return fail(`asked ${price} ${pr.unit}, manifest says ${seg.price}`);
+    const asked = pr.amount?.toNumber() ?? NaN;
+    if (!(asked >= 0) || asked > (start?.need ?? seg.price)) return fail(`asked ${asked} ${pr.unit}, manifest says ${start?.need ?? seg.price}`);
+    // (By channel one key at a time, from the first payment.)
+    const price = start && byChannel ? seg.price : asked;
     if (pr.unit !== this.manifest.unit || (pr.mints && !pr.mints.includes(this.wallet.mintUrl))) return fail('payment request for another mint or unit');
-    if (this.spent + price > this.opts.budget) return fail(`budget of ${this.opts.budget} ${this.manifest.unit} reached`);
-    this.terms = { price, channels: !!challenge.headers.get('X-PPK-Channels') };
+    if (this.spent + (byChannel ? this.channelCost(index, price, start) : price) > this.opts.budget) return fail(`budget of ${this.opts.budget} ${this.manifest.unit} reached`);
+    this.terms = { price: start ? seg.price : price, channels: !!challenge.headers.get('X-PPK-Channels') };
 
     const ref = this.opts.referral;
     const refHeaders: Record<string, string> = ref && ref.percent > 0 ? { 'X-PPK-Referrer': ref.pubkey, 'X-PPK-Commission': String(ref.percent) } : {};
 
     // 3a. A payment channel: one signature, no mint call (one swap the first time, to open it).
     if (this.opts.mode === 'channel' && this.opts.channels && !this.channelRefused && challenge.headers.get('X-PPK-Channels')) {
-      const capacity = channelCapacity(price, this.opts.channelSegments);
       let res: Response | undefined;
+      let cost = price;
       try {
         await this.holdLive();
         if (this.ending) throw new ViewingEnded();
-        const r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, { capacity, lifetime: 3600, ahead: this.ahead(price, capacity), scope: this.scope, total: this.viewingTotal(index, price) }, { ...refHeaders, ...ticket.headers });
+        const r = await this.opts.channels.buy(this.manifest.keyServer, this.keyUrl(index), price, this.channelWant(index, price, start), { ...refHeaders, ...ticket.headers });
         res = r.res;
+        if (start) cost = r.cost;
         if (r.opened) this.opts.onEvent({ type: 'channel', capacity: r.opened.capacity });
         this.paidByChannel = true;
       } catch (e) {
@@ -1250,26 +1308,41 @@ export class KeySession {
         this.channelRefused = e.message;
       }
       if (res) {
-        this.spent += price; // signed over: the key server can claim it whatever happens next
+        this.spent += cost; // signed over: the key server can claim it whatever happens next
         if (res.status !== 200) return fail(`key server refused the channel payment (${res.status}: ${await res.text()})`);
         return this.accept(index, res, price, cipher, t0, 'by channel signature', ticket.open);
       }
     }
 
+    // (Refused a channel, or none offered: a stream with a minimum has no other way, and a video's keys go in bundles, so
+    // what was asked for one key by channel is not what a token pays.)
+    if (start && this.opts.live) return fail(`this stream has a minimum to start and is sold by payment channel only${this.channelRefused ? `: ${this.channelRefused}` : ', and its key server offers none now'}`);
+    return this.byToken(index, seg, asked, bundle, pr, challenge, cipher, t0, refHeaders, fail);
+  }
+
+  /** The key by ecash token, or with a minimum to start its whole bundle, at `price`. */
+  private async byToken(index: number, seg: SegmentEntry, price: number, bundle: Bundle | undefined, pr: ReturnType<typeof decodePaymentRequest>, challenge: Response, cipher: Cipher, t0: number, refHeaders: Record<string, string>, fail: (reason: string) => never): Promise<ArrayBuffer> {
+    const keys = bundle ? bundle.to - bundle.from : 1;
+    if (this.spent + price > this.opts.budget) return fail(`budget of ${this.opts.budget} ${this.manifest.unit} reached`);
+    const ticket = this.askTickets(keys);
     // 3b. Pay: a prepaid locked proof if the creator accepts them, else a fresh bearer token. Not for a
     // stream: a batch is prepaid for the rest of what is watched, and a stream has no rest to bound it (its
     // unused proofs, locked to the creator, would be lost: review M1). The app pays a stream by channel.
     let token: string | undefined;
-    if (this.opts.mode === 'locked' && !this.opts.live && pr.nut10?.kind === 'P2PK') {
-      if (!this.purse || this.purse.creatorPubkey !== pr.nut10.data || this.purse.proofs.length === 0) {
+    /** One proof for each key: they are made alike, so only where the keys cost the same. */
+    const each = bundle ? seg.price : price;
+    if (this.opts.mode === 'locked' && !this.opts.live && pr.nut10?.kind === 'P2PK' && each * keys === price && (!bundle || this.manifest.segments.every((s) => s.price === each))) {
+      if (!this.purse || this.purse.creatorPubkey !== pr.nut10.data || this.purse.proofs.length < keys) {
         const remaining = this.left(index);
-        const affordable = Math.floor((this.opts.budget - this.spent) / Math.max(price, 1));
-        const count = Math.max(1, Math.min(remaining, affordable));
+        const affordable = Math.floor((this.opts.budget - this.spent) / Math.max(each, 1));
+        let count = Math.max(1, Math.min(remaining, affordable));
+        // (Whole bundles only: the proofs of half a one would buy nothing.)
+        if (bundle) for (let b = bundleAt(this.manifest, bundle.to), n = (count = keys); b && (n += b.to - b.from) <= affordable; b = bundleAt(this.manifest, b.to)) count = n;
         // The locktime counts from the key server's clock (its Date header), not this device's.
-        this.purse = await prepayLocked(this.wallet, { creatorPubkey: pr.nut10.data, count, price, lockSeconds: 3600, now: Date.parse(challenge.headers.get('Date') ?? '') / 1000 });
-        this.opts.onEvent({ type: 'prepaid', count, amount: count * price });
+        this.purse = await prepayLocked(this.wallet, { creatorPubkey: pr.nut10.data, count, price: each, lockSeconds: 3600, now: Date.parse(challenge.headers.get('Date') ?? '') / 1000 });
+        this.opts.onEvent({ type: 'prepaid', count, amount: count * each });
       }
-      token = spendFromPurse(this.purse, price);
+      token = bundle ? spendSeveral(this.purse, each, keys) : spendFromPurse(this.purse, price);
     }
     // (A locked proof cannot be taken back before its locktime: counted as spent.)
     let cost = price;
@@ -1289,7 +1362,7 @@ export class KeySession {
       if (takeBack) await this.takeBackKeyToken(takeBack, price, cost);
       return fail(`key server refused payment (${res.status}: ${await res.text()})`);
     }
-    return this.accept(index, res, price, cipher, t0, undefined, ticket.open);
+    return this.accept(index, res, price, cipher, t0, undefined, ticket.open, bundle);
   }
 
   /**
@@ -1360,19 +1433,23 @@ export class KeySession {
   }
 
   /** 4. Check a bought key before hls.js uses it. */
-  private async accept(index: number, res: Response, price: number, cipher: Cipher, t0: number, how?: string, openTicket?: (answer: string) => void): Promise<ArrayBuffer> {
+  private async accept(index: number, res: Response, price: number, cipher: Cipher, t0: number, how?: string, openTicket?: (answer: string) => void, bundle: Bundle = { from: index, to: index + 1, price }): Promise<ArrayBuffer> {
     this.commissionMsat += Number(res.headers.get('X-PPK-Commission-Credited') ?? 0);
     this.opts.onEvent({ type: 'ledger' });
-    const key = await res.arrayBuffer();
-    if (!(await this.keyMatches(key, cipher))) {
+    const got = await res.arrayBuffer();
+    const several = bundle.to - bundle.from > 1;
+    const at = (i: number) => (several ? got.slice((i - bundle.from) * 16, (i - bundle.from + 1) * 16) : got);
+    const key = at(index);
+    if ((several && got.byteLength !== 16 * (bundle.to - bundle.from)) || !(await this.keyMatches(key, cipher))) {
       const reason = `sold a wrong key; stopped after losing ${price} ${this.manifest.unit}`;
       this.opts.onEvent({ type: 'segment', index, state: 'failed', detail: reason });
       this.stop(`segment ${index}: ${reason}`);
       throw new Error(reason);
     }
     this.keys.set(index, key);
+    for (let i = bundle.from; i < bundle.to; i++) if (!this.keys.has(i)) this.paidFor.set(i, at(i));
     openTicket?.(res.headers.get('X-PPK-Ticket') ?? '');
-    this.opts.onEvent({ type: 'segment', index, state: 'verified', detail: `${price} ${this.manifest.unit}${how ? ` ${how}` : ''}`, ms: performance.now() - t0 });
+    this.opts.onEvent({ type: 'segment', index, state: 'verified', detail: `${price} ${this.manifest.unit}${several ? ` for keys ${bundle.from} to ${bundle.to - 1}` : ''}${how ? ` ${how}` : ''}`, ms: performance.now() - t0 });
     return key;
   }
 }

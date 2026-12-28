@@ -42,6 +42,8 @@ import {
   isLiveNow,
 } from '../../tube/nostr.ts';
 import { livePlaylist, liveManifest, liveSegment, liveStaleSeconds, verifyLiveEnd, verifyLiveEntry, verifyLiveStart, type LiveStart, type LiveWindow, type Signed } from '../../lib/live.ts';
+import { channelStart } from '../../lib/min-buy.ts';
+import { StartGate } from '../start-gate.ts';
 import { commissionTerms, describePolicy, judgeVideo, sponsors, type SitePolicy } from '../../tube/site.ts';
 import { POW_COMMENT_HINT, commentPow, loadPowWorker, powFor, progressText, signWithWork, splitComments } from './pow-client.ts';
 import { cheapestFor, plan, videoValue } from '../../lib/backup-math.ts';
@@ -156,6 +158,8 @@ const settings = {
   // A channel per viewing: links nothing more than per-segment tokens (test/linkability.test.ts) at ~4 mint swaps per video instead of 2 per key.
   mode: store.get<'online' | 'locked' | 'channel'>('mode', 'online'), // privacy first: channels stay opt-in until shown to link nothing more (GAPS V2)
   budget: store.get<number>('budget', 40),
+  /** The most that a creator's minimum to start may be without asking (start-gate.ts). Only on this device. */
+  startUpTo: store.get<number>('startUpTo', 10),
   /** Channel mode: keys prepaid per signature (1, 8, or 0 for a whole channel). */
   ahead: store.get<number>('ahead', 1),
   /** Buy encrypted bytes from paid seeders when no free mirror can serve them. */
@@ -204,6 +208,7 @@ function saveSettings() {
   store.set('subs', [...settings.subs]);
   store.set('mode', settings.mode);
   store.set('budget', settings.budget);
+  store.set('startUpTo', settings.startUpTo);
   store.set('ahead', settings.ahead);
   store.set('seeders', settings.seeders);
   store.set('seedTokens', settings.seedTokens);
@@ -770,6 +775,8 @@ async function watch(pk: string, d: string, live = false) {
   video.addEventListener('play', () => (wantPlay = true), { once: true });
   const strip = h('div', { class: 'strip' });
   const status = h('div', { class: 'status' }, 'Loading the player…');
+  /** The question before a first payment that the viewer has to agree to (start-gate.ts). */
+  const askBox = h('div', { class: 'ask-start', hidden: '' });
   /** Quality: automatic (hls.js picks by measured bandwidth) or fixed. Filled in once the manifest is known. */
   const quality = h('select', { class: 'quality', title: 'Quality. Every quality uses the same keys: switching never buys a key twice.', hidden: true }) as HTMLSelectElement;
   const log = h('ol', { class: 'log' });
@@ -808,6 +815,7 @@ async function watch(pk: string, d: string, live = false) {
         strip,
         quality,
         status,
+        askBox,
         h('h1', { class: 'vtitle' }, v.title),
         h(
           'div',
@@ -895,6 +903,31 @@ async function watch(pk: string, d: string, live = false) {
         .join(' '),
     );
   }
+  // A minimum to start (lib/min-buy.ts): what the first payment is, wherever in the video it starts first (or in the stream).
+  const least = stream ? channelStart(m, stream.first, stream.start.price) : channelStart(m, 0);
+  const needsChannel = !!stream && mode !== 'channel';
+  if (least)
+    check(
+      null,
+      `${nameOf(pk)} asks at least ${least.need} ${m.unit} to start, the same for everybody (it is in what was signed). It pays for the first keys, and does not come back if you stop early. ${
+        stream ? 'Such a stream is sold by payment channel only.' : mode === 'channel' ? 'A new channel, about once a minute or later, begins with a payment like it.' : 'What follows is paid in steps of about as much, within your budget.'
+      } Your setting: up to ${settings.startUpTo} ${m.unit} without asking.`,
+    );
+  const gate = new StartGate(
+    () => ({ auto: settings.startUpTo, budget: settings.budget }),
+    (q) => {
+      askBox.hidden = !q;
+      if (!q) return askBox.replaceChildren();
+      askBox.replaceChildren(
+        h('div', {}, `${nameOf(pk)} asks at least ${q.amount} ${m.unit} to start this ${stream ? 'stream' : 'video'}. It does not come back, also if you stop early. Nothing is paid until you agree.`),
+        ...(q.byChannel
+          ? [h('div', { class: 'small' }, 'It is sold by payment channel only, and you pay another way. By channel, the key server sees that the keys of this viewing are bought by one viewer, and the mint sees the channel open and close. It links no other viewing. This is for this stream alone: your setting stays as it is.')]
+          : []),
+        h('button', { class: 'agree-start', onclick: () => (gate.yes(q.amount, q.byChannel), void video.play().catch(() => undefined)) }, `${q.byChannel ? 'Use a channel here, and pay' : 'Pay'} ${q.amount} ${m.unit} to start`),
+      );
+      status.textContent = `Waiting for you: ${q.amount} ${m.unit} at least to start.`;
+    },
+  );
   const maxPrice = stream ? stream.start.price : Math.max(...m.segments.map((s) => s.price));
   const priced = priceCheck(v, maxPrice, m.unit);
   check(priced.ok, priced.text);
@@ -912,7 +945,7 @@ async function watch(pk: string, d: string, live = false) {
     return;
   }
   // Pay at a mint the creator accepts: the preferred one, else the one holding most (GAPS P6).
-  const pick = await tubeMints!.pickFor(m);
+  const pick = await tubeMints!.pickFor(m, stream?.start.price);
   if (gone()) return;
   if (typeof pick === 'string') {
     check(false, pick);
@@ -960,7 +993,7 @@ async function watch(pk: string, d: string, live = false) {
         cell.className = `cell ${e.state}`;
         cell.title = `segment ${e.index}: ${e.state}${e.detail ? ` (${e.detail})` : ''}`;
       }
-      if (e.state === 'verified') addLog(`segment ${e.index}: ${e.detail?.startsWith('paid by') ? e.detail : `you paid ${e.detail}`}, key verified (${e.ms?.toFixed(0)} ms)`, 'ok');
+      if (e.state === 'verified') addLog(`segment ${e.index}: ${/^(paid by|already paid)/.test(e.detail ?? '') ? e.detail : `you paid ${e.detail}`}, key verified (${e.ms?.toFixed(0)} ms)`, 'ok');
       if (e.state === 'failed') addLog(`segment ${e.index}: ${e.detail}`, 'bad');
       if (e.state === 'fetching' && e.detail) status.textContent = `Buffering segment ${e.index}: ${e.detail}. Waiting for a free mirror${settings.seeders && (mode === 'channel' || (mode === 'online' && settings.seedTokens)) ? ' or a seeder' : ''}…`;
     } else if (e.type === 'busy') {
@@ -1101,6 +1134,7 @@ async function watch(pk: string, d: string, live = false) {
     release: release && release.author === pk ? { terms: release, author: pk, prefer: preferAgents } : undefined,
     budget: settings.budget,
     mode,
+    approveStart: (amount, byChannel) => gate.approve(amount, byChannel),
     channels,
     aheadSegments: settings.ahead,
     onEvent,
@@ -1122,6 +1156,8 @@ async function watch(pk: string, d: string, live = false) {
       : undefined,
   });
   const s = session;
+  /** Asked as the page opens, not only at play; the site asks nothing of the viewer while it pays itself. */
+  if (least && !sponsored && gate.asks(least.need, needsChannel)) void gate.approve(least.need, needsChannel);
   // Kept watching after the budget: the keys bought before are this viewing's too (it rejoins a little behind
   // where the last one stopped). Only on this device: the key server is not asked again.
   if (stream && carried?.address === v.address)
@@ -1235,7 +1271,7 @@ async function watch(pk: string, d: string, live = false) {
   video.dataset.ready = '1';
   if (status.textContent === 'Loading the player…') status.textContent = 'Press play: keys are bought a few seconds ahead of what you watch.';
   video.onplaying = () => {
-    status.textContent = sponsored && !s.stopped && s.spent === 0 ? `Playing free: ${site.name} pays ${nameOf(pk)} for this video.` : `Playing. Budget ${settings.budget} sat for this ${stream ? 'stream' : 'video'}; ${mode === 'locked' ? 'prepaying a locked batch' : mode === 'channel' ? 'paying through a channel' : 'paying per segment'}.`;
+    status.textContent = sponsored && !s.stopped && s.spent === 0 ? `Playing free: ${site.name} pays ${nameOf(pk)} for this video.` : `Playing. Budget ${s.opts.budget} sat for this ${stream ? 'stream' : 'video'}; ${s.opts.mode === 'locked' ? 'prepaying a locked batch' : s.opts.mode === 'channel' ? 'paying through a channel' : 'paying per segment'}.`;
     status.classList.remove('bad');
   };
   video.onended = () => {
@@ -1325,6 +1361,7 @@ async function watch(pk: string, d: string, live = false) {
     if (started) startLivePoll();
   }
   cleanup = () => {
+    gate.close();
     stopOffers();
     clearInterval(livePoll);
     void settleOnce?.();
@@ -1669,6 +1706,14 @@ function network() {
       'Most to spend on one video: ',
       h('input', { type: 'number', min: '1', value: String(settings.budget), onchange: (e: Event) => ((settings.budget = Math.max(1, Number((e.target as HTMLInputElement).value) || 1)), saveSettings()) }),
       ' sat',
+    ),
+    h(
+      'label',
+      { class: 'budget' },
+      'Start without asking up to: ',
+      h('input', { type: 'number', min: '0', id: 'start-up-to', value: String(settings.startUpTo), onchange: (e: Event) => ((settings.startUpTo = Math.max(0, Math.floor(Number((e.target as HTMLInputElement).value) || 0))), saveSettings()) }),
+      ' sat',
+      h('span', { class: 'muted small' }, ' (some creators ask a minimum to start a video or a stream, which does not come back. Up to this much it is paid when you press play; above it, or above the budget, you are asked first. Kept on this device: nobody is told what it is.)'),
     ),
   );
 }

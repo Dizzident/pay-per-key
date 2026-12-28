@@ -21,7 +21,8 @@ import { verifyManifest, type Manifest, type SignedManifest } from '../lib/manif
 import { defaultGateway, fetchGatewayPins, type PinnedKey } from '../lib/ohttp.ts';
 import { relayHttpUrl } from './nostr-ohttp.ts';
 import { ViewerWallet } from '../lib/viewer-wallet.ts';
-import { ChannelRefused, ChannelPayer } from '../lib/channel-payer.ts';
+import { ChannelRefused, CostsMore, ChannelPayer } from '../lib/channel-payer.ts';
+import { channelStart } from '../lib/min-buy.ts';
 import { KIND, parseVideo, pubkeyOf, tagValue, type VideoInfo } from './nostr.ts';
 import { Payouts } from './payouts.ts';
 import { startRelay } from './relay.ts';
@@ -258,13 +259,18 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     const m = await manifestFor(v);
     const seg = m.segments[Number(body.index)];
     if (!seg) return { status: 400, body: { error: 'no such segment' } };
+    // With a minimum to start (lib/min-buy.ts), the site pays by channel only, and counts all that this costs it: a
+    // channel that has begun the video already costs nothing until its minimum is used up.
+    const start = channelStart(m, seg.index);
+    const want = start ? { ...SPONSOR_CHANNEL, capacity: Math.max(SPONSOR_CHANNEL.capacity, start.need), start, most: 0 } : SPONSOR_CHANNEL;
+    const cost = start ? channels.costOf(m.keyServer, seg.price, want) : seg.price;
     const day = new Date().toISOString().slice(0, 10);
     const today = money.sponsoredByDay.get(day) ?? 0;
-    if (today + seg.price > p.sponsor!.dailyBudget) return { status: 402, body: { error: `${p.name}'s sponsorship budget for today is used up` } };
+    if (today + cost > p.sponsor!.dailyBudget) return { status: 402, body: { error: `${p.name}'s sponsorship budget for today is used up` } };
     const viewerKey = `${ip}|${v.address}`;
     const pv = perViewer.get(viewerKey);
     const window = pv && Date.now() - pv.since < HOUR ? pv : { spent: 0, since: Date.now() };
-    if (window.spent + seg.price > p.sponsor!.maxPerView) return { status: 402, body: { error: `${p.name} pays at most ${p.sponsor!.maxPerView} sat per viewing` } };
+    if (window.spent + cost > p.sponsor!.maxPerView) return { status: 402, body: { error: `${p.name} pays at most ${p.sponsor!.maxPerView} sat per viewing` } };
 
     // Counted before it is paid: the key server is the creator's, who may take the money and answer anything, or nothing.
     // Only what really came back is taken off again.
@@ -276,11 +282,11 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
       const now = new Date().toISOString().slice(0, 10); // (what comes back after midnight is yesterday's)
       void writeWhole(spentFile, JSON.stringify({ day: now, spent: money.sponsoredByDay.get(now) ?? 0 })).catch((e: Error) => log(`error: ${spentFile}: ${e.message}`));
     };
-    count(seg.price);
+    count(cost);
     const keyUrl = `${m.keyServer}/content/${m.contentId}/key/${seg.index}`;
     const challenge = await fetch(keyUrl, { signal: AbortSignal.timeout(15_000) }).catch(() => undefined);
     if (!challenge) {
-      count(-seg.price);
+      count(-cost);
       return { status: 502, body: { error: 'the key server does not answer' } };
     }
     // (Busy, or closing: no price, and nothing paid.)
@@ -291,25 +297,35 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
       // (not a payment request)
     }
     void challenge.body?.cancel().catch(() => undefined);
-    if (!(price <= seg.price)) {
-      count(-seg.price);
+    const byChannel = !!challenge.headers.get('X-PPK-Channels');
+    if (!(price <= (start?.need ?? seg.price)) || (start && !byChannel)) {
+      count(-cost);
       return { status: 502, body: { error: 'unexpected answer from the key server' } };
     }
-    count(price - seg.price);
-    await ensureFloat().catch((e: Error) => (count(-price), Promise.reject(e)));
+    if (start) price = seg.price;
+    else count(price - seg.price);
+    /** What is counted for this key. */
+    let counted = start ? cost : price;
+    await ensureFloat().catch((e: Error) => (count(-counted), Promise.reject(e)));
     const terms = commissionTerms(p, v);
     const refHeaders: Record<string, string> = terms.percent > 0 ? { 'X-PPK-Referrer': pubkey, 'X-PPK-Commission': String(terms.percent) } : {};
     let res: Response;
-    const bought = challenge.headers.get('X-PPK-Channels')
-      ? await channels.buy(m.keyServer, keyUrl, price, SPONSOR_CHANNEL, refHeaders).catch((e) => {
+    const bought = byChannel
+      ? await channels.buy(m.keyServer, keyUrl, price, start ? { ...want, most: cost } : want, refHeaders).catch((e) => {
+          if (e instanceof CostsMore) return void count(-counted), (counted = 0), undefined;
           if (!(e instanceof ChannelRefused)) throw e; // (else nothing was paid: key by key, then)
         })
       : undefined;
     if (bought) {
       res = bought.res;
+      if (start) count(bought.cost - counted), (counted = bought.cost);
       if (bought.opened) log(`${p.name}: opened a ${bought.opened.capacity} sat payment channel to ${m.keyServer} for sponsored keys`);
       if (res.status !== 200) return { status: 502, body: { error: `key server refused the site's channel payment (${res.status})` } };
       money.sponsoredByChannel++;
+    } else if (start) {
+      // (By token a whole bundle would be bought for one key: the viewer pays this one.)
+      count(-counted);
+      return { status: 402, body: { error: `${p.name} has no channel to pay this video's minimum of ${start.need} sat with` } };
     } else {
       const paid = await wallet.pay(price).catch((e: Error) => (count(-price), Promise.reject(e)));
       const answer = await fetch(keyUrl, { headers: { 'X-Cashu': paid.token, ...refHeaders }, signal: AbortSignal.timeout(60_000) }).catch(() => undefined);
@@ -330,7 +346,7 @@ export async function startSite(o: SiteOptions): Promise<{ server: Server; url: 
     const bytes = await readAtMost(res, 1024);
     if (!bytes) return { status: 502, body: { error: 'the key server sent something else than a key' } };
     const key = Buffer.from(bytes).toString('base64');
-    return { status: 200, body: { key, paid: price, credited: Number(res.headers.get('X-PPK-Commission-Credited') ?? 0) } };
+    return { status: 200, body: { key, paid: counted, credited: Number(res.headers.get('X-PPK-Commission-Credited') ?? 0) } };
   }
 
   // ---- commission: collect what creators' key servers owe the site

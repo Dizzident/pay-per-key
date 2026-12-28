@@ -250,9 +250,11 @@ export class SpilmanReceiver {
    * (amounts, secrets with the right blinded keys, locktime and refund) in
    * the channel keyset, each with a canonical C and a valid DLEQ. A
    * channel_id already closed is refused (replay); one already open is
-   * returned as is if the funding is the same.
+   * returned as is if the funding is the same. `first`: a first payment that
+   * comes with it, recorded in the same write; one that is no good refuses
+   * the channel.
    */
-  openChannel(open: ChannelOpen, now = Math.floor(Date.now() / 1000)): ReceiverChannelRecord {
+  openChannel(open: ChannelOpen, now = Math.floor(Date.now() / 1000), first?: PaymentUpdate): ReceiverChannelRecord {
     if (typeof open !== 'object' || open === null) throw new SpilmanError('bad_params', 'malformed channel open');
     const p = parseChannelParams(open.params);
     if (p.receiver_pubkey !== this.pubkey) throw new SpilmanError('not_for_us', 'channel is for another receiver');
@@ -306,8 +308,14 @@ export class SpilmanReceiver {
     if (ch.stage1.refund === ch.stage1.sender) throw new SpilmanError('bad_funding', 'refund key equals data key');
     const funding = ch.verifyFunding(open.funding, keyset).map(proofToJSON);
 
+    if (first) {
+      if (first.channel_id !== ch.channelId) throw new SpilmanError('bad_params', 'the first payment is for another channel');
+      if (!Number.isSafeInteger(first.balance) || first.balance < 1 || first.balance > p.capacity) throw new SpilmanError('bad_balance', `balance must be 1..${p.capacity}`);
+      if (typeof first.signature !== 'string' || !ch.verifySenderSignature(funding, first.balance, first.signature)) throw new SpilmanError('bad_signature', 'signature does not verify');
+    }
+
     const full = !!pol.hasRoom && !pol.hasRoom(p.expiry_timestamp);
-    const rec: ReceiverChannelRecord = { channel_id: ch.channelId, params: p, funding, balance: 0, signature: null, status: 'open', ...(full && { status: 'closed', swept: true, turnedAway: true }) };
+    const rec: ReceiverChannelRecord = { channel_id: ch.channelId, params: p, funding, balance: full ? 0 : (first?.balance ?? 0), signature: full ? null : (first?.signature ?? null), status: 'open', ...(full && { status: 'closed', swept: true, turnedAway: true }) };
     this.opts.persist?.(rec);
     this.s.channels[ch.channelId] = rec;
     this.channels.set(ch.channelId, ch);

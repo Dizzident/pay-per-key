@@ -106,6 +106,14 @@ The relay applies the policy again when it serves events, so changing the policy
 
 **The rejection only removes the video from that site.** Pete's #politics video is refused by GameHub but carried by Commons, from the same signed announcement and the same mirrors. That is the difference from platform moderation: a site decides what *it* shows, not whether a video exists.
 
+### A minimum to start
+
+A creator can ask a minimum for starting a video or stream (`--min-buy 10`; none by default). It is signed, the page shows it before play, and it does not come back if the viewer stops early. How it is paid: [CHANNELS.md](CHANNELS.md#a-minimum-to-start).
+
+The viewer decides what may be paid without a question: Network & wallet → "Start without asking up to", 10 sat unless changed. Up to that, and within the budget, pressing play pays it. Above either, nothing is asked of the key server for a key or a payment until the viewer presses a button that names the amount. That yes is for that viewing and that amount. If it is more than the budget, the budget of that viewing is raised to it. The setting stays on the device: what is sent is the same whatever it is (`test/min-buy.test.ts`). The pause before a yes can be seen, as any pause before play can.
+
+A site that pays for its viewers pays a minimum by channel only and counts all of it against its two limits below. If it does not fit, the site declines, and the viewer is asked like anybody else.
+
 ### The site paying instead of the viewer
 
 On GameHub every video is free to watch. The flow:

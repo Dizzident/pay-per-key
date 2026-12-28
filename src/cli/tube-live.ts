@@ -18,12 +18,14 @@ const { values: a } = parseArgs({
     summary: { type: 'string', default: '' },
     tags: { type: 'string', default: '' },
     price: { type: 'string', default: '1' },
+    /** The least that starting it costs, in sat (0: no minimum). */
+    'min-buy': { type: 'string', default: '0' },
     segment: { type: 'string', default: '4' },
     commission: { type: 'string', default: '0' },
   },
 });
 if (!a.name || !a.title) {
-  console.error('usage: npm run tube:live -- --name "Creator Name" --title "Stream title" [--input file.mp4 | --generate seconds (0: until Ctrl-C)] [--summary …] [--tags a,b] [--price sat-per-segment] [--segment seconds] [--commission percent]');
+  console.error('usage: npm run tube:live -- --name "Creator Name" --title "Stream title" [--input file.mp4 | --generate seconds (0: until Ctrl-C)] [--summary …] [--tags a,b] [--price sat-per-segment] [--min-buy sat] [--segment seconds] [--commission percent]');
   process.exit(1);
 }
 const network = JSON.parse(await readFile(join(a.root!, 'network.json'), 'utf8').catch(() => {
@@ -52,6 +54,7 @@ const live = await goLive(creator, {
   summary: a.summary!,
   hashtags: a.tags!.split(',').map((t) => t.trim()).filter(Boolean),
   pricePerSegment: Number(a.price),
+  minBuy: Number(a['min-buy']),
   segmentSeconds: Number(a.segment),
   commission: Number(a.commission) > 0 ? { max: Number(a.commission) } : undefined,
   mint: network.mint,

@@ -23,7 +23,9 @@ import {
   type ChannelStatus,
   type CloseReply,
   type CloseRequest,
+  type OpeningPayment,
 } from './channel-wire.ts';
+import type { ChannelStart } from './min-buy.ts';
 import { moveOnce, writeMerged, type Entries, type Merged, type ProofStore, type ViewerWallet } from './viewer-wallet.ts';
 import { holdLock, ifFree, lateWrites, liveViewings } from './viewing-lock.ts';
 
@@ -39,6 +41,12 @@ interface Stored extends SenderState {
   scope?: string;
   /** Value of the items actually bought. `balance` (signed) can be higher when signing ahead. */
   used?: number;
+  /** Of the balance, what does not come back whatever was bought: the minimum of what was started on it (lib/min-buy.ts). */
+  floor?: number;
+  /** What was started on it that has a minimum. */
+  started?: string[];
+  /** Opened with its first payment, for `started[0]` from this segment on: told again the same way. */
+  startIndex?: number;
   /**
    * The receiver's clock minus this device's when the channel opened (seconds). The expiry is in the receiver's
    * time, so it is judged in that time: a device clock up to an hour off must not make a channel look expired
@@ -115,6 +123,10 @@ export interface ChannelWant {
    * balance threshold (review R9). Default: one channel.
    */
   total?: number;
+  /** What is bought here has a minimum to start (lib/min-buy.ts): the first payment for it on a channel covers that, for good. */
+  start?: ChannelStart;
+  /** Pay nothing (and open nothing) if this purchase would cost more than this: what does not come back, the minimum included. */
+  most?: number;
 }
 
 export interface ChannelPayerOptions {
@@ -245,6 +257,9 @@ const settled = (c: Stored) => c.state === 'closed' && c.unstored === undefined;
  * 2026-12-22) would show the receiver and the mint a low balance.
  */
 export class ShortOfFunds extends ChannelRefused {}
+
+/** The purchase would cost more than was allowed (ChannelWant.most): nothing was paid or opened. */
+export class CostsMore extends Error {}
 
 /** The scope (a viewing) has been settled: nothing more is bought for it, and no channel opens for it (review R7, R8). */
 export class ViewingEnded extends Error {
@@ -580,6 +595,24 @@ export class ChannelPayer {
   }
 
   private used = (c: Stored) => c.used ?? c.balance;
+  /** What of a channel is gone for good: what was bought, or the minimum of what was started if that is more. */
+  private kept = (c: Stored) => Math.max(this.used(c), c.floor ?? 0);
+
+  /** What a purchase on this channel takes of it: the price, or the minimum of what it starts. */
+  private takes = (c: Stored | undefined, price: number, start: ChannelStart | undefined) => (start && !c?.started?.includes(start.content) ? Math.max(price, start.need) : price);
+
+  private find(keyServer: string, price: number, want: ChannelWant): Stored | undefined {
+    const { start } = want;
+    // (One that has begun may lack the room for the next bundle: that one begins a channel of its own.)
+    return this.channels.find((c) => this.usable(c, keyServer, Math.max(this.takes(c, price, start), start?.room ?? 0), want.margin ?? 120, want.scope));
+  }
+
+  /** What buying this would cost now, for good: 0 while it is drawn from a minimum already paid. */
+  costOf(keyServer: string, price: number, want: ChannelWant): number {
+    const c = this.find(keyServer, price, want);
+    const takes = this.takes(c, price, want.start);
+    return c ? Math.max(this.kept(c), this.used(c) + takes) - this.kept(c) : takes;
+  }
 
   /**
    * Channels, with what is still unspent in each. Change waiting for its sweep (state 'change') is listed with its
@@ -611,7 +644,7 @@ export class ChannelPayer {
    * cooperative close).
    */
   get lockedRemaining() {
-    return this.current().filter((s) => s.state === 'open' || s.state === 'closed-remote').reduce((t, s) => t + s.params.capacity - this.used(s), 0);
+    return this.current().filter((s) => s.state === 'open' || s.state === 'closed-remote').reduce((t, s) => t + s.params.capacity - this.kept(s), 0);
   }
 
   private usable(c: Stored, server: string, price: number, margin: number, scope: string | undefined, now = Math.floor(Date.now() / 1000)) {
@@ -628,7 +661,7 @@ export class ChannelPayer {
    * channel (one mint swap) if there is none with room left; otherwise no
    * mint call at all.
    */
-  pay(keyServer: string, price: number, want: ChannelWant, path?: string): Promise<{ header: string; channelId: string; opened?: { capacity: number }; undo: () => Promise<void> }> {
+  pay(keyServer: string, price: number, want: ChannelWant, path?: string): Promise<{ header: string; channelId: string; opened?: { capacity: number }; cost: number; undo: () => Promise<void> }> {
     if (want.scope !== undefined && this.ended.has(want.scope)) return Promise.reject(new ViewingEnded());
     return this.serial(() => this.payNow(keyServer, price, want, path), true);
   }
@@ -643,7 +676,7 @@ export class ChannelPayer {
   private async open(keyServer: string, price: number, want: ChannelWant): Promise<Stored> {
     const w = this.wallet;
     // Short of a whole channel: say so before asking the receiver anything (see ShortOfFunds).
-    const wanted = Math.max(want.capacity, price);
+    const wanted = Math.max(want.capacity, price, want.start?.need ?? 0);
     if (!w.canSend(this.fundingFor(wanted))) throw new ShortOfFunds(`insufficient balance for a channel of ${wanted} ${w.unit}: paying per key`);
     // A receiver taking several mints answers for the one named; others ignore the query (and the mint check below catches it).
     const offer = (await this.ksFetch(`${keyServer}/channel/info?mint=${encodeURIComponent(this.wallet.mintUrl)}`).then((r) => (r.ok ? jsonAtMost(r) : undefined), () => undefined)) as ChannelOffer | undefined;
@@ -685,6 +718,7 @@ export class ChannelPayer {
     // The receiver's limits are the same for every viewer: a smaller maximum may leave this wallet short after all
     // (more channels, more fees); it pays per key then.
     const sender = await create(Math.min(wanted, offer.max_capacity));
+    if (sender.state.params.capacity < (want.start?.need ?? 0)) throw new ChannelRefused(`the key server's channels are too small for its minimum to start (${want.start!.need} ${w.unit})`);
     // The first channel of a viewing opens only if the wallet can fund every channel it may need (review R9).
     const first = want.scope === undefined || !this.channels.some((c) => c.scope === want.scope && c.keyServer === keyServer);
     const count = first && want.total !== undefined ? Math.max(1, Math.ceil(want.total / sender.state.params.capacity)) : 1;
@@ -713,6 +747,12 @@ export class ChannelPayer {
         throw e;
       }
     }
+    if (want.start) {
+      // The first payment goes with the opening, and is written down before it: from here on it is the receiver's.
+      await sender.pay(Math.min(s.params.capacity, Math.max(want.start.need, want.ahead ?? price)));
+      Object.assign(s, { floor: want.start.need, started: [want.start.content], startIndex: want.start.index });
+      await this.save();
+    }
     await this.tell(s, sender);
     return s;
   }
@@ -723,7 +763,7 @@ export class ChannelPayer {
    * `buy` tells the receiver again when it says that it does not know it.
    */
   private async tell(s: Stored, sender: SpilmanSender): Promise<void> {
-    const send = () => this.ksFetch(`${s.keyServer}/channel/open`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(sender.openMessage()) });
+    const send = () => this.ksFetch(`${s.keyServer}/channel/open`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...sender.openMessage(), ...(s.startIndex !== undefined && s.signature && { start: { content: s.started![0]!, index: s.startIndex, payment: { channel_id: s.channel_id, balance: s.balance, signature: s.signature } } satisfies OpeningPayment }) }) });
     const later = () => new Promise((r) => setTimeout(r, 500));
     // (Not after a time-out: payments to others wait for this.)
     let res = await send().catch((e: Error) => (e?.name === 'TimeoutError' ? Promise.reject(e) : later().then(send)));
@@ -747,6 +787,7 @@ export class ChannelPayer {
       }
       // Not usable: settle() takes it back with the receiver's signature, if it gave one, or refunds it after expiry.
       s.state = 'closed-remote';
+      delete s.floor; // (nothing was started)
       if (typeof no?.cancel === 'string') s.cancel = no.cancel;
       await this.save();
       // (It filled up while this channel was being funded.)
@@ -756,7 +797,9 @@ export class ChannelPayer {
   }
 
   private async payNow(keyServer: string, price: number, want: ChannelWant, path?: string) {
-    let s = this.channels.find((c) => this.usable(c, keyServer, price, want.margin ?? 120, want.scope));
+    let s = this.find(keyServer, price, want);
+    const cost = this.costOf(keyServer, price, want);
+    if (want.most !== undefined && cost > want.most) throw new CostsMore(`it costs ${cost} ${this.wallet.unit} to go on, more than the ${want.most} left to spend`);
     let opened: { capacity: number } | undefined;
     if (!s) {
       // This viewing's channels to this receiver too near their expiry to pay from (a short lifetime offered,
@@ -778,13 +821,15 @@ export class ChannelPayer {
       opened = { capacity: s.params.capacity };
     }
     const sender = this.sender(s);
-    const before = { balance: s.balance, signature: s.signature, used: this.used(s) };
+    const before = { balance: s.balance, signature: s.signature, used: this.used(s), floor: s.floor, started: s.started };
+    const takes = this.takes(s, price, want.start);
     const spentAfter = before.used + price;
     // Pay from credit already signed if it covers this item; otherwise sign a
     // new balance, `ahead` beyond what this item needs (capped at capacity).
-    const balance = spentAfter <= s.balance && s.signature ? s.balance : Math.min(s.params.capacity, Math.max(spentAfter, before.used + (want.ahead ?? price)));
+    const balance = before.used + takes <= s.balance && s.signature ? s.balance : Math.min(s.params.capacity, Math.max(before.used + takes, before.used + (want.ahead ?? price)));
     const update = await sender.pay(balance);
     s.used = spentAfter;
+    if (want.start && !s.started?.includes(want.start.content)) Object.assign(s, { floor: Math.max(s.floor ?? 0, before.used + takes), started: [...(s.started ?? []), want.start.content] });
     await this.save();
     const header = encodePaymentHeader({ ...update, ...(path && { code: requestCode(sender.channel.channelSecret, s.channel_id, path, balance) }) });
     const st = s;
@@ -794,7 +839,7 @@ export class ChannelPayer {
         if (st.balance === balance && st.used === spentAfter) Object.assign(st, before);
         await this.save();
       }, true);
-    return { header, channelId: s.channel_id, opened, undo };
+    return { header, channelId: s.channel_id, opened, cost, undo };
   }
 
   /** Ask each receiver about our open channels, and note any it has closed (their change is collected by `settle`). */
@@ -831,7 +876,7 @@ export class ChannelPayer {
     headers: Record<string, string> = {},
     /** Give up on the answer, its body included, after this long. */
     limitMs?: number,
-  ): Promise<{ res: Response; opened?: { capacity: number } }> {
+  ): Promise<{ res: Response; opened?: { capacity: number }; /** What it cost for good (ChannelPayer.costOf). */ cost: number }> {
     let opened: { capacity: number } | undefined;
     /** A channel the receiver closed under us: its change is collected before this purchase returns (review R6). */
     let closedUnder: string | undefined;
@@ -881,7 +926,7 @@ export class ChannelPayer {
         }
         // Some other refusal: take the payment back and hand back an equivalent response (the body was read).
         await p.undo();
-        return { res: new Response(why, { status: res.status, headers: res.headers }), opened };
+        return { res: new Response(why, { status: res.status, headers: res.headers }), opened, cost: p.cost };
       }
       if (!res.ok) {
         // Refused (busy, not held, …): it served nothing for this payment, so
@@ -899,7 +944,7 @@ export class ChannelPayer {
         const collect = this.collectAside(keyServer, id).catch(() => undefined);
         await Promise.race([collect, new Promise((r) => setTimeout(r, COLLECT_WAIT_MS))]);
       }
-      return { res, opened };
+      return { res, opened, cost: p.cost };
     }
   }
 
@@ -1489,7 +1534,7 @@ export class ChannelPayer {
     const unstored = (s: Stored) => s.state === 'closed' && s.unstored !== undefined && !this.awaiting.has(s.channel_id);
     return this.current()
       .filter((s) => (bare(s) ? unstored(s) || this.mustBy(s) !== undefined : (s.state === 'open' || s.state === 'closed-remote' || unstored(s)) && s.scope !== undefined))
-      .reduce((t, s) => t + (bare(s) ? this.changeValue(s) : s.params.capacity - this.used(s)), 0);
+      .reduce((t, s) => t + (bare(s) ? this.changeValue(s) : s.params.capacity - this.kept(s)), 0);
   }
 
   /** Waiting change whose keyset expires soon (mustBy), in sat: the app tells the viewer. */
@@ -1586,7 +1631,7 @@ export class ChannelPayer {
         } else if (s.status === 'open' && opts.only === undefined) {
           // 1. Ask the receiver to close now and hand back our outputs' signatures.
           // Signed ahead but not used (or never used): offer to settle for what we bought.
-          const used = this.used(s);
+          const used = this.kept(s);
           const body: CloseRequest = {
             sig: signCloseRequest(s.channel_id, s.sender_secret_key),
             ...((used < s.balance || s.balance === 0) && { final: sender.signBalance(used) }),
@@ -1605,7 +1650,7 @@ export class ChannelPayer {
           if (reply?.executed && Number.isSafeInteger(reply.balance) && reply.balance >= 0 && reply.balance <= s.balance) {
             const mine = sender.channel.commitmentOutputs(reply.balance).filter((o) => o.context === 'sender').length;
             // (Nothing of ours left in it, used to its capacity: nothing to lose, so the mint is not asked: C1's window.)
-            const nothingOurs = this.used(s) >= s.params.capacity;
+            const nothingOurs = this.kept(s) >= s.params.capacity;
             if (reply.sender_signatures.length === mine && (mine > 0 || nothingOurs || (await sender.fundingState(w.wallet).catch(() => 'unknown')) === 'spent')) {
               proofs = await sender.acceptCloseNotice(w.wallet, reply as CloseNotice);
               noticed = true;

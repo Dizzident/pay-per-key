@@ -89,6 +89,13 @@ export function spendFromPurse(purse: PrepaidPurse, price: number): string | und
   return getEncodedToken({ mint: purse.mintUrl, unit: purse.unit, proofs: [proof!] });
 }
 
+/** Several of them in one token, for keys sold together (lib/min-buy.ts). */
+export function spendSeveral(purse: PrepaidPurse, price: number, n: number): string | undefined {
+  if (purse.proofs.filter((p) => p.amount.toNumber() >= price).length < n) return undefined;
+  const proofs = Array.from({ length: n }, () => purse.proofs.splice(purse.proofs.findIndex((p) => p.amount.toNumber() >= price), 1)[0]!);
+  return getEncodedToken({ mint: purse.mintUrl, unit: purse.unit, proofs });
+}
+
 /** The longest a locked payment may be locked for: our record of it is kept as long. */
 export const MAX_LOCK_SECONDS = 31 * 86_400;
 

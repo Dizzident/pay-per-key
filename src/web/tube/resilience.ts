@@ -11,6 +11,7 @@
  *    key's later events are dropped, and a re-announced video replaces the
  *    old key's version.
  */
+import { channelStart } from '../../lib/min-buy.ts';
 import { decodePaymentRequest } from '@cashu/cashu-ts';
 import { CHANGE_LATER, ChannelPayer } from '../../lib/channel-payer.ts';
 import { checksPossible } from '../give-away.ts';
@@ -115,7 +116,7 @@ export class TubeMints {
    * signed manifest's list, narrowed to what the key server's 402 offers now:
    * it leaves out mints where it holds its limit). Returns a reason if none.
    */
-  async pickFor(m: Manifest): Promise<{ wallet: ViewerWallet; channels: ChannelPayer; why: string } | string> {
+  async pickFor(m: Manifest, livePrice?: number): Promise<{ wallet: ViewerWallet; channels: ChannelPayer; why: string } | string> {
     let accepted = m.mints.map(normalizeMint);
     const offered = await fetch(`${m.keyServer}/content/${m.contentId}/key/0`)
       .then((r) => (r.status === 402 ? decodePaymentRequest(r.headers.get('X-Cashu') ?? '').mints : undefined))
@@ -124,8 +125,8 @@ export class TubeMints {
     const ours = this.mints.filter((x) => accepted.includes(x));
     if (!ours.length) return `The creator accepts ecash only from ${m.mints.join(', ')}${offered ? ` (right now: ${offered.join(', ')})` : ''}; this site's wallet has none of those.`;
     // (A stream's segments are filled in as they are made: the array has holes before the viewer joined. Review C6.)
-    const price = Math.max(0, ...m.segments.filter(Boolean).map((s) => s.price));
-    // One that can pay a key; failing that, the fullest accepted one (the viewer tops it up).
+    const price = Math.max(0, ...m.segments.filter(Boolean).map((s) => channelStart(m, s.index, livePrice)?.need ?? s.price));
+    // One that can pay a key (or the minimum to start, lib/min-buy.ts); failing that, the fullest accepted one (the viewer tops it up).
     const mint = chooseMint(this.wallets.balances(), ours, price, this.prefer || undefined) ?? chooseMint(this.wallets.balances(), ours, 0)!;
     const w = this.wallets.get(mint)!;
     const why = `Paying with ecash from ${mint} (${w.balance} ${m.unit} there${this.prefer && normalizeMint(this.prefer) === mint ? ', your preferred mint' : ''}); the creator accepts ${accepted.length} mint${accepted.length === 1 ? '' : 's'}, you hold money at ${this.mints.filter((x) => this.wallets.get(x)!.balance > 0).length}`;

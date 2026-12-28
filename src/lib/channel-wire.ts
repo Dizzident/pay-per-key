@@ -4,7 +4,7 @@
  * messages (src/lib/spilman). Isomorphic: used by the browser too.
  *
  *   GET  /channel/info          -> ChannelOffer
- *   POST /channel/open          ChannelOpen {params, funding}        -> {channel_id}
+ *   POST /channel/open          ChannelOpen {params, funding, start?} -> {channel_id}
  *   X-PPK-Channel: <JSON>       ChannelPaymentHeader (a PaymentUpdate, plus a request code when paying from credit)
  *   GET  /channel/<id>          -> ChannelStatus
  *   POST /channel/<id>/close    CloseRequest                          -> CloseReply
@@ -53,6 +53,16 @@ export interface ChannelOffer {
    * offered only when the mint advertises NUT-03 PR #463.
    */
   commitment_modes?: CommitmentMode[];
+}
+
+/**
+ * With the opening, for a video or stream with a minimum to start (lib/min-buy.ts): what is started, and the channel's
+ * first payment, which covers the minimum. So no channel is held open there for nothing. Not part of the draft.
+ */
+export interface OpeningPayment {
+  content: string;
+  index: number;
+  payment: PaymentUpdate;
 }
 
 /**

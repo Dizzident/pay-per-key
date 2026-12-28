@@ -16,6 +16,8 @@ const { values: a } = parseArgs({
     summary: { type: 'string', default: '' },
     tags: { type: 'string', default: '' },
     price: { type: 'string', default: '1' },
+    /** The least that starting it costs, in sat (0: no minimum). */
+    'min-buy': { type: 'string', default: '0' },
     /** Lower-quality renditions for adaptive bitrate, as heights: e.g. 240,144 (same keys: quality changes never cost twice). */
     renditions: { type: 'string', default: '' },
     /** Most a referring site may take, in percent of each payment (0: none). */
@@ -27,7 +29,7 @@ const { values: a } = parseArgs({
   },
 });
 if (!a.name || !a.title) {
-  console.error('usage: npm run tube:publish -- --name "Creator Name" --title "Video title" [--input file.mp4 | --generate seconds] [--summary …] [--tags a,b] [--price sat-per-segment] [--commission max-percent [--commission-sites gamehub,…]] [--no-hls]');
+  console.error('usage: npm run tube:publish -- --name "Creator Name" --title "Video title" [--input file.mp4 | --generate seconds] [--summary …] [--tags a,b] [--price sat-per-segment] [--min-buy sat] [--commission max-percent [--commission-sites gamehub,…]] [--no-hls]');
   process.exit(1);
 }
 const network = JSON.parse(await readFile(join(a.root!, 'network.json'), 'utf8').catch(() => {
@@ -57,6 +59,7 @@ const r = await publishVideo(creator, {
   summary: a.summary!,
   hashtags: a.tags!.split(',').map((t) => t.trim()).filter(Boolean),
   pricePerSegment: Number(a.price),
+  minBuy: Number(a['min-buy']),
   renditions: a.renditions!.split(',').filter(Boolean).map((h) => ({ height: Number(h), videoKbps: Math.max(60, Math.round(Number(h) * 1.2)) })),
   commission: Number(a.commission) > 0 ? { max: Number(a.commission), sites: commissionSites } : undefined,
   mint: network.mint,
