@@ -4,6 +4,7 @@
  *   … say "Welcome"   … delete <message>   … mute <who> 10   … ban <who>   … unban <who>
  *   … slow 30   … from 1   … words "one, two"   … close   … open
  */
+import { noEndSlashes } from '../lib/end-slashes.ts';
 import { parseArgs } from 'node:util';
 import { dirname, join } from 'node:path';
 import { readRecord } from '../lib/file-store.ts';
@@ -22,7 +23,7 @@ try {
 }
 // (Published from the folder that the code is in: what is signed there says where the chat is.)
 const its = join(dirname(dirname(a.code!)), 'public', a.video!);
-const server = (a.server ?? (await readRecord<SignedManifest>(join(its, 'manifest.json')))?.manifest.keyServer ?? (await readRecord<Signed<LiveStart>>(join(its, 'start.json')))?.body.keyServer ?? stop('where is its key server? Say --server')).replace(/\/+$/, '');
+const server = noEndSlashes(a.server ?? (await readRecord<SignedManifest>(join(its, 'manifest.json')))?.manifest.keyServer ?? (await readRecord<Signed<LiveStart>>(join(its, 'start.json')))?.body.keyServer ?? stop('where is its key server? Say --server'));
 const rules: Record<string, () => Rule> = {
   delete: () => ({ act: 'delete', id: x }),
   mute: () => ({ act: 'mute', who: x, minutes: Number(y || 10) }),
