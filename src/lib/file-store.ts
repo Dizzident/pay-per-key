@@ -85,20 +85,26 @@ export async function fileWallet(path: string): Promise<ProofStore & { close(): 
   };
 }
 
-/** The keysets of the ecash in a wallet file (`fileStore` or `fileWallet`), without taking the wallet. */
+/** The keysets of the ecash in a wallet file (`fileStore` or `fileWallet`), in its payments under way and in the channels kept beside it, without taking the wallet. */
 async function keysetsIn(path: string): Promise<Set<string>> {
   const text = await readIfThere(path);
-  const data = text ? (parsed(path, text) as string[] | { proofs?: string[] }) : [];
-  const proofs = Array.isArray(data) ? [...data] : [...(data.proofs ?? [])];
+  type Melt = { proofs: string[] };
+  const data = text ? (parsed(path, text) as string[] | { proofs?: string[]; pendingMelts?: Melt[] }) : [];
+  const proofs = Array.isArray(data) ? [...data] : [...(data.proofs ?? []), ...(data.pendingMelts ?? []).flatMap((m) => m.proofs)];
   if (existsSync(`${path}.db`)) {
     const db = new StateDb(`${path}.db`);
     try {
-      proofs.push(...db.table<string>('wallet').all().filter(([id]) => id.startsWith('p:')).map(([, p]) => p));
+      for (const [id, x] of db.table<string>('wallet').all()) {
+        if (id.startsWith('p:')) proofs.push(x);
+        else if (id.startsWith('m:')) proofs.push(...(JSON.parse(x) as Melt).proofs);
+      }
     } finally {
       db.close();
     }
   }
-  return new Set(deserializeProofs(proofs).map((p) => p.id));
+  const channels = path.replace(/wallet\.json$/, 'channels.json');
+  const kept = channels === path ? undefined : await readRecord<{ params?: { keyset_id?: string } }[]>(channels);
+  return new Set([...deserializeProofs(proofs).map((p) => p.id), ...(Array.isArray(kept) ? kept : []).flatMap((c) => c?.params?.keyset_id ?? [])]);
 }
 
 /**

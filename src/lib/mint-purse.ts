@@ -603,7 +603,8 @@ export class MintPurse {
       this.commit([...this.proofs, ...(change ?? [])], () => {
         moves.put(id, r);
         // (It does not say now: asked again with what other lost answers left there. The move itself goes on.)
-        if (!change) this.dw.lostSince(r.change ?? r.counters ?? {});
+        // (Not all since `counters`: the purse may have handed some of that out by then.)
+        if (!change && r.change) this.dw.lostAt(r.change);
       });
       return true;
     }

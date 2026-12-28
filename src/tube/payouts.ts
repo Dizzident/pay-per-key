@@ -15,7 +15,7 @@ import { jsonAtMost } from '../lib/read-limit.ts';
 import type { ViewerWallet } from '../lib/viewer-wallet.ts';
 import { pubkeyOf, sign } from './nostr.ts';
 
-type Payout = { from: string; token: string; at: number; tries: number; next: number; /** Paid out when we claimed, not only shown as an older one. */ claimed?: true };
+type Payout = { from: string; token: string; at: number; tries: number; next: number; /** The mint we named, if it was paid out when we claimed, and not only shown as an older one. */ claimed?: string };
 /** `had`: the hashes of the last payouts that each key server handed over. */
 interface OnDisk {
   waiting: Payout[];
@@ -43,7 +43,7 @@ export class Payouts {
     if (this.o.file) await writeWhole(this.o.file, JSON.stringify(this.s));
   }
 
-  private async keep(from: string, token: string, claimed?: true) {
+  private async keep(from: string, token: string, claimed?: string) {
     const had = hashOf(token);
     const before = [this.s.had[from] ?? []].flat();
     if (before.includes(had)) return;
@@ -68,7 +68,7 @@ export class Payouts {
    * One of before, at a mint where this wallet is not, does not count: we name our mint now.)
    */
   waiting(from: string) {
-    return this.s.waiting.some((x) => x.from === from && (x.claimed || !this.mintOf(x.token)) && Date.now() - x.at < 7 * 86_400_000);
+    return this.s.waiting.some((x) => x.from === from && (x.claimed === this.o.wallet.mintUrl || !this.mintOf(x.token)) && Date.now() - x.at < 7 * 86_400_000);
   }
 
   /** Take what waits into the wallet. Returns how much came in. */
@@ -112,7 +112,7 @@ export class Payouts {
     if (no && this.refusals.get(ks) !== no) this.log(`${ks} owes ${Math.floor((r.owedMsat ?? 0) / 1000)} sat of commission and does not pay it now: ${no}`);
     this.refusals.set(ks, no);
     if (r.token) {
-      await this.keep(ks, r.token, true);
+      await this.keep(ks, r.token, this.o.wallet.mintUrl);
       received += await this.take();
     }
     return { received, owedMsat: r.owedMsat ?? 0, ...(no ? { error: no } : r.token && this.waiting(ks) && { error: `paid out, and not in the wallet yet: tried again later${this.mintOf(r.token)}` }) };

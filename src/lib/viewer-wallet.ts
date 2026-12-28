@@ -1975,7 +1975,8 @@ export class ViewerWallet {
         const q = await this.wallet.checkMeltQuoteBolt11(m.quote).catch(() => undefined);
         if (!q || q.state === MeltQuoteState.PENDING || (q.state === MeltQuoteState.UNPAID && this.onTheirWay.has(m.quote))) continue;
         const back = q.state === MeltQuoteState.UNPAID ? await this.unspentOf(deserializeProofs(m.proofs)) : await this.changeOf(m).catch(() => undefined);
-        if (!back) continue; // (paid; its change is asked for again the next time)
+        // (Paid; its change is asked for again the next time. None yet: the answer that is on its way may bring it.)
+        if (!back || (!back.length && m.change?.length && this.onTheirWay.has(m.quote))) continue;
         this.pendingMelts.splice(this.pendingMelts.indexOf(m), 1);
         this.proofs.push(...back);
         resolved++;

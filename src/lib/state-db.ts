@@ -544,10 +544,12 @@ export function deterministicWallet(db: StateDb) {
       }
       return found;
     },
-    /** On record as lost, to be asked for (`askAgain`): these outputs, or all from these counters on. */
-    lostSince: (x: { keysetId: string; start: number; count: number } | Record<string, number>) => {
-      const ranges = typeof x.keysetId === 'string' ? [x as { keysetId: string; start: number; count: number }] : next.all().map(([keysetId, n]) => ({ keysetId, start: (x as Record<string, number>)[keysetId] ?? 0, count: n - ((x as Record<string, number>)[keysetId] ?? 0) }));
-      for (const h of ranges) if (h.count > 0) lost.put(`${h.keysetId}:${h.start}`, { keysetId: h.keysetId, start: h.start, count: h.count, at: Date.now() });
+    /** On record as lost, to be asked for (`askAgain`): these outputs. */
+    lostAt: (x: { keysetId: string; start: number; count: number }) => {
+      const key = `${x.keysetId}:${x.start}`;
+      const had = lost.get(key);
+      lost.put(key, { keysetId: x.keysetId, start: x.start, count: Math.max(x.count, had?.count ?? 0), at: Date.now(), ...(had && { joined: true as const }) });
+      asked.delete(key);
     },
     /** Has a request been sent again by itself since `at` (`counters`)? */
     resentSince: (at: Record<string, number>) => resends.n !== resentAt.get(at),
